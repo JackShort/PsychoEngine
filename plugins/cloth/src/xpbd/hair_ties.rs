@@ -23,6 +23,7 @@ const GROUP: usize = 4;
 /// Vertices that are put in the order of their places before they form groups.
 const RUN: usize = 4096;
 /// Vertices to tie per frame without a thread of their own, about 3 ms in a browser.
+#[cfg(any(test, target_arch = "wasm32"))]
 const TIED_PER_FRAME: usize = 1024;
 
 /// The place on a guide that is nearest to a vertex.
