@@ -1,0 +1,254 @@
+/// Jobs and sealed builds over a restart of the service. Each test closes the database and opens it
+/// again, as two services after each other do.
+namespace engine
+
+const JOB_STORE_DIR: str = "/tmp/pe-engine-test-job-store"
+
+fn job_project(name: str) -> str needs { std.sys.Fs, std.test.Asserts } {
+    let root = "${JOB_STORE_DIR}/${name}"
+    let _ = try std.sys.Fs.remove_tree(root)
+    assert (try std.sys.Fs.make_dir_all(root)).is_ok()
+    assert write_project_dir(root, Project.blank("demo", "Demo")) is .Ok(_)
+    root
+}
+
+/// So that the body of a test can hand on an error with `?`.
+fn job_test(outcome: Result<(), EngineFault>) needs { std.test.Asserts } {
+    match outcome {
+        .Ok(_) => assert true
+        .Err(f) => std.test.assert_eq("error", "${f.code}: ${f.message}", "")
+    }
+}
+
+/// A service that has just started on the project, at the time `now`.
+fn started(root: str, seed: str, now: u64) -> Result<(SqliteProjectStore, EngineService), EngineFault> needs { std.sys.Fs, pe.ffi.sqlite.SqliteRaw } {
+    let db = SqliteProjectStore.open(root, .None, "local", .Full)?
+    let svc = EngineService.local(root, Project.blank("demo", "Demo"))
+    svc.store = db.store.clone_store()
+    svc.jobs.seed = seed.clone()
+    svc.jobs.now = now
+    svc.jobs.has_worker = true
+    db.load_jobs(mut svc.jobs)?
+    .Ok((move db, move svc))
+}
+
+fn save_all(db: SqliteProjectStore, mut svc: EngineService) -> Result<(), EngineFault> needs { pe.ffi.sqlite.SqliteRaw } {
+    db.sync_from_external(svc.store)?
+    db.save_jobs(mut svc.jobs)
+}
+
+fn field(json: str, key: str) -> Result<str, EngineFault> { j_req_str(parse_json_obj(json)?, key) }
+
+/// Opens a session and queues a build in it.
+fn new_job(mut svc: EngineService) -> Result<(str, str), EngineFault> {
+    let sid = field(svc.call("session.open", "{}")?, "session")?
+    let id = field(svc.call("build.create", "{\"session\":\"${sid}\",\"requestKey\":\"k ${svc.jobs.order.len()}\"}")?, "id")?
+    .Ok((sid, id))
+}
+
+fn json_of_job(svc: EngineService, id: str) -> str {
+    match svc.jobs.jobs.get_view(id) { .Some(j) => j.to_json(), .None => "missing" }
+}
+
+test "a job that came with a new session is there after a restart" {
+    provide { std.sys.SystemFs, pe.ffi.sqlite.SqliteRaw } { job_test(keeps_the_first_job()) }
+}
+
+fn keeps_the_first_job() -> Result<(), EngineFault> needs { std.sys.Fs, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
+    let root = job_project("first")
+    let (db, svc) = started(root, "a", 100u64)?
+    let (sid, id) = new_job(mut svc)?
+    let before = json_of_job(svc, id)
+    save_all(db, mut svc)?
+    assert svc.jobs.unsaved_jobs.is_empty()
+    db.close()
+
+    let (again, next) = started(root, "b", 200u64)?
+    assert json_of_job(next, id) == before
+    // It is asked for as before, and is the first to be worked on.
+    assert field(next.call("job.status", "{\"session\":\"${sid}\",\"job\":\"${id}\"}")?, "state")? == "queued"
+    assert next.jobs.next_queued() == .Some(id.clone())
+    match next.jobs.jobs.get_view(id) {
+        .Some(j) => assert field(j.args_json, "session")? == sid && field(j.args_json, "requestKey")? == "k 0"
+        .None => assert false
+    }
+    assert next.jobs.unsaved_jobs.is_empty()
+    again.close()
+    .Ok(())
+}
+
+test "jobs that have ended keep their result, their error and their order" {
+    provide { std.sys.SystemFs, pe.ffi.sqlite.SqliteRaw } { job_test(keeps_ended_jobs()) }
+}
+
+fn keeps_ended_jobs() -> Result<(), EngineFault> needs { std.sys.Fs, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
+    let root = job_project("ended")
+    let (db, svc) = started(root, "a", 100u64)?
+    let ids = Vec.new<str>()
+    let told = Vec.new<str>()
+    for i in 0u64..3u64 {
+        let (sid, id) = new_job(mut svc)?
+        // Saved in every state, as the service does
+        save_all(db, mut svc)?
+        let _ = svc.jobs.begin_job(id)?
+        save_all(db, mut svc)?
+        svc.jobs.now += 1u64
+        svc.jobs.report_progress(id, "{\"phase\":\"Größe | 'x'\",\"done\":${i}}")?
+        if i == 0u64 {
+            let _ = svc.jobs.complete_job(id, "{\"build\":\"b1\",\"note\":\"a|b\\n'c'\"}")?
+        } else if i == 1u64 {
+            let _ = svc.jobs.fail_job(id, EngineFault.with_detail("rights", "Not | allowed", "{\"asset\":\"a\"}"), "Take it out")?
+        } else {
+            let _ = svc.jobs.cancel_job(sid, id)?
+        }
+        save_all(db, mut svc)?
+        ids.push(id.clone())
+        told.push(json_of_job(svc, id))
+    }
+    db.close()
+
+    let (again, next) = started(root, "b", 200u64)?
+    assert next.jobs.order.len() == 3u64
+    for i in 0u64..3u64 {
+        assert next.jobs.order[i] == ids[i]
+        assert json_of_job(next, ids[i]) == told[i]
+    }
+    // Ended jobs take no place.
+    assert next.jobs.active_count_for_actor("local") == 0u64
+    assert next.jobs.next_queued() is .None
+    again.close()
+    .Ok(())
+}
+
+test "a job that was running gets one more attempt, then it has failed" {
+    provide { std.sys.SystemFs, pe.ffi.sqlite.SqliteRaw } { job_test(goes_on_once()) }
+}
+
+fn goes_on_once() -> Result<(), EngineFault> needs { std.sys.Fs, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
+    let root = job_project("running")
+    let (db, svc) = started(root, "a", 100u64)?
+    let (_, id) = new_job(mut svc)?
+    let _ = svc.jobs.begin_job(id)?
+    svc.jobs.report_progress(id, "{\"done\":3}")?
+    save_all(db, mut svc)?
+    db.close()
+
+    let (db2, svc2) = started(root, "b", 200u64)?
+    let waiting = json_of_job(svc2, id)
+    assert waiting.contains("\"state\":\"queued\",\"created\":100,\"updated\":200,\"attempts\":1}")
+    let j = svc2.jobs.begin_job(id)?
+    assert j.attempts == 2u32
+    save_all(db2, mut svc2)?
+    db2.close()
+
+    let (db3, svc3) = started(root, "c", 300u64)?
+    let failed = json_of_job(svc3, id)
+    assert failed.contains("\"state\":\"failed\"") && failed.contains("\"code\":\"worker_crashed\"")
+    assert failed.contains("The service ended 2 times while it worked on this job")
+    save_all(db3, mut svc3)?
+    db3.close()
+
+    let (db4, svc4) = started(root, "d", 400u64)?
+    assert json_of_job(svc4, id) == failed
+    db4.close()
+    .Ok(())
+}
+
+test "a job that the service gave back when it ended has lost no attempt" {
+    provide { std.sys.SystemFs, pe.ffi.sqlite.SqliteRaw } { job_test(gives_back()) }
+}
+
+fn gives_back() -> Result<(), EngineFault> needs { std.sys.Fs, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
+    let root = job_project("given-back")
+    let (db, svc) = started(root, "a", 100u64)?
+    let (_, id) = new_job(mut svc)?
+    let _ = svc.jobs.begin_job(id)?
+    save_all(db, mut svc)?
+    let _ = svc.jobs.requeue_job(id, false)?
+    save_all(db, mut svc)?
+    db.close()
+    let (again, next) = started(root, "b", 200u64)?
+    let j = next.jobs.begin_job(id)?
+    assert j.attempts == 1u32
+    again.close()
+    .Ok(())
+}
+
+test "jobs that cannot be saved are tried again" {
+    provide { std.sys.SystemFs, pe.ffi.sqlite.SqliteRaw } { job_test(tries_again()) }
+}
+
+fn tries_again() -> Result<(), EngineFault> needs { std.sys.Fs, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
+    let root = job_project("again")
+    let (db, svc) = started(root, "a", 100u64)?
+    let (_, id) = new_job(mut svc)?
+    // Its session is not in the database yet.
+    match db.save_jobs(mut svc.jobs) {
+        .Ok(_) => assert false
+        .Err(f) => assert f.code == "not_saved"
+    }
+    assert svc.jobs.unsaved_jobs.len() == 1u64
+    save_all(db, mut svc)?
+    db.close()
+    let (again, next) = started(root, "b", 200u64)?
+    assert next.jobs.next_queued() == .Some(id)
+    again.close()
+    .Ok(())
+}
+
+test "progress is not written" {
+    let q = JobQueue.new("a")
+    let id = match q.enqueue("ada", "s_1", "r_0", "build.create", "{}") {
+        .Ok(j) => j.id.clone()
+        .Err(_) => { assert false; return }
+    }
+    assert q.begin_job(id) is .Ok(_)
+    assert q.unsaved_jobs.len() == 1u64
+    q.unsaved_jobs = Vec.new<str>()
+    assert q.report_progress(id, "{\"done\":1}") is .Ok(_)
+    assert q.unsaved_jobs.is_empty()
+    assert q.complete_job(id, "{}") is .Ok(_)
+    assert q.unsaved_jobs.len() == 1u64
+}
+
+test "a sealed build is known after a restart" {
+    provide { std.sys.SystemFs, pe.ffi.sqlite.SqliteRaw } { job_test(keeps_seals()) }
+}
+
+fn keeps_seals() -> Result<(), EngineFault> needs { std.sys.Fs, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
+    let root = job_project("seals")
+    let (db, svc) = started(root, "a", 100u64)?
+    let head = svc.store.branch_head("main")?
+    svc.jobs.pin_build_seal("b1", head, "digest-1", "{\"build\":\"b1\"}")?
+    save_all(db, mut svc)?
+    db.close()
+    let (again, next) = started(root, "b", 200u64)?
+    let .Some(seal) = next.jobs.seals.get_view("b1") else { assert false; return .Ok(()) }
+    assert seal.revision == head && seal.manifest_sha256 == "digest-1" && seal.result_json == "{\"build\":\"b1\"}"
+    // The same build cannot come with another content.
+    assert next.jobs.pin_build_seal("b1", head, "digest-2", "{}") is .Err(EngineFault { code: "seal_conflict", .. })
+    again.close()
+    .Ok(())
+}
+
+test "a damaged job is an error with its name" {
+    provide { std.sys.SystemFs, pe.ffi.sqlite.SqliteRaw } { job_test(names_a_damaged_job()) }
+}
+
+fn names_a_damaged_job() -> Result<(), EngineFault> needs { std.sys.Fs, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
+    let root = job_project("damaged")
+    let (db, svc) = started(root, "a", 100u64)?
+    let (_, id) = new_job(mut svc)?
+    save_all(db, mut svc)?
+    let wrong: [str; 3] = ["state='lost'", "state='queued', args='{\"attempts\":'", "args='{\"attempts\":0}'"]
+    for i in 0u64..3u64 {
+        assert pe.ffi.sqlite.run(db.handle, "UPDATE jobs SET ${wrong[i]};") is .Ok(_)
+        let q = JobQueue.new("b")
+        match db.load_jobs(mut q) {
+            .Ok(_) => assert false
+            .Err(f) => assert f.code == "store_corrupt" && f.message.contains(id)
+        }
+    }
+    db.close()
+    .Ok(())
+}
