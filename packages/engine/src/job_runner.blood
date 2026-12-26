@@ -1,0 +1,323 @@
+/// Works on background jobs in processes of their own, so that a build neither holds up nor ends the
+/// service.
+///
+/// Nothing here waits. The service calls these again and again, in this order:
+///
+/// ```
+/// let done = runner.look(mut q)                  // reads, notices ends, stops cancelled ones
+/// for each of done: publish it, then runner.settle(mut q, done.job_id, outcome)
+/// while runner.next_start(q) is .Some(id) { runner.start(mut q, db, id, what_to_start(id)) }
+/// save the jobs that have changed
+/// ```
+///
+/// A process gets a folder of its own, `.engine/work/<job>/`, with `input.json` in it. It writes only
+/// there, and says what it made (`job_lines.blood`). What comes of that is up to the service, so a
+/// process that was cancelled or forgotten cannot publish anything.
+namespace engine
+
+/// How many processes run at once.
+pub const MAX_RUNNING_JOBS: u64 = 2u64
+
+/// How much is read of one process at a time, so that a talkative one does not hold up the service.
+priv const READ_PER_LOOK: u64 = 1048576u64
+
+/// How long the end of the output is waited for once the process has ended. Only a process that it
+/// started and left behind can keep the output open so long.
+priv const LAST_WORDS_NS: u64 = 20000000u64
+
+/// How often a folder is tried that something still holds open. Windows ends the children of a
+/// process a moment after the process itself.
+priv const FOLDER_TRIES: u32 = 500u32
+
+/// The process for a job. It finds `input_json` as `input.json` in its folder.
+pub struct JobStart {
+    pub command: std.sys.Command
+    pub input_json: str
+    /// Seconds until it is stopped. Without that it may take as long as it needs.
+    pub limit_s: Option<u64>
+}
+
+/// A process that has done its job. The job runs until `JobRunner.settle`.
+pub struct JobDone {
+    pub job_id: str
+    pub result_json: str
+    pub folder: str
+}
+
+/// A running process. It must be stopped, and the compiler sees to that.
+priv struct RunningJob {
+    job_id: str
+    attempts: u32
+    /// `JobQueue.now` when it was started.
+    began: u64
+    limit_s: Option<u64>
+    child: std.sys.IoChild
+    lines: JobLines
+    log: LogTail
+}
+
+priv struct HeldFolder {
+    job_id: str
+    tries: u32
+}
+
+pub struct JobRunner {
+    priv root: str
+    priv running: Vec<RunningJob>
+    /// Folders that could not be deleted yet.
+    priv held: Vec<HeldFolder>
+}
+
+pub fn JobRunner.new(root: str) -> JobRunner {
+    JobRunner { root: root.clone(), running: Vec.new_linear<RunningJob>(), held: Vec.new<HeldFolder>() }
+}
+
+/// Whether the service should come back soon.
+pub fn JobRunner.is_busy(r: JobRunner) -> bool {
+    r.running.len() > 0u64 || r.held.len() > 0u64
+}
+
+/// The folder in which the process of a job works.
+pub fn JobRunner.folder_of(r: JobRunner, job_id: str) -> str {
+    "${r.root}/.engine/work/${job_id}"
+}
+
+/// What has become of a process.
+priv enum ChildState {
+    Works
+    Ended { exit: std.sys.Exit }
+    /// Its job was cancelled, or its session closed.
+    Unwanted
+    /// Its output makes no sense.
+    Broken
+    TooLong { limit_s: u64 }
+}
+
+/// Reads what the processes wrote and decides about those that have ended. Returns those that have a
+/// result.
+pub fn JobRunner.look(mut r: JobRunner, mut q: JobQueue) -> Vec<JobDone> needs { std.sys.Process, std.sys.Fs } {
+    r.try_held_folders()
+    let done = Vec.new<JobDone>()
+    let i: u64 = 0u64
+    while i < r.running.len() {
+        let state = child_state(mut r.running[i], q)
+        if state is .Works {
+            i += 1u64
+            continue
+        }
+        // The last one takes its place, so `i` stays.
+        let one = r.running.swap_remove(i) catch { _ => return move done }
+        r.end_of(mut q, move one, state, mut done)
+    }
+    done
+}
+
+priv fn child_state(mut one: RunningJob, q: JobQueue) -> ChildState {
+    let wanted = match q.jobs.get_view(one.job_id) { .Some(j) => j.state is .Running, .None => false }
+    if !wanted { return .Unwanted }
+    // Asked before reading: whatever a process wrote before its end is then there to be read.
+    let ended = one.child.try_wait() catch { _ => return .Ended { exit: .Unknown } }
+    if ended is .Some(exit) {
+        read_output(mut one, LAST_WORDS_NS)
+        return .Ended { exit }
+    }
+    read_output(mut one, 0u64)
+    if one.lines.broken is .Some(_) { return .Broken }
+    if one.limit_s is .Some(limit_s) {
+        if q.now >= one.began + limit_s { return .TooLong { limit_s } }
+    }
+    .Works
+}
+
+/// Reads both streams in turns until neither has more, or enough is read for now. `wait_ns` is how
+/// long each may keep silent.
+priv fn read_output(mut one: RunningJob, wait_ns: u64) {
+    let piece = std.bytes.Bytes.with_capacity(65536u64)
+    let total: u64 = 0u64
+    let wait = wait_ns
+    let began = std.perf.now_ns()
+    while total < READ_PER_LOOK {
+        // One that was left behind and goes on writing must not hold this up for ever.
+        if std.perf.now_ns() - began > wait_ns * 5u64 { wait = 0u64 }
+        // Nothing there is a failure too (`TimedOut`), and 0 is the end of the stream. Neither has more.
+        let said = one.child.read_stdout_within(mut piece, wait) catch { _ => 0u64 }
+        one.lines.feed(piece.view_of())
+        piece.clear()
+        let logged = one.child.read_stderr_within(mut piece, wait) catch { _ => 0u64 }
+        one.log.feed(piece.view_of())
+        piece.clear()
+        if said + logged == 0u64 { return }
+        total += said + logged
+    }
+}
+
+/// A process is over or has to be. Whatever it started itself goes with it.
+priv fn JobRunner.end_of(mut r: JobRunner, mut q: JobQueue, move one: RunningJob, state: ChildState, mut done: Vec<JobDone>)
+needs { std.sys.Process, std.sys.Fs } {
+    let RunningJob { job_id, attempts, began: _, limit_s: _, child, lines, log } = move one
+    child.abort()
+    let end: JobEnd = match state {
+        .Works | .Unwanted => {
+            // Its log goes too, as after a success: nobody looks for a reason.
+            let _ = keep_job_log(r.root, job_id, .Done { result_json: "{}" }, log)
+            r.drop_folder(job_id)
+            return
+        }
+        .TooLong { limit_s } => .Failed {
+            fault: EngineFault.new("job_timeout", "The job was stopped after ${limit_s} seconds")
+            recovery: "Give it less to do, or more time if the command takes a limit"
+        }
+        .Broken => job_end_of(job_id, attempts, lines, .Unknown, log)
+        .Ended { exit } => {
+            lines.finish()
+            job_end_of(job_id, attempts, lines, exit, log)
+        }
+    }
+    if end is .Done { result_json } {
+        done.push(JobDone { job_id: job_id.clone(), result_json: result_json.clone(), folder: r.folder_of(job_id) })
+        return
+    }
+    // Without the log the job ends all the same. Its error names the reason itself.
+    let _ = keep_job_log(r.root, job_id, end, log)
+    let _ = q.end_job(job_id, end)
+    r.drop_folder(job_id)
+}
+
+/// The service has taken over what a job made, or could not. `outcome` is the result to keep.
+pub fn JobRunner.settle(mut r: JobRunner, mut q: JobQueue, job_id: str, outcome: Result<str, EngineFault>)
+needs { std.sys.Fs } {
+    let nothing = LogTail.new()
+    match outcome {
+        .Ok(result_json) => {
+            let _ = keep_job_log(r.root, job_id, .Done { result_json: "{}" }, nothing)
+            let _ = q.complete_job(job_id, result_json)
+        }
+        .Err(fault) => {
+            let _ = q.fail_job(job_id, fault, "Remove the reason, then start the job again")
+        }
+    }
+    r.drop_folder(job_id)
+}
+
+/// The job to start now: the one that has waited longest, if there is room for it.
+pub fn JobRunner.next_start(r: JobRunner, q: JobQueue) -> Option<str> {
+    if r.running.len() >= MAX_RUNNING_JOBS { return .None }
+    for i in 0u64..q.order.len() {
+        if q.jobs.get_view(q.order[i]) is .Some(j) {
+            if j.state is .Queued && !r.holds(j.id) { return .Some(j.id.clone()) }
+        }
+    }
+    .None
+}
+
+/// Starts the process of a queued job. After this the job runs or has failed.
+///
+/// That it runs is saved in `db` before the process starts. So if the service ends together with the
+/// process, the next one knows that this attempt was made.
+pub fn JobRunner.start(
+    mut r: JobRunner,
+    mut q: JobQueue,
+    db: Option<SqliteProjectStore>,
+    job_id: str,
+    move start: Result<JobStart, EngineFault>,
+) needs { std.sys.Process, std.sys.Fs, pe.ffi.sqlite.SqliteRaw } {
+    let .Ok(job) = q.begin_job(job_id) else { return }
+    let what = match move start {
+        .Ok(s) => move s
+        .Err(f) => { let _ = q.fail_job(job_id, f, "Remove the reason, then start the job again"); return }
+    }
+    if r.fresh_folder(job_id, what.input_json) is .Err(f) {
+        r.give_up(mut q, job_id, f, "See whether the disk is full or something holds the folder open, then start the job again")
+        return
+    }
+    if db is .Some(d) {
+        if d.save_jobs(mut q) is .Err(f) {
+            r.give_up(mut q, job_id, f, "See whether the disk is full, then start the job again")
+            return
+        }
+    }
+    let options = std.sys.SpawnOptions {
+        stdin: .Null
+        stdout: .Capture
+        stderr: .Capture
+        // Without a group of its own, what the process started would outlive it.
+        own_group: true
+        reset_sigpipe: true
+    }
+    let child = std.sys.spawn_io(what.command, options) catch {
+        _ => {
+            let fault = EngineFault.new("worker_start", "The process for this job cannot be started: ${what.command.program}")
+            r.give_up(mut q, job_id, fault, "See whether this file is there and may be run")
+            return
+        }
+    }
+    r.running.push(RunningJob {
+        job_id: job_id.clone()
+        attempts: job.attempts
+        began: q.now
+        limit_s: what.limit_s
+        child: move child
+        lines: JobLines.new()
+        log: LogTail.new()
+    })
+}
+
+priv fn JobRunner.give_up(mut r: JobRunner, mut q: JobQueue, job_id: str, fault: EngineFault, recovery: str) needs { std.sys.Fs } {
+    let _ = q.fail_job(job_id, fault, recovery)
+    r.drop_folder(job_id)
+}
+
+/// The service ends. All processes are stopped, and their jobs wait for the next service, without
+/// a lost attempt. The jobs must be saved after this.
+pub fn JobRunner.stop_all(move r: JobRunner, mut q: JobQueue) needs { std.sys.Process, std.sys.Fs } {
+    let JobRunner { root, running, held: _ } = move r
+    for one in move running {
+        let RunningJob { job_id, attempts: _, began: _, limit_s: _, child, lines: _, log: _ } = move one
+        child.abort()
+        let _ = q.requeue_job(job_id, false)
+        // If something holds it open, the next start of the job empties it.
+        let _ = try std.sys.Fs.remove_tree("${root}/.engine/work/${job_id}")
+    }
+}
+
+/// An empty folder with the input of the job.
+priv fn JobRunner.fresh_folder(r: JobRunner, job_id: str, input_json: str) -> Result<(), EngineFault> needs { std.sys.Fs } {
+    let folder = r.folder_of(job_id)
+    if !folder_is_gone(folder) {
+        return .Err(EngineFault.new("io_error", "cannot empty '${folder}'"))
+    }
+    if (try std.sys.Fs.make_dir_all(folder)).is_err() || (try std.sys.Fs.write("${folder}/input.json", std.bytes.of_str(input_json))).is_err() {
+        return .Err(EngineFault.new("io_error", "cannot write '${folder}/input.json'"))
+    }
+    .Ok(())
+}
+
+priv fn folder_is_gone(folder: str) -> bool needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(folder) catch { _ => true }) { return true }
+    (try std.sys.Fs.remove_tree(folder)).is_ok()
+}
+
+priv fn JobRunner.holds(r: JobRunner, job_id: str) -> bool {
+    for i in 0u64..r.held.len() {
+        if r.held[i].job_id == job_id { return true }
+    }
+    false
+}
+
+priv fn JobRunner.drop_folder(mut r: JobRunner, job_id: str) needs { std.sys.Fs } {
+    if folder_is_gone(r.folder_of(job_id)) || r.holds(job_id) { return }
+    r.held.push(HeldFolder { job_id: job_id.clone(), tries: 0u32 })
+}
+
+/// A job whose folder is held is not started again meanwhile. After many tries the folder is left to
+/// `sweep_forgotten_work_dirs`, and a new start says what is wrong.
+priv fn JobRunner.try_held_folders(mut r: JobRunner) needs { std.sys.Fs } {
+    let still = Vec.new<HeldFolder>()
+    for i in 0u64..r.held.len() {
+        let job_id = r.held[i].job_id.clone()
+        let tries = r.held[i].tries + 1u32
+        if folder_is_gone(r.folder_of(job_id)) || tries >= FOLDER_TRIES { continue }
+        still.push(HeldFolder { job_id, tries })
+    }
+    r.held = move still
+}
