@@ -94,6 +94,19 @@ fn state_text(mut s: world.ScriptStage<GameLibrary>, owner: str) -> str {
         .Err(e) => e.clone()
     }
 }
+/// A lamp with another state, and the way back from it.
+const LAMPS_NEXT: str = r#"@derive(std.Json)
+pub struct State { text: str = "" }
+pub fn migrate(old: std.json.Value, _from: u32) -> State {
+    let n = if old.get_view("n") is .Some(v) { v.as_u64() ?? 0u64 } else { 0u64 }
+    State { text: "was ${n}" }
+}
+pub fn on_reload(mut me: pe.Own<State, pe.Plain>, mut f: pe.Frame) { me.state.text = "${me.state.text}, reloaded" }
+"#
+const LAMPS_BACK: str = r#"@derive(std.Json)
+pub struct State { n: u32 = 0u32, warm: bool = true }
+pub fn migrate(_old: std.json.Value, _from: u32) -> State { State { n: 23u32 } }
+"#
 /// Swap the lamp for another text of it. The answer is why it did not work.
 fn swap(mut s: world.ScriptStage<GameLibrary>, post: str) -> Option<str> needs { GameDlRaw, std.Unsafe, std.sys.Env, std.sys.Fs, std.sys.Process } {
     let made = match compile_game(options("lamps"), GameScripts.of(config(LAMPS), lamps(post))) {
@@ -132,6 +145,12 @@ test "a game of several files keeps its states when a script changes" {
                 let why = swap(mut s, "@derive(std.Json)\npub struct State { n: Vec<str> = [] }\npub fn on_tick(mut me: pe.Own<State, pe.Plain>, mut f: pe.Frame) {}\n") ?? "it was taken"
                 assert why.starts_with("a/glow.state: field `n`: expected a list")
                 fine(s.step())
+                assert state_text(mut s, "a/glow") == "{\"n\":23,\"warm\":true}"
+
+                // What does not fit goes through `migrate`, and then every instance hears of the change.
+                fine(swap(mut s, LAMPS_NEXT))
+                assert state_text(mut s, "a/glow") == "{\"text\":\"was 23, reloaded\"}"
+                fine(swap(mut s, LAMPS_BACK))
                 assert state_text(mut s, "a/glow") == "{\"n\":23,\"warm\":true}"
 
                 // An error of a hook names the hook, its instance, the file and the line.
