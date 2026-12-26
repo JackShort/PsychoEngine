@@ -447,6 +447,20 @@ struct Growing{
 fn owners(boxes:&[BoxProxy])->Vec<Model>{
     boxes.chunk_by(|a,b|a.min[3]==b.min[3]).map(|v|Model{key:v[0].min[3]as i32 as u32,boxes:v.len()as u32}).collect()
 }
+/// Keep the last position that woke the probes until motion adds up to another wake.
+/// On insertion or removal the common prefix can stay put. Slide the shared tail
+/// before filling the gap so overlapping moves keep the previous positions too.
+fn remember(seen:&mut Vec<BoxProxy>,raw:&[BoxProxy],head:usize,tail:usize,moved:&[(usize,usize)]){
+    let (old,now)=(seen.len(),raw.len());
+    if old!=now{
+        if old<now{seen.extend_from_slice(&raw[old..]);}
+        seen.copy_within(old-tail..old,now-tail);
+        seen.truncate(now);
+        let end=old.min(now-tail);
+        seen[head..end].copy_from_slice(&raw[head..end]);
+    }
+    for &(_,i) in moved{seen[i]=raw[i];}
+}
 /// The boxes that only one of two lists has. Things that come and go at several
 /// places of a list leave everything between them as it was.
 fn came_or_went(old:&[BoxProxy],now:&[BoxProxy])->Vec<BoxProxy>{
@@ -843,16 +857,20 @@ impl Transport{
         flatten(&mut self.statics,&subset,0);
         self.statics_focus=focus;
     }
-    let mut raw=Vec::with_capacity(actors.len()+extra.len());
-    raw.extend_from_slice(actors);raw.extend_from_slice(extra);
+    // The usual game camera adds nothing. Its actor slice is already complete.
+    let joined;
+    let raw=if extra.is_empty(){actors}else if actors.is_empty(){extra}else{
+        joined=[actors,extra].concat();
+        &joined[..]
+    };
     // Prioritize dynamic proxies by camera solid angle if static + dynamic ever
     // exceeds the rigid-proxy partition so traced rows at TRACE_BASE can never be overwritten.
     let max_dynamic=(rigid::ROWS.saturating_sub(self.statics.len())+1)/2;
     // A picture of a film depends on nothing before it.
     if film{self.chosen.forget();self.tree.forget()}
     if film&&invalidate{self.forget()}
-    self.chosen.follow(&raw,focus,max_dynamic);
-    let mut dynamic=self.chosen.pick(&raw);
+    self.chosen.follow(raw,focus,max_dynamic);
+    let mut dynamic=self.chosen.pick(raw);
     let mut remapped_planes:Vec<(usize,BoxProxy)>=Vec::new();
     let (plane_offset,plane_slice):(usize,&[(usize,BoxProxy)])=if self.chosen.all{(offset,planes)}else{
         remapped_planes.extend(planes.iter().filter_map(|&(idx,row)|Some((self.chosen.place(offset.checked_add(idx)?)?,row))));
@@ -892,7 +910,7 @@ impl Transport{
         }
     }
     self.rigid.compare(&dynamic,known.then_some(&fresh));
-    let moved=self.wake(f,t,lights,&raw,&dynamic,&fresh,changed,relight);
+    let moved=self.wake(f,t,lights,raw,&dynamic,&fresh,changed,relight);
     // As many rows as there will be: a tree has one less than twice its boxes.
     let nodes=self.statics.len()+(2*dynamic.len()).saturating_sub(1);
     let mut kept=Growing{tree:std::mem::take(&mut self.tree),nodes:std::mem::take(&mut self.nodes),statics:std::mem::take(&mut self.statics),boxes:dynamic,written:vec![],had};
@@ -1150,15 +1168,7 @@ impl Transport{
             wake_boxes(&mut self.field,&passing,MOVING,sun,floor);
         }
     }
-    // Boxes that stayed keep the place they last woke probes from, so slow
-    // motion adds up.
-    if old==now{for (k,i) in moved.iter().copied(){self.seen[k]=raw[i];}}
-    else{
-        let mut seen=raw.to_vec();
-        for i in (0..head).chain(now-tail..now){seen[i]=self.seen[if i<head{i}else{(i as isize-offset)as usize}];}
-        for (_,i) in &moved{seen[*i]=raw[*i];}
-        self.seen=seen;
-    }
+    remember(&mut self.seen,raw,head,tail,&moved);
     !boxes.is_empty()||!passing.is_empty()
  }
  /// The first and last reflection volume whose picture this frame's lamps change. It ends at the
@@ -1221,6 +1231,28 @@ impl Transport{
 }
 #[cfg(test)]mod tests{
  use super::*;
+ #[test]fn slow_motion_survives_insertions_and_removals_among_the_boxes(){
+    let row=|i:usize|BoxProxy{min:[i as f32;4],..BoxProxy::default()};
+    for old in 0..9{
+        for now in 0..9{
+            let raw:Vec<_>=(20..20+now).map(row).collect();
+            for head in 0..=old.min(now){
+                for tail in 0..=old.min(now)-head{
+                    if old==now&&(head,tail)!=(now,0){continue}
+                    let mut seen:Vec<_>=(0..old).map(row).collect();
+                    let mut expected=raw.clone();
+                    let mut moved=vec![];
+                    for i in (0..head).chain(now-tail..now){
+                        let k=if i<head{i}else{old-(now-i)};
+                        if i%3==1{moved.push((k,i))}else{expected[i]=seen[k]}
+                    }
+                    remember(&mut seen,&raw,head,tail,&moved);
+                    assert_eq!(bytemuck::cast_slice::<_,u32>(&seen),bytemuck::cast_slice::<_,u32>(&expected));
+                }
+            }
+        }
+    }
+ }
  #[test]fn shaders_share_the_probe_lanes_and_trace_uses(){
     let probes=include_str!("shaders/probes.wgsl");
     assert!(probes.contains(&format!("const PROBE_LANES={PROBE_LANES}u;")));

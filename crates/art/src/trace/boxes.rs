@@ -209,7 +209,10 @@ impl BoxTree {
             return rows;
         }
         self.last.clear();
-        if known {
+        if known && self.first == 0 {
+            // Without a static prefix the output is exactly the previous tree.
+            std::mem::swap(out, &mut self.last);
+        } else if known {
             self.last.extend_from_slice(&out[self.first..]);
         }
         out.clear();
@@ -270,17 +273,20 @@ impl BoxTree {
                 at = self.above[at as usize];
             }
         }
-        // The rows below a row come after it.
-        self.touched[leaves..].sort_unstable_by(|a, b| b.cmp(a));
-        for &at in &self.touched[leaves..] {
+        // Use one ordering for both passes. Reverse order puts each inner
+        // row after its children. Leaves already hold their new values.
+        self.touched.sort_unstable();
+        for &at in self.touched.iter().rev() {
             let at = at as usize;
+            if tree[at].max[3] != 0. {
+                continue;
+            }
             let old = f64::from(room(&tree[at]).cost(1));
             self.surface[0] += f64::from(fit_row(tree, at, self.first).0) - old;
             // Not zero, so that the next change finds it, and not the sum of what is below, so
             // that new cuts don't copy it.
             self.sums[at] = 1;
         }
-        self.touched.sort_unstable();
         let mut runs: Vec<Range<usize>> = vec![];
         for &at in &self.touched {
             let at = self.first + at as usize;
@@ -297,8 +303,19 @@ impl BoxTree {
         self.above.clear();
         self.above.resize(tree.len(), Self::NONE);
         let mut known = vec![false; tree.len()];
-        self.rows.iter().filter(|&&at| at != Self::NONE).for_each(|&at| known[at as usize] = true);
-        let (mut open, mut leaves, mut surface) = (Vec::<(u32, usize)>::new(), vec![], 0.);
+        // A copied subtree doesn't name the box at each leaf. Group its boxes by
+        // mark, using their vacant row slots as links. Walking backwards puts the
+        // lowest input index first, even when several boxes have the same mark.
+        let missing = self.rows.iter().filter(|&&at| at == Self::NONE).count();
+        let mut first = HashMap::with_capacity(missing);
+        for (i, row) in self.rows.iter_mut().enumerate().rev() {
+            if *row == Self::NONE {
+                *row = first.insert(self.marks[i], i as u32).unwrap_or(Self::NONE);
+            } else {
+                known[*row as usize] = true;
+            }
+        }
+        let (mut open, mut surface) = (Vec::<(u32, usize)>::new(), 0.);
         for (at, v) in tree.iter().enumerate() {
             while open.last().is_some_and(|o| o.1 <= at) {
                 open.pop();
@@ -308,17 +325,13 @@ impl BoxTree {
                 open.push((at as u32, v.min[3] as usize - self.first));
                 surface += f64::from(room(v).cost(1));
             } else if !known[at] {
-                leaves.push((self.sums[at], at as u32));
+                // Rows arrive in order. Pair equal marks as sorting both lists
+                // by (mark, row) and (mark, input) would, without either sort.
+                let i = first.get_mut(&self.sums[at]).expect("copied leaf has an input");
+                *i = std::mem::replace(&mut self.rows[*i as usize], at as u32);
             }
         }
-        // Parts that were copied don't say which box is in which row, but their marks do.
-        let mut marks: Vec<_> = self.marks.iter().zip(&self.rows).zip(0u32..).filter(|v| *v.0.1 == Self::NONE).map(|v| (*v.0.0, v.1)).collect();
-        marks.sort_unstable();
-        leaves.sort_unstable();
-        for ((mark, at), (own, i)) in leaves.into_iter().zip(marks) {
-            debug_assert_eq!(mark, own);
-            self.rows[i as usize] = at;
-        }
+        debug_assert!(first.values().all(|&i| i == Self::NONE));
         self.surface = [surface; 2];
         self.seated = true;
     }
@@ -327,12 +340,13 @@ impl BoxTree {
     fn gather(&mut self, boxes: &[BoxProxy], planes: usize, models: &[Model]) {
         let mut old: HashMap<u32, Own> = self.models.drain(..).map(|v| (v.key, v)).collect();
         self.turn = (self.turn + 1) % Own::TURNS;
-        let mut start = 0;
+        // Most street props have only one box. Append consecutive boxes
+        // together, stopping only where an owner's tree replaces them.
+        let alone = |i: usize| Item::new((&boxes[i], i as u32));
+        let (mut start, mut plain) = (0, 0);
         for model in models {
             let of = start..start + model.boxes as usize;
-            let alone = |i: usize| Item::new((&boxes[i], i as u32));
             if model.boxes < Own::LEAST {
-                self.items.extend(of.clone().map(alone));
                 start = of.end;
                 continue;
             }
@@ -346,15 +360,15 @@ impl BoxTree {
             } else if !own.loose && own.sums[0] != marks.iter().fold(0, |sum: u64, v| sum.wrapping_add(*v)) {
                 own.fit(part, planes, marks);
             }
-            if own.loose {
-                self.items.extend(of.clone().map(alone));
-            } else {
+            if !own.loose {
+                self.items.extend((plain..start).map(alone));
                 self.items.push(Item { count: model.boxes, ..Item::new((&own.rows[0], (boxes.len() + self.models.len()) as u32)) });
+                plain = of.end;
             }
             self.models.push(own);
             start = of.end;
         }
-        self.items.extend((start..boxes.len()).map(|i| Item::new((&boxes[i], i as u32))));
+        self.items.extend((plain..boxes.len()).map(alone));
         self.marks.extend(self.models.iter().map(|v| v.sums.first().copied().unwrap_or(0)));
     }
     /// Without `models` nothing is kept for a next call.
@@ -378,7 +392,9 @@ impl BoxTree {
         for i in 0..self.items.len() {
             let at = self.items[i].index as usize;
             if boxes.get(at).map_or_else(|| self.models[at - boxes.len()].rows[0].albedo[3] >= 0., |v| v.max[3] >= 0.) {
-                self.items.swap(i, open);
+                if i != open {
+                    self.items.swap(i, open);
+                }
                 open += 1;
             }
         }
@@ -741,6 +757,25 @@ mod tests {
         leaves.sort_unstable();
         all.sort_unstable();
         assert!(leaves == all);
+    }
+
+    #[test]
+    fn copied_leaves_assign_equal_marks_in_input_order_without_moving_known_rows() {
+        let box_at = |x| BoxProxy::bounds(Vec3::splat(x), Vec3::splat(x + 1.), Vec3::ONE, 1, 0.);
+        let boxes = [4., 2., 4., 4., 2., 4., 9.].map(box_at);
+        let (mut tree, mut rows) = (BoxTree::default(), vec![]);
+        tree.follow(&mut rows, &[], false, &boxes, 0, &[]);
+        let mut expected = tree.rows.clone();
+        for group in [&[0, 3, 5][..], &[1, 4], &[6]] {
+            let mut leaves: Vec<_> = group.iter().map(|&i| tree.rows[i]).collect();
+            leaves.sort_unstable();
+            for (&i, row) in group.iter().zip(leaves) {
+                tree.rows[i] = BoxTree::NONE;
+                expected[i] = row;
+            }
+        }
+        tree.seat(&rows);
+        assert_eq!(tree.rows, expected);
     }
 
     #[test]
