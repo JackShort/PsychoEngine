@@ -6,6 +6,7 @@
  */
 #if defined(_WIN32)
 #include "pe_sdl3_shim.h"
+#include <SDL3/SDL_events.h>
 #include <SDL3/SDL_system.h>
 #include <windows.h>
 
