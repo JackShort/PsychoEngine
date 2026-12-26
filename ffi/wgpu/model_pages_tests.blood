@@ -96,6 +96,7 @@ struct TownRig {
     uniform: pe_gpu_abi.Buffer
     z: pe_render.CutDepth
     frame: u32 = 1u32
+    sent: Vec<gpu.Fence> = []
 }
 
 /// `room` are the bytes for pages that come and go.
@@ -131,7 +132,11 @@ fn TownRig.look(mut t: TownRig, away: f32) -> Vec<u32> needs { WgpuRaw, std.test
     cuts.encode(mut t.r.k, mut e, pe_render.CutSources { uniform: t.uniform, indices: t.pages.buffers.indices }, t.z, false, 0u64)?
     e.end_compute_pass()
     let asked = cuts.schedule(mut e, t.frame * 10000u32)
+    t.pages.take_fences(mut t.sent)
     t.r.run(e)?
+    // The card has done these before the picture.
+    for f in t.sent { assert t.r.k.dev.complete_fence(f) }
+    t.sent.clear()
     if asked is .Some(request) { cuts.hear((request - t.frame * 10000u32).to_u64(), t.r.answer_bytes(request, cuts.answer_bytes())) }
     t.frame += 1u32
     let (indices, draws) = cuts.latest()
@@ -146,6 +151,7 @@ fn TownRig.stream(mut t: TownRig, mut files: art.PackFiles, r: art.PageReader) n
     t.pages.ask(mut files, t.c, "", t.cuts)
     while r.step() {}
     t.pages.stream(mut t.r.k, mut files, t.c, "", mut t.cuts)?
+    t.pages.take_fences(mut t.sent)
 }
 
 /// What the triangles of a page draw, wherever its vertices lie: the words of its index buffer as

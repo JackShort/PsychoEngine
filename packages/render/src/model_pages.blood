@@ -6,7 +6,8 @@
 ///
 /// 1. `fit`, and binds again what reads the buffers where it says so
 /// 2. `stream`, which puts pages in place that were read, and asks for the next ones
-/// 3. `before_cut`, right before `Cuts.prepare`
+/// 3. `take_fences`, for the card also works beside the pictures
+/// 4. `before_cut`, right before `Cuts.prepare`
 ///
 /// Port of `Visuals::new`, `install`, `prepare_cut` and `vacancy` in `crates/render/src/visual.rs`,
 /// of `visual_pages.rs` and `visual_pool.rs` beside it, and of `stream` in
@@ -263,6 +264,17 @@ pub fn ModelPages.awaited(p: ModelPages, model: art.Model) -> Option<u32> {
     if p.wants.has(page) { .None } else { .Some(page) }
 }
 
+/// Adds what the card was sent beside the pictures, for moves of pages. Call it once per frame,
+/// after `stream`, and complete these with the fence of the picture that follows.
+pub fn ModelPages.take_fences(mut p: ModelPages, mut out: Vec<gpu.Fence>) {
+    if std.mem.take(mut p.mover) is .Some(taken) {
+        let mover = move taken
+        out.append_copy(mover.sent)
+        mover.sent.clear()
+        p.mover = .Some(move mover)
+    }
+}
+
 // ---------------------------------------------------------------------------
 // The budget
 // ---------------------------------------------------------------------------
@@ -286,8 +298,9 @@ pub fn ModelPages.retarget(mut p: ModelPages, mut cuts: Option<Cuts>, budget: u6
 pub fn ModelPages.fit(mut p: ModelPages, mut k: Keeper, mut cuts: Option<Cuts>) -> bool fails { ShaderError, KeepError, pe_gpu_abi.AbiError } {
     if !p.pooled || !p.pool.resizing { return false }
     p.ready_mover(mut k)?
-    let .Some(mover) = std.mem.take(mut p.mover) else { return false }
-    let step = p.buffers.step(mut k, mut p.pool, mover, p.starts, p.most)?
+    let .Some(taken) = std.mem.take(mut p.mover) else { return false }
+    let mover = move taken
+    let step = p.buffers.step(mut k, mut p.pool, mut mover, p.starts, p.most)?
     p.mover = .Some(move mover)
     match step {
         .Still => false
@@ -506,7 +519,11 @@ priv fn ModelPages.install_pooled(mut p: ModelPages, mut k: Keeper, c: art.Catal
     p.let_go(mut k, mut cuts, place.evicted)?
     if !place.moves.is_empty() {
         p.ready_mover(mut k)?
-        if p.mover is .Some(m) { m.apply(mut k, p.buffers, place.moves, p.starts)? }
+        if std.mem.take(mut p.mover) is .Some(taken) {
+            let mover = move taken
+            defer { p.mover = .Some(move mover) }
+            mover.apply(mut k, p.buffers, place.moves, p.starts)?
+        }
         p.moved(mut k, mut cuts, place.moves)?
     }
     let block = p.buffers.fixed[0u64] + place.vertex.to_u64()

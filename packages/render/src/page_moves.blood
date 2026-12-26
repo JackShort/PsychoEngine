@@ -42,6 +42,9 @@ pub struct PageMover {
     indices: pe_gpu_abi.Buffer
     /// For models of cells, whose indices name the blocks themselves
     shift: Option<pe_gpu_abi.ComputePipeline>
+    /// Of the moves since whoever draws last took them. The card is done with them once it is done
+    /// with the next picture. Only a few may be open at a time.
+    pub sent: Vec<gpu.Fence> = []
 }
 
 /// `largest` are the blocks and words of the largest page. `plain` if the pool has pages with plain
@@ -64,7 +67,7 @@ pub fn PageMover.new(mut k: Keeper, largest: [u32; 2], plain: bool) -> PageMover
 ///
 /// `starts` holds for each page of clusters the first block of its runs, and nothing for a page with
 /// plain indices.
-pub fn PageMover.apply(m: PageMover, mut k: Keeper, b: ModelBuffers, moves: [PageMove], starts: [Vec<u32>]) fails { KeepError, pe_gpu_abi.AbiError } {
+pub fn PageMover.apply(mut m: PageMover, mut k: Keeper, b: ModelBuffers, moves: [PageMove], starts: [Vec<u32>]) fails { KeepError, pe_gpu_abi.AbiError } {
     let e = pe_gpu_abi.CommandEncoder.new()
     // Where each goes, where it comes from, and how long it is
     let runs: Vec<[u32; 3]> = Vec.with_capacity<[u32; 3]>(moves.len())
@@ -103,7 +106,7 @@ pub fn PageMover.apply(m: PageMover, mut k: Keeper, b: ModelBuffers, moves: [Pag
         k.release_buffer(.Geometry, job)
         k.let_go([group.lease])
     }
-    let _ = k.submit(e)?
+    m.sent.push(k.submit(e)?)
     // A page names the blocks of its vertices in the words before its triangles.
     for v in moves {
         if v.vertex[0u64] == v.vertex[1u64] || !has_runs(starts, v.page) { continue }
@@ -132,7 +135,7 @@ pub enum PageStep {
 
 /// One frame's step of the pool toward its budget. `most` are the blocks and words that the pool may
 /// have on this card.
-pub fn ModelBuffers.step(mut b: ModelBuffers, mut k: Keeper, mut pool: PagePool, mover: PageMover, starts: [Vec<u32>], most: [u32; 2]) -> PageStep fails { KeepError, pe_gpu_abi.AbiError } {
+pub fn ModelBuffers.step(mut b: ModelBuffers, mut k: Keeper, mut pool: PagePool, mut mover: PageMover, starts: [Vec<u32>], most: [u32; 2]) -> PageStep fails { KeepError, pe_gpu_abi.AbiError } {
     match pool.fit(most) {
         .Settled => .Still
         .Crowded => .Still
@@ -155,7 +158,7 @@ pub fn ModelBuffers.step(mut b: ModelBuffers, mut k: Keeper, mut pool: PagePool,
             if words > 0u64 { e.copy_buffer_to_buffer(b.indices, 0u32, made.indices, 0u32, (words * 4u64).to_u32()) }
             k.release_buffer(.Geometry, b.vertices)
             k.release_buffer(.Geometry, b.indices)
-            let _ = k.submit(e)?
+            mover.sent.push(k.submit(e)?)
             b = made
             pool.swapped(size)
             .Replaced
