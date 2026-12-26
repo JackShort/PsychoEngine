@@ -300,6 +300,7 @@ const normal = (v, lo, hi) => Math.max(lo,Math.min(hi,Number(v)||0))
 
 let explicitTransfer
 let brotliDecoder
+let kept=null // The store of an earlier visit, see keep.mjs.
 function loadTransfer() {
   if (!manifest.files['transfer.mjs']) return null
   return (brotliDecoder ??= import('./transfer.mjs').then(m=>m.unpack,()=>null))
@@ -359,12 +360,17 @@ async function asset(name, module = false, signal, pending, nearingEnd, into) {
   const decoder = compressedOnly ? loadTransfer() : explicitTransfer
   if (compressedOnly && !decoder) throw Error('Missing Brotli decoder • '+name)
   let direct = compressedOnly || (!!decoder && file.brotli?.direct === 1)
+  const keep = !pending && kept
   let error
-  for (let attempt = 0; attempt < 2; attempt++) {
+  for (let attempt = keep ? -1 : 0; attempt < 2; attempt++) {
+    const sum = (direct ? file.brotli : file).sha256
     try {
       const early = !attempt && pending ? await pending : null
       if (early?.error) throw early.error
-      const res = early?.response ?? await fetch(direct ? url.href+'.br' : url, {cache:attempt ? 'reload':'default',signal})
+      const stored = attempt < 0 ? await keep.read(sum) : null
+      signal?.throwIfAborted()
+      if (attempt < 0 && !stored) continue
+      const res = stored ?? early?.response ?? await fetch(direct ? url.href+'.br' : url, {cache:attempt ? 'reload':'default',signal})
       if (!res.ok) {
         // Some CDNs hide sidecars. Keep ordinary raw / gzip hosting usable.
         if (!compressedOnly && [403,404,406].includes(res.status)) direct = false
@@ -386,9 +392,13 @@ async function asset(name, module = false, signal, pending, nearingEnd, into) {
         } catch(e) { if (!compressedOnly) direct = false; throw e }
       }
       await checked(name,bytes,file)
+      if (keep && !stored) keep.add(sum,res.url)
       if (module) return (await compiled) || WebAssembly.compile(bytes)
       return bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes)
-    } catch(e) { nearingEnd?.(); if(signal?.aborted)throw e; error = e }
+    } catch(e) {
+      nearingEnd?.(); if(signal?.aborted)throw e; error = e
+      if (attempt < 0) keep.drop(sum)
+    }
   }
   throw error
 }
@@ -708,8 +718,9 @@ async function start(data) {
   // Verify its bytes against this build just like every other asset.
   const pending = fetch(new URL('./world.json',import.meta.url))
     .then(response=>({response}),error=>({error}))
-  const [res, bindings, {LevelStream,CellFeed,readFoundation}, pipelines] = await Promise.all([
-    fetch(new URL('./manifest.json',import.meta.url)), import('./player.js'), import('./levels.mjs'), import('./pipelines.mjs')
+  const [res, bindings, {LevelStream,CellFeed,readFoundation}, pipelines, store] = await Promise.all([
+    fetch(new URL('./manifest.json',import.meta.url)), import('./player.js'), import('./levels.mjs'), import('./pipelines.mjs'),
+    import('./keep.mjs').then(({openKept})=>openKept(data.keep,import.meta.url))
   ])
   const {initSync,Game}=bindings
   Renderer=bindings.Renderer
@@ -720,6 +731,7 @@ async function start(data) {
   if (!res.ok) throw Error('The game manifest is missing.')
   manifest = await res.json()
   if (manifest.schema !== 1 || manifest.build !== data.build) throw Error('Build mismatch. Reload this tab.')
+  kept = store
   progress(.12,'Loading game files')
   const planar=manifest.renderer==='planar'
   explicitTransfer = transferFor((await pending).response)
@@ -924,6 +936,7 @@ function stream(earlyOnly=false) {
     virtualPages.pump(renderer.virtualRequests(),renderer.virtualFormat())
   }
   if(decoders.length&&!materialRequests.length&&!activeLoads&&!virtualPages.busy&&decoders.every(d=>!d.jobs.size))for(const d of decoders.slice())stopDecoder(d)
+  if(kept&&!materialRequests.length)kept.write(manifest)
   // An evicted hierarchy page, or one refused room, may be fetched again.
   if (renderer.released) for (const id of renderer.released()) held.delete(id)
   let pages = activePages+complete.filter(isPage).length

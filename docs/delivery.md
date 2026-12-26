@@ -71,6 +71,19 @@ Choose a per-file ceiling with `deliveryProfile` in `export.web` or `--profile` 
 
 Use the directory containing the player's `manifest.json`. The hosted check requires matching manifests, the HTML entry, declared originals and every declared Brotli stream. For `brotli.only` entries it requires only the stream and rejects an extra original or gzip copy. It verifies the decoded content and checks any remaining gzip sidecars. The report counts physical files and omitted gzip copies separately. Limits apply to the physical player files on disk. Check unrelated host assets, URL versioning and HTTP headers in the site's own build. Use the strict verifier for complete exports, collections and local serving.
 
+### What a returning visitor loads
+
+Every build has a folder of its own, so after an update every address is new to the browser. The page therefore keeps the game's files by their contents, in the browser's Cache Storage. A visitor who comes back after an update loads the lists of the build and the files that changed. Sounds are not kept this way.
+
+- Files are copied after the start, about 120 a second, from the browser's own cache. The first start waits for nothing. A host that sends `Cache-Control: no-store` is obeyed, and nothing is kept.
+- Each file is checked against the build before it is used, and a damaged one is loaded again.
+- After a start with a new build, files that it doesn't list are removed. The store takes at most a quarter of the space that the browser gives the site. The page never asks the visitor for more. A store of the same site that no game opened for 30 days is removed too.
+- It needs HTTPS. On the computer's own addresses, such as `localhost`, nothing is kept, so previews and games in the editor leave nothing behind.
+- Keep the address of the folder that holds `index.html` from one version to the next. The store belongs to it.
+- A page that [embeds a game](embed.md) turns this off with `keep: false`.
+
+Some hosts limit the number of files as well. Cloudflare allows 20,000 for a free site and 100,000 for a paid one. A city of 40 dense offices has 39,600 files with its compressed copies and 19,800 with `--compressed-only`.
+
 See the [browser embedding SDK](embed.md) to mount the player inside a host page. To ship the same build as a desktop program instead, see the [native player](native-player.md).
 
 ## Background jobs
