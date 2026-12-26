@@ -60,7 +60,7 @@ pub struct Limits {
     max_sampled_textures_per_stage: u32,
     max_compute_workgroups_per_dim: u32,
     max_tlas_instance_count: u32,
-    _pad: u32,
+    max_texture_array_layers: u32,
 }
 #[repr(C)]
 pub struct AdapterInfo {
@@ -283,7 +283,7 @@ pub unsafe extern "C" fn pe_wgpu_context_limits(id: u64, out: *mut Limits) -> i3
         max_sampled_textures_per_stage: l.max_sampled_textures_per_shader_stage,
         max_compute_workgroups_per_dim: l.max_compute_workgroups_per_dimension,
         max_tlas_instance_count: l.max_tlas_instance_count,
-        _pad: 0,
+        max_texture_array_layers: l.max_texture_array_layers,
     };
     // SAFETY: the caller's promise.
     unsafe { put(out, limits) };
