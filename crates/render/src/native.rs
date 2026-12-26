@@ -203,6 +203,12 @@ impl Renderer {
         self.page_ready(id);
         Ok(())
     }
+    /// Finish the fine cloth and hair of the pages so far, for a still.
+    pub fn finish_fitting(&mut self) {
+        if let Some(v) = &mut self.steady.world.visuals {
+            v.finish_fitting();
+        }
+    }
     /// Let scripted playback draw and capture while the window is covered.
     /// Disabled by default. A successful draw then includes offscreen frames.
     pub fn set_render_when_occluded(&mut self, enabled: bool) {

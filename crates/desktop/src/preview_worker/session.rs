@@ -1904,6 +1904,7 @@ pub(super) fn more_pages(scenery: &Value, loaded_pages: &HashSet<u32>) -> bool {
 /// Give the renderer a page. False when its pool had no room for it.
 fn install_page(renderer: &mut Renderer, id: u32, page: render::ReadyPage, loaded_pages: &mut HashSet<u32>) -> Res<bool> {
     renderer.install_page(page)?;
+    renderer.finish_fitting();
     loaded_pages.insert(id);
     // Pages that made room for this one, or this one itself.
     for gone in renderer.released() {

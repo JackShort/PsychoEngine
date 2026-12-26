@@ -2666,7 +2666,7 @@ impl Planner {
                         }
                     }
                     let limit = model.strand_pixels * if part.tress > 0. { 0.82 } else { 1. };
-                    let wanted = self.strands && part.high && wide >= limit;
+                    let wanted = self.strands && part.high && wide >= limit && !self.pres_sim.is_tying(part.slot);
                     part.tress = strand_fade(part.tress, wanted, reset);
                     self.stats.strand_px = self.stats.strand_px.max(wide);
                 } else {
@@ -4378,10 +4378,12 @@ impl Visuals {
             );
             self.delta_count += stream.deltas.len();
         }
+        // Hair may take the vertices along.
+        let vertices = stream.vertices.len();
         let added_sim_bytes = self.planner.pres_sim.on_detail_installed(
             slot,
             catalog,
-            &stream,
+            &mut stream,
             self.vertex_count as u32,
             &self.device,
             &self.deltas,
@@ -4400,7 +4402,7 @@ impl Visuals {
         );
         self.planner.models[slot].loaded = Some(self.index_count as u32);
         self.planner.forget();
-        self.vertex_count += stream.vertices.len();
+        self.vertex_count += vertices;
         self.block_count += stream.blocks();
         self.index_count += stream.indices.len();
         Ok(true)
@@ -4722,6 +4724,11 @@ impl Visuals {
         self.planner.sim_reset = reset;
         self.planner.sim_dt = dt.clamp(0.0, crate::gpu_sim::MAX_SIM_DT);
         self.planner.sim_offline = offline;
+    }
+    /// Do all that is left to do before fine cloth and hair can draw, for a picture that
+    /// cannot wait. A game does it over some frames.
+    pub fn finish_fitting(&mut self) {
+        self.bytes += self.planner.pres_sim.fit_fine(&self.device, &self.deltas, true);
     }
     /// How the next `update` of a film moves cloth and hair. `obstacles` also collects the boxes
     /// of the scene when it only advances them.

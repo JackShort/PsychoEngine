@@ -249,3 +249,9 @@ Full lists for 30 walking capes of 512 triangles cost 0.5 ms a frame on the proc
 | `inertia` | 0.85 | How far the hair stays behind when the head moves, 0–1. At 0 it is carried along. |
 | `maxHeadStep` | 1.5 | Metres the head may move in one frame before the hair starts again from rest, 0.05–20. |
 | `substeps` | 3 | 1–12, for 1/60 s as for cloth. |
+
+#### Hair strands and their guides
+
+Up to 4,096 strands of a piece are simulated. Every vertex of the others follows the four of these guides that are nearest to it at rest (`hair_ties.rs`). The guides are found when the detailed level of the hair arrives, and all placements of the model share them. Until then the hair draws its cards alone.
+
+No frame waits for this search. A computer does it on other threads, a browser in parts of 1,024 vertices a frame. A head of 9,000 strands, which is 190,000 vertices, takes 30 to 45 ms on a computer and about three seconds in a browser that draws 60 frames a second. A film or a still waits for it.

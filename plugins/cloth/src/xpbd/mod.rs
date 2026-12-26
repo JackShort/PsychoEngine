@@ -5,10 +5,12 @@
 //! solvers (`XpbdClothSim`, `HairStrandGroomSim`) and the WebGPU compute runner (`GpuXpbdRunner`
 //! executing `shaders/sim_xpbd.wgsl`) share identical constraints, colliders, and bounds.
 pub mod cloth_wrap;
+mod hair_ties;
 mod limbs;
 mod stand_in;
 mod surroundings;
 use cloth_wrap::When;
+use hair_ties::HairTies;
 use ::render::gpu;
 pub use ::render::gpu_sim::{
     FilmMotion, Held, HeldSimHandle, MAX_SIM_DT, PartDiscovery, PieceStreamDesc,
@@ -1044,93 +1046,6 @@ impl HairStrandGroomSim {
         live_p - rest_p
     }
 
-    /// Bind arbitrary render hair-card or ribbon local-space vertices to up to `k` nearest guide strands.
-    pub fn bind_render_vertices(&self, local_vertices: &[Vec3], k_nearest: usize) -> Vec<HairRenderBinding> {
-        let k = k_nearest.clamp(1, 4).min(self.strands.len());
-        if self.strands.is_empty() {
-            return vec![HairRenderBinding::default(); local_vertices.len()];
-        }
-        let rest = |s: &StrandRange| &self.rest_local[s.first..s.first + s.count];
-        let boxes: Vec<(Vec3, Vec3)> = self
-            .strands
-            .iter()
-            .map(|s| rest(s).iter().fold((Vec3::MAX, Vec3::MIN), |(lo, hi), &p| (lo.min(p), hi.max(p))))
-            .collect();
-        // Rounding moves a distance by far less than this share of the coordinates.
-        let slack = 1e-5 * boxes.iter().fold(0.0f32, |m, (lo, hi)| m.max(lo.abs().max(hi.abs()).max_element()));
-        // Squared distance to one strand, and where on it that is.
-        let nearest = |p: Vec3, s: &StrandRange| {
-            let seg_count = s.count - 1;
-            let mut min_d2 = f32::MAX;
-            let mut best_t = 0.0f32;
-            for (seg, ends) in rest(s).windows(2).enumerate() {
-                let (a, ab) = (ends[0], ends[1] - ends[0]);
-                let l2 = ab.length_squared();
-                let u = if l2 > 1e-12 {
-                    ((p - a).dot(ab) / l2).clamp(0.0, 1.0)
-                } else {
-                    0.0
-                };
-                let d2 = p.distance_squared(a + ab * u);
-                if d2 < min_d2 {
-                    min_d2 = d2;
-                    best_t = (seg as f32 + u) / seg_count as f32;
-                }
-            }
-            (min_d2, best_t)
-        };
-        // Neighbours in the mesh mostly share their guides, so those of the last
-        // vertex bound how far away the guides of this one can be.
-        let mut last = [0u32; 4];
-        for (slot, si) in last.iter_mut().enumerate().take(k) {
-            *si = slot as u32;
-        }
-        local_vertices
-            .iter()
-            .map(|&p| {
-                let bound = last[..k].iter().fold(0.0f32, |m, &si| m.max(nearest(p, &self.strands[si as usize]).0));
-                let reach = bound.sqrt() * (1.0 + 1e-5) + slack + 1e-5 * p.abs().max_element();
-                let mut best = [(f32::MAX, 0u32, 0.0f32); 4];
-                let mut found = 0;
-                for (si, (s, (lo, hi))) in self.strands.iter().zip(&boxes).enumerate() {
-                    if p.distance_squared(p.clamp(*lo, *hi)) > reach * reach {
-                        continue;
-                    }
-                    let (d2, t) = nearest(p, s);
-                    // Of two guides at the same distance the first one stays ahead.
-                    let at = best[..found].iter().position(|b| d2 < b.0).unwrap_or(found);
-                    if at < k {
-                        found = (found + 1).min(k);
-                        best.copy_within(at..found - 1, at + 1);
-                        best[at] = (d2, si as u32, t);
-                    }
-                }
-                let mut bnd = HairRenderBinding {
-                    rest_local_offset: p,
-                    ..Default::default()
-                };
-                let mut sum_w = 0.0f32;
-                for (slot, &(d2, si, t)) in best[..found].iter().enumerate() {
-                    let w = 1.0 / (d2.sqrt() + 1e-3);
-                    bnd.guides[slot] = si;
-                    bnd.t[slot] = t;
-                    bnd.weights[slot] = w;
-                    sum_w += w;
-                    last[slot] = si;
-                }
-                if sum_w > 0.0 {
-                    for w in &mut bnd.weights {
-                        *w /= sum_w;
-                    }
-                } else {
-                    bnd.weights[0] = 1.0;
-                }
-                bnd
-            })
-            .collect()
-    }
-
-    /// Smoothly skin render hair-card/ribbon vertices from the live simulated guide strands.
     pub fn skin_render_vertices(&self, bindings: &[HairRenderBinding], out_world: &mut [Vec3]) {
         for (dst, b) in out_world.iter_mut().zip(bindings) {
             let base = self.head_transform.transform_point3(b.rest_local_offset);
@@ -1936,7 +1851,7 @@ impl GpuXpbdRunner {
         &self,
         d: &Device,
         sim: &HairStrandGroomSim,
-        hair_binds: &[HairBindGpu],
+        ties: &HairTies,
         deltas: &Buffer,
     ) -> GpuLiveAttachment {
         let max_param_slots = hair_substeps(&sim.params, MAX_SIM_DT).0;
@@ -1959,7 +1874,16 @@ impl GpuXpbdRunner {
             Usage::UNIFORM | Usage::COPY_DST,
             std::mem::size_of::<EmitParamsGpu>(),
         );
-        let emit_aux = upload_or_zero(d, "xpbd hair binds", Usage::STORAGE, hair_binds);
+        // The first placement of a model brings the ties for all of them.
+        let mut shared = 0;
+        let emit_aux = ties.rows.get_or_init(|| {
+            let rows: Vec<HairBindGpu> = (ties.bindings.iter().zip(&ties.slots))
+                .map(|(b, &slot)| HairBindGpu { guides: b.guides, t: b.t, weights: b.weights, meta: [slot, 0, 0, 0] })
+                .collect();
+            let rows = upload_or_zero(d, "xpbd hair binds", Usage::STORAGE, &rows);
+            shared = rows.size() as usize;
+            rows
+        }).clone();
         let live_bind_group = self.build_live_bind_group(
             d,
             &pose_sync,
@@ -1969,10 +1893,11 @@ impl GpuXpbdRunner {
             &emit_aux,
         );
         let bytes = bufs.gpu_bytes()
-            + [&pose_sync, &rest_local, &emit_params, &emit_aux]
+            + [&pose_sync, &rest_local, &emit_params]
                 .into_iter()
                 .map(|b| b.size() as usize)
-                .sum::<usize>();
+                .sum::<usize>()
+            + shared;
         GpuLiveAttachment {
             bufs,
             pose_sync,
@@ -1980,7 +1905,7 @@ impl GpuXpbdRunner {
             emit_params,
             emit_aux,
             live_bind_group,
-            render_vertex_count: hair_binds.len() as u32,
+            render_vertex_count: ties.bindings.len() as u32,
             seat: None,
             entry: SmallClothGpu::zeroed(),
             bytes,
@@ -2434,15 +2359,10 @@ struct GroomEntry {
     model: Arc<str>,
     sim: HairStrandGroomSim,
     base_wind: Vec3,
-    bindings: Vec<HairRenderBinding>,
-    /// Target slot (`vertex_index - base_vertex`) aligned 1:1 with `bindings`.
-    target_slots: Vec<u32>,
-    hair_binds_gpu: Vec<HairBindGpu>,
+    ties: Arc<HairTies>,
     base_vertex: u32,
-    vertex_span: u32,
     bank_offset_bytes: u32,
     bank_bytes: u32,
-    travel: f32,
     dominant_bone: Option<(usize, usize)>,
     initialized: bool,
     submitted: bool,
@@ -2461,6 +2381,7 @@ struct PendingDetailGroom {
     model: Arc<str>,
     key: SimPieceKey,
     model_slot: usize,
+    skin: Option<usize>,
     params: HairSimParams,
     local_colliders: Vec<ClothCollider>,
     reserved_vertex_span: u32,
@@ -2881,135 +2802,6 @@ fn auto_pin_cloth(positions: &[Vec3], uvs: &[[f32; 2]], lo: Vec3, hi: Vec3) -> V
     pinned
 }
 
-fn extract_guides_from_strand_mesh(
-    vertices: &[art::visual::ModelVertex],
-    indices: &[u32],
-    unique: &[u32],
-    max_guides: usize,
-) -> Vec<GuideStrandInput> {
-    let n = unique.len();
-    if n < 4 {
-        return Vec::new();
-    }
-    let mut global_to_local: BTreeMap<u32, usize> = BTreeMap::new();
-    for (li, &gi) in unique.iter().enumerate() {
-        global_to_local.insert(gi, li);
-    }
-
-    // Disjoint-set union over triangles isolates individual strand ribbons / cards.
-    let mut parent: Vec<usize> = (0..n).collect();
-    fn find(parent: &mut [usize], mut x: usize) -> usize {
-        while parent[x] != x {
-            parent[x] = parent[parent[x]];
-            x = parent[x];
-        }
-        x
-    }
-    fn unite(parent: &mut [usize], a: usize, b: usize) {
-        let ra = find(parent, a);
-        let rb = find(parent, b);
-        if ra != rb {
-            parent[rb] = ra;
-        }
-    }
-    for tri in indices.chunks_exact(3) {
-        let a = global_to_local[&tri[0]];
-        let b = global_to_local[&tri[1]];
-        let c = global_to_local[&tri[2]];
-        unite(&mut parent, a, b);
-        unite(&mut parent, b, c);
-    }
-    let mut comps: BTreeMap<usize, Vec<u32>> = BTreeMap::new();
-    for (li, &gi) in unique.iter().enumerate() {
-        let r = find(&mut parent, li);
-        comps.entry(r).or_default().push(gi);
-    }
-    let mut valid_comps: Vec<Vec<u32>> = comps.into_values().filter(|c| c.len() >= 4).collect();
-    if valid_comps.is_empty() {
-        let meta = art::visual::groom::inspect_cards(vertices, indices, &art::visual::groom::Spec::default());
-        return GuideStrandInput::from_card_metadata(&meta, 5, 0.16);
-    }
-
-    let max_guides = max_guides.max(1);
-    let total_comps = valid_comps.len();
-    let mut guides = Vec::with_capacity(total_comps.min(max_guides));
-    for (ci, comp) in valid_comps.drain(..).enumerate() {
-        let picked = guides.len();
-        if picked >= max_guides
-            || (ci as u64) * (max_guides as u64) < (picked as u64) * (total_comps as u64)
-        {
-            continue;
-        }
-        let (mut v_min, mut v_max) = (f32::MAX, f32::MIN);
-        for &gi in &comp {
-            let v = vertices[gi as usize].uv[1];
-            v_min = v_min.min(v);
-            v_max = v_max.max(v);
-        }
-        let use_uv = (v_max - v_min) > 1e-3;
-        let mut samples: Vec<(f32, Vec3)> = comp
-            .iter()
-            .map(|&gi| {
-                let vert = &vertices[gi as usize];
-                let p = Vec3::from_array(vert.pos);
-                let key = if use_uv {
-                    (vert.uv[1] - v_min) / (v_max - v_min)
-                } else {
-                    -p.y
-                };
-                (key, p)
-            })
-            .collect();
-        samples.sort_by(|a, b| a.0.total_cmp(&b.0));
-        if !use_uv {
-            let lo_k = samples.first().map_or(0.0, |s| s.0);
-            let hi_k = samples.last().map_or(1.0, |s| s.0);
-            let span = (hi_k - lo_k).max(1e-4);
-            for s in &mut samples {
-                s.0 = (s.0 - lo_k) / span;
-            }
-        }
-        let segs = (comp.len() / 2).clamp(2, 64);
-        let mut sums = vec![Vec3::ZERO; segs + 1];
-        let mut counts = vec![0u32; segs + 1];
-        for &(t, p) in &samples {
-            let bin = ((t.clamp(0.0, 1.0) * segs as f32).round() as usize).min(segs);
-            sums[bin] += p;
-            counts[bin] += 1;
-        }
-        let mut pts = Vec::with_capacity(segs + 1);
-        for (sum, count) in sums.into_iter().zip(counts) {
-            if count > 0 {
-                let p = sum / count as f32;
-                if pts
-                    .last()
-                    .is_none_or(|prev: &Vec3| prev.distance_squared(p) > 1e-8)
-                {
-                    pts.push(p);
-                }
-            }
-        }
-        if pts.len() < 2 {
-            let a = samples[0].1;
-            let b = samples[samples.len() - 1].1;
-            if a.distance(b) > 1e-4 {
-                pts = (0..=4).map(|k| a.lerp(b, k as f32 * 0.25)).collect();
-            } else {
-                continue;
-            }
-        }
-        guides.push(GuideStrandInput {
-            rest_local_points: pts,
-            stiffness: 0.16,
-        });
-    }
-    if guides.is_empty() {
-        let meta = art::visual::groom::inspect_cards(vertices, indices, &art::visual::groom::Spec::default());
-        return GuideStrandInput::from_card_metadata(&meta, 5, 0.16);
-    }
-    guides
-}
-
 fn infer_safe_skull_collider(guides: &[GuideStrandInput]) -> Option<ClothCollider> {
     if guides.len() < 4 {
         return None;
@@ -3036,95 +2828,12 @@ fn infer_safe_skull_collider(guides: &[GuideStrandInput]) -> Option<ClothCollide
     }
 }
 
-struct ExtractedGroom {
-    sim: HairStrandGroomSim,
-    bindings: Vec<HairRenderBinding>,
-    target_slots: Vec<u32>,
-    hair_binds_gpu: Vec<HairBindGpu>,
-    base_vertex: u32,
-    vertex_span: u32,
-    travel: f32,
-}
-
-fn build_groom_from_piece(
-    vertices: &[art::visual::ModelVertex],
-    indices: &[u32],
-    guides_override: Option<Vec<GuideStrandInput>>,
-    params: HairSimParams,
-    mut local_colliders: Vec<ClothCollider>,
-) -> Option<ExtractedGroom> {
-    if indices.len() < 6 || indices.len() % 3 != 0 {
-        return None;
+/// One head of hair that moves by itself, on ties that it may share.
+fn groom_sim(ties: &HairTies, params: HairSimParams, mut colliders: Vec<ClothCollider>) -> HairStrandGroomSim {
+    if colliders.is_empty() {
+        colliders.extend(infer_safe_skull_collider(&ties.guides));
     }
-    let mut unique_set = BTreeSet::new();
-    for &i in indices {
-        if (i as usize) >= vertices.len() {
-            return None;
-        }
-        unique_set.insert(i);
-    }
-    if unique_set.len() < 4 {
-        return None;
-    }
-    let unique: Vec<u32> = unique_set.into_iter().collect();
-    let base_vertex = *unique.first()?;
-    let max_vertex = *unique.last()?;
-    let vertex_span = max_vertex.checked_sub(base_vertex)?.checked_add(1)?;
-    if vertex_span > MAX_PIECE_VERTEX_SPAN {
-        return None;
-    }
-
-    let guides = match guides_override {
-        Some(g) if !g.is_empty() => g,
-        _ => extract_guides_from_strand_mesh(vertices, indices, &unique, MAX_LIVE_GUIDES),
-    };
-    if guides.is_empty() {
-        return None;
-    }
-    if local_colliders.is_empty() {
-        if let Some(skull) = infer_safe_skull_collider(&guides) {
-            local_colliders.push(skull);
-        }
-    }
-
-    let mut local_positions = Vec::with_capacity(unique.len());
-    let mut target_slots = Vec::with_capacity(unique.len());
-    let mut lo = Vec3::splat(f32::MAX);
-    let mut hi = Vec3::splat(-f32::MAX);
-    for &vi in &unique {
-        let p = Vec3::from_array(vertices[vi as usize].pos);
-        lo = lo.min(p);
-        hi = hi.max(p);
-        local_positions.push(p);
-        target_slots.push(vi - base_vertex);
-    }
-
-    let sim = HairStrandGroomSim::new(&guides, local_colliders, Mat4::IDENTITY, params);
-    if sim.strand_count() == 0 {
-        return None;
-    }
-    let bindings = sim.bind_render_vertices(&local_positions, 4);
-    let hair_binds_gpu: Vec<HairBindGpu> = bindings
-        .iter()
-        .zip(&target_slots)
-        .map(|(b, &slot)| HairBindGpu {
-            guides: b.guides,
-            t: b.t,
-            weights: b.weights,
-            meta: [slot, 0, 0, 0],
-        })
-        .collect();
-    let radius = (hi - lo).length() * 0.5;
-    let travel = (radius * 3.5).clamp(1.5, 16.0);
-    Some(ExtractedGroom {
-        sim,
-        bindings,
-        target_slots,
-        hair_binds_gpu,
-        base_vertex,
-        vertex_span,
-        travel,
-    })
+    HairStrandGroomSim::new(&ties.guides, colliders, Mat4::IDENTITY, params)
 }
 
 /// A fine cloth mesh that has arrived and is being bound to its simulation.
@@ -3204,6 +2913,8 @@ pub struct PresentationSim {
     /// Bytes that all live cloth and hair may take in `Visuals::deltas`.
     bank_limit: usize,
     fitting: Vec<FineFitting>,
+    /// Hair whose strands have arrived and are being tied to their guides.
+    tying: Vec<hair_ties::Hair>,
     /// How far the origin of a streamed world has moved since the level opened, and since the last
     /// step on the graphics card. Cloth and hair hold places in the world.
     origin: Vec3,
@@ -3301,6 +3012,8 @@ impl PresentationSim {
             .collect();
         // Models whose settings ask for motion: what keeps some of their pieces still.
         let mut still = BTreeMap::new();
+        // Hair that is as good near as far. All placements of a model share its ties.
+        let mut tied = BTreeMap::new();
         // Cloths that limbs may push, with the part that each belongs to.
         let mut worn = vec![];
 
@@ -3335,20 +3048,12 @@ impl PresentationSim {
                         piece_index: piece_idx,
                         high_lod: false,
                     };
-                    if let Some(ext) = build_groom_from_piece(
-                        &stream.vertices,
-                        piece_indices,
-                        None,
-                        hair_params,
-                        hair_cols.clone(),
-                    ) {
-                        let unique: Vec<u32> = ext
-                            .target_slots
-                            .iter()
-                            .map(|&s| ext.base_vertex + s)
-                            .collect();
-                        let dominant_bone = detect_dominant_bone(&stream.vertices, &unique, piece.skin);
-                        sim.push_groom_entry(name(), base_key, ext, hair_params.wind, dominant_bone);
+                    let ties = tied.entry((part.model_slot, piece_idx)).or_insert_with(|| {
+                        hair_ties::Tying::copy(&stream.vertices, piece_indices, None)?.finish().map(Arc::new)
+                    });
+                    if let Some(ties) = ties.clone() {
+                        let dominant_bone = piece.skin.zip(ties.bone);
+                        sim.push_groom_entry(name(), base_key, ties, hair_params, hair_cols.clone(), dominant_bone);
                     }
                     // Reserve a detail-LOD groom slot when strands arrive via a detail page.
                     if let Some(detail) = &model.detail {
@@ -3372,6 +3077,7 @@ impl PresentationSim {
                                     high_lod: true,
                                 },
                                 model_slot: part.model_slot,
+                                skin: piece.skin,
                                 params: hair_params,
                                 local_colliders: hair_cols,
                                 reserved_vertex_span: detail_v,
@@ -3551,24 +3257,21 @@ impl PresentationSim {
         &mut self,
         model: Arc<str>,
         key: SimPieceKey,
-        ext: ExtractedGroom,
-        base_wind: Vec3,
+        ties: Arc<HairTies>,
+        params: HairSimParams,
+        colliders: Vec<ClothCollider>,
         dominant_bone: Option<(usize, usize)>,
     ) -> usize {
         let idx = self.grooms.len();
-        let bank_bytes = ext.vertex_span * STREAM_VERTEX_BYTES;
+        let bank_bytes = ties.vertex_span * STREAM_VERTEX_BYTES;
         self.grooms.push(GroomEntry {
             model,
-            sim: ext.sim,
-            base_wind,
-            bindings: ext.bindings,
-            target_slots: ext.target_slots,
-            hair_binds_gpu: ext.hair_binds_gpu,
-            base_vertex: ext.base_vertex,
-            vertex_span: ext.vertex_span,
+            sim: groom_sim(&ties, params, colliders),
+            base_wind: params.wind,
+            base_vertex: ties.base_vertex,
+            ties,
             bank_offset_bytes: 0,
             bank_bytes,
-            travel: ext.travel,
             dominant_bone,
             initialized: false,
             submitted: false,
@@ -3621,9 +3324,10 @@ impl PresentationSim {
         if self.lookup.contains_key(&key) {
             return Err("presentation sim already registered for piece".into());
         }
-        let ext = build_groom_from_piece(vertices, indices, guides, params, local_colliders)
+        let ties = hair_ties::Tying::copy(vertices, indices, guides)
+            .and_then(hair_ties::Tying::finish)
             .ok_or("piece geometry is ineligible for hair-strand groom simulation")?;
-        Ok(self.push_groom_entry("".into(), key, ext, params.wind, dominant_bone))
+        Ok(self.push_groom_entry("".into(), key, Arc::new(ties), params, local_colliders, dominant_bone))
     }
 
     pub fn is_empty(&self) -> bool {
@@ -3675,7 +3379,7 @@ impl PresentationSim {
             fits
         };
         let cloth: Vec<bool> = self.cloth.iter().map(|e| fits(e.coarse.bank(), table_bytes(&e.sim).into_iter().max().unwrap_or(0))).collect();
-        let grooms: Vec<bool> = self.grooms.iter().map(|e| fits(e.bank_bytes, size_of_val(&*e.hair_binds_gpu))).collect();
+        let grooms: Vec<bool> = self.grooms.iter().map(|e| fits(e.bank_bytes, e.ties.bindings.len() * size_of::<HairBindGpu>())).collect();
         let fine: Vec<bool> = self.pending_detail_grooms.iter().map(|e| fits(e.bank_bytes, 0)).collect();
         if cloth.iter().chain(&grooms).chain(&fine).all(|&fits| fits) {
             return;
@@ -3824,10 +3528,11 @@ impl PresentationSim {
     }
 
     /// Lazily compile `GpuXpbdRunner` and upload GPU buffers for all active entries.
-    /// Does nothing (0 bytes, 0 pipelines) when no entries exist.
+    /// Does nothing (0 bytes, 0 pipelines) when no entries exist and none are expected.
     pub fn attach_gpu(&mut self, d: &Device, deltas: &Buffer) {
         self.record_device_limits(d);
-        if self.cloth.is_empty() && self.grooms.is_empty() {
+        // Hair comes with a page while the game runs. Its pipelines are made while it still loads.
+        if self.cloth.is_empty() && self.grooms.is_empty() && self.pending_detail_grooms.is_empty() {
             return;
         }
         let runner = self.runner.get_or_insert_with(|| {
@@ -3867,7 +3572,7 @@ impl PresentationSim {
         }
         for entry in &mut self.grooms {
             if entry.gpu.is_none() {
-                let att = runner.attach_hair(d, &entry.sim, &entry.hair_binds_gpu, deltas);
+                let att = runner.attach_hair(d, &entry.sim, &entry.ties, deltas);
                 self.gpu_buffer_bytes += att.bytes;
                 entry.gpu = Some(att);
             }
@@ -3908,13 +3613,14 @@ impl PresentationSim {
         }
     }
 
-    /// Activate pre-reserved detail-LOD `Tress::Strands` grooms once a model's detail
-    /// page arrives in `Visuals::install`. Returns added GPU buffer bytes.
+    /// Start to fit the fine cloth and hair of a model whose detail page has arrived in
+    /// `Visuals::install`, and take the vertices if hair needs them. Returns added GPU
+    /// buffer bytes.
     pub fn on_detail_installed(
         &mut self,
         model_slot: usize,
         catalog: &art::visual::Catalog,
-        detail_stream: &art::visual::Stream,
+        detail_stream: &mut art::visual::Stream,
         detail_base: u32,
         device: &Device,
         deltas: &Buffer,
@@ -3930,51 +3636,8 @@ impl PresentationSim {
             return 0;
         };
         let bytes_before = self.gpu_buffer_bytes;
-        let mut remaining = Vec::new();
-        let pending = std::mem::take(&mut self.pending_detail_grooms);
-        for item in pending {
-            if item.model_slot != model_slot {
-                remaining.push(item);
-                continue;
-            }
-            let Some(&[first, count]) = detail.ranges.get(item.key.piece_index) else {
-                continue;
-            };
-            let end = (first as usize)
-                .saturating_add(count as usize)
-                .min(detail_stream.indices.len());
-            let piece_indices = &detail_stream.indices[first as usize..end];
-            let Some(mut ext) = build_groom_from_piece(
-                &detail_stream.vertices,
-                piece_indices,
-                None,
-                item.params,
-                item.local_colliders,
-            ) else {
-                continue;
-            };
-            if ext.vertex_span > item.reserved_vertex_span {
-                continue;
-            }
-            let local_unique: Vec<u32> = ext
-                .target_slots
-                .iter()
-                .map(|&s| ext.base_vertex + s)
-                .collect();
-            let piece_skin = model
-                .pieces
-                .get(item.key.piece_index)
-                .and_then(|p| p.skin);
-            let dominant_bone =
-                detect_dominant_bone(&detail_stream.vertices, &local_unique, piece_skin);
-            // Rebase `base_vertex` into global `Visuals::vertices` coordinates.
-            ext.base_vertex += detail_base;
-            let idx = self.push_groom_entry(item.model, item.key, ext, item.params.wind, dominant_bone);
-            // Reuse the pre-reserved bank slot in place (tight bank_bytes <= item.bank_bytes).
-            self.grooms[idx].bank_offset_bytes = item.bank_offset_bytes;
-        }
-        self.pending_detail_grooms = remaining;
         self.bind_fine(model_slot, &detail.ranges, detail_stream, detail_base);
+        self.bind_hair(model_slot, &detail.ranges, detail_stream, detail_base);
         self.attach_gpu(device, deltas);
         self.gpu_buffer_bytes.saturating_sub(bytes_before)
     }
@@ -4015,17 +3678,76 @@ impl PresentationSim {
         }
     }
 
+    /// Start to tie the arrived strands of a model to their guides.
+    fn bind_hair(&mut self, model: usize, ranges: &[[u32; 2]], stream: &mut art::visual::Stream, detail_base: u32) {
+        let mut pieces: Vec<_> =
+            self.pending_detail_grooms.iter().filter(|g| g.model_slot == model).map(|g| g.key.piece_index).collect();
+        pieces.sort_unstable();
+        pieces.dedup();
+        if pieces.is_empty() {
+            return;
+        }
+        // Nobody else needs them any more, and a copy would take a while.
+        let vertices = Arc::new(std::mem::take(&mut stream.vertices));
+        for piece in pieces {
+            let start = || {
+                let &[first, count] = ranges.get(piece)?;
+                let indices = stream.indices.get(first as usize..first as usize + count as usize)?;
+                hair_ties::Tying::new(vertices.clone(), indices.to_vec(), None)
+            };
+            match start() {
+                Some(tying) => self.tying.push(hair_ties::Hair::new(model, piece, detail_base, tying)),
+                None => self.pending_detail_grooms.retain(|g| (g.model_slot, g.key.piece_index) != (model, piece)),
+            }
+        }
+    }
+
     /// True while a fine cloth mesh of the model cannot move yet. The coarse
     /// mesh stays in use until then.
     pub fn is_fitting(&self, model: usize) -> bool {
         self.fitting.iter().any(|f| f.model == model)
     }
 
-    /// Continue to bind fine meshes, a part per frame, or all of them for a
-    /// film. Returns added GPU buffer bytes.
+    /// True while strands of the model are being tied. Their cards draw alone until then.
+    pub fn is_tying(&self, model: usize) -> bool {
+        self.tying.iter().any(|h| h.model == model)
+    }
+
+    /// Give the ties that are ready to every placement of their hair, one model a
+    /// frame, or all of them for a film.
+    fn tie_hair(&mut self, device: &Device, deltas: &Buffer, offline: bool) {
+        while let Some(hair) = self.tying.first_mut() {
+            if !hair.advance() && !offline {
+                return;
+            }
+            let hair = self.tying.remove(0);
+            let (model, piece, detail_base) = (hair.model, hair.piece, hair.detail_base);
+            let ties = hair.finish().map(Arc::new);
+            let (here, rest) = std::mem::take(&mut self.pending_detail_grooms)
+                .into_iter()
+                .partition::<Vec<_>, _>(|g| (g.model_slot, g.key.piece_index) == (model, piece));
+            self.pending_detail_grooms = rest;
+            for g in here {
+                let Some(ties) = ties.clone().filter(|t| t.vertex_span <= g.reserved_vertex_span) else { continue };
+                let bone = g.skin.zip(ties.bone);
+                let idx = self.push_groom_entry(g.model, g.key, ties, g.params, g.local_colliders, bone);
+                // Vertices count through the whole scene, and the bank has been waiting.
+                self.grooms[idx].base_vertex += detail_base;
+                self.grooms[idx].bank_offset_bytes = g.bank_offset_bytes;
+            }
+            self.attach_gpu(device, deltas);
+            if !offline {
+                return;
+            }
+        }
+    }
+
+    /// Continue to bind fine meshes and hair, a part per frame, or all of them
+    /// for a film. Returns added GPU buffer bytes.
     pub fn fit_fine(&mut self, device: &Device, deltas: &Buffer, offline: bool) -> usize {
         self.record_device_limits(device);
         let bytes_before = self.gpu_buffer_bytes;
+        self.tie_hair(device, deltas, offline);
         while let Some(f) = self.fitting.first_mut() {
             if !offline && !f.fitting.advance(FITTED_PER_FRAME) {
                 break;
@@ -4065,7 +3787,7 @@ impl PresentationSim {
     pub fn piece_travel(&self, key: SimPieceKey) -> f32 {
         match self.lookup.get(&key).copied() {
             Some(EntryRef::Cloth(i) | EntryRef::Fine(i)) => self.cloth[i].travel,
-            Some(EntryRef::Groom(i)) => self.grooms[i].travel,
+            Some(EntryRef::Groom(i)) => self.grooms[i].ties.travel,
             None => 0.0,
         }
     }
@@ -4243,7 +3965,7 @@ impl PresentationSim {
                     base_vertex: e.base_vertex,
                     now_word: now_bytes / 4,
                     old_word: old_bytes / 4,
-                    travel: e.travel,
+                    travel: e.ties.travel,
                 })
             }
         }
@@ -4418,17 +4140,18 @@ impl PresentationSim {
                 if !shown {
                     continue;
                 }
-                self.hair_world_scratch.resize(entry.bindings.len(), Vec3::ZERO);
+                self.hair_world_scratch.resize(entry.ties.bindings.len(), Vec3::ZERO);
                 entry
                     .sim
-                    .skin_render_vertices(&entry.bindings, &mut self.hair_world_scratch);
-                let vec4_count = entry.vertex_span as usize * 2;
+                    .skin_render_vertices(&entry.ties.bindings, &mut self.hair_world_scratch);
+                let vec4_count = entry.ties.vertex_span as usize * 2;
                 self.cpu_scratch.clear();
                 self.cpu_scratch.resize(vec4_count, [0.0; 4]);
                 for ((&slot, b), &live_w) in entry
-                    .target_slots
+                    .ties
+                    .slots
                     .iter()
-                    .zip(&entry.bindings)
+                    .zip(&entry.ties.bindings)
                     .zip(&self.hair_world_scratch)
                 {
                     let rest_w = entry.pending_head.transform_point3(b.rest_local_offset);
@@ -4513,7 +4236,7 @@ impl PresentationSim {
             .grooms
             .iter()
             .filter(|e| e.submitted)
-            .map(|e| e.bindings.len())
+            .map(|e| e.ties.bindings.len())
             .sum();
         let tears: usize = self
             .cloth
@@ -4596,7 +4319,7 @@ impl PresentationSimHandle for PresentationSim {
         &mut self,
         model_slot: usize,
         catalog: &art::visual::Catalog,
-        detail_stream: &art::visual::Stream,
+        detail_stream: &mut art::visual::Stream,
         detail_base: u32,
         device: &Device,
         deltas: &Buffer,
@@ -4614,6 +4337,10 @@ impl PresentationSimHandle for PresentationSim {
 
     fn is_fitting(&self, model: usize) -> bool {
         PresentationSim::is_fitting(self, model)
+    }
+
+    fn is_tying(&self, model: usize) -> bool {
+        PresentationSim::is_tying(self, model)
     }
 
     fn fit_fine(&mut self, device: &Device, deltas: &Buffer, offline: bool) -> usize {
@@ -5025,103 +4752,6 @@ pub(crate) mod tests {
         );
     }
 
-    /// The guides of each vertex by trying them all.
-    fn all_guides(sim: &HairStrandGroomSim, local_vertices: &[Vec3], k_nearest: usize) -> Vec<HairRenderBinding> {
-        let k = k_nearest.clamp(1, 4);
-        if sim.strands.is_empty() {
-            return vec![HairRenderBinding::default(); local_vertices.len()];
-        }
-        local_vertices
-            .iter()
-            .map(|&p| {
-                let mut best: Vec<(f32, u32, f32)> = Vec::with_capacity(sim.strands.len());
-                for (si, s) in sim.strands.iter().enumerate() {
-                    let seg_count = s.count - 1;
-                    let mut min_d2 = f32::MAX;
-                    let mut best_t = 0.0f32;
-                    for seg in 0..seg_count {
-                        let a = sim.rest_local[s.first + seg];
-                        let b = sim.rest_local[s.first + seg + 1];
-                        let ab = b - a;
-                        let l2 = ab.length_squared();
-                        let u = if l2 > 1e-12 {
-                            ((p - a).dot(ab) / l2).clamp(0.0, 1.0)
-                        } else {
-                            0.0
-                        };
-                        let proj = a + ab * u;
-                        let d2 = p.distance_squared(proj);
-                        if d2 < min_d2 {
-                            min_d2 = d2;
-                            best_t = (seg as f32 + u) / seg_count as f32;
-                        }
-                    }
-                    best.push((min_d2, si as u32, best_t));
-                }
-                best.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
-                best.truncate(k);
-                let mut bnd = HairRenderBinding {
-                    rest_local_offset: p,
-                    ..Default::default()
-                };
-                let mut sum_w = 0.0f32;
-                for (slot, &(d2, si, t)) in best.iter().enumerate() {
-                    let w = 1.0 / (d2.sqrt() + 1e-3);
-                    bnd.guides[slot] = si;
-                    bnd.t[slot] = t;
-                    bnd.weights[slot] = w;
-                    sum_w += w;
-                }
-                if sum_w > 0.0 {
-                    for w in &mut bnd.weights {
-                        *w /= sum_w;
-                    }
-                } else {
-                    bnd.weights[0] = 1.0;
-                }
-                bnd
-            })
-            .collect()
-    }
-
-    #[test]
-    fn vertices_find_the_same_guides_as_a_search_of_them_all() {
-        let mut seed = 7u32;
-        let mut random = || {
-            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-            (seed >> 8) as f32 / (1 << 24) as f32
-        };
-        for (guides, offset) in [(64, Vec3::ZERO), (64, vec3(40.0, -7.0, 900.0)), (3, Vec3::ZERO), (1, Vec3::ZERO)] {
-            let mut strands: Vec<GuideStrandInput> = (0..guides)
-                .map(|_| {
-                    let root = offset + vec3(random() - 0.5, random() * 0.2, random() - 0.5) * 0.3;
-                    let lean = vec3(random() - 0.5, -1.5, random() - 0.5) * 0.05;
-                    GuideStrandInput {
-                        rest_local_points: (0..=6).map(|k| root + lean * k as f32).collect(),
-                        stiffness: 0.16,
-                    }
-                })
-                .collect();
-            // Two guides in one place are equally near.
-            if guides > 3 {
-                strands[9] = strands[4].clone();
-            }
-            let sim = HairStrandGroomSim::new(&strands, Vec::new(), Mat4::IDENTITY, HairSimParams::default());
-            let vertices: Vec<Vec3> = (0..8400)
-                .map(|v| {
-                    let strand = &strands[(v / 14 * 5) % strands.len()].rest_local_points;
-                    let beside = vec3(random(), random(), random()) * if v % 97 == 0 { 2.0 } else { 0.02 };
-                    strand[v / 2 % 7] + if v % 11 == 0 { Vec3::ZERO } else { beside }
-                })
-                .collect();
-            for k in [1, 4] {
-                let found = sim.bind_render_vertices(&vertices, k);
-                let all = all_guides(&sim, &vertices, k);
-                assert!(found == all, "{guides} guides at {offset}, {k} each");
-            }
-        }
-    }
-
     #[test]
     fn hair_strand_root_lock_inertia_skull_collision_and_card_skinning() {
         let mut guides = Vec::new();
@@ -5156,7 +4786,8 @@ pub(crate) mod tests {
         let card_verts: Vec<Vec3> = (0..16)
             .map(|i| vec3(0.095, 0.12 - (i as f32) * 0.015, 0.02))
             .collect();
-        let bindings = hair.bind_render_vertices(&card_verts, 4);
+        let mut bindings = vec![];
+        hair_ties::Search::new(guides.iter().map(|g| &g.rest_local_points[..])).bind(&card_verts, &mut bindings);
         assert_eq!(bindings.len(), card_verts.len());
 
         // Move and turn the head smoothly over 45 frames.
@@ -5384,7 +5015,7 @@ pub(crate) mod tests {
             };
             let mut sim = HairStrandGroomSim::new(&strand, vec![], head(0), params);
             let deltas = gpu::empty(&d, "deltas", Usage::STORAGE | Usage::COPY_DST, 256);
-            let mut att = runner.attach_hair(&d, &sim, &[], &deltas);
+            let mut att = runner.attach_hair(&d, &sim, &HairTies::default(), &deltas);
             let (dt, mut angles) = (1. / fps as f32, vec![]);
             for frame in 1..=2 * fps {
                 if live {
@@ -5840,6 +5471,7 @@ pub(crate) mod tests {
         visuals.allow_strands(true);
         visuals.set_wind(2.0, 0.0);
         visuals.set_presentation_sim(0.0, false, true);
+        visuals.finish_fitting();
         visuals.update_scene(&q, &manifest.visuals, state, sight, 1.0, true, false, 64);
         assert!(visuals.presentation_sim_bank_range(fine_cape_key).is_some());
         // The memory report counts the buffers of the fine cape.
@@ -6503,9 +6135,9 @@ pub(crate) mod tests {
             .register_groom(key, &span_stream.vertices, &span_indices, None, params, colliders, None)
             .unwrap();
         assert!(
-            span_sim.grooms[0].vertex_span > 65_536,
+            span_sim.grooms[0].ties.vertex_span > 65_536,
             "expected vertex span > 65_536, got {}",
-            span_sim.grooms[0].vertex_span
+            span_sim.grooms[0].ties.vertex_span
         );
         let mut rows = 4;
         span_sim.reserve_banks(&mut rows).unwrap();
