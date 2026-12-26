@@ -38,6 +38,8 @@ pub struct LiveGame {
     carry: u64
     /// Why a tick failed. The game stands still from then on
     fault: str
+    /// What the player holds as the game knows it, see [[held_in]]
+    told: str
 }
 
 /// Why a message was not followed.
@@ -55,23 +57,113 @@ priv fn refusal(code: str, message: str) -> Refusal {
 
 /// One without a project yet.
 pub fn LiveGame.new() -> LiveGame {
-    LiveGame { run: .None, revision: "", carry: 0u64, fault: "" }
+    LiveGame { run: .None, revision: "", carry: 0u64, fault: "", told: "" }
+}
+
+/// Starts a project that was read already, for a player that has its files. Without a seed it is the
+/// project's own. One that cannot be played gives all its reasons with their places.
+pub fn LiveGame.start_read(mut g: LiveGame, r: world.Reading, seed: Option<u32>) -> Result<(), Vec<world.Issue>> {
+    if g.run is .Some(_) { return .Err([world.Issue { path: "game", message: "this player has a game already" }]) }
+    match move start_game(r, seed) {
+        .Ok(run) => {
+            g.run = .Some(move run)
+            .Ok(())
+        }
+        .Err(stops) => .Err(move stops)
+    }
 }
 
 /// Lets the time that has passed go by in the game. Gives how many ticks that were.
 pub fn LiveGame.turn(mut g: LiveGame, passed_ns: u64) -> u32 {
-    let .Some(run) = g.run.take() else { return 0u32 }
-    let before = run.state.tick
-    if g.fault.is_empty() && run.state.result is .None {
-        g.carry += std.num.min<u64>(passed_ns, MOST_PASSED_NS) * TICKS_A_SECOND
-        let ticks = g.carry / SECOND_NS
-        g.carry -= ticks * SECOND_NS
-        if run.step_n(ticks.to_u32()) is .Err(why) { g.fault = why.clone() }
-    }
-    let gone = run.state.tick - before
-    g.run = .Some(move run)
+    let due = g.pass(passed_ns)
+    let gone = 0u32
+    while gone < due && g.step() { gone += 1u32 }
     gone
 }
+
+/// Notes the time that has passed. Gives how many ticks are due, for a player that plays each of them
+/// itself with [[LiveGame.step]] or [[LiveGame.step_with]].
+pub fn LiveGame.pass(mut g: LiveGame, passed_ns: u64) -> u32 {
+    if !g.is_running() { return 0u32 }
+    g.carry += std.num.min<u64>(passed_ns, MOST_PASSED_NS) * TICKS_A_SECOND
+    let ticks = g.carry / SECOND_NS
+    g.carry -= ticks * SECOND_NS
+    ticks.to_u32()
+}
+
+/// Plays one tick in which everything stays held as it is. False if the game stands still.
+pub fn LiveGame.step(mut g: LiveGame) -> bool { g.one_tick("") }
+
+/// Plays one tick with what the player does. `first` is whether it is the first since the offer was
+/// made: only that one gets what counts once. As in `main`, a tick is only told of a change, so the
+/// same play gives the same digest.
+pub fn LiveGame.step_with(mut g: LiveGame, offer: world.InputOffer, first: bool) -> bool {
+    let held = held_in(offer, first)
+    if held == g.told { return g.one_tick("") }
+    let played = g.one_tick(offer.text(first))
+    if played { g.told = move held }
+    played
+}
+
+/// The controls of an offer that do not rest, in thousandths, which is how finely a game takes them.
+priv fn held_in(offer: world.InputOffer, first: bool) -> str {
+    let all = offer.held.clone_map()
+    if first {
+        for i in 0u64..offer.once.len() {
+            let .Some(name) = offer.once.key_at(i) else { continue }
+            let _ = all.insert(name.clone(), offer.once.get_cloned(name) ?? 0.0)
+        }
+    }
+    let out = ""
+    for i in 0u64..all.len() {
+        let .Some(name) = all.key_at(i) else { continue }
+        let q = std.f64.round((all.get_cloned(name) ?? 0.0) * 1000.0).to_i64()
+        if q != 0i64 { out = "${out}${name} ${q} " }
+    }
+    out
+}
+
+/// `controls` is empty for a tick that is told nothing.
+priv fn LiveGame.one_tick(mut g: LiveGame, controls: str) -> bool {
+    if !g.is_running() { return false }
+    let .Some(run) = g.run.take() else { return false }
+    let before = run.state.tick
+    let seat = run.state.player
+    if !controls.is_empty() {
+        if run.input(world.Command.input("axes-${before + 1u32}", 0u32, seat, controls)) is .Err(why) { g.fault = why.clone() }
+    }
+    if g.fault.is_empty() {
+        if run.step() is .Err(why) { g.fault = why.clone() }
+    }
+    let played = run.state.tick > before
+    g.run = .Some(move run)
+    played
+}
+
+/// Whether time still changes something: the game was started, has not ended, and no tick failed.
+pub fn LiveGame.is_running(g: LiveGame) -> bool {
+    let .Some(run) = g.run else { return false }
+    g.fault.is_empty() && run.state.result is .None
+}
+
+/// Why a tick failed, or nothing.
+pub fn LiveGame.why_stopped(g: LiveGame) -> str { g.fault.clone() }
+
+/// The tick that was played last
+pub fn LiveGame.tick(g: LiveGame) -> u32 { match g.run { .Some(run) => run.state.tick, .None => 0u32 } }
+
+/// The world as the last tick left it, to draw and to hear it.
+pub fn LiveGame.arcade(g: LiveGame) -> Option<view world.Arcade> {
+    match g.run { .Some(run) => .Some(run.state.play), .None => .None }
+}
+
+/// The log of all that has happened, the oldest first. It only grows.
+pub fn LiveGame.events(g: LiveGame) -> [world.SimEvent] {
+    match g.run { .Some(run) => run.events.view_of(), .None => [] }
+}
+
+/// The digest of the state, the same as `run.inspect` gives at this tick, or nothing.
+pub fn LiveGame.digest(g: LiveGame) -> str { match g.run { .Some(run) => run.digest(), .None => "" } }
 
 pub fn LiveGame.has_started(g: LiveGame) -> bool { g.run is .Some(_) }
 
@@ -117,9 +209,8 @@ priv fn LiveGame.start(mut g: LiveGame, m: std.json.Value) -> Result<str, Refusa
     if g.run is .Some(_) { return .Err(refusal("already_started", "this player has a game already")) }
     let files = files_in(m)?
     let seed = whole_in(m, "seed")?
-    match move start_game(game_project(files), seed) {
-        .Ok(run) => {
-            g.run = .Some(move run)
+    match move g.start_read(game_project(files), seed) {
+        .Ok(_) => {
             g.revision = text_in(m, "revision")
             g.look()
         }
