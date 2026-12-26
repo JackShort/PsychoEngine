@@ -68,6 +68,14 @@ pub fn Lens.default() -> Lens {
 /// How an actor is shown: its place, and what its animation and the script make of it.
 /// `seconds` counts how long `clip` has been running. (`Pose` is the one of a body.)
 pub struct ActorPose {
+    /// As its lamp shines now
+    pub light: Option<LightSpec> = .None
+    /// As its emitter gives off particles now
+    pub emitter: Option<ActorEmission> = .None
+    /// What it plays beside `clip`
+    pub animation: Option<Animation> = .None
+    /// How a running sequence poses it on top of that
+    pub staged: Option<StagedPose> = .None
     pub at: Presentation
     pub visible: bool
     pub clip: Option<str>
@@ -110,25 +118,7 @@ pub fn ActorPose.new(at: Presentation) -> ActorPose {
     }
 }
 
-pub fn ActorPose.clone_pose(p: ActorPose) -> ActorPose {
-    ActorPose {
-        at: p.at
-        visible: p.visible
-        clip: match p.clip { .Some(c) => .Some(c.clone()), .None => .None }
-        seconds: p.seconds
-        tint: p.tint
-        emission: p.emission
-        opacity: p.opacity
-        section_mask: p.section_mask
-        sort_offset: p.sort_offset
-        roughness: p.roughness
-        metallic: p.metallic
-        wetness: p.wetness
-        wetness_direct: p.wetness_direct
-        layer_blend: p.layer_blend
-        layer_blend_offset: p.layer_blend_offset
-    }
-}
+pub fn ActorPose.clone_pose(p: ActorPose) -> ActorPose { p.clone() }
 
 priv fn push_set(mut jb: JsonBuf, key: str, v: Option<f32>) {
     if v is .Some(x) {
@@ -139,7 +129,28 @@ priv fn push_set(mut jb: JsonBuf, key: str, v: Option<f32>) {
 
 /// `seconds` stands beside the pose, since that of the tick before has its clock elsewhere (`Poses`).
 fn push_actor_pose_json(mut jb: JsonBuf, p: ActorPose, seconds: f32) {
-    jb.push_raw("{\"translation\":")
+    jb.push_byte(123u8)
+    if p.light is .Some(l) {
+        jb.push_raw("\"light\":")
+        push_light_json(mut jb, l)
+        jb.push_byte(44u8)
+    }
+    if p.emitter is .Some(e) {
+        jb.push_raw("\"emitter\":")
+        push_emission_json(mut jb, e)
+        jb.push_byte(44u8)
+    }
+    if p.animation is .Some(a) {
+        jb.push_raw("\"animation\":")
+        push_animation_json(mut jb, a)
+        jb.push_byte(44u8)
+    }
+    if p.staged is .Some(s) {
+        jb.push_raw("\"staged\":")
+        push_staged_json(mut jb, s)
+        jb.push_byte(44u8)
+    }
+    jb.push_raw("\"translation\":")
     jb.push_f32_3(p.at.translation)
     jb.push_raw(",\"rotation\":")
     jb.push_f32_4(p.at.rotation)
@@ -183,14 +194,11 @@ fn ActorPose.looks_like(p: ActorPose, o: ActorPose) -> bool {
         && p.opacity == o.opacity && p.section_mask == o.section_mask && p.sort_offset == o.sort_offset
         && p.roughness == o.roughness && p.metallic == o.metallic && p.wetness == o.wetness
         && p.wetness_direct == o.wetness_direct && p.layer_blend == o.layer_blend && p.layer_blend_offset == o.layer_blend_offset
+        && same_light(p.light, o.light) && p.emitter == o.emitter && p.animation == o.animation && p.staged == o.staged
 }
 
-priv fn mixed3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
-    // Blending two equal values may still change their last bit, another one for every `t`. What rests
-    // keeps its exact place.
-    if a == b { return b }
-    pe_math.Vec3.from_array(a).scale(1.0f32 - t).add(pe_math.Vec3.from_array(b).scale(t)).to_array()
-}
+/// What rests keeps its exact value, which blending could change in its last bit.
+priv fn resting3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] { if a == b { b } else { blend3(a, b, t) } }
 
 priv fn mixed_set(a: Option<f32>, b: Option<f32>, t: f32) -> Option<f32> {
     if a is .Some(x) && b is .Some(y) { return .Some(x + (y - x) * t) }
@@ -201,17 +209,24 @@ priv fn mixed_set(a: Option<f32>, b: Option<f32>, t: f32) -> Option<f32> {
 /// (`Presentation::sample`).
 fn ActorPose.sample(p: ActorPose, old: ActorPose, old_seconds: f32, t: f32) -> ActorPose {
     let out = p.clone_pose()
-    if t >= 1.0f32 || p.visible != old.visible { return out }
-    out.at.translation = mixed3(old.at.translation, p.at.translation, t)
-    out.at.scale = mixed3(old.at.scale, p.at.scale, t)
+    if t >= 1.0f32 || p.visible != old.visible {
+        out.stage(.None, 1.0f32)
+        return out
+    }
+    if p.light is .Some(l) {
+        let from = match old.light { .Some(last) => last.clone(), .None => l.clone() }
+        out.light = .Some(l.between(from, t))
+    }
+    out.animation = Animation.between(p, old, old_seconds, t)
+    out.at.translation = resting3(old.at.translation, p.at.translation, t)
+    out.at.scale = resting3(old.at.scale, p.at.scale, t)
     if old.at.rotation != p.at.rotation {
         let (a, b) = (old.at.rotation, p.at.rotation)
-        let turned = pe_math.Quat.from_xyzw(a[0u64], a[1u64], a[2u64], a[3u64])
-            .slerp(pe_math.Quat.from_xyzw(b[0u64], b[1u64], b[2u64], b[3u64]), t)
+        let turned = turn_along(pe_math.Quat.from_xyzw(a[0u64], a[1u64], a[2u64], a[3u64]), pe_math.Quat.from_xyzw(b[0u64], b[1u64], b[2u64], b[3u64]), t)
         out.at.rotation = [turned.x, turned.y, turned.z, turned.w]
     }
     if p.clip == old.clip && p.seconds >= old_seconds { out.seconds = old_seconds + (p.seconds - old_seconds) * t }
-    out.tint = mixed3(old.tint, p.tint, t)
+    out.tint = resting3(old.tint, p.tint, t)
     out.emission = old.emission + (p.emission - old.emission) * t
     out.opacity = old.opacity + (p.opacity - old.opacity) * t
     out.sort_offset = old.sort_offset + (p.sort_offset - old.sort_offset) * t
@@ -220,6 +235,7 @@ fn ActorPose.sample(p: ActorPose, old: ActorPose, old_seconds: f32, t: f32) -> A
     out.wetness = mixed_set(old.wetness, p.wetness, t)
     out.layer_blend = mixed_set(old.layer_blend, p.layer_blend, t)
     out.layer_blend_offset = mixed_set(old.layer_blend_offset, p.layer_blend_offset, t)
+    out.stage(old.staged, t)
     out
 }
 

@@ -66,6 +66,19 @@ priv fn transform_exact_eq(a: Transform, b: Transform) -> bool {
         && a.scale[2u64] == b.scale[2u64]
 }
 
+/// The entities whose light the project has changed
+priv fn relit_entities(old: Project, new: Project) -> std.Set<str> {
+    let places = std.Map.new<str, u64>()
+    for i in 0u64..old.scene.entities.len() { let _ = places.insert(old.scene.entities[i].id.clone(), i) }
+    let out = std.Set.new<str>()
+    for i in 0u64..new.scene.entities.len() {
+        let id = new.scene.entities[i].id
+        let .Some(before) = places.lookup(id) else { continue }
+        if !same_light(old.scene.entities[before].light, new.scene.entities[i].light) { let _ = out.insert(id.clone()) }
+    }
+    out
+}
+
 /// The entities whose place the project has changed, by their own `Transform` or by that of
 /// what they hang on (`crates/world/src/run/reload.rs::moved`, `8aa169cd5`).
 pub fn moved_entities(old: Project, new: Project) -> Vec<str> {
@@ -311,7 +324,10 @@ pub fn Run.swap_scene<M: GameplayModule, P: PluginSet>(
         next_actors.push(move merged)
     }
 
-    // What moved in the project jumps to its new place, and keeps how it is shown. The rest goes on.
+    let relit = match r.template { .Some(old) => relit_entities(old, effective), .None => std.Set.new<str>() }
+
+    // What moved in the project jumps to its new place, and keeps how it is shown. A lamp that was
+    // changed there shines as it says now. The rest goes on.
     let next_poses = fresh_play.poses.clone_poses()
     for i in 0u64..next_actors.len() { next_poses.begin_life(i, next_actors[i].generation) }
     for i in 0u64..fresh_play.poses.len() {
@@ -323,6 +339,9 @@ pub fn Run.swap_scene<M: GameplayModule, P: PluginSet>(
                 if r.state.play.poses.get_view(id) is .Some(cur) {
                     pose = cur.clone_pose()
                     if is_moved { pose.at = fresh_pose.at }
+                    if relit.contains(id) {
+                        pose.light = match fresh_pose.light { .Some(l) => .Some(l.clone()), .None => .None }
+                    }
                 }
             }
             let prev = if pose_mode == .Authored || is_moved {

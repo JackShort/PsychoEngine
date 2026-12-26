@@ -152,47 +152,6 @@ pub fn SkeletonRig.skin_palette(rig: SkeletonRig, local_poses: [BoneTrs]) -> Vec
     out
 }
 
-/// Film-recorded pose sample (`visual/film.rs`).
-pub struct FilmPose {
-    pub tick: u32
-    pub joints: Vec<BoneTrs>
-    pub morph_weights: Vec<f32>
-}
-
-@deterministic
-pub fn FilmPose.validate(pose: FilmPose) -> Result<(), str> {
-    if pose.joints.len() > VISUAL_MAX_RAGDOLL_BONES {
-        return .Err("film pose exceeds MAX_BONES")
-    }
-    if pose.morph_weights.len() > VISUAL_MAX_MORPH_CONTROLS {
-        return .Err("film pose exceeds MAX_MORPH_CONTROLS")
-    }
-    for i in 0u64..pose.morph_weights.len() {
-        let w = pose.morph_weights[i]
-        if !std.f32.is_finite(w) || std.f32.abs(w) > VISUAL_MORPH_LIMIT {
-            return .Err("morph weight out of range")
-        }
-    }
-    .Ok(())
-}
-
-/// Blends two consecutive tick `FilmPose`s at subframe `alpha` (`visual/joints.rs`).
-@deterministic
-pub fn blend_film_poses(prev: FilmPose, cur: FilmPose, alpha: f32) -> FilmPose {
-    let t = pe_math.f32_clamp(alpha, 0.0f32, 1.0f32)
-    let n = if prev.joints.len() < cur.joints.len() { prev.joints.len() } else { cur.joints.len() }
-    let joints = Vec.with_capacity<BoneTrs>(n)
-    for i in 0u64..n {
-        joints.push(BoneTrs.lerp(prev.joints[i], cur.joints[i], t))
-    }
-    let m = if prev.morph_weights.len() < cur.morph_weights.len() { prev.morph_weights.len() } else { cur.morph_weights.len() }
-    let morphs = Vec.with_capacity<f32>(m)
-    for i in 0u64..m {
-        morphs.push(prev.morph_weights[i] + (cur.morph_weights[i] - prev.morph_weights[i]) * t)
-    }
-    FilmPose { tick: cur.tick, joints: move joints, morph_weights: move morphs }
-}
-
 // ---------------------------------------------------------------------------
 // C² Quintic Inertialization (`visual/evaluator/inertialize.rs`)
 // ---------------------------------------------------------------------------
@@ -425,66 +384,6 @@ pub fn clamp_bone_cone(q: pe_math.Quat, max_angle_rad: f32) -> pe_math.Quat {
 // ---------------------------------------------------------------------------
 // Fade History & Animation State Graph (`visual/fades.rs`, `visual/graph.rs`)
 // ---------------------------------------------------------------------------
-
-pub struct AnimTransition {
-    pub clip: Option<str>
-    pub seconds: f32
-    pub rate: f32
-    pub elapsed: f32
-    pub duration: f32
-}
-
-@deterministic
-pub fn AnimTransition.weight(tr: AnimTransition) -> f32 {
-    if tr.duration <= 1e-6f32 { 1.0f32 } else { pe_math.f32_clamp(tr.elapsed / tr.duration, 0.0f32, 1.0f32) }
-}
-
-@deterministic
-pub fn AnimTransition.step(mut tr: AnimTransition, dt: f32) {
-    tr.seconds += dt * tr.rate
-    tr.elapsed += dt
-}
-
-pub struct FadeSource {
-    pub clip: AnimTransition
-    pub looping: Option<bool>
-    pub retain: f32
-}
-
-@deterministic
-pub fn FadeSource.weight(src: FadeSource) -> f32 {
-    let t = src.clip.weight()
-    if src.retain == 1.0f32 { t } else { 1.0f32 - (1.0f32 - t) * src.retain }
-}
-
-pub struct FadeHistory {
-    pub sources: Vec<FadeSource>
-}
-
-pub fn FadeHistory.new() -> FadeHistory {
-    FadeHistory { sources: Vec.new<FadeSource>() }
-}
-
-/// Pushes a superseded transition into bounded prior fade history (<= 32), compacting oldest if full.
-@deterministic
-pub fn FadeHistory.push_source(mut fh: FadeHistory, move src: FadeSource) {
-    if fh.sources.len() >= VISUAL_MAX_PRIOR_FADES {
-        let next = Vec.with_capacity<FadeSource>(VISUAL_MAX_PRIOR_FADES)
-        for i in 1u64..fh.sources.len() {
-            let s = fh.sources[i]
-            next.push(FadeSource {
-                clip: AnimTransition {
-                    clip: match s.clip.clip { .Some(c) => .Some(c.clone()), .None => .None }
-                    seconds: s.clip.seconds, rate: s.clip.rate, elapsed: s.clip.elapsed, duration: s.clip.duration
-                }
-                looping: s.looping
-                retain: s.retain * 0.9f32
-            })
-        }
-        fh.sources = move next
-    }
-    fh.sources.push(move src)
-}
 
 @derive(Copy, Eq, Show)
 pub enum AnimGraphOp {
@@ -1108,63 +1007,5 @@ pub fn evaluate_coupled_joint(rule: JointCouplingRule, driver_value: f32) -> f32
             let s = pe_math.f32_clamp((rest_length - driver_value) / arm, -1.0f32, 1.0f32)
             std.f32.asin(s)
         }
-    }
-}
-
-/// Sequence-staged actor pose overlay (`visual/film.rs::Pose` + `visual/joints.rs::Blend::staged`, `3b025e53c`).
-pub struct StagedActorPose {
-    pub asset: str
-    pub part: str
-    pub inherit: bool
-    pub joints: Vec<BoneTrs>
-    pub look_targets: Vec<[f32; 3]>
-    pub ik_targets: Vec<[f32; 3]>
-    pub morph_weights: Vec<f32>
-}
-
-/// Clamps overshoot between spline keys in place (`visual/film.rs::Pose::bounded`).
-@deterministic
-pub fn StagedActorPose.clamp_bounds(mut p: StagedActorPose) {
-    for i in 0u64..p.joints.len() {
-        let j = p.joints[i]
-        p.joints[i] = BoneTrs {
-            translation: [
-                pe_math.f32_clamp(j.translation[0u64], -1e5f32, 1e5f32),
-                pe_math.f32_clamp(j.translation[1u64], -1e5f32, 1e5f32),
-                pe_math.f32_clamp(j.translation[2u64], -1e5f32, 1e5f32),
-            ]
-            rotation: j.rotation
-            scale: [
-                pe_math.f32_clamp(j.scale[0u64], 0.0001f32, 1000.0f32),
-                pe_math.f32_clamp(j.scale[1u64], 0.0001f32, 1000.0f32),
-                pe_math.f32_clamp(j.scale[2u64], 0.0001f32, 1000.0f32),
-            ]
-        }
-    }
-    for i in 0u64..p.morph_weights.len() {
-        p.morph_weights[i] = pe_math.f32_clamp(p.morph_weights[i], -VISUAL_MORPH_LIMIT, VISUAL_MORPH_LIMIT)
-    }
-    for i in 0u64..p.look_targets.len() {
-        let t = p.look_targets[i]
-        p.look_targets[i] = [pe_math.f32_clamp(t[0u64], -1e5f32, 1e5f32), pe_math.f32_clamp(t[1u64], -1e5f32, 1e5f32), pe_math.f32_clamp(t[2u64], -1e5f32, 1e5f32)]
-    }
-    for i in 0u64..p.ik_targets.len() {
-        let t = p.ik_targets[i]
-        p.ik_targets[i] = [pe_math.f32_clamp(t[0u64], -1e5f32, 1e5f32), pe_math.f32_clamp(t[1u64], -1e5f32, 1e5f32), pe_math.f32_clamp(t[2u64], -1e5f32, 1e5f32)]
-    }
-}
-
-/// Shifts all world-space look/IK target anchors in a staged cutscene pose on floating-origin rebase (`levels/stream/live.rs` + `transfer.rs`).
-@deterministic
-pub fn StagedActorPose.shift_places(mut p: StagedActorPose, delta: [f32; 3]) {
-    for i in 0u64..p.look_targets.len() {
-        p.look_targets[i][0u64] += delta[0u64]
-        p.look_targets[i][1u64] += delta[1u64]
-        p.look_targets[i][2u64] += delta[2u64]
-    }
-    for i in 0u64..p.ik_targets.len() {
-        p.ik_targets[i][0u64] += delta[0u64]
-        p.ik_targets[i][1u64] += delta[1u64]
-        p.ik_targets[i][2u64] += delta[2u64]
     }
 }
