@@ -15,6 +15,8 @@ pub struct SentRows {
     /// What the card holds, and how much of that has been sent
     held: Vec<u8>
     known: u64 = 0u64
+    /// Bytes before them that somebody else writes
+    front: u64 = 0u64
 }
 
 /// `bytes` is how much fits before the buffer has to grow.
@@ -30,15 +32,19 @@ pub fn SentRows.over(buffer: pe_gpu_abi.Buffer, bytes: u64, pool: Pool, usage: u
 
 /// Brings the card's rows to these. Returns whether the buffer is another one, so that all that binds it
 /// has to be made anew. What lay behind the rows stays as it was.
-pub fn SentRows.send(mut s: SentRows, mut k: Keeper, bytes: [u8]) -> bool fails { KeepError, pe_gpu_abi.AbiError } {
+pub fn SentRows.send(mut s: SentRows, mut k: Keeper, bytes: [u8]) -> bool fails { KeepError, pe_gpu_abi.AbiError } { s.send_behind(mut k, 0u64, bytes)? }
+
+/// The same behind so many bytes that `SentRows.put` writes. A new buffer has none of those.
+pub fn SentRows.send_behind(mut s: SentRows, mut k: Keeper, front: u64, bytes: [u8]) -> bool fails { KeepError, pe_gpu_abi.AbiError } {
     s.written = 0u64
-    let grows = bytes.len() > s.buffer.size
+    let grows = front + bytes.len() > s.buffer.size
     if grows {
         k.release_buffer(s.pool, s.buffer)
-        s.buffer = k.buffer(s.pool, s.label, power_of_two(bytes.len()), s.usage)?
+        s.buffer = k.buffer(s.pool, s.label, power_of_two(front + bytes.len()), s.usage)?
         s.held = Vec.filled<u8>(s.buffer.size, 0u8)
-        s.known = 0u64
     }
+    if grows || front != s.front { s.known = 0u64 }
+    s.front = front
     let known = std.num.min(s.known, bytes.len())
     let (at, from) = (0u64, 0u64)
     let differs = false
@@ -56,10 +62,17 @@ pub fn SentRows.send(mut s: SentRows, mut k: Keeper, bytes: [u8]) -> bool fails 
 }
 
 priv fn SentRows.write(mut s: SentRows, mut k: Keeper, bytes: [u8], from: u64, to: u64) fails { pe_gpu_abi.AbiError } {
-    k.dev.queue_write_buffer(s.buffer, from.to_u32(), bytes[from..to])?
+    k.dev.queue_write_buffer(s.buffer, (s.front + from).to_u32(), bytes[from..to])?
     s.written += to - from
     s.known = std.num.max(s.known, to)
     let _ = std.slice.copy_bytes(mut s.held.slice_mut(from, to), bytes[from..to])
+}
+
+/// Writes rows that lie before those of `send_behind`.
+pub fn SentRows.put(mut s: SentRows, mut k: Keeper, at: u64, bytes: [u8]) fails { pe_gpu_abi.AbiError } {
+    if bytes.is_empty() { return }
+    k.dev.queue_write_buffer(s.buffer, at.to_u32(), bytes)?
+    s.written += bytes.len()
 }
 
 fn power_of_two(n: u64) -> u64 {

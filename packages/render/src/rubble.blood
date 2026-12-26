@@ -1,0 +1,154 @@
+/// The pieces of a broken model: where the world has each joint, where it was in the last picture, and the
+/// boxes of what follows it.
+///
+/// A building has a hundred joints and more, of which nearly all lie still. So everything is kept, and a
+/// picture writes only the joints that moved in it or in the one before.
+namespace pe_render
+
+struct Rubble {
+    /// Its number among the posed parts, and the row of the states that has its pieces
+    part: u32
+    row: u32
+    model: u32
+    /// The first of its rows in the table of joints, once it has broken
+    home: Option<u32> = .None
+    shows: bool = false
+    /// Whether the picture has to look at it, and whether at all of its boxes
+    awake: bool = false
+    whole: bool = false
+    place: pe_math.Mat4 = pe_math.Mat4.identity()
+    /// Nodes and weights are as they rest, joints where the pieces are.
+    pose: world.RigPose
+    rows: Vec<JointRow>
+    /// The box of each bone in the world, shape after shape
+    boxes: Vec<PieceBounds>
+    /// Its rows in the table of posed pieces
+    placed: Vec<PosedPiece>
+    /// The joints that moved in this picture, by their places in `rows`, and whether each place is one of them
+    moved: Vec<u32>
+    marks: Vec<bool>
+    /// Whether one of them appeared or went
+    turns: bool = false
+    /// How many joints the world had
+    count: u64 = 0u64
+    /// The rows that the card does not have yet, from the first to the end, and the last picture that asked for
+    /// them
+    dirty: art.RowRange = art.RowRange { from: 0u64, to: 0u64 }
+    asked: u64 = 0u64
+}
+
+fn Rubble.new(part: u32, row: u32, model: u32) -> Rubble {
+    Rubble { part, row, model, pose: world.RigPose.none(), rows: [], boxes: [], placed: [], moved: [], marks: [] }
+}
+
+@inline
+priv fn Rubble.soil(mut r: Rubble, slot: u64) {
+    r.dirty = if r.dirty.from == r.dirty.to { art.RowRange { from: slot, to: slot + 1u64 } } else { art.RowRange { from: std.num.min(r.dirty.from, slot), to: std.num.max(r.dirty.to, slot + 1u64) } }
+}
+
+/// Puts a joint where the world has it. One that it does not know has no size. Several skins can share one.
+@inline
+priv fn Rubble.put(mut r: Rubble, links: Followers, node: u64, joints: [pe_math.Mat4]) {
+    let now = if node < joints.len() { joints[node] } else { pe_math.Mat4.zero() }
+    for i in links.firsts[node]..links.firsts[node + 1u64] {
+        let slot = links.others[i.to_u64()].to_u64()
+        let old = r.pose.joints[slot]
+        if now == old { continue }
+        if no_size(now) != no_size(old) { r.turns = true }
+        r.pose.joints[slot] = now
+        r.rows[slot] = JointRow { current: now.to_cols_array(), previous: old.to_cols_array() }
+        r.marks[slot] = true
+        r.moved.push(slot.to_u32())
+        r.soil(slot)
+    }
+}
+
+/// Takes over what the world says for a picture. `links` has the places of each node in `rows`, and `moved`
+/// the joints that the world wrote since the last picture.
+fn Rubble.advance(mut r: Rubble, m: PoseModel, own: world.Rig, tracks: world.RigTracks, links: Followers, joints: [pe_math.Mat4], moved: [u32], cut: bool) {
+    r.turns = false
+    r.settle()
+    let appears = !r.shows
+    r.shows = true
+    if r.rows.is_empty() {
+        r.pose.turn_to(own, tracks, .None, 0.0f32, false)
+        for j in r.pose.joints { r.rows.push(JointRow { current: j.to_cols_array(), previous: j.to_cols_array() }) }
+        r.marks = Vec.filled<bool>(r.rows.len(), false)
+        r.dirty = art.RowRange { from: 0u64, to: r.rows.len() }
+    }
+    if appears || r.count != joints.len() {
+        r.count = joints.len()
+        for node in 0u64..own.nodes.len() { r.put(links, node, joints) }
+    } else {
+        for node in moved { r.put(links, node.to_u64(), joints) }
+    }
+    // Pieces that have just appeared have not moved yet.
+    if appears { r.settle(); r.whole = true } else if cut { r.stop() }
+    r.measure(m)
+}
+
+/// What has moved was there in the last picture already.
+fn Rubble.stop(mut r: Rubble) {
+    for k in r.moved {
+        r.rows[k.to_u64()].previous = r.rows[k.to_u64()].current
+        r.soil(k.to_u64())
+    }
+}
+
+priv fn Rubble.settle(mut r: Rubble) {
+    r.stop()
+    for k in r.moved { r.marks[k.to_u64()] = false }
+    r.moved.clear()
+}
+
+/// The box of what follows a joint. One of no size hides that.
+@inline
+priv fn Rubble.bone(r: Rubble, b: (u32, PieceBounds), start: u64) -> PieceBounds {
+    let joint = r.pose.joints[start + b.0.to_u64()]
+    if no_size(joint) { PieceBounds {} } else { b.1.moved(r.place.mul_mat4(joint)) }
+}
+
+/// Finds the boxes of all shapes.
+priv fn Rubble.measure(mut r: Rubble, m: PoseModel) {
+    let bones = 0u64
+    for s in m.shapes { bones += s.bones.len() }
+    if r.boxes.len() != bones {
+        r.boxes = Vec.filled<PieceBounds>(bones, PieceBounds {})
+        r.whole = true
+    }
+    r.placed.clear()
+    let first = 0u64
+    for n in 0u64..m.shapes.len() {
+        let s: view PoseShape = m.shapes[n]
+        let row = PosedPiece { place: r.place, bounds: PieceBounds {}, part: r.part + 1u32 }
+        let (offset, stamp) = s.enter(r.pose, r.pose, true, mut row)
+        row.pose = stamp.value
+        if s.skin is .Some(skin) {
+            let start = r.pose.starts[skin]
+            let end = if skin + 1u64 < r.pose.starts.len() { r.pose.starts[skin + 1u64] } else { r.pose.joints.len() }
+            row.joints = start.to_u32() + 1u32
+            if s.span is .None {
+                if r.whole {
+                    for k in 0u64..s.bones.len() { r.boxes[first + k] = r.bone(s.bones[k], start) }
+                } else {
+                    for i in 0u64..r.moved.len() {
+                        let slot = r.moved[i].to_u64()
+                        if slot < start || slot >= end { continue }
+                        if s.bone_of((slot - start).to_u32()) is .Some(k) { r.boxes[first + k] = r.bone(s.bones[k], start) }
+                    }
+                }
+                for k in first..first + s.bones.len() { if r.boxes[k].lo.x <= r.boxes[k].hi.x { row.bounds.join(r.boxes[k]) } }
+                if row.bounds.lo.x > row.bounds.hi.x {
+                    let at = r.place.w_axis.truncate()
+                    row.bounds = PieceBounds { lo: at, hi: at }
+                }
+            } else {
+                row.bounds = s.bounds(row.place, r.pose.joints[start..end], offset)
+            }
+        } else {
+            row.bounds = s.bounds(row.place, [], offset)
+        }
+        first += s.bones.len()
+        r.placed.push(row)
+    }
+}

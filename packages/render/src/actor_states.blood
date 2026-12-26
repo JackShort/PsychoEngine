@@ -4,6 +4,9 @@
 /// place of the last tick, so that its shadows can be told to be the same, and costs nothing until it
 /// moves again. An actor that the world shows or hides is one whose pose says so. One without a pose
 /// stands where its scene has it. One whose body is switched off does not show.
+///
+/// The world can also say that the model of an actor is broken and where its pieces are, see `scatter`.
+/// That holds until it says something else.
 namespace pe_render
 
 /// What the lists take of a pose.
@@ -16,12 +19,19 @@ priv struct PoseLook {
     emission: f32
     opacity: f32
     visible: bool
+    sections: u32
+    sort_offset: f32
+    wear: ActorWear
 }
 
 @inline
 priv fn PoseLook.of(p: world.ActorPose) -> PoseLook {
     PoseLook {
         translation: p.at.translation, rotation: p.at.rotation, scale: p.at.scale, tint: p.tint, emission: p.emission, opacity: p.opacity, visible: p.visible
+        sections: p.section_mask, sort_offset: p.sort_offset
+        wear: ActorWear {
+            roughness: p.roughness, metallic: p.metallic, wetness: p.wetness, wetness_direct: p.wetness_direct, layer_blend: p.layer_blend, layer_offset: p.layer_blend_offset
+        }
     }
 }
 
@@ -36,6 +46,9 @@ priv fn PoseLook.state(p: PoseLook) -> ActorState {
     place.tint = pe_math.Vec3.from_array(p.tint)
     place.emission = p.emission
     place.opacity = p.opacity
+    place.sections = p.sections
+    place.sort_offset = p.sort_offset
+    place.wear = p.wear
     place
 }
 
@@ -44,6 +57,21 @@ priv fn PoseLook.state(p: PoseLook) -> ActorState {
 priv fn mixed_pose(a: [f32; 3], b: [f32; 3], t: f32) -> pe_math.Vec3 {
     let to = pe_math.Vec3.from_array(b)
     if a == b { to } else { pe_math.Vec3.from_array(a).scale(1.0f32 - t).add(to.scale(t)) }
+}
+
+/// What is only set at one end does not blend.
+@inline
+priv fn mixed_share(a: Option<f32>, b: Option<f32>, t: f32) -> Option<f32> {
+    if a is .Some(from) { if b is .Some(to) { return .Some(from + (to - from) * t) } }
+    b
+}
+
+@inline
+priv fn ActorWear.between(a: ActorWear, b: ActorWear, t: f32) -> ActorWear {
+    ActorWear {
+        roughness: mixed_share(a.roughness, b.roughness, t), metallic: mixed_share(a.metallic, b.metallic, t), wetness: mixed_share(a.wetness, b.wetness, t)
+        wetness_direct: b.wetness_direct, layer_blend: mixed_share(a.layer_blend, b.layer_blend, t), layer_offset: mixed_share(a.layer_offset, b.layer_offset, t)
+    }
 }
 
 /// The way from `a` to `b`, both of which show. `t` is below 1.
@@ -56,6 +84,7 @@ priv fn PoseLook.between(a: PoseLook, b: PoseLook, t: f32) -> ActorState {
     ActorState {
         translation: mixed_pose(a.translation, b.translation, t), rotation: turned, scale: mixed_pose(a.scale, b.scale, t), tint: mixed_pose(a.tint, b.tint, t)
         emission: a.emission + (b.emission - a.emission) * t, opacity: a.opacity + (b.opacity - a.opacity) * t
+        sections: b.sections, sort_offset: a.sort_offset + (b.sort_offset - a.sort_offset) * t, wear: a.wear.between(b.wear, t)
     }
 }
 
@@ -86,6 +115,12 @@ pub struct ActorStates {
     /// The rows that are not what they were at the last `heard`, each once and in no order
     pub stirred: Vec<u32>
     stirs: Vec<bool>
+    /// While `ActorState.pieces` is there, the place of every joint of the broken model
+    joints: Vec<Vec<pe_math.Mat4>>
+    /// The rows whose pieces have moved since the last `heard`, each once, and of each row the joints that did
+    shifted: Vec<u32>
+    shifts: Vec<bool>
+    loose: Vec<Vec<u32>>
 }
 
 /// `ids` are `SceneCast.controllers`.
@@ -93,8 +128,53 @@ pub fn ActorStates.new(ids: [str]) -> ActorStates {
     ActorStates {
         rows: Vec.filled<ActorState>(ids.len(), ActorState { known: false }), ids: [id.clone() for id in ids]
         places: Vec.filled<u32>(ids.len(), NO_PLACE), at_place: [], moving: [], moved: [], moves: Vec.filled<bool>(ids.len(), false), shown: .None
-        stirred: [], stirs: Vec.filled<bool>(ids.len(), false)
+        stirred: [], stirs: Vec.filled<bool>(ids.len(), false), joints: [Vec.new<pe_math.Mat4>() for _ in 0u64..ids.len()]
+        shifted: [], shifts: Vec.filled<bool>(ids.len(), false), loose: [Vec.new<u32>() for _ in 0u64..ids.len()]
     }
+}
+
+/// The row of an actor.
+fn ActorStates.row_of(s: ActorStates, id: str) -> Option<u64> {
+    let (from, to) = (0u64, s.ids.len())
+    while from < to {
+        let mid = (from + to) / 2u64
+        match s.ids[mid].cmp(id) { .Equal => { return .Some(mid) }, .Less => { from = mid + 1u64 }, .Greater => { to = mid } }
+    }
+    .None
+}
+
+/// Takes over which pieces of the model of an actor lie where, or that it is whole. This has to come after every
+/// time that the list was filled, as it takes only what that time has changed.
+pub fn ActorStates.scatter(mut s: ActorStates, row: u64, p: world.ShownPieces) {
+    if p.version == 0u64 {
+        if s.rows[row].pieces is .None { return }
+        s.rows[row].pieces = .None
+        s.stir(row)
+        return
+    }
+    if s.rows[row].pieces is .None || s.joints[row].len() != p.joints.len() {
+        s.joints[row].clear()
+        s.loose[row].clear()
+        for i in 0u64..p.joints.len() { s.joints[row].push(p.joints[i]); s.loose[row].push(i.to_u32()) }
+        s.stir(row)
+    } else {
+        s.rows[row].pieces = .Some(p.version)
+        if p.changed.is_empty() { return }
+        for i in p.changed {
+            s.joints[row][i.to_u64()] = p.joints[i.to_u64()]
+            s.loose[row].push(i)
+        }
+    }
+    if !s.shifts[row] { s.shifts[row] = true; s.shifted.push(row.to_u32()) }
+    s.rows[row].pieces = .Some(p.version)
+}
+
+/// Writes a row but for what `scatter` said.
+@inline
+priv fn ActorStates.write(mut s: ActorStates, row: u64, state: ActorState) {
+    let pieces = s.rows[row].pieces
+    s.rows[row] = state
+    s.rows[row].pieces = pieces
 }
 
 /// Tells that a row was changed from outside.
@@ -109,6 +189,8 @@ pub fn ActorStates.stir(mut s: ActorStates, row: u64) {
 pub fn ActorStates.heard(mut s: ActorStates) {
     for row in s.stirred { s.stirs[row.to_u64()] = false }
     s.stirred.clear()
+    for row in s.shifted { s.shifts[row.to_u64()] = false; s.loose[row.to_u64()].clear() }
+    s.shifted.clear()
 }
 
 /// How many move between the last two ticks.
@@ -140,7 +222,7 @@ priv fn ActorStates.place(mut s: ActorStates, poses: world.Poses) {
 priv fn ActorStates.follow(mut s: ActorStates, k: u64, poses: world.Poses) {
     let place = s.places[k]
     if place == NO_PLACE {
-        if s.rows[k].known { s.rows[k] = ActorState { known: false }; s.stir(k) }
+        if s.rows[k].known { s.write(k, ActorState { known: false }); s.stir(k) }
         s.moves[k] = false
         return
     }
@@ -153,7 +235,7 @@ priv fn ActorStates.follow(mut s: ActorStates, k: u64, poses: world.Poses) {
     let moves = from != to && from.visible && to.visible
     if from != to || s.moves[k] || !s.rows[k].known || s.rows[k].visible != to.visible { s.stir(k) }
     s.moves[k] = moves
-    if moves { s.moving.push(MovingRow { row: k.to_u32(), from, to }) } else { s.rows[k] = to.state() }
+    if moves { s.moving.push(MovingRow { row: k.to_u32(), from, to }) } else { s.write(k, to.state()) }
 }
 
 /// The world has gone on by a tick. It knows who changed, and nobody else is looked at but those that
@@ -182,8 +264,7 @@ pub fn ActorStates.tick(mut s: ActorStates, poses: world.Poses) {
 }
 
 /// Puts everyone where they are in a picture, `t` of the way from the last tick but one to the last, and
-/// says how many rows it wrote. The world may have more to say about a row, which has to be written again
-/// after this.
+/// says how many rows it wrote.
 pub fn ActorStates.blend(mut s: ActorStates, t: f32) -> u64 {
     let part = pe_math.f32_clamp(t, 0.0f32, 1.0f32)
     if s.shown == .Some(part) { return 0u64 }
@@ -191,7 +272,8 @@ pub fn ActorStates.blend(mut s: ActorStates, t: f32) -> u64 {
     for i in 0u64..s.moving.len() {
         let m: view MovingRow = s.moving[i]
         let row = m.row.to_u64()
-        s.rows[row] = if part >= 1.0f32 { m.to.state() } else { m.from.between(m.to, part) }
+        let state = if part >= 1.0f32 { m.to.state() } else { m.from.between(m.to, part) }
+        s.write(row, state)
         s.stir(row)
     }
     s.moving.len()

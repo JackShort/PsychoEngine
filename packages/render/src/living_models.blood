@@ -8,6 +8,7 @@ namespace pe_render
 /// Bytes of a row of shapes, and of a displacement
 priv const TABLE_ROW: u64 = 16u64
 priv const STEP_BYTES: u64 = 12u64
+const JOINT_BYTES: u64 = 128u64
 
 @pod
 @repr(C, nopad)
@@ -27,9 +28,23 @@ pub struct LivingModels {
     /// The rows of layered shading. They lie in front of those of the shapes, and behind both the displacements.
     pub slabs: SlabRows
     pub light: ActorLight
+    /// Those whose models can break, sorted
+    breaks: Vec<str>
     joints: SentRows
     table: SentRows
     rows: Vec<TableRow>
+}
+
+/// The ids of all that move an actor with a part for the pieces of a broken model, sorted.
+priv fn breakable_ones(c: SceneCast) -> Vec<str> {
+    let rows: Vec<u32> = []
+    for a in c.actors {
+        let .Some(row) = a.state else { continue }
+        for k in 0u64..a.parts.len() { if a.parts[k].broken == .Some(true) { rows.push(row); break } }
+    }
+    rows.sort_unstable_by({ a: u32, b: u32 => a.cmp(b) })
+    rows.dedup()
+    [c.controllers[k.to_u64()].clone() for k in rows]
 }
 
 /// `deltas` are the displacements of the meshes that are always there, and there is room for so many in all,
@@ -40,13 +55,14 @@ pub fn LivingModels.of(
     let states = ActorStates.new(cast.controllers)
     let posed = PiecePoses.new(cast, models, poses)
     let light = ActorLight.new(cast, models)
+    let breaks = breakable_ones(cast)
     let front = posed.room * TABLE_ROW
     let table = k.buffer(.Geometry, "shapes and layered shading", std.num.max(front + std.num.max(most, deltas.len()) * STEP_BYTES, TABLE_ROW), gpu.BUF_STORAGE)?
     if !deltas.is_empty() { k.dev.queue_write_buffer(table, front.to_u32(), std.pod.slice_to_bytes<art.MorphDelta>(deltas))? }
     let SceneCast { actors, shown, slabs, .. } = move cast
     let l = LivingModels {
-        shown: move shown, models: move models, poses: move poses, shapes: move shapes, tracks: move tracks, states: move states, posed: move posed, slabs: move slabs, light: move light
-        joints: SentRows.new(mut k, .Geometry, "model joints", gpu.BUF_STORAGE, 64u64 * 128u64)?, table: SentRows.over(table, front, .Geometry, gpu.BUF_STORAGE), rows: []
+        shown: move shown, models: move models, poses: move poses, shapes: move shapes, tracks: move tracks, states: move states, posed: move posed, slabs: move slabs, light: move light, breaks: move breaks
+        joints: SentRows.new(mut k, .Geometry, "model joints", gpu.BUF_STORAGE, 64u64 * JOINT_BYTES)?, table: SentRows.over(table, front, .Geometry, gpu.BUF_STORAGE), rows: []
     }
     (move l, move actors)
 }
@@ -71,6 +87,16 @@ pub fn LivingModels.step(mut l: LivingModels, now: world.Poses, t: f32, seconds:
     l.posed.make(l.models, l.poses, l.tracks, l.states, now, seconds, cut)
 }
 
+/// Whose model has another one for its pieces. Before each `step` the world is asked about these, see
+/// `set_pieces`.
+pub fn LivingModels.breakables(l: LivingModels) -> [str] from { l } { l.breaks }
+
+/// Where the pieces of an entity's model are, or that it is whole. Call this each time after `Run.pieces_into` has
+/// filled the list, for only what that has changed is taken over. One that is `still` can be left out.
+pub fn LivingModels.set_pieces(mut l: LivingModels, entity: str, pieces: world.ShownPieces) {
+    if l.states.row_of(entity) is .Some(row) { l.states.scatter(row, pieces) }
+}
+
 /// The finer mesh of a model has come in, for all but the lists. `first` is its first displacement.
 pub fn LivingModels.refine(mut l: LivingModels, mut k: Keeper, n: ModelNews) fails { pe_gpu_abi.AbiError } {
     let m: view art.Model = l.models[n.slot].model
@@ -93,8 +119,22 @@ fn LivingModels.send(mut l: LivingModels, mut k: Keeper) -> bool fails { KeepErr
     while l.rows.len() < l.posed.slab_room { l.rows.push(TableRow { words: [0u32; 4] }) }
     for words in l.posed.shapes { l.rows.push(TableRow { words }) }
     if !l.rows.is_empty() { let _ = l.table.send(mut k, std.pod.vec_as_bytes<TableRow>(l.rows))? }
-    if l.posed.joints.is_empty() { return false }
-    l.joints.send(mut k, std.pod.vec_as_bytes<JointRow>(l.posed.joints))?
+    if l.posed.homes == 0u64 && l.posed.joints.is_empty() { return false }
+    let grown = l.joints.send_behind(mut k, l.posed.homes * JOINT_BYTES, std.pod.vec_as_bytes<JointRow>(l.posed.joints))?
+    if grown {
+        for i in 0u64..l.posed.rubbles.len() { l.put_rubble(mut k, i, art.RowRange { from: 0u64, to: l.posed.rubbles[i].rows.len() })? }
+    } else {
+        for i in l.posed.news { l.put_rubble(mut k, i.to_u64(), l.posed.rubbles[i.to_u64()].dirty)? }
+    }
+    l.posed.handed()
+    grown
+}
+
+/// Sends some joints of a broken model, from the first to the end.
+priv fn LivingModels.put_rubble(mut l: LivingModels, mut k: Keeper, i: u64, rows: art.RowRange) fails { pe_gpu_abi.AbiError } {
+    let .Some(home) = l.posed.rubbles[i].home else { return }
+    let bytes = std.pod.vec_as_bytes<JointRow>(l.posed.rubbles[i].rows)
+    l.joints.put(mut k, (home.to_u64() + rows.from) * JOINT_BYTES, bytes[rows.from * JOINT_BYTES..rows.to * JOINT_BYTES])?
 }
 
 /// `look_around` for these actors. Everyone has then heard who has moved.

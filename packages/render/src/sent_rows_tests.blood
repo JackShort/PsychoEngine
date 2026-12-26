@@ -58,3 +58,32 @@ test "one changed row sends its block" {
     while rows.len() < 1001u64 { rows.push(ObjectRow.none()) }
     assert p.send(mut k, rows)? && p.rows.buffer.size == 262144u64 && p.numbers.size == 1365u64 * 4u64
 }
+
+test "rows behind those of somebody else stay where they are" {
+    let k = Keeper.new(64u32, 64u32, 1u64 << 30u64)
+    let s = SentRows.new(mut k, .Geometry, "rows", gpu.BUF_STORAGE, 4096u64)?
+    let card = Vec.filled<u8>(4096u64, 0u8)
+    let (front, rows) = (Vec.filled<u8>(1024u64, 1u8), Vec.filled<u8>(2048u64, 2u8))
+    let from = k.dev.stream.cmds.len()
+    assert !s.send_behind(mut k, 1024u64, rows)?
+    s.put(mut k, 0u64, front)?
+    assert s.written == 3072u64
+    written_to(k, s.buffer, from, mut card)
+    assert card.view_of()[0u64..1024u64] == front.view_of() && card.view_of()[1024u64..3072u64] == rows.view_of()
+    // They are not sent twice, and a piece of the front does not touch them.
+    from = k.dev.stream.cmds.len()
+    assert !s.send_behind(mut k, 1024u64, rows)?
+    s.put(mut k, 256u64, [7u8; 128])?
+    assert s.written == 128u64
+    written_to(k, s.buffer, from, mut card)
+    assert card[255u64] == 1u8 && card[256u64] == 7u8 && card[383u64] == 7u8 && card[384u64] == 1u8 && card[1024u64] == 2u8
+    // A longer front moves them all.
+    from = k.dev.stream.cmds.len()
+    assert !s.send_behind(mut k, 1536u64, rows)?
+    assert s.written == 2048u64
+    written_to(k, s.buffer, from, mut card)
+    assert card.view_of()[1536u64..3584u64] == rows.view_of()
+    // A larger buffer has nothing yet.
+    assert s.send_behind(mut k, 4096u64, rows)?
+    assert s.written == 2048u64 && s.buffer.size == 8192u64
+}

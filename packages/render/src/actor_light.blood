@@ -7,8 +7,8 @@
 /// places that differ, is what a list made anew would hold.
 ///
 /// Port of the parts of `crates/render/src/visual.rs` and `visual_lists.rs` that fill `visual_boxes.rs` and
-/// tell the traced scene what moved. Not here: the sheets of simulated cloth, actors that a streamed world
-/// has beyond its near cells, and the boxes of broken models, whose skins stand as their rig has them.
+/// tell the traced scene what moved. Not here: the sheets of simulated cloth, and actors that a streamed world
+/// has beyond its near cells.
 namespace pe_render
 
 /// Metres from the eye beyond which nodes that move are told to the traced scene in every fourth picture
@@ -52,16 +52,16 @@ priv struct LitPart {
     apart: bool = false
 }
 
-/// Which actors follow each of some rows.
-priv struct Followers { firsts: Vec<u32>, actors: Vec<u32> }
+/// Which others hang on each of some rows: the first of them for each row, and the end.
+struct Followers { firsts: Vec<u32>, others: Vec<u32> }
 
-priv fn Followers.of(count: u64, pairs: [(u32, u32)]) -> Followers {
-    let f = Followers { firsts: Vec.filled<u32>(count + 1u64, 0u32), actors: Vec.filled<u32>(pairs.len(), 0u32) }
+fn Followers.of(count: u64, pairs: [(u32, u32)]) -> Followers {
+    let f = Followers { firsts: Vec.filled<u32>(count + 1u64, 0u32), others: Vec.filled<u32>(pairs.len(), 0u32) }
     for p in pairs { f.firsts[p.0.to_u64() + 1u64] += 1u32 }
     for i in 0u64..count { f.firsts[i + 1u64] += f.firsts[i] }
     let next = f.firsts.clone()
     for p in pairs {
-        f.actors[next[p.0.to_u64()].to_u64()] = p.1
+        f.others[next[p.0.to_u64()].to_u64()] = p.1
         next[p.0.to_u64()] += 1u32
     }
     f
@@ -91,6 +91,8 @@ priv struct TrayRow {
     planes: u32
     asks: u32
     split: bool
+    /// Whether these are only some of its boxes, whose places are in `LitTask.places`
+    some: bool = false
 }
 
 priv struct LitTask {
@@ -99,9 +101,11 @@ priv struct LitTask {
     rows: Vec<TrayRow>
     boxes: Vec<art.BoxProxy>
     planes: Vec<PlaneRow>
+    /// For each of those boxes that are only some of a piece, which one of it that is
+    places: Vec<u32>
 }
 
-priv fn LitTask.none() -> LitTask { LitTask { from: 0u64, to: 0u64, rows: [], boxes: [], planes: [] } }
+priv fn LitTask.none() -> LitTask { LitTask { from: 0u64, to: 0u64, rows: [], boxes: [], planes: [], places: [] } }
 
 pub struct ActorLight {
     /// For `BouncedLight.follow`
@@ -131,10 +135,10 @@ pub struct ActorLight {
     /// Actors to look at in the next picture, each once
     changed: Vec<u32>
     changes: Vec<bool>
+    /// Whether some pieces of its broken models have moved. If nothing else changes, only their boxes do.
+    nudges: Vec<bool>
     /// Parts that the traced scene has yet to hear of
     waiting: Vec<u32>
-    /// Where the pieces of broken models are, by their actors
-    broken: std.Map<u32, Vec<pe_math.Mat4>>
     turn: u64 = 0u64
     tasks: Vec<LitTask>
 }
@@ -150,9 +154,9 @@ priv fn swept_lean(w: art.VisualWind, wind: f32) -> pe_math.Vec3 {
 /// Call this before the lists have taken the actors.
 pub fn ActorLight.new(c: SceneCast, models: [ShownModel]) -> ActorLight {
     let l = ActorLight {
-        boxes: LightBoxes.new(), updates: [], firsts: [0u32], parts: [], traces: [], rows: [], by_state: Followers { firsts: [], actors: [] }
-        by_model: Followers { firsts: [], actors: [] }, by_posed: [], watched: [], leaning: [], there: Vec.filled<bool>(models.len(), false)
-        changed: [], changes: Vec.filled<bool>(c.actors.len(), false), waiting: [], broken: std.Map.new<u32, Vec<pe_math.Mat4>>(), tasks: []
+        boxes: LightBoxes.new(), updates: [], firsts: [0u32], parts: [], traces: [], rows: [], by_state: Followers.of(0u64, [])
+        by_model: Followers.of(0u64, []), by_posed: [], watched: [], leaning: [], there: Vec.filled<bool>(models.len(), false)
+        changed: [], changes: Vec.filled<bool>(c.actors.len(), false), nudges: Vec.filled<bool>(c.actors.len(), false), waiting: [], tasks: []
     }
     let (states, shows): (Vec<(u32, u32)>, Vec<(u32, u32)>) = ([], [])
     for i in 0u64..c.actors.len() {
@@ -193,6 +197,7 @@ priv fn ActorLight.lean(mut l: ActorLight, wind: art.VisualWind, actor: u32) {
 pub fn ActorLight.trace(mut l: ActorLight, move found: Vec<Vec<TracedPart>>) {
     l.traces.clear()
     for row in move found { l.traces.append_move(row) }
+    for i in 0u64..l.traces.len() { l.traces[i].joints.sort_by({ a: [u32; 2], b: [u32; 2] => a[0u64].cmp(b[0u64]) }) }
     l.waiting.clear()
     for i in 0u64..l.parts.len() { l.parts[i].told = false; l.parts[i].gone = false; l.parts[i].waits = false; l.parts[i].apart = false }
     l.forget()
@@ -208,18 +213,11 @@ pub fn ActorLight.touch(mut l: ActorLight, actor: u32) {
 
 /// The same for all that show a model, as after one of its meshes has come in.
 pub fn ActorLight.touch_model(mut l: ActorLight, model: u64) {
-    for i in l.by_model.firsts[model]..l.by_model.firsts[model + 1u64] { l.touch(l.by_model.actors[i.to_u64()]) }
+    for i in l.by_model.firsts[model]..l.by_model.firsts[model + 1u64] { l.touch(l.by_model.others[i.to_u64()]) }
 }
 
 /// The same for everyone, as after the origin of the world has moved.
 pub fn ActorLight.forget(mut l: ActorLight) { for i in 0u64..l.changes.len() { l.touch(i.to_u32()) } }
-
-/// Says where the pieces of a broken model are, joint by joint and seen from their part. One that is gone
-/// is all zeros. `ActorState.pieces` says whether the actor is broken.
-pub fn ActorLight.scatter(mut l: ActorLight, actor: u32, joints: [pe_math.Mat4]) {
-    l.broken.insert(actor, joints.to_vec())
-    l.touch(actor)
-}
 
 /// How an actor stands in a picture, and whether nothing of it shows.
 struct ActorStand {
@@ -253,7 +251,7 @@ priv fn InstanceLists.actor(l: InstanceLists, i: u64) -> view SceneActor from { 
 priv fn ActorLight.gather(mut l: ActorLight, lists: InstanceLists, states: ActorStates, posed: PiecePoses) {
     for row in states.stirred {
         let k = row.to_u64()
-        for i in l.by_state.firsts[k]..l.by_state.firsts[k + 1u64] { l.touch(l.by_state.actors[i.to_u64()]) }
+        for i in l.by_state.firsts[k]..l.by_state.firsts[k + 1u64] { l.touch(l.by_state.others[i.to_u64()]) }
     }
     for n in posed.stirred { l.touch(l.parts[l.by_posed[n.to_u64()].to_u64()].actor) }
     for m in 0u64..l.there.len() {
@@ -280,6 +278,12 @@ priv fn ActorLight.gather(mut l: ActorLight, lists: InstanceLists, states: Actor
         l.watched[i] = now
         l.touch(own.actor)
     }
+    for n in posed.nudged {
+        let actor = l.parts[l.by_posed[n.to_u64()].to_u64()].actor
+        if l.changes[actor.to_u64()] || l.nudges[actor.to_u64()] { continue }
+        l.nudges[actor.to_u64()] = true
+        l.changed.push(actor)
+    }
     // In the order of the list.
     l.changed.sort_by({ a: u32, b: u32 => a.cmp(b) })
 }
@@ -291,7 +295,7 @@ priv fn ActorLight.gather(mut l: ActorLight, lists: InstanceLists, states: Actor
 pub fn ActorLight.follow(mut l: ActorLight, lists: InstanceLists, shown: [ShownActor], shapes: [BounceModel], poses: [PoseModel], states: ActorStates, posed: PiecePoses) {
     l.gather(lists, states, posed)
     l.seen = l.changed.len()
-    if !l.traces.is_empty() { l.tell(lists, shown, states.rows, posed) }
+    if !l.traces.is_empty() { l.tell(lists, shown, states, posed) }
     l.turn += 1u64
     let count = (l.changed.len() + LIT_PER_TASK - 1u64) / LIT_PER_TASK
     let tasks = std.mem.take(mut l.tasks)
@@ -306,19 +310,33 @@ pub fn ActorLight.follow(mut l: ActorLight, lists: InstanceLists, shown: [ShownA
         one[0u64].clear()
         for i in one[0u64].from..one[0u64].to {
             let actor = own.changed[i].to_u64()
-            for part in own.firsts[actor]..own.firsts[actor + 1u64] { one[0u64].put(own, part, .None, lists, shown, shapes, poses, rows, posed) }
+            for part in own.firsts[actor]..own.firsts[actor + 1u64] {
+                if !own.changes[actor] && own.nudged(part.to_u64(), posed) is .None { continue }
+                one[0u64].put(own, part, .None, lists, shown, shapes, poses, rows, posed)
+            }
         }
     })
     if l.fits(tasks, count) { l.write(tasks, count) } else { l.splice(mut tasks, count, lists, shown, shapes, poses, rows, posed) }
     l.tasks = move tasks
-    for actor in l.changed { l.changes[actor.to_u64()] = false }
+    for actor in l.changed { l.changes[actor.to_u64()] = false; l.nudges[actor.to_u64()] = false }
     l.changed.clear()
+}
+
+/// The broken model that a part shows, if nothing about its actor has changed but where some pieces are.
+@inline
+priv fn ActorLight.nudged(l: ActorLight, part: u64, posed: PiecePoses) -> Option<view Rubble> {
+    let own = l.parts[part]
+    if l.changes[own.actor.to_u64()] || !l.nudges[own.actor.to_u64()] { return .None }
+    let .Some(n) = own.posed else { return .None }
+    if posed.rubble_of(n.to_u64()) is .Some(r) { if !r.moved.is_empty() { return .Some(r) } }
+    .None
 }
 
 priv fn LitTask.clear(mut t: LitTask) {
     t.rows.clear()
     t.boxes.clear()
     t.planes.clear()
+    t.places.clear()
 }
 
 /// Makes the boxes of a part, or of just one of its pieces if that begins at another place than before.
@@ -341,9 +359,13 @@ priv fn LitTask.put(
     let world = s.parent.mul_mat4(part.local)
     let sections = if s.driven { s.state.sections } else { part.sections }
     let pose: Option<view world.RigPose> = match own.posed { .Some(n) => posed.pose_of(n.to_u64()), .None => .None }
+    let nudged: Option<view Rubble> = if only is .None { l.nudged(number.to_u64(), posed) } else { .None }
     for i in from..to {
         let row = own.first + i.to_u32()
         let (boxes, planes) = (t.boxes.len(), t.planes.len())
+        // As one box it has to be made anew.
+        let marks: Option<[bool]> = .None
+        if l.rows[row.to_u64()].split { if nudged is .Some(r) { marks = .Some(r.marks) } }
         let at = match only { .Some(o) => o.1, .None => l.rows[row.to_u64()].at.to_u64() }
         let (asks, split) = (NEVER_SPLIT, false)
         let shows = (i >= 32u64 || sections & (1u32 << i.to_u32()) != 0u32) && (model.pieces[i].hair != .Strands || part.strands > 0.0f32)
@@ -351,11 +373,11 @@ priv fn LitTask.put(
             let worn = part.wears(i, count)
             let covered = l.covers(number.to_u64(), i)
             let where = PieceStand { place: world, world, tag: a.tag, covered, at, room: l.limit }
-            let made = t.piece(where, shapes[m].pieces[i], model.pieces[i], part.paints[worn], look.gives[worn], s.state, l, own, i, poses[m].shapes[i], pose, posed)
+            let made = t.piece(where, shapes[m].pieces[i], model.pieces[i], part.paints[worn], look.gives[worn], s.state, l, own, i, poses[m].shapes[i], pose, posed, marks)
             asks = made.0
             split = made.1
         }
-        t.rows.push(TrayRow { row, boxes: (t.boxes.len() - boxes).to_u32(), planes: (t.planes.len() - planes).to_u32(), asks, split })
+        t.rows.push(TrayRow { row, boxes: (t.boxes.len() - boxes).to_u32(), planes: (t.planes.len() - planes).to_u32(), asks, split, some: split && !(marks is .None) })
     }
 }
 
@@ -419,10 +441,11 @@ priv fn LitTask.shift(mut t: LitTask, from: u64, by: pe_math.Vec3) {
     }
 }
 
-/// Makes the boxes of a piece that shows. Returns the room that it asks for and whether it had that.
+/// Makes the boxes of a piece that shows. Returns the room that it asks for and whether it had that. With `marks`
+/// it stands as one box for each joint, as it did before, and only those of the joints that are marked are made.
 priv fn LitTask.piece(
     mut t: LitTask, stand: PieceStand, shape: BouncePiece, m: ModelPiece, paint: PiecePaint, gives: PieceGives, state: ActorState, l: ActorLight, own: LitPart, i: u64, bent: PoseShape
-    pose: Option<view world.RigPose>, posed: PiecePoses,
+    pose: Option<view world.RigPose>, posed: PiecePoses, marks: Option<[bool]>,
 ) -> (u32, bool) {
     let none = (NEVER_SPLIT, false)
     let opacity = paint.fades(state.opacity)
@@ -480,10 +503,17 @@ priv fn LitTask.piece(
     if shape.skinned {
         let .Some(p) = pose else { return none }
         let start = p.starts[bent.skin ?? 0u64]
+        let place = 0u32
         for j in shape.joints {
             let joint = p.joints[start + j.joint.to_u64()]
             // One of no size hides what it moves.
             if no_size(joint) { continue }
+            if marks is .Some(all) {
+                if j.covers * light.coverage <= 0.0f32 { continue }
+                place += 1u32
+                if !all[start + j.joint.to_u64()] { continue }
+                t.places.push(place - 1u32)
+            }
             t.leaf(BoxSpan { lo: j.span.lo.add(shift.lo), hi: j.span.hi.add(shift.hi) }.moved(world.mul_mat4(joint)), j.covers * light.coverage, d, j.span, .None, false, from)
         }
         if along is .Some(by) { t.shift(from, by) }
@@ -509,6 +539,7 @@ priv fn ActorLight.fits(l: ActorLight, tasks: [LitTask], count: u64) -> bool {
         let t: view LitTask = tasks[n]
         let plane = 0u64
         for r in t.rows {
+            if r.some { continue }
             let old = l.rows[r.row.to_u64()]
             if r.boxes != old.boxes || r.planes != old.planes || r.split != old.split { return false }
             for j in 0u64..r.planes.to_u64() {
@@ -526,7 +557,7 @@ priv fn ActorLight.write(mut l: ActorLight, tasks: [LitTask], count: u64) {
     let news = Vec.new<art.RowRange>()
     for n in 0u64..count {
         let t: view LitTask = tasks[n]
-        let (box, plane) = (0u64, 0u64)
+        let (box, plane, place) = (0u64, 0u64, 0u64)
         for r in t.rows {
             let old = l.rows[r.row.to_u64()]
             l.rows[r.row.to_u64()].asks = r.asks
@@ -534,6 +565,7 @@ priv fn ActorLight.write(mut l: ActorLight, tasks: [LitTask], count: u64) {
             let tight = old.plane.to_u64()
             for j in 0u64..r.boxes.to_u64() {
                 let at = old.at.to_u64() + j
+                if r.some { at = old.at.to_u64() + t.places[place].to_u64(); place += 1u64 }
                 let other = !art.same_row(l.boxes.boxes[at], t.boxes[box + j])
                 if other { l.boxes.boxes[at] = t.boxes[box + j] }
                 if plane < end && t.planes[plane].index == j {
@@ -566,15 +598,26 @@ priv fn LightBoxes.keep(mut b: LightBoxes, boxes: [u64; 2], planes: [u64; 2]) {
 priv fn ActorLight.splice(mut l: ActorLight, mut tasks: Vec<LitTask>, count: u64, lists: InstanceLists, shown: [ShownActor], shapes: [BounceModel], poses: [PoseModel], states: [ActorState], posed: PiecePoses) {
     l.boxes.begin()
     let spare = tasks.pop() ?? LitTask.none()
-    let (task, next, box, plane) = (0u64, 0u64, 0u64, 0u64)
+    let (task, next, box, plane, place) = (0u64, 0u64, 0u64, 0u64, 0u64)
+    // The boxes that take the place of some of those that stay: the first of these, the task, and its boxes and
+    // places.
+    let some: Vec<(u64, u64, [u64; 3])> = []
     // What stays and is not yet taken over.
     let (boxes, planes) = ([0u64, 0u64], [0u64, 0u64])
     for r in 0u64..l.rows.len() {
         let old = l.rows[r]
-        while task < count && next == tasks[task].rows.len() { task += 1u64; next = 0u64; box = 0u64; plane = 0u64 }
+        while task < count && next == tasks[task].rows.len() { task += 1u64; next = 0u64; box = 0u64; plane = 0u64; place = 0u64 }
         let fresh = task < count && tasks[task].rows[next].row.to_u64() == r
         let at = l.boxes.boxes.len() + (boxes[1u64] - boxes[0u64])
         let now = TrayRow { row: r.to_u32(), boxes: old.boxes, planes: old.planes, asks: old.asks, split: old.split }
+        if fresh && tasks[task].rows[next].some {
+            let own = tasks[task].rows[next].boxes.to_u64()
+            if now.asks != NEVER_SPLIT && at + now.asks.to_u64() <= l.limit { some.push((at, task, [box, place, own])) }
+            box += own
+            place += own
+            next += 1u64
+            fresh = false
+        }
         if fresh { now = tasks[task].rows[next] }
         let splits = now.asks != NEVER_SPLIT && at + now.asks.to_u64() <= l.limit
         let turned = splits != now.split
@@ -609,8 +652,15 @@ priv fn ActorLight.splice(mut l: ActorLight, mut tasks: Vec<LitTask>, count: u64
         l.rows[r].split = now.split
     }
     l.boxes.keep(boxes, planes)
+    for s in some { l.boxes.renew(tasks[s.1], s.0, s.2) }
     tasks.push(move spare)
     l.boxes.settle()
+}
+
+/// Puts some boxes of a piece in their places, of which `at` is the first. `own` says where a task has them, where
+/// it has their places, and how many there are.
+priv fn LightBoxes.renew(mut b: LightBoxes, t: LitTask, at: u64, own: [u64; 3]) {
+    for k in 0u64..own[2u64] { b.boxes[at + t.places[own[1u64] + k].to_u64()] = t.boxes[own[0u64] + k] }
 }
 
 /// Adds the boxes of a piece that a task made.
@@ -621,17 +671,18 @@ priv fn LightBoxes.add(mut b: LightBoxes, t: LitTask, box: u64, plane: u64, r: T
 }
 
 /// Tells the traced scene where all changed actors are, and those that had to wait.
-priv fn ActorLight.tell(mut l: ActorLight, lists: InstanceLists, shown: [ShownActor], states: [ActorState], posed: PiecePoses) {
+priv fn ActorLight.tell(mut l: ActorLight, lists: InstanceLists, shown: [ShownActor], states: ActorStates, posed: PiecePoses) {
     for i in 0u64..l.changed.len() {
         let actor = l.changed[i].to_u64()
         let a = lists.actor(actor)
-        let s = a.stand(states)
+        let s = a.stand(states.rows)
+        if !l.changes[actor] { l.nudge(actor, lists, a, s, shown[actor], states, posed); continue }
         for number in l.firsts[actor].to_u64()..l.firsts[actor + 1u64].to_u64() {
             if l.traces[number].trees.is_empty() && l.traces[number].joints.is_empty() { continue }
             let part: view ActorPart = a.parts[l.parts[number].place.to_u64()]
             if s.absent || !part.stands(s.state) { l.withdraw(number, a.wanders()); continue }
             l.parts[number].gone = false
-            if !(lists.models[part.model.to_u64()].base is .None) { l.place_rays(number, a, s, part, shown[actor], lists, posed) }
+            if !(lists.models[part.model.to_u64()].base is .None) { l.place_rays(number, a, s, part, shown[actor], lists, states, posed) }
         }
     }
     let waiting = std.mem.take(mut l.waiting)
@@ -642,7 +693,7 @@ priv fn ActorLight.tell(mut l: ActorLight, lists: InstanceLists, shown: [ShownAc
         l.parts[number.to_u64()].waits = false
         if own.told || own.gone { continue }
         let a = lists.actor(own.actor.to_u64())
-        l.place_rays(number.to_u64(), a, a.stand(states), a.parts[own.place.to_u64()], shown[own.actor.to_u64()], lists, posed)
+        l.place_rays(number.to_u64(), a, a.stand(states.rows), a.parts[own.place.to_u64()], shown[own.actor.to_u64()], lists, states, posed)
     }
 }
 
@@ -689,7 +740,7 @@ priv fn stands_open(m: pe_math.Mat4) -> bool {
 }
 
 /// Decides which trees stand for a part that shows, and tells the traced scene.
-priv fn ActorLight.place_rays(mut l: ActorLight, number: u64, a: SceneActor, s: ActorStand, part: ActorPart, shown: ShownActor, lists: InstanceLists, posed: PiecePoses) {
+priv fn ActorLight.place_rays(mut l: ActorLight, number: u64, a: SceneActor, s: ActorStand, part: ActorPart, shown: ShownActor, lists: InstanceLists, states: ActorStates, posed: PiecePoses) {
     let own = l.parts[number]
     let state = s.state
     let broken = part.broken == .Some(true) && !(state.pieces is .None)
@@ -734,17 +785,46 @@ priv fn ActorLight.place_rays(mut l: ActorLight, number: u64, a: SceneActor, s: 
     }
     l.parts[number].apart = false
     if !broken || l.traces[number].joints.is_empty() { return }
-    // Without word of its pieces the boxes stay.
-    let apart = on && !(l.broken.get_view(own.actor) is .None)
+    let apart = on
     for i in 0u64..std.num.min(l.traces[number].traced.len(), 32u64) { if l.traces[number].traced[i] && sections & (1u32 << i.to_u32()) == 0u32 { apart = false } }
     l.parts[number].apart = apart
+    let joints: [pe_math.Mat4] = states.joints[(a.state ?? 0u32).to_u64()]
     for j in l.traces[number].joints {
-        // A joint of a broken model has no size once its piece is gone.
-        let place = pe_math.Mat4.from_scale(pe_math.Vec3.zero())
-        if l.broken.get_view(own.actor) is .Some(joints) { if j[0u64].to_u64() < joints.len() { place = world.mul_mat4(joints[j[0u64].to_u64()]) } }
-        let active = apart && stands_open(place)
-        l.updates.push(TraceUpdate { slot: j[1u64], world: if active { place } else { pe_math.Mat4.identity() }, tint, emission, active })
+        let known = apart && j[0u64].to_u64() < joints.len()
+        l.updates.push(joint_update(j[1u64], world, if known { joints[j[0u64].to_u64()] } else { pe_math.Mat4.zero() }, tint, emission))
     }
+}
+
+/// Tells the traced scene of the pieces of an actor that moved, which nothing else did.
+priv fn ActorLight.nudge(mut l: ActorLight, actor: u64, lists: InstanceLists, a: SceneActor, s: ActorStand, shown: ShownActor, states: ActorStates, posed: PiecePoses) {
+    let row = (a.state ?? 0u32).to_u64()
+    let joints: [pe_math.Mat4] = states.joints[row]
+    for number in l.firsts[actor].to_u64()..l.firsts[actor + 1u64].to_u64() {
+        if !l.parts[number].apart || l.nudged(number, posed) is .None { continue }
+        let place = l.parts[number].place.to_u64()
+        let world = s.parent.mul_mat4(a.parts[place].local)
+        let look: view PartFinish = shown.parts[place].finish
+        let (tint, emission) = (look.ray_tint(s.state.tint), look.emission * s.state.emission)
+        for node in states.loose[row] {
+            let (from, to) = (0u64, l.traces[number].joints.len())
+            while from < to {
+                let mid = (from + to) / 2u64
+                if l.traces[number].joints[mid][0u64] < node { from = mid + 1u64 } else { to = mid }
+            }
+            if from == l.traces[number].joints.len() || l.traces[number].joints[from][0u64] != node { continue }
+            l.updates.push(joint_update(l.traces[number].joints[from][1u64], world, joints[node.to_u64()], tint, emission))
+        }
+    }
+}
+
+/// Where the traced piece of a joint is. A joint has no size once its piece is gone.
+@inline
+priv fn joint_update(slot: u32, world: pe_math.Mat4, joint: pe_math.Mat4, tint: pe_math.Vec3, emission: f32) -> TraceUpdate {
+    if !no_size(joint) {
+        let place = world.mul_mat4(joint)
+        if stands_open(place) { return TraceUpdate { slot, world: place, tint, emission, active: true } }
+    }
+    TraceUpdate { slot, world: pe_math.Mat4.identity(), tint, emission, active: false }
 }
 
 /// The box around all pieces of a part.
