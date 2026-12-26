@@ -1,0 +1,329 @@
+/// The row of one drawn piece as the shaders read it, and what tells whether it changed: the
+/// number that its shadow is known by, and the watches for pieces that glow or stir.
+namespace pe_render
+
+/// `ModelInstance` in `main.wgsl`. 192 bytes.
+@pod
+@repr(C, nopad)
+pub struct ObjectRow {
+    /// The first three rows of its matrix, and of that of the last picture.
+    pub current: [[f32; 4]; 3]
+    pub previous: [[f32; 4]; 3]
+    pub tint: [f32; 4]
+    /// Its light, and the least alpha that shows
+    pub glow: [f32; 4]
+    pub response: [f32; 4]
+    pub refs: [u32; 4]
+    pub uv: [f32; 4]
+    pub custom: [u32; 4]
+}
+
+pub fn ObjectRow.none() -> ObjectRow {
+    ObjectRow {
+        current: [[0.0f32; 4]; 3], previous: [[0.0f32; 4]; 3], tint: [0.0f32; 4], glow: [0.0f32; 4]
+        response: [0.0f32; 4], refs: [0u32; 4], uv: [0.0f32; 4], custom: [0u32; 4]
+    }
+}
+
+pub const PRIMARY_SLOT_HIGH: u32 = 16u32
+pub const GLOW_SLOT_HIGH: u32 = 20u32
+/// Bits of `ObjectRow.custom[2]`, from `main.wgsl` and `custom_gbuf.wgsl`: no decals, only the faces
+/// that look away from the eye, only those toward it, one joint per triangle, and glass that shows
+/// the scene behind it straight.
+pub const ROW_NO_DECALS: u32 = 1u32 << 24u32
+pub const ROW_FAR_FACES: u32 = 1u32 << 25u32
+pub const ROW_NEAR_FACES: u32 = 1u32 << 26u32
+pub const ROW_ONE_JOINT: u32 = 1u32 << 27u32
+pub const ROW_STRAIGHT_GLASS: u32 = 1u32 << 28u32
+/// Added to the metallic share of a row while a glowing piece changes.
+pub const ROW_LIVE_GLOW: f32 = 2.0f32
+/// Lower bits of `refs[0]`, with the tag of the object. The upper eight say how dry it stays.
+pub const ROW_TAG_MASK: u32 = 0x00ff_ffffu32
+/// Lower bits of `refs[1]`, with the first joint counted from one.
+pub const ROW_JOINT_MASK: u32 = 0x000f_ffffu32
+
+pub fn place_rows(m: pe_math.Mat4) -> [[f32; 4]; 3] {
+    [
+        [m.x_axis.x, m.y_axis.x, m.z_axis.x, m.w_axis.x],
+        [m.x_axis.y, m.y_axis.y, m.z_axis.y, m.w_axis.y],
+        [m.x_axis.z, m.y_axis.z, m.z_axis.z, m.w_axis.z],
+    ]
+}
+
+/// The matrix whose rows these are.
+pub fn rows_place(r: [[f32; 4]; 3]) -> pe_math.Mat4 {
+    pe_math.Mat4.from_cols(
+        pe_math.vec4(r[0u64][0u64], r[1u64][0u64], r[2u64][0u64], 0.0f32),
+        pe_math.vec4(r[0u64][1u64], r[1u64][1u64], r[2u64][1u64], 0.0f32),
+        pe_math.vec4(r[0u64][2u64], r[1u64][2u64], r[2u64][2u64], 0.0f32),
+        pe_math.vec4(r[0u64][3u64], r[1u64][3u64], r[2u64][3u64], 1.0f32),
+    )
+}
+
+/// Tag and wetness share a word, so that a fully wet object leaves the tag as it is.
+pub fn tag_word(tag: u32, wetness: f32) -> u32 {
+    let dry = std.f32.round((1.0f32 - pe_math.f32_clamp(wetness, 0.0f32, 1.0f32)) * 255.0f32).to_u32()
+    (tag & ROW_TAG_MASK) | (dry << 24u32)
+}
+
+pub fn joint_word(joints: u32, flags: u32) -> u32 {
+    (joints & ROW_JOINT_MASK) | ((flags & 0x0fffu32) << 20u32)
+}
+
+/// What an actor lays over the materials of all its pieces.
+@derive(Copy, Eq, Show)
+pub struct ActorWear {
+    pub roughness: Option<f32> = .None
+    pub metallic: Option<f32> = .None
+    pub wetness: Option<f32> = .None
+    pub wetness_direct: Option<bool> = .None
+    pub layer_blend: Option<f32> = .None
+    pub layer_offset: Option<f32> = .None
+}
+
+/// The bits by which a shader knows what was laid over.
+pub fn ActorWear.flags(w: ActorWear) -> u32 {
+    let flags = 0u32
+    if w.roughness is .Some(_) { flags |= 1u32 << 8u32 }
+    if w.metallic is .Some(_) { flags |= 1u32 << 9u32 }
+    if w.wetness_direct is .Some(direct) { if direct { flags |= 1u32 << 10u32 } }
+    if w.layer_blend is .Some(weight) {
+        let byte = 1u32 + std.f32.round(pe_math.f32_clamp(weight, 0.0f32, 1.0f32) * 254.0f32).to_u32()
+        flags |= (byte & 0xffu32) | (1u32 << 11u32)
+    } else if w.layer_offset is .Some(by) {
+        let byte = pe_math.f32_clamp(std.f32.round(pe_math.f32_clamp(by, -1.0f32, 1.0f32) * 127.0f32 + 128.0f32), 1.0f32, 255.0f32).to_u32()
+        flags |= byte & 0xffu32
+    }
+    flags
+}
+
+/// The words of a row that hold its textures: `refs[2]`, `refs[3]` and `custom[2]`. `bits` is the
+/// shading with the wind, `morph` the row of its blend shapes.
+pub fn slot_words(primary: u32, glow: u32, bits: u32, morph: u32, flags: u32) -> [u32; 3] {
+    [
+        (primary & 0xffu32) | bits,
+        (glow & 0xffu32) | morph,
+        (flags & 0xffffu32) | (((primary >> 8u32) & 0xfu32) << PRIMARY_SLOT_HIGH) | (((glow >> 8u32) & 0xfu32) << GLOW_SLOT_HIGH),
+    ]
+}
+
+/// A box in the world. It starts out empty.
+@derive(Copy, Eq, Show)
+pub struct PieceBox {
+    pub lo: pe_math.Vec3 = pe_math.Vec3 { x: std.f32.MAX, y: std.f32.MAX, z: std.f32.MAX }
+    pub hi: pe_math.Vec3 = pe_math.Vec3 { x: std.f32.MIN, y: std.f32.MIN, z: std.f32.MIN }
+}
+
+@inline
+pub fn PieceBox.join(mut b: PieceBox, o: PieceBox) {
+    b.lo = b.lo.min(o.lo).min(o.hi)
+    b.hi = b.hi.max(o.lo).max(o.hi)
+}
+
+@inline
+pub fn PieceBox.center(b: PieceBox) -> pe_math.Vec3 { b.lo.add(b.hi).scale(0.5f32) }
+
+/// Half its size.
+@inline
+pub fn PieceBox.half(b: PieceBox) -> pe_math.Vec3 { b.hi.sub(b.lo).scale(0.5f32) }
+
+@inline
+pub fn PieceBox.radius(b: PieceBox) -> f32 { std.f32.sqrt(b.hi.sub(b.lo).length_squared()) * 0.5f32 }
+
+/// The box around this one after `m` has moved it.
+pub fn PieceBox.moved(b: PieceBox, m: pe_math.Mat4) -> PieceBox {
+    let p = m.transform_point3(b.center())
+    let r = b.half()
+    let d = m.x_axis.truncate().abs().scale(r.x).add(m.y_axis.truncate().abs().scale(r.y)).add(m.z_axis.truncate().abs().scale(r.z))
+    PieceBox { lo: p.sub(d), hi: p.add(d) }
+}
+
+pub fn PieceBox.grown(b: PieceBox, by: f32) -> PieceBox {
+    PieceBox { lo: b.lo.sub(pe_math.Vec3.splat(by)), hi: b.hi.add(pe_math.Vec3.splat(by)) }
+}
+
+/// Folds what a piece casts its shadow with into one number, a word at a time. Nothing outside
+/// chooses the words, so it needs no protection against made-up collisions.
+@derive(Copy)
+pub struct ShadowFold { pub value: u64 = 0u64 }
+
+@inline
+pub fn ShadowFold.word(mut f: ShadowFold, v: u64) {
+    let wide = (f.value ^ v ^ 0x9e37_79b9_7f4a_7c15u64).mul_wide(0xd6e8_feb8_6659_fd93u64)
+    let mixed = wide.lo ^ wide.hi
+    f.value = (mixed << 23u64) | (mixed >> 41u64)
+}
+
+@inline
+pub fn ShadowFold.half_word(mut f: ShadowFold, v: u32) { f.word(v.to_u64()) }
+
+@inline
+pub fn ShadowFold.float(mut f: ShadowFold, v: f32) { f.word(std.f32.to_bits(v).to_u64()) }
+
+/// Two numbers in one word.
+@inline
+pub fn ShadowFold.pair(mut f: ShadowFold, a: f32, b: f32) {
+    f.word(std.f32.to_bits(a).to_u64() | (std.f32.to_bits(b).to_u64() << 32u64))
+}
+
+@inline
+pub fn ShadowFold.vec4(mut f: ShadowFold, v: pe_math.Vec4) {
+    f.pair(v.x, v.y)
+    f.pair(v.z, v.w)
+}
+
+/// Where something stands. In a streamed world, whose origin moves, `frame` is where that lies, and
+/// the place counts to 4 mm.
+pub fn ShadowFold.place(mut f: ShadowFold, rows: [[f32; 4]; 3], frame: Option<[f64; 3]>) {
+    if frame is .Some(origin) {
+        for i in 0u64..3u64 {
+            f.pair(rows[i][0u64], rows[i][1u64])
+            f.float(rows[i][2u64])
+            f.word(std.f64.round((rows[i][3u64].to_f64() + origin[i]) * 256.0).to_i64().cast_unsigned())
+        }
+        return
+    }
+    for i in 0u64..3u64 {
+        f.pair(rows[i][0u64], rows[i][1u64])
+        f.pair(rows[i][2u64], rows[i][3u64])
+    }
+}
+
+/// Mixed so well that a sum of these tells which of them it holds, in whatever order they were added.
+@inline
+pub fn spread_word(of: u64) -> u64 {
+    let v = (of ^ (of >> 30u64)).wrapping_mul(0xbf58_476d_1ce4_e5b9u64)
+    let w = (v ^ (v >> 27u64)).wrapping_mul(0x94d0_49bb_1331_11ebu64)
+    w ^ (w >> 31u64)
+}
+
+/// Pictures for which a glowing piece stays live after its last change: one round of the sampling
+/// positions, enough to replace its old history.
+priv const GLOW_SETTLES: u8 = 8u8
+
+/// Tells a light that is changing from one that only glows. The filter over time must follow a
+/// changing one at once. A steady one needs its history, or thin lamps flicker.
+@derive(Copy)
+pub struct GlowWatch {
+    look: [f32; 7] = [0.0f32; 7]
+    map: u32 = 0u32
+    ttl: u8 = 0u8
+}
+
+/// Notes the light of this picture. `moving` marks a piece whose shape or place changed, and a `cut`
+/// has no history to protect.
+pub fn GlowWatch.live(mut w: GlowWatch, glow: [f32; 4], uv: [f32; 4], map: u32, moving: bool, cut: bool) -> bool {
+    let look = [glow[0u64], glow[1u64], glow[2u64], uv[0u64], uv[1u64], uv[2u64], uv[3u64]]
+    let changed = moving || w.map != map
+    for i in 0u64..7u64 { changed = changed || w.look[i] != look[i] }
+    w.look = look
+    w.map = map
+    w.ttl = if cut { 0u8 } else if changed { GLOW_SETTLES } else if w.ttl > 0u8 { w.ttl - 1u8 } else { 0u8 }
+    w.ttl > 0u8
+}
+
+/// Three changes within a quarter of a second, which no change of detail or single jump makes.
+priv const STIR_MOVES: u8 = 32u8
+
+/// How often a piece has lately changed what a lamp sees of it.
+@derive(Copy)
+pub struct Stir {
+    stamp: u64 = 0u64
+    heat: u8 = 0u8
+}
+
+/// Whether the piece moves. From then on it does, also while it rests: resting costs nothing, and
+/// taking it back into the kept depth would outdate every face it reaches at once.
+pub fn Stir.moves(mut s: Stir, stamp: u64) -> bool {
+    let changed = s.stamp != 0u64 && s.stamp != stamp
+    s.stamp = stamp
+    if s.heat < STIR_MOVES {
+        s.heat = if changed { s.heat + 15u8 } else if s.heat > 0u8 { s.heat - 1u8 } else { 0u8 }
+    }
+    s.heat >= STIR_MOVES
+}
+
+/// How far a surface within `radius` of a rigid model got at most.
+pub fn travelled(from: pe_math.Mat4, to: pe_math.Mat4, radius: f32) -> f32 {
+    let turn = 0.0f32
+    for (a, b) in [(from.x_axis, to.x_axis), (from.y_axis, to.y_axis), (from.z_axis, to.z_axis)] {
+        turn = pe_math.f32_max(turn, a.sub(b).length() / pe_math.f32_max(b.length(), 1.0e-6f32))
+    }
+    from.w_axis.sub(to.w_axis).length() + 2.0f32 * turn * radius
+}
+
+/// The number by which a see-through piece is sorted, from the square of its distance and the metres
+/// to add to it. A piece may end up behind the eye.
+pub fn sorted_at(squared: f32, offset: f32) -> f32 {
+    if offset == 0.0f32 { return squared }
+    let at = std.f32.sqrt(squared) + offset
+    at * std.f32.abs(at)
+}
+
+/// Pictures over which strands fade in over their cards, or out.
+priv const STRANDS_FADE: f32 = 8.0f32
+
+/// One picture's step of that fade. A cut in the view lands at once.
+pub fn strand_fade(now: f32, wanted: bool, cut: bool) -> f32 {
+    let goal = if wanted { 1.0f32 } else { 0.0f32 }
+    if cut { return goal }
+    pe_math.f32_clamp(now + pe_math.f32_clamp(goal - now, -1.0f32 / STRANDS_FADE, 1.0f32 / STRANDS_FADE), 0.0f32, 1.0f32)
+}
+
+/// Whether the glass of a model so many pixels across bends and blurs what is behind it, which takes
+/// copies of the whole picture. A smaller one shifts it by less than a pixel.
+pub fn bends_view(px: f32, before: bool) -> bool { px >= (if before { 48.0f32 } else { 64.0f32 }) }
+
+/// A volume that presses plants down, `FoliageBend` in `global.wgsl`.
+@derive(Copy, Eq, Show)
+pub struct BendRow {
+    /// Centre of the underside, and the eased strength.
+    pub base: pe_math.Vec4
+    pub turn: pe_math.Vec4
+    /// Half width, height, half length and the soft edge outside them.
+    pub size: pe_math.Vec4
+    /// Squared distance from `base` that it reaches, one over the weight that bends fully,
+    /// clearance, and how much it moves.
+    pub reach: pe_math.Vec4
+}
+
+pub fn BendRow.touches(r: BendRow, lo: pe_math.Vec3, hi: pe_math.Vec3) -> bool {
+    let base = r.base.truncate()
+    base.max(lo).min(hi).distance_squared(base) <= r.reach.x
+}
+
+/// A box grown by as far as the rows can press anything inside it, as `pressed_box` in
+/// `refinement.wgsl` does for clusters.
+pub fn pressed_box(rows: [BendRow], b: PieceBox) -> PieceBox {
+    let out = b
+    for i in 0u64..rows.len() {
+        // Each volume acts on what the ones before it left.
+        let r = rows[i]
+        if !r.touches(out.lo, out.hi) { continue }
+        let up = pe_math.Quat.from_xyzw(r.turn.x, r.turn.y, r.turn.z, r.turn.w).mul_vec3(pe_math.Vec3.unit_y())
+        let top = out.center().sub(r.base.truncate()).dot(up) + up.abs().dot(out.half())
+        let drop = pe_math.f32_min(top, r.size.y + r.size.w) + r.reach.z
+        if drop > 0.0f32 {
+            let shift = up.neg().scale(drop).scale(r.base.w)
+            out.lo = out.lo.add(shift.min(pe_math.Vec3.zero()))
+            out.hi = out.hi.add(shift.max(pe_math.Vec3.zero()))
+        }
+    }
+    out
+}
+
+/// The wind as plants feel it: ever less of what goes beyond three.
+pub fn felt_wind(wind: f32) -> f32 {
+    let a = std.f32.abs(wind)
+    if a <= 0.0f32 { return 0.0f32 }
+    let felt = pe_math.f32_min(a, 3.0f32 + 0.25f32 * pe_math.f32_max(a - 3.0f32, 0.0f32))
+    if wind < 0.0f32 { -felt } else { felt }
+}
+
+/// The box of a plant in still air, as far as this wind can move it.
+pub fn blown_box(still: PieceBox, by: art.VisualWind, wind: f32) -> PieceBox {
+    let w = std.f32.abs(felt_wind(wind))
+    if w <= 0.0f32 { return still }
+    let reach = (by.amplitude * 1.45f32 + by.flutter * 1.75f32) * w
+    if reach > 0.0f32 { still.grown(reach) } else { still }
+}

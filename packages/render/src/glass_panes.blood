@@ -1,0 +1,149 @@
+/// How a piece of glass stands: how deep it is, and whether it is a thin pane, whose near side may
+/// draw for both. The numbers of a mesh are measured when its model is made.
+namespace pe_render
+
+/// For the faces that look along X, Y and Z: how far it is through the glass behind them, and how
+/// large they are together, in the units of the mesh.
+@derive(Copy, Eq, Show)
+pub struct GlassDepth { pub sides: [[f32; 2]; 3] }
+
+/// The depth behind the largest faces of a mesh drawn at this scale.
+pub fn GlassDepth.at(g: GlassDepth, scale: pe_math.Vec3) -> f32 {
+    let s = scale.to_array()
+    let seen: [f32; 3] = [0.0f32; 3]
+    for a in 0u64..3u64 { seen[a] = g.sides[a][1u64] * s[(a + 1u64) % 3u64] * s[(a + 2u64) % 3u64] }
+    let axis = if seen[0u64] >= seen[1u64] && seen[0u64] >= seen[2u64] { 0u64 } else if seen[1u64] >= seen[2u64] { 1u64 } else { 2u64 }
+    g.sides[axis][0u64] * s[axis]
+}
+
+/// Two flat rectangles across an axis.
+@derive(Copy, Eq, Show)
+pub struct PaneSides {
+    pub middle: pe_math.Vec3
+    /// Along the two axes that follow.
+    pub half: [f32; 2]
+    pub depth: f32
+    /// The area of all else, as it shows along each axis.
+    pub rim: pe_math.Vec3
+}
+
+/// The axes across which a mesh may be a pane.
+@derive(Copy, Eq, Show)
+pub struct GlassPanes { pub sides: [Option<PaneSides>; 3] }
+
+@derive(Copy, Eq, Show)
+pub struct GlassPane {
+    pub axis: u64
+    pub middle: pe_math.Vec3
+    pub half: [f32; 2]
+    /// In metres.
+    pub depth: f32
+}
+
+/// The deepest pane in metres, how much wider than deep one is, and how much of its surface its rim
+/// may be.
+priv const PANE_DEEPEST: f32 = 0.05f32
+priv const PANE_WIDER: f32 = 12.0f32
+priv const PANE_RIM: f32 = 0.12f32
+
+priv fn axis_lengths(m: pe_math.Mat4) -> pe_math.Vec3 {
+    pe_math.vec3(m.x_axis.truncate().length(), m.y_axis.truncate().length(), m.z_axis.truncate().length())
+}
+
+/// The pane that a mesh is where it stands, if it is one.
+pub fn GlassPanes.at(g: GlassPanes, place: pe_math.Mat4) -> Option<GlassPane> {
+    let scale = axis_lengths(place)
+    if !(scale.min_element() > 0.0f32 && scale.is_finite()) { return .None }
+    let x = place.x_axis.truncate().div(pe_math.Vec3.splat(scale.x))
+    let y = place.y_axis.truncate().div(pe_math.Vec3.splat(scale.y))
+    let z = place.z_axis.truncate().div(pe_math.Vec3.splat(scale.z))
+    if pe_math.f32_max(pe_math.f32_max(std.f32.abs(x.dot(y)), std.f32.abs(y.dot(z))), std.f32.abs(z.dot(x))) > 1.0e-3f32 { return .None }
+    let s = scale.to_array()
+    for axis in 0u64..3u64 {
+        let .Some(side) = g.sides[axis] else { continue }
+        let (a, b) = ((axis + 1u64) % 3u64, (axis + 2u64) % 3u64)
+        let (wide, high) = (side.half[0u64] * 2.0f32 * s[a], side.half[1u64] * 2.0f32 * s[b])
+        let depth = side.depth * s[axis]
+        // Areas grow with the scale of the two axes that they span.
+        let edge = side.rim.to_array()
+        let rim = 0.0f32
+        for k in 0u64..3u64 { rim += edge[k] * s[(k + 1u64) % 3u64] * s[(k + 2u64) % 3u64] }
+        if depth <= PANE_DEEPEST && pe_math.f32_min(wide, high) >= depth * PANE_WIDER && rim <= PANE_RIM * (rim + 2.0f32 * wide * high) {
+            return .Some(GlassPane { axis, middle: side.middle, half: side.half, depth })
+        }
+    }
+    .None
+}
+
+/// Scale and offset that lead from a place on the mesh to -1 to 1 across the pane.
+pub fn GlassPane.frame(p: GlassPane) -> [f32; 4] {
+    let m = p.middle.to_array()
+    let (a, b) = ((p.axis + 1u64) % 3u64, (p.axis + 2u64) % 3u64)
+    [1.0f32 / p.half[0u64], 1.0f32 / p.half[1u64], -m[a] / p.half[0u64], -m[b] / p.half[1u64]]
+}
+
+/// How far a point in the world is from it, in metres.
+pub fn GlassPane.distance(p: GlassPane, place: pe_math.Mat4, from: pe_math.Vec3) -> f32 {
+    let scale = axis_lengths(place)
+    let away = undo(place).transform_point3(from).sub(p.middle).abs().mul(scale).to_array()
+    let s = scale.to_array()
+    let (a, b) = ((p.axis + 1u64) % 3u64, (p.axis + 2u64) % 3u64)
+    let out = pe_math.vec3(away[p.axis] - p.depth * 0.5f32, away[a] - p.half[0u64] * s[a], away[b] - p.half[1u64] * s[b])
+    out.max(pe_math.Vec3.zero()).length()
+}
+
+/// The blend entry of a row holds the depth of its glass up to one quarter. A thin pane adds this,
+/// which leaves the blend flag readable on either side of one half. `glass_pane` in `main.wgsl` reads
+/// it.
+pub const PANE_ENTRY: f32 = 0.375f32
+
+/// Whether this is glass with an inside. A thin pane draws one side for both, and a sheet has no other
+/// side.
+pub fn solid_glass(row: ObjectRow) -> bool {
+    let entry = row.response[3u64]
+    let glass = entry - (if entry > 0.5f32 { 1.0f32 } else { 0.0f32 })
+    row.custom[0u64] == 0u32 && glass > 0.0f32 && glass < PANE_ENTRY
+}
+
+/// The pane that a mesh is, if every eye is far enough from it that none sees a far side whose near
+/// side the camera cuts away.
+pub fn thin_pane(panes: GlassPanes, place: pe_math.Mat4, sight: ListSight) -> Option<GlassPane> {
+    let .Some(pane) = panes.at(place) else { return .None }
+    for v in sight.views {
+        // At the eye a perspective matrix holds about the near distance in z and nothing in w. The
+        // corners of the view are cut farther out.
+        let at = v.clip.mul_vec4(v.eye.extend(1.0f32))
+        if !(std.f32.abs(at.w) < 1.0e-3f32 && pane.distance(place, v.eye) > std.f32.abs(at.z) * 3.0f32 + 0.05f32) { return .None }
+    }
+    .Some(pane)
+}
+
+/// A part of a glass mesh that hangs together. A mesh of several draws them from far to near.
+@derive(Copy)
+pub struct GlassPart {
+    pub middle: pe_math.Vec3
+    /// First index, counted from where the mesh's model begins, and index count.
+    pub first: u32
+    pub count: u32
+    pub depth: Option<GlassDepth> = .None
+    pub panes: Option<GlassPanes> = .None
+}
+
+/// The row of one part, from that of the whole mesh, and where its middle is.
+pub fn GlassPart.row(p: GlassPart, whole: ObjectRow, flat: bool, sight: ListSight) -> (ObjectRow, pe_math.Vec3) {
+    let place = rows_place(whole.current)
+    let scale = axis_lengths(place)
+    let pane: Option<GlassPane> = .None
+    if flat { if p.panes is .Some(panes) { pane = thin_pane(panes, place, sight) } }
+    let row = whole
+    let blend = if whole.response[3u64] > 0.5f32 { 1.0f32 } else { 0.0f32 }
+    if pane is .Some(thin) {
+        row.response[3u64] = blend + (0.25f32 * thin.depth + PANE_ENTRY)
+        row.response[2u64] = thin.axis.to_f32()
+        row.uv = thin.frame()
+    } else {
+        let depth = match p.depth { .Some(d) => d.at(scale), .None => 0.0f32 }
+        row.response[3u64] = blend + 0.25f32 * pe_math.f32_clamp(depth, 0.0f32, 1.0f32)
+    }
+    (row, place.transform_point3(p.middle))
+}

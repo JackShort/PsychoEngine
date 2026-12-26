@@ -1,0 +1,176 @@
+/// The cameras that draw one picture, and what they see of a box: whether, how large, and how much of
+/// a texture. The lists of a picture are made once for all of its cameras. They keep what any of them
+/// sees, and its detail for the one that sees it largest.
+namespace pe_render
+
+@derive(Copy)
+pub struct ListView {
+    pub eye: pe_math.Vec3
+    pub clip: pe_math.Mat4
+    /// Pixels of a metre at a distance of one metre.
+    pub px: f32
+    /// Of the compact profile, which draws less detail.
+    pub compact: bool = false
+}
+
+/// A view with what its tests need, worked out once.
+@derive(Copy)
+priv struct ViewEdges {
+    /// Of the six planes, how far each axis of a box reaches across.
+    across: [pe_math.Vec3; 6]
+    /// Whether it is a parallel view, whose near plane lies where depth is symmetric.
+    parallel: bool
+    /// For balls: how wide their radius shows in x and y.
+    round: [f32; 2]
+    /// Rows x, y and w of the matrix without signs.
+    extent: [pe_math.Vec3; 3]
+}
+
+priv fn clip_row(m: pe_math.Mat4, i: u64) -> pe_math.Vec3 {
+    pe_math.vec3(m.x_axis.to_array()[i], m.y_axis.to_array()[i], m.z_axis.to_array()[i])
+}
+
+priv fn ViewEdges.of(v: ListView) -> ViewEdges {
+    let (r0, r1, r2, r3) = (clip_row(v.clip, 0u64), clip_row(v.clip, 1u64), clip_row(v.clip, 2u64), clip_row(v.clip, 3u64))
+    let parallel = r3 == pe_math.Vec3.zero()
+    ViewEdges {
+        across: [
+            r3.add(r0).abs(), r3.sub(r0).abs(), r3.add(r1).abs(), r3.sub(r1).abs()
+            if parallel { r3.add(r2).abs() } else { r2.abs() }
+            r3.sub(r2).abs()
+        ]
+        parallel
+        round: [r0.length(), r1.length()]
+        extent: [r0.abs(), r1.abs(), r3.abs()]
+    }
+}
+
+/// Every camera that draws one picture. There is at least one.
+pub struct ListSight {
+    pub views: Vec<ListView>
+    edges: Vec<ViewEdges>
+}
+
+pub fn ListSight.new(move views: Vec<ListView>) -> ListSight {
+    let edges = [ViewEdges.of(views[i]) for i in 0u64..views.len()]
+    ListSight { views, edges }
+}
+
+pub fn ListSight.of(v: ListView) -> ListSight { ListSight.new([v]) }
+
+/// Takes other cameras.
+pub fn ListSight.look(mut s: ListSight, views: [ListView]) {
+    s.views.clear()
+    s.edges.clear()
+    for i in 0u64..views.len() {
+        s.views.push(views[i])
+        s.edges.push(ViewEdges.of(views[i]))
+    }
+}
+
+priv fn ListSight.ball(s: ListSight, k: u64, p: pe_math.Vec3, r: f32) -> bool {
+    let at = s.views[k].clip.mul_vec4(p.extend(1.0f32))
+    let round = s.edges[k].round
+    at.w > -r && std.f32.abs(at.x) <= at.w + round[0u64] * r * 1.45f32 && std.f32.abs(at.y) <= at.w + round[1u64] * r * 1.45f32
+}
+
+/// Whether any of them sees some of a ball.
+pub fn ListSight.sees_ball(s: ListSight, p: pe_math.Vec3, r: f32) -> bool {
+    for k in 0u64..s.views.len() { if s.ball(k, p, r) { return true } }
+    false
+}
+
+/// Whether any of them sees some of a box that is `pad` larger on each side.
+pub fn ListSight.sees(s: ListSight, lo: pe_math.Vec3, hi: pe_math.Vec3, pad: f32) -> bool {
+    let middle = lo.add(hi).scale(0.5f32).extend(1.0f32)
+    let e = hi.sub(lo).scale(0.5f32).add(pe_math.Vec3.splat(pad))
+    for k in 0u64..s.views.len() {
+        let p = s.views[k].clip.mul_vec4(middle)
+        let a = s.edges[k].across
+        if p.w + p.x >= -a[0u64].dot(e) && p.w - p.x >= -a[1u64].dot(e)
+            && p.w + p.y >= -a[2u64].dot(e) && p.w - p.y >= -a[3u64].dot(e)
+            && (if s.edges[k].parallel { p.w + p.z } else { p.z }) >= -a[4u64].dot(e)
+            && p.w - p.z >= -a[5u64].dot(e) { return true }
+    }
+    false
+}
+
+/// From the closest eye, whether or not it looks there.
+pub fn ListSight.distance(s: ListSight, p: pe_math.Vec3) -> f32 {
+    let least = std.f32.MAX
+    for v in s.views { least = pe_math.f32_min(least, v.eye.distance(p)) }
+    least
+}
+
+/// The view in which a ball shows largest. One that sees it goes before one that does not.
+pub fn ListSight.largest(s: ListSight, p: pe_math.Vec3, r: f32) -> u64 {
+    if s.views.len() == 1u64 { return 0u64 }
+    let (best, sees, size) = (0u64, false, 0.0f32)
+    for k in 0u64..s.views.len() {
+        let v = s.views[k]
+        let (now, px) = (s.ball(k, p, r), v.px / pe_math.f32_max(v.eye.distance(p), 0.1f32))
+        if k == 0u64 || (now && !sees) || (now == sees && px > size) {
+            best = k
+            sees = now
+            size = px
+        }
+    }
+    best
+}
+
+/// A texture that a piece shows on so much of the picture.
+@derive(Copy, Eq, Show)
+pub struct TextureAsk {
+    pub slot: u32
+    pub area: f32
+    pub clear: bool
+}
+
+/// The share of the picture's width that an interval takes, from both ends of its depth. When it
+/// crosses the plane of the eye, the edge of the picture counts.
+priv fn seen_span(center: f32, radius: f32, near: f32, far: f32) -> f32 {
+    let (lo, hi) = (center - radius, center + radius)
+    let a = lo / (if lo < 0.0f32 { near } else { far })
+    let b = hi / (if hi > 0.0f32 { near } else { far })
+    pe_math.f32_max(pe_math.f32_min(b, 1.0f32) - pe_math.f32_max(a, -1.0f32), 0.0f32) * 0.5f32
+}
+
+/// Notes how much of the picture a piece may fill with a colour map and a map of its light.
+pub fn ListSight.ask(s: ListSight, view: u64, mut asks: Vec<TextureAsk>, b: PieceBox, opacity: f32, color: Option<u32>, light: Option<u32>, clear: bool) {
+    if (color is .None && light is .None) || opacity <= 0.0f32 { return }
+    let h = b.half().add(pe_math.Vec3.zero())
+    let e = s.edges[view].extent
+    let v = s.views[view].clip.mul_vec4(b.center().extend(1.0f32))
+    let depth = e[2u64].dot(h)
+    let far = v.w + depth
+    if far <= 0.00001f32 { return }
+    let near = pe_math.f32_max(v.w - depth, 0.00001f32)
+    let area = seen_span(v.x, e[0u64].dot(h), near, far) * seen_span(v.y, e[1u64].dot(h), near, far) * pe_math.f32_min(opacity, 1.0f32)
+    if !std.f32.is_finite(area) || area <= 0.0f32 { return }
+    if color is .Some(slot) { if slot.to_u64() < art.MAX_LAYERS { asks.push(TextureAsk { slot, area, clear }) } }
+    if light is .Some(slot) { if slot.to_u64() < art.MAX_LAYERS && color != light { asks.push(TextureAsk { slot, area, clear }) } }
+}
+
+/// How much of the picture each texture may fill, which says what to load first.
+pub struct TextureDemand {
+    pub scores: Vec<f32>
+    /// Only of see-through pieces.
+    pub clear_scores: Vec<f32>
+}
+
+pub fn TextureDemand.new() -> TextureDemand {
+    TextureDemand { scores: Vec.filled<f32>(art.MAX_LAYERS, 0.0f32), clear_scores: Vec.filled<f32>(art.MAX_LAYERS, 0.0f32) }
+}
+
+fn TextureDemand.begin(mut d: TextureDemand) {
+    for i in 0u64..d.scores.len() { d.scores[i] = 0.0f32 }
+    for i in 0u64..d.clear_scores.len() { d.clear_scores[i] = 0.0f32 }
+}
+
+fn TextureDemand.settle(mut d: TextureDemand, asks: [TextureAsk]) {
+    for i in 0u64..asks.len() {
+        let (slot, area) = (asks[i].slot.to_u64(), asks[i].area)
+        d.scores[slot] = pe_math.f32_min(d.scores[slot] + area, 1.0f32)
+        if asks[i].clear { d.clear_scores[slot] = pe_math.f32_min(d.clear_scores[slot] + area, 1.0f32) }
+    }
+}
