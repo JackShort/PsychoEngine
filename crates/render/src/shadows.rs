@@ -559,25 +559,73 @@ fn planes(clip: &Mat4) -> [Vec4; 6] {
 fn inside(planes: &[Vec4; 6], center: Vec3, radius: f32) -> bool {
     planes.iter().all(|p| p.truncate().dot(center) + p.w >= -radius)
 }
+/// The camera and light alone determine which faces contribute to atlas
+/// size. Even with maps off we need this much for the next draw and reports.
+struct Footprint {
+    origin: Vec3,
+    range: f32,
+    spot: bool,
+    seen: [Option<(Vec3, f32)>; 6],
+    visible: u32,
+    culled: usize,
+}
+impl Footprint {
+    fn of(light: &Radiance, frustum: &[Vec4; 6]) -> Self {
+        let mut culled = 0;
+        let pos = Vec4::from_array(light.pos_radius);
+        let range = pos.w;
+        let origin = pos.truncate();
+        let spot = light.cone[0] > 0.;
+        let rect = light.shape_kind() == SHAPE_RECT;
+        let normal = Vec3::from_slice(&light.direction[..3]);
+        let mut seen = [None; 6];
+        let mut visible = 0u32;
+        for face in 0..if spot { 1 } else { 6 } {
+            let (axis, half) = if spot {
+                let axis = Vec4::from_array(light.direction);
+                (axis.truncate().normalize_or_zero(), axis.w.clamp(0., 1.).acos().clamp(0.001, 1.557))
+            } else {
+                (face_axis(face), std::f32::consts::FRAC_PI_4)
+            };
+            if axis.length_squared() < 0.5 || range <= 0.055 || (rect && !faces_front(axis, normal)) {
+                continue;
+            }
+            let reach = range * (1.25 - half.max(0.9553).cos()).sqrt().max(0.5);
+            if !inside(frustum, origin + axis * 0.5 * range, reach) {
+                culled += 1;
+                continue;
+            }
+            seen[face as usize] = Some((axis, half));
+            visible |= 1 << face;
+        }
+        Self { origin, range, spot, seen, visible, culled }
+    }
+    fn level(budget: Budget, focal: f32, range: f32, distance: f32) -> u8 {
+        // Texels a face needs to match the screen's detail near the light.
+        let pixels = focal * range / distance.max(0.5 * range);
+        let texels = (budget.detail * pixels).max(1.);
+        ((budget.largest as f32 / texels).log2().round().max(0.) as usize).min(budget.levels() - 1) as u8
+    }
+}
 /// Where in a list the entry of each lamp's face stands.
 #[derive(Default)]
 struct Faces(Vec<u32>);
 impl Faces {
-    fn slot(key: &Key) -> usize {
-        key.lamp * 6 + key.face as usize
+    fn slot(lamp: usize, face: u32) -> usize {
+        lamp * 6 + face as usize
     }
-    fn get(&self, key: &Key) -> Option<usize> {
-        self.0.get(Self::slot(key)).filter(|&&i| i != u32::MAX).map(|&i| i as usize)
+    fn get(&self, lamp: usize, face: u32) -> Option<usize> {
+        self.0.get(Self::slot(lamp, face)).filter(|&&i| i != u32::MAX).map(|&i| i as usize)
     }
     fn keep(&mut self, key: &Key, at: usize) {
-        let slot = Self::slot(key);
+        let slot = Self::slot(key.lamp, key.face);
         if self.0.len() <= slot {
             self.0.resize(slot + 1, u32::MAX);
         }
         self.0[slot] = at as u32;
     }
     fn forget(&mut self, key: &Key) {
-        if let Some(i) = self.0.get_mut(Self::slot(key)) {
+        if let Some(i) = self.0.get_mut(Self::slot(key.lamp, key.face)) {
             *i = u32::MAX;
         }
     }
@@ -815,20 +863,24 @@ impl Plan {
         for (i, e) in self.entries.iter().enumerate().rev() {
             held.keep(&e.key, i);
         }
-        let mut requests = self.requests(lamps, camera, casters, actors, wind, &held);
-        requests.sort_by(|l, r| r.importance.total_cmp(&l.importance));
-        // Size the atlas by the view even while maps are off for measurement.
-        self.size_for(&requests, &held);
-        if !maps {
-            requests.clear();
+        let active = self.active(lamps);
+        if maps {
+            let mut requests = self.requests(&active, camera, casters, actors, wind, &held);
+            requests.sort_by(|l, r| r.importance.total_cmp(&l.importance));
+            self.size_for(requests.iter().map(|r| (r.key.lamp, r.key.face, r.want)), &held);
+            self.requested = requests.len();
+            self.allocate(requests, held);
+            self.schedule();
+            if wind {
+                self.waiting = 0;
+            }
+        } else {
+            self.measure(&active, camera, &held);
+            // No requests disturbed the order, newest faces first. Keep
+            // their depths so that switching maps back on can use them.
+            Self::park(&mut self.entries);
         }
-        self.requested = requests.len();
-        self.allocate(requests, held);
         self.regrow = false;
-        self.schedule();
-        if wind {
-            self.waiting = 0;
-        }
         if plugins {
             self.export();
         }
@@ -836,20 +888,22 @@ impl Plan {
     /// Ask for a larger atlas as soon as the wishes outgrow this one, and
     /// a smaller one once the tiles requested faces hold have fitted in it
     /// for a while.
-    fn size_for(&mut self, requests: &[Request], held: &Faces) {
+    fn size_for(&mut self, requests: impl Iterator<Item = (usize, u32, u8)>, held: &Faces) {
+        let largest = self.budget.largest as u64;
+        let area = |level: u8| (largest >> level).pow(2);
+        let (mut count, mut demand, mut kept) = (0, 0, 0);
+        for (lamp, face, want) in requests.take(VIEWS) {
+            let tile = held.get(lamp, face).and_then(|i| self.entries[i].tile);
+            demand += area(want);
+            kept += area(tile.map_or(want, |t| (t.level + 1).min(want)));
+            count += 1;
+        }
         if self.faces == 0 {
             return;
         }
-        let largest = self.budget.largest as u64;
-        let area = |level: u8| (largest >> level).pow(2);
-        let requests = &requests[..requests.len().min(VIEWS)];
-        self.demand = requests.iter().map(|r| area(r.want)).sum();
-        let kept: u64 = requests.iter().map(|r| {
-            let tile = held.get(&r.key).and_then(|i| self.entries[i].tile);
-            area(tile.map_or(r.want, |t| (t.level + 1).min(r.want)))
-        }).sum();
-        self.wanted = self.budget.atlas(self.demand, requests.len());
-        self.shrink = self.budget.atlas(self.demand.max(kept), requests.len());
+        self.demand = demand;
+        self.wanted = self.budget.atlas(demand, count);
+        self.shrink = self.budget.atlas(demand.max(kept), count);
         if self.fixed {
             return;
         }
@@ -921,7 +975,7 @@ impl Plan {
         let mapped = self.ids.iter().zip(lamps).take(MAX_LAMPS).filter(|((_, mode), light)| *mode == Shadow::Map && light.color_watts[3] > 0.);
         mapped.map(|(_, light)| (Vec3::from_slice(&light.pos_radius[..3]), light.pos_radius[3]))
     }
-    fn requests(&mut self, lamps: &[Radiance], camera: &Camera, casters: &[Caster], actors: &[Caster], wind: bool, held: &Faces) -> Vec<Request> {
+    fn active<'a>(&mut self, lamps: &'a [Radiance]) -> Vec<(usize, &'a Radiance)> {
         let mut active = Vec::with_capacity(self.ids.len().min(lamps.len()).min(MAX_LAMPS));
         for (k, ((_, mode), light)) in self.ids.iter().zip(lamps).take(MAX_LAMPS).enumerate() {
             match mode {
@@ -933,6 +987,26 @@ impl Plan {
                 _ => {}
             }
         }
+        active
+    }
+    /// All possible faces fit in VIEWS, so measuring the atlas needs neither
+    /// priority sorting nor caster data, projections or draw scheduling.
+    fn measure(&mut self, active: &[(usize, &Radiance)], camera: &Camera, held: &Faces) {
+        let mut culled = 0;
+        let budget = self.budget;
+        let frustum = planes(&camera.clip);
+        let wishes = active.iter().flat_map(|&(k, light)| {
+            let lamp = Footprint::of(light, &frustum);
+            culled += lamp.culled;
+            let want = if lamp.visible == 0 { 0 } else {
+                Footprint::level(budget, camera.focal, lamp.range, lamp.origin.distance(camera.eye))
+            };
+            (0..6).filter_map(move |face| (lamp.visible & (1 << face) != 0).then_some((k, face, want)))
+        });
+        self.size_for(wishes, held);
+        self.culled += culled;
+    }
+    fn requests(&mut self, active: &[(usize, &Radiance)], camera: &Camera, casters: &[Caster], actors: &[Caster], wind: bool, held: &Faces) -> Vec<Request> {
         if active.is_empty() {
             return vec![];
         }
@@ -954,7 +1028,7 @@ impl Plan {
                 collect(ask(i, lamp));
             }
         } else {
-            world::parallel::par_map_indexed(&active, 16, ask).into_iter().for_each(collect);
+            world::parallel::par_map_indexed(active, 16, ask).into_iter().for_each(collect);
         }
         self.culled += culled;
         out
@@ -963,34 +1037,7 @@ impl Plan {
     #[allow(clippy::too_many_arguments)]
     fn lamp_requests(&self, k: usize, light: &Radiance, camera: &Camera, frustum: &[Vec4; 6], casters: &[Caster], actors: &[Caster], wind: bool, held: &Faces) -> ([Option<Request>; 6], usize) {
         let mut out = [const { None }; 6];
-        let mut culled = 0;
-        let tiles = self.budget.levels();
-        let pos = Vec4::from_array(light.pos_radius);
-        let range = pos.w;
-        let origin = pos.truncate();
-        let spot = light.cone[0] > 0.;
-        let rect = light.shape_kind() == SHAPE_RECT;
-        let normal = Vec3::from_slice(&light.direction[..3]);
-        let mut seen = [None; 6];
-        let mut visible = 0u32;
-        for face in 0..if spot { 1 } else { 6 } {
-            let (axis, half) = if spot {
-                let axis = Vec4::from_array(light.direction);
-                (axis.truncate().normalize_or_zero(), axis.w.clamp(0., 1.).acos().clamp(0.001, 1.557))
-            } else {
-                (face_axis(face), std::f32::consts::FRAC_PI_4)
-            };
-            if axis.length_squared() < 0.5 || range <= 0.055 || (rect && !faces_front(axis, normal)) {
-                continue;
-            }
-            let reach = range * (1.25 - half.max(0.9553).cos()).sqrt().max(0.5);
-            if !inside(frustum, origin + axis * 0.5 * range, reach) {
-                culled += 1;
-                continue;
-            }
-            seen[face as usize] = Some((axis, half));
-            visible |= 1 << face;
-        }
+        let Footprint { origin, range, spot, seen, visible, culled } = Footprint::of(light, frustum);
         if visible == 0 {
             return (out, culled);
         }
@@ -999,12 +1046,9 @@ impl Plan {
         let power = (1. + light.color_watts[3]).ln();
         let coverage = (range / (distance + range * 0.25)).min(2.);
         let importance = power * coverage * coverage * (1.2 + delta.normalize_or_zero().dot(camera.forward));
-        // Texels a face needs to match the screen's detail near the light.
-        let pixels = camera.focal * range / distance.max(0.5 * range);
+        let want = Footprint::level(self.budget, camera.focal, range, distance);
         // From inside its range a shadow can lie right before the eye.
         let scale = camera.focal / distance.max(range);
-        let texels = (self.budget.detail * pixels).max(1.);
-        let want = ((self.budget.largest as f32 / texels).log2().round().max(0.) as usize).min(tiles - 1) as u8;
         let cone = seen[0].filter(|_| spot).map(|(axis, half)| Volume::new(&projection(origin, axis, half, range), origin, range, half));
         let faces = |c: &Caster| {
             let (delta, half) = (c.center - origin, c.half + Vec3::splat(0.001));
@@ -1049,7 +1093,7 @@ impl Plan {
         for face in 0..6 {
             let Some((axis, half)) = seen[face as usize] else { continue };
             let key = Key { lamp: k, face, clip: projection(origin, axis, half, range), group: stamps[face as usize], sway: sways[face as usize] };
-            let prev = held.get(&key).map(|i| &self.entries[i]).filter(|e| e.seen + 1 == self.generation);
+            let prev = held.get(key.lamp, key.face).map(|i| &self.entries[i]).filter(|e| e.seen + 1 == self.generation);
             let starved = prev.is_some_and(|e| !e.valid);
             let score = importance
                 * (1.3 + axis.dot(face_direction))
@@ -1057,6 +1101,12 @@ impl Plan {
             out[face as usize] = Some(Request { key, origin, axis, range, half, importance: score, scale, want, actors: moving[face as usize], step: steps[face as usize], cut: cut[face as usize] });
         }
         (out, culled)
+    }
+    fn park(old: &mut Vec<Entry>) {
+        old.retain(|e| e.tile.is_some());
+        for e in old {
+            (e.valid, e.state, e.actors) = (false, State::Proxy, 0);
+        }
     }
     /// Carry state over to this frame's requests and find each a tile.
     fn allocate(&mut self, mut requests: Vec<Request>, mut held: Faces) {
@@ -1066,7 +1116,7 @@ impl Plan {
         // Requests whose tile is too small and found no larger one free.
         let mut grow = vec![];
         for r in requests {
-            let found = held.get(&r.key).map(|i| {
+            let found = held.get(r.key.lamp, r.key.face).map(|i| {
                 held.forget(&r.key);
                 let e = old.swap_remove(i);
                 if let Some(moved) = old.get(i) {
@@ -1189,10 +1239,7 @@ impl Plan {
                 self.evicted += 1;
             }
         }
-        old.retain(|e| e.tile.is_some());
-        for e in &mut old {
-            (e.valid, e.state, e.actors) = (false, State::Proxy, 0);
-        }
+        Self::park(&mut old);
         next.extend(old);
         self.entries = next;
     }
@@ -1492,6 +1539,11 @@ mod tests {
     #[test]
     #[ignore = "timing comparison"]
     fn city_lamp_planning() {
+        for maps in [true, false] {
+            time_city_plans(maps);
+        }
+    }
+    fn time_city_plans(maps: bool) {
         use std::{hash::{Hash, Hasher}, time::Instant};
         let at = |i: usize| vec3((i % 25) as f32 * 60. - 720., 8., (i / 25) as f32 * 60. - 720.);
         let lights: Vec<_> = (0..632).map(|i| Radiance {
@@ -1520,8 +1572,11 @@ mod tests {
                 actors.iter_mut().for_each(|c| { c.center.x += 0.1; c.stamp += 1; c.step = 0.1; });
                 let start = Instant::now();
                 p.apply_resize();
-                p.plan(&lights, &camera, &casters, &actors, false, true, false, false, true, false);
+                p.plan(&lights, &camera, &casters, &actors, false, true, false, false, maps, false);
                 elapsed += start.elapsed();
+                if !maps {
+                    (p.demand, p.wanted, p.shrink, p.resize, p.edge, p.resizes).hash(&mut result);
+                }
                 (p.requested, p.views, p.hits, p.held, p.waiting, p.culled, p.evicted).hash(&mut result);
                 for e in &p.entries {
                     (e.key.lamp, e.key.face, e.key.group, e.key.sway, e.actors, e.valid, e.want, e.state as u8).hash(&mut result);
@@ -1532,7 +1587,7 @@ mod tests {
                 }
             }
         });
-        eprintln!("60 lamp plans in {elapsed:?}, result {:016x}", result.finish());
+        eprintln!("60 lamp plans (maps {maps}) in {elapsed:?}, result {:016x}", result.finish());
     }
     /// One frame: take up the edge the last frame asked for, as the
     /// renderer does before it records, then plan.
@@ -2206,6 +2261,43 @@ mod tests {
         assert_eq!(p.legacy, layers);
         let (lamp, face) = layers[0].unwrap();
         assert_eq!(p.legacy_slots[lamp][face as usize], 1);
+    }
+    #[test]
+    fn maps_off_measures_the_same_atlas_and_parks_the_previous_depth() {
+        let ids = [("point", Shadow::Map), ("panel", Shadow::Map), ("spot", Shadow::Map), ("far", Shadow::Map), ("none", Shadow::None)];
+        let mut lights = [lamp(0.), lamp(1.), lamp(-1.), lamp(500.), lamp(2.)];
+        lights[1].direction = [0., -1., 0., 0.5];
+        lights[1].cone = [0., 0., 8. * SHAPE_RECT as f32, 0.25];
+        lights[2].direction = [0., -1., 0., 0.7];
+        lights[2].cone[0] = 0.92;
+        let (mut full, mut off) = (plan(&ids, Tier::Standard), plan(&ids, Tier::Standard));
+        for p in [&mut full, &mut off] {
+            for _ in 0..6 {
+                run(p, &lights, &[], &[]);
+            }
+            assert!(p.views > 0 && p.legacy.iter().any(Option::is_some));
+        }
+        let tiles = |p: &Plan| p.entries.iter().filter_map(|e| Some((e.key.lamp, e.key.face, e.tile?))).collect::<Vec<_>>();
+        let parked = tiles(&off);
+        let far = Camera { focal: 24., ..camera() };
+        let caster = Caster { center: Vec3::ZERO, half: Vec3::ONE, stamp: 12, sway: 1, step: 0., cut: true };
+        for (p, maps) in [(&mut full, true), (&mut off, false)] {
+            p.plan(&lights, &far, &[caster], &[caster], false, true, false, false, maps, true);
+        }
+        let need = |p: &Plan| (p.demand, p.wanted, p.shrink, p.resize, p.small, p.culled);
+        assert_eq!(need(&off), need(&full));
+        assert!(off.demand > 0 && off.culled > 0);
+        assert_eq!(off.modes, full.modes);
+        assert_eq!(off.nearby.touching(Vec3::ZERO, 10.).count(), 0);
+        assert_eq!(tiles(&off), parked);
+        assert!(off.entries.iter().all(|e| !e.valid && e.actors == 0));
+        assert_eq!((off.requested, off.views, off.waiting), (0, 0, 0));
+        assert!(off.legacy.iter().all(Option::is_none) && off.exports.is_empty());
+        assert!(off.updates.is_empty() && off.compositions.is_empty());
+        check(&off, &lights);
+        run(&mut off, &lights, &[], &[]);
+        assert_eq!(off.hits, parked.len());
+        assert!(off.updates.is_empty() && !off.exports.is_empty());
     }
     #[test]
     fn shadow_modes_report_counts_proxy_map_none_and_inactive_lamps() {

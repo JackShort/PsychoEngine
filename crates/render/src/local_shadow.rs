@@ -385,6 +385,43 @@ impl View {
             first: f.counts[3] == 0,
         }
     }
+    /// Only ordinary live play can omit the lamp caster lists. A capture,
+    /// inspector or plugin can inspect geometry even when the shader uses proxies.
+    pub(super) fn needs_casters(&self, camera: &super::Camera, offline: bool, inspecting: bool, plugins: bool) -> bool {
+        self.maps || !camera.live || offline || inspecting || plugins || camera.audit || camera.debug != 0 || camera.tiles_only || camera.settle
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::View;
+    use super::super::{Camera, Frame, quality};
+
+    #[test]
+    fn only_unobserved_live_views_can_skip_lamp_casters() {
+        let mut player = Camera { live: true, ..Default::default() };
+        let mut frame = Frame::default();
+        let view = |maps| {
+            let mut request = quality::Overrides::default();
+            request.local_shadow_maps = Some(maps);
+            quality::Quality::new(true, false, &request, 900.).features
+        };
+        frame.shading[0] = view(false);
+        let off = View::of(&frame);
+        let ordinary = |camera: &Camera| off.needs_casters(camera, false, false, false);
+        assert!(!ordinary(&player));
+        assert!(off.needs_casters(&player, true, false, false));
+        assert!(off.needs_casters(&player, false, true, false));
+        assert!(off.needs_casters(&player, false, false, true));
+        assert!(ordinary(&Camera::default()));
+        player.audit = true;
+        assert!(ordinary(&player));
+        player.audit = false;
+        player.debug = 2;
+        assert!(ordinary(&player));
+        player.debug = 0;
+        frame.shading[0] = view(true);
+        assert!(View::of(&frame).needs_casters(&player, false, false, false));
+    }
 }
 impl Atlas {
     pub fn new_with_edge(d: &Device, project: &world::Project, world: Option<&world::levels::stream::World>, tier: crate::tier::Tier, max_edge: u32, blits: &Blits) -> Self {

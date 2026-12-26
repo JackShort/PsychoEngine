@@ -2541,7 +2541,9 @@ pub fn draw_beside(&mut self,game:&Game,options:&str,meanwhile:&mut dyn FnMut())
       r.haze.view=(!skip_maps).then(||crate::haze_shadow::View::new(center,sun_position,eye.distance(focus),r.haze.side));
       let haze_view=r.haze.view.map(|v|v.frustum);
       if let Some(v)=&mut r.world.visuals{v.set_haze(haze_view);}
-      r.world.set_sun_cascades(frustums,center,quality.cascades.pair(),r.local.plan.faces>0,look);
+      let lamp_view=local_shadow::View::of(&f);
+      let gather_lamps=lamp_view.needs_casters(&camera,offline,live_active||want_attr,!self.native_plugins.is_empty());
+      r.world.set_sun_cascades(frustums,center,quality.cascades.pair(),gather_lamps&&r.local.plan.faces>0,look);
       r.world.set_shadow_attribution(need_build_attr);
       if let Some(v)=&mut r.world.visuals{v.hold(&game.project,&r.world.manifest,&camera.held);v.allow_strands(quality.has(quality::STRANDS));v.set_wind(weather.x,camera.seconds);v.set_presentation_sim(sim_dt,offline||run.is_some(),sim_reset&&run.is_none());v.set_viewmodel_views(&vm_sights);v.set_bends(&f);v.set_presentation_preview(preview.clone());v.set_sun(&self.queue,&f,self.program.signals.baked);}
       if self.steady.follow_baked_reflections(){
@@ -2572,7 +2574,7 @@ pub fn draw_beside(&mut self,game:&Game,options:&str,meanwhile:&mut dyn FnMut())
       let (own,others)=r.lamps.named();
       r.local.plan.follow(own,others);
       let lights=if offline{r.lamps.direct(&camera.film_lights)}else{r.lamps.direct_live(&camera.film_lights,&cam_view)}.map_err(err)?;
-      if let Some(v)=&mut r.world.visuals{v.set_lamps(r.local.plan.reaches(lights));}
+      if gather_lamps&&let Some(v)=&mut r.world.visuals{v.set_lamps(r.local.plan.reaches(lights));}
       r.custom_materials.begin_frame(&game.project,posed_state,alpha,&r.materials);
       let ground=game.run.nav.stage.as_ref().map_or_else(||game.project.game.terrain(),|s|&s.terrain);
       // The interface needs nothing of the picture, so it runs beside the models.
@@ -2694,14 +2696,14 @@ pub fn draw_beside(&mut self,game:&Game,options:&str,meanwhile:&mut dyn FnMut())
       r.transport.cells=crate::lighting::Cells::of(&game.run,f.eye.truncate());
       r.transport.news=r.world.visuals.as_ref().map(|m|m.news()).unwrap_or_default();
       r.transport.hurry(camera.settle);
-      let casters=r.world.visuals.as_ref().map(|v|[v.shadow_keys(),v.shadow_movers()]).unwrap_or_default();
+      let casters=r.world.visuals.as_ref().filter(|_|gather_lamps).map(|v|[v.shadow_keys(),v.shadow_movers()]).unwrap_or_default();
       // A model's stamp follows its own sway. The generated props have none.
       // A film keeps no face where a model sways, so that no exposure shows
       // more of them than its own draws made.
       let sways=r.world.shadow_count>0||r.world.instances.count>0||offline&&r.world.visuals.as_ref().is_some_and(|v|v.has_wind());
       let wind=sways&&f.weather.x!=0.;
-      let (from,overrides,local)=(local_shadow::View::of(&f),camera.lights.is_some()||!camera.boxes.is_empty(),&mut r.local);
-      world::parallel::beside(||local.plan(&from,lights,casters,wind,overrides,skip_maps,offline),
+      let (overrides,local)=(camera.lights.is_some()||!camera.boxes.is_empty(),&mut r.local);
+      world::parallel::beside(||local.plan(&lamp_view,lights,casters,wind,overrides,skip_maps,offline),
           ||r.transport.begin(&self.queue,&mut f,anchor,t,env.water_y,moving,&camera.boxes,lights,new_light,camera.rays,(0,planes),quality.has(quality::MESH_TRACING)));
       r.local.prepare(&self.device,&self.queue,&mut f,lights,&r.transport.clusters,&r.transport.cluster_words,offline);
       r.lamps.bind_tables(&self.queue,&mut f,&r.transport);
