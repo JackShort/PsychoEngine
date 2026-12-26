@@ -1147,7 +1147,9 @@ impl Renderer {
                 .create_command_encoder(&w::CommandEncoderDescriptor {
                     label: Some("rtt view"),
                 });
+            journal.part(&mut e, "sceneViews");
             self.record_rtt_slot(&mut e, &slot, &f, plan.slot, probe_idx, cluster_depth);
+            journal.end(&mut e);
             self.queue.submit([e.finish()]);
             if !saved_visual_hide.is_empty()
                 && let Some(vis) = self.steady.world.visuals.as_mut()

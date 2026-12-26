@@ -621,6 +621,10 @@ impl Scene {
     /// pass that traces it, so that a failure costs neither that pass's frame
     /// nor the session. Whether the structures are ready to trace.
     pub fn build(&self, q: &w::Queue) -> bool {
+        self.build_marked(q, None)
+    }
+    /// The same, with its GPU time noted as `rayStructures`.
+    pub(crate) fn build_marked(&self, q: &w::Queue, mut marks: Option<&mut crate::marks::Marks>) -> bool {
         if self.failed() {
             return false;
         }
@@ -634,10 +638,16 @@ impl Scene {
             let mut e = self.device.create_command_encoder(&w::CommandEncoderDescriptor {
                 label: Some(if full { "traced structures" } else { "traced tlas refit" }),
             });
+            if let Some(marks) = &mut marks {
+                marks.ahead(&mut e, crate::gpu_parts::Name::Pass("rayStructures"));
+            }
             if full {
                 self.record(&mut e, staged.as_ref());
             } else {
                 e.build_acceleration_structures(std::iter::empty(), std::iter::once(&self.tlas));
+            }
+            if let Some(marks) = &mut marks {
+                marks.end(&mut e);
             }
             q.submit([e.finish()]);
         });

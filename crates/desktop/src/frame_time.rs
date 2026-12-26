@@ -5,10 +5,13 @@
 use crate::input::round3;
 use render::{
     Handoff,
-    gpu_parts::{NAMES, Row},
+    gpu_parts::{Name, Row},
 };
 use serde_json::{Map, Value, json};
-use std::{collections::VecDeque, time::Instant};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    time::Instant,
+};
 
 /// Frames kept. GPU times arrive up to about a hundred frames late.
 const KEPT: usize = 1024;
@@ -47,12 +50,6 @@ struct Gpu {
     span: f64,
     passes: f64,
 }
-/// The time of one frame on the graphics card, by named pass.
-#[derive(Clone, Copy)]
-struct Shares {
-    unnamed: f32,
-    parts: [Option<f32>; NAMES.len()],
-}
 #[derive(Clone)]
 struct Frame {
     begin: Instant,
@@ -68,7 +65,8 @@ struct Frame {
     longest_wait: f64,
     offscreen: bool,
     gpu: Option<Gpu>,
-    shares: Option<Shares>,
+    /// The time of the frame on the graphics card, by name.
+    shares: Option<Row>,
 }
 impl Frame {
     fn add(&mut self, part: Part, ms: f64) {
@@ -82,9 +80,21 @@ impl Frame {
     }
 }
 
-/// The passes that ran, by name.
-fn passes(parts: &[Option<f64>; NAMES.len()]) -> Value {
-    NAMES.iter().zip(parts).filter_map(|(name, ms)| Some((name.to_string(), json!(round3((*ms)?))))).collect::<Map<_, _>>().into()
+/// What each name took in one frame. A name can stand for several parts of it.
+fn by_name(row: &Row) -> BTreeMap<Name, f64> {
+    let mut out = BTreeMap::new();
+    for part in &row.parts {
+        *out.entry(part.name).or_default() += part.ms as f64;
+    }
+    out
+}
+/// Parts of the graphics card's time by name.
+fn passes(parts: impl IntoIterator<Item = (Name, f64)>) -> Value {
+    parts.into_iter().map(|(name, ms)| (name.to_string(), json!(round3(ms)))).collect::<Map<_, _>>().into()
+}
+/// What times the parts: marks around all work, or the timers inside some passes.
+fn source(whole: bool) -> &'static str {
+    if whole { "allWork" } else { "timedPasses" }
 }
 
 #[derive(Default)]
@@ -211,30 +221,33 @@ impl FrameTimes {
         }
     }
     /// The named parts of the frames that [`Self::gpu`] got.
-    pub fn gpu_parts(&mut self, rows: &[Row]) {
+    pub fn gpu_parts(&mut self, rows: Vec<Row>) {
         for row in rows {
             let renderer = self.renderer;
             let frame = self.open.iter_mut().chain(self.done.iter_mut().rev()).find(|f| f.id == Some(row.frame) && f.renderer == renderer);
             if let Some(frame) = frame {
-                frame.shares = Some(Shares { unnamed: row.unnamed, parts: row.parts });
+                frame.shares = Some(row);
             }
         }
     }
     /// What the graphics card did in all kept frames whose times are here.
     fn gpu_total(&self) -> Value {
-        let (mut frames, mut span, mut unnamed, mut parts) = (0, 0., 0., [None; NAMES.len()]);
-        for (gpu, shares) in self.done.iter().filter_map(|f| f.gpu.zip(f.shares)) {
+        let (mut frames, mut span, mut ahead, mut unnamed, mut parts) = (0, 0., 0., 0., BTreeMap::<Name, f64>::new());
+        // Frames from before the measuring began have fewer names.
+        let whole = self.done.iter().filter_map(|f| f.shares.as_ref()).any(|s| s.whole);
+        for row in self.done.iter().filter_map(|f| f.shares.as_ref()).filter(|s| s.whole == whole) {
             frames += 1;
-            span += gpu.span;
-            unnamed += shares.unnamed as f64;
-            for (sum, part) in parts.iter_mut().zip(shares.parts) {
-                *sum = part.map(|ms| sum.unwrap_or(0.) + ms as f64).or(*sum);
+            span += row.span as f64;
+            ahead += row.ahead as f64;
+            unnamed += row.unnamed as f64;
+            for (name, ms) in by_name(row) {
+                *parts.entry(name).or_default() += ms;
             }
         }
         if frames == 0 {
             return Value::Null;
         }
-        json!({"frames":frames,"spanMs":round3(span),"partsMs":passes(&parts),"unnamedMs":round3(unnamed)})
+        json!({"frames":frames,"timed":source(whole),"spanMs":round3(span),"aheadMs":round3(ahead),"partsMs":passes(parts),"unnamedMs":round3(unnamed)})
     }
     /// The window was hidden or shown. The gap is not a frame.
     pub fn restart(&mut self) {
@@ -251,7 +264,9 @@ impl FrameTimes {
             Some(gpu) => {
                 let mut out = json!({"status":"measured","spanMs":round3(gpu.span),"passSumMs":round3(gpu.passes),"outsidePassesMs":round3((gpu.span - gpu.passes).max(0.))});
                 if let Some(shares) = &frame.shares {
-                    out["partsMs"] = passes(&shares.parts.map(|ms| ms.map(f64::from)));
+                    out["timed"] = json!(source(shares.whole));
+                    out["aheadMs"] = json!(round3(shares.ahead as f64));
+                    out["partsMs"] = passes(by_name(shares));
                     out["unnamedMs"] = json!(round3(shares.unnamed as f64));
                 }
                 return out;
@@ -291,6 +306,7 @@ impl FrameTimes {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use render::gpu_parts::Part;
     use std::time::Duration;
 
     fn row(frame: u32, span: f32, pass: f32) -> [f32; ROW] {
@@ -379,12 +395,15 @@ mod tests {
         assert_eq!(gpu[&6]["status"], "pending");
         // The named parts come beside them, only of passes that ran, and add up over the frames.
         assert!(times.report()["gpu"].is_null());
-        let mut parts = [None; NAMES.len()];
-        (parts[0], parts[4]) = (Some(0.25), Some(59.5));
-        times.gpu_parts(&[Row { frame: 3, span: 1560., unnamed: 1500.25, parts }, Row { frame: 5, span: 0., unnamed: 0., parts: [None; NAMES.len()] }, Row { frame: 999, span: 9., unnamed: 9., parts }]);
+        let split = |frame, span, ahead, unnamed, parts: &[(Name, f32)], whole| Row { frame, start: 0., span, ahead, unnamed, parts: parts.iter().map(|&(name, ms)| Part { name, at: 0., ms }).collect(), whole };
+        let ran = [(Name::Pass("forward"), 59.5), (Name::Pass("culling"), 0.25)];
+        times.gpu_parts(vec![split(3, 1560., 0., 1500.25, &ran, false), split(5, 0., 0., 0., &[], false), split(999, 9., 0., 9., &ran, false)]);
         let named = json!({"culling":0.25,"forward":59.5});
         assert_eq!((&status(&times)[&3]["partsMs"], &status(&times)[&3]["unnamedMs"]), (&named, &json!(1500.25)));
-        assert_eq!(times.report()["gpu"], json!({"frames":2,"spanMs":1560.0,"partsMs":named,"unnamedMs":1500.25}));
+        assert_eq!(times.report()["gpu"], json!({"frames":2,"timed":"timedPasses","spanMs":1560.0,"aheadMs":0.0,"partsMs":named,"unnamedMs":1500.25}));
+        // Once all work is measured, the frames from before are not mixed in.
+        times.gpu_parts(vec![split(7, 4., 1., 0.5, &[(Name::Plugin("ocean", "water"), 3.5), (Name::Pass("rayStructures"), 1.)], true)]);
+        assert_eq!(times.report()["gpu"], json!({"frames":1,"timed":"allWork","spanMs":4.0,"aheadMs":1.0,"partsMs":{"plugin.ocean.water":3.5,"rayStructures":1.0},"unnamedMs":0.5}));
         // A replacement renderer reuses the IDs. Old frames keep their own.
         for id in 1..=8 {
             frame(&mut times, &mut at, id, 90., 0.);

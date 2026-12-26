@@ -192,7 +192,7 @@ impl PlanarRenderer {
         let sample = self
             .clock
             .as_mut()
-            .and_then(|c| c.resolve(&mut commands, &self.device, self.frames + 1, 1 << 10));
+            .and_then(|c| c.resolve(&mut commands, &self.device, self.frames + 1, 1 << 10, None));
         let submission = self.presentation.submit(&self.queue, commands.finish());
         #[cfg(not(target_arch = "wasm32"))]
         self.record_capture(tex.texture());

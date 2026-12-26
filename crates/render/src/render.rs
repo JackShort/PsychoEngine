@@ -1405,7 +1405,8 @@ async fn connect_surface(canvas:Option<Canvas>,w:u32,h:u32,options:&ConnectOptio
       let blocks=texture_feature(features,options.textures.as_deref())?;
       let requested=features&(w::Features::TIMESTAMP_QUERY|w::Features::SHADER_F16)|blocks;
       #[cfg(not(target_arch="wasm32"))]
-      let requested=requested|if crate::ray_query::wanted(&adapter){w::Features::EXPERIMENTAL_RAY_QUERY}else{w::Features::empty()};
+      let requested=requested|if crate::ray_query::wanted(&adapter){w::Features::EXPERIMENTAL_RAY_QUERY}else{w::Features::empty()}
+         |features&w::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS;
       let has=|f|requested.contains(f);
       let texture_format=art::material::block::Format::select(has(w::Features::TEXTURE_COMPRESSION_BC),has(w::Features::TEXTURE_COMPRESSION_ASTC),has(w::Features::TEXTURE_COMPRESSION_ETC2));
       #[cfg_attr(target_arch="wasm32",allow(unused_mut))]
@@ -1852,6 +1853,8 @@ impl Renderer{
 impl Renderer{
    /// The named parts of the frames that `timings` gives.
    pub fn gpu_parts(&self)->Vec<crate::gpu_parts::Row>{self.clock.as_ref().map(|c|c.drain_parts()).unwrap_or_default()}
+   /// Time all work of a frame and not only the passes with a timer. Whether this card can.
+   pub fn measure_gpu(&mut self,on:bool)->bool{self.clock.as_mut().is_some_and(|c|c.measure(&self.device,on))}
 }
 #[wasm_bindgen]
 impl Renderer{
@@ -2625,9 +2628,11 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
           self.steady.materials.note_translucent_demand(v.translucent_material_demand());
       }
       if self.steady.materials.virtual_frame(&self.device,&self.queue){self.tiles_ready()}
+      #[cfg_attr(target_arch="wasm32",allow(unused_mut))]
+      let mut marks=if camera.debug==0{self.clock.as_mut().and_then(|c|c.marks(&self.device))}else{None};
       #[cfg(not(target_arch="wasm32"))]
       {
-         if let Some(h)=&self.steady.transport.hardware{let _=h.build(&self.queue);}
+         if let Some(h)=&self.steady.transport.hardware{let _=h.build_marked(&self.queue,marks.as_mut());}
          if settle_ray_queries(&self.device,&mut self.program,&mut self.steady.transport){
             // Its groups belong to the pipelines from before.
             let glossy=self.frame.occlusion_range.w>0.;
@@ -2645,7 +2650,7 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       }
       let i=(self.frames%2)as usize;
       let mut commands=self.device.create_command_encoder(&w::CommandEncoderDescriptor{label:Some("valley frame")});
-      let mut journal=Journal::default();
+      let mut journal=Journal::default();journal.marks=marks;
       if let Some(clock)=self.clock.as_ref().filter(|_|camera.debug==0){clock.begin(&mut commands);}
       let mut encoded=self.record_shared(&mut commands,i,tiles_only,&mut journal);
       if !due_rtt.is_empty(){
@@ -2691,9 +2696,13 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       }
       if lenses.len()>1&&let Some(display)=&display{
           let shared=views::Shared{base:*self.frame,cut:display_cut,effects:camera.debug==0&&camera.effects,cluster_depth:camera.cluster_depth,history:i,weather,stereo};
+          journal.part(&mut commands,"otherViews");
           commands=self.follow(game,&camera,&lenses,shared,display,commands)?;
+          journal.end(&mut commands);
       }
+      journal.part(&mut commands,"debugLines");
       if !offline&&let Some(destination)=&display{self.debug_draw.record(game.run.state.play.as_ref().and_then(|p|p.debug.shared()),&self.device,&self.queue,&mut commands,destination,&self.targets.depth.view,self.config.format,self.surface_white(),interface_clip.to_cols_array(),[self.config.width as f32,self.config.height as f32],[jitter.x*0.5,-jitter.y*0.5]);}
+      journal.end(&mut commands);
       #[cfg(target_arch="wasm32")]
       if !offline && let (Some(lv), Some(destination)) = (camera.live_view.as_ref().filter(|v| v.active), display.as_ref()) {
          self.encode_live_view(game, &mut commands, destination, lv)?;
@@ -2705,6 +2714,7 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
          // UI and pointer projection use the stable camera after temporal resolve.
          // Only scene-depth reads need the current jitter in texture coordinates.
          let mut layer=self.overlay.take().unwrap();
+         journal.part(&mut commands,"interface");
          layer.depth_offset=[jitter.x*0.5,-jitter.y*0.5];
          let outcome=if self.ports.is_empty(){
             layer.hidden=false;
@@ -2724,8 +2734,9 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
          };
          self.overlay=Some(layer);
          outcome?;
+         journal.end(&mut commands);
       }
-      let sample=if camera.debug==0{self.clock.as_mut().and_then(|c|c.resolve(&mut commands,&self.device,self.frames+1,encoded))}else{None};
+      let sample=if camera.debug==0{self.clock.as_mut().and_then(|c|c.resolve(&mut commands,&self.device,self.frames+1,encoded,journal.marks.take()))}else{None};
       let submission=self.presentation.submit(&self.queue,commands.finish());
       #[cfg(not(target_arch="wasm32"))]
       if let Some(tex)=&tex{self.record_capture(tex.texture())}
@@ -3412,7 +3423,9 @@ impl Renderer{
     encode_native_plugins(&mut self.native_plugins,crate::plugin::RenderStage::PreCompute,e,&self.device,&self.queue,p,r,&v.depth,&v.motion,&v.color,&b.plugin_frame[i],Some(journal));
     if let Some(models)=geo.visuals.as_ref().filter(|m|m.has_gpu_presentation_sim()){
         journal.add(Pass::Deformation);
+        journal.part(e,"deformation");
         models.encode_presentation_sim(e);
+        journal.end(e);
     }
     encode_native_plugins(&mut self.native_plugins,crate::plugin::RenderStage::VertexDeform,e,&self.device,&self.queue,p,r,&v.depth,&v.motion,&v.color,&b.plugin_frame[i],Some(journal));
     // Tile-only and ID-only offline passes use the same depth and opacity tests without
@@ -3461,7 +3474,9 @@ impl Renderer{
     };
     if let Some(v)=geo.visuals.as_ref(){
         if v.casts_cuts(){journal.add(Pass::Casters);}
+        journal.part(e,"sunCasters");
         v.encode_casters(e,&r.uniform,compute(crate::timing::Timer::lighting_pair(CASTER_PAIR)));
+        journal.end(e);
     }
     let cells=&self.cells;
     let far_casts=|pass:&mut w::RenderPass<'_>,level:usize|cells.draw_casts(pass,p.ground.as_ref(),level);
@@ -3486,6 +3501,7 @@ impl Renderer{
     };
     for level in 0..2{
         use crate::cascades::Action;
+        journal.part(e,crate::timing::PASS_NAMES[1+level]);
         match r.distant.actions[level]{
             Action::Skip=>{}
             Action::Full=>{
@@ -3531,27 +3547,36 @@ impl Renderer{
             }
         }
     }
+    journal.end(e);
     if r.distant.due.contains(&true){
         journal.add(Pass::DistantShadows);
+        journal.part(e,"shadowDistant");
         r.distant.record(e,geo,p,&b.distant,timer,&far_casts);
+        journal.end(e);
     }
     if r.local.busy(){
         journal.add(Pass::LocalShadows);
+        journal.part(e,"lampShadows");
         r.local.record(e,geo,p,&b.local,timer);
+        journal.end(e);
     }
     if self.frame.cloud_ctrl[0]!=0&&(self.frame.cloud_ctrl[1]!=0||(self.frame.cloud_ctrl[3]&2)!=0){
         journal.add(Pass::CloudShadow);
+        journal.part(e,"cloudShadow");
         r.clouds.record_shared(e,&p.clouds,&self.frame,&r.dome,timer);
+        journal.end(e);
     }
     journal.add(Pass::Bounce);
     // A failed build skips one update; the next frame takes the walk.
     #[cfg(not(target_arch="wasm32"))]
-    let ready=r.transport.hardware.as_ref().is_none_or(|h|h.build(&self.queue));
+    let ready=r.transport.hardware.as_ref().is_none_or(|h|h.build_marked(&self.queue,journal.marks.as_mut()));
     #[cfg(target_arch="wasm32")]
     let ready=true;
+    journal.part(e,"giUpdate");
     r.transport.carry(e);
     if ready{encoded|=1<<3;dispatch(e,"multi-bounce DDGI",&p.update,&b.gi[i],r.transport.threads().div_ceil(64),1,compute(3));r.transport.publish(e);}
     else{r.transport.skipped.store(true,std::sync::atomic::Ordering::Relaxed)}
+    journal.end(e);
     encoded
   }
   /// `k` is the display view being drawn (`0` carries pass timers). Shared
@@ -3578,6 +3603,7 @@ impl Renderer{
     let separate_depth=depth_cut||has_custom_gbuf||hide;
     // Keep each timer pair inside a single pass. Splitting its begin and
     // end across passes can lose dispatches on the WebGPU Metal backend.
+    journal.part(e,"culling");
     for (cut,_) in geo.cuts(){cut.clear(e,false)}
     if let Some(b)=behind{
         b.clear(e);
@@ -3595,11 +3621,13 @@ impl Renderer{
         if let Some(b)=behind{b.encode(&self.device,&mut pass,&p.behind,&r.uniform,(&v.hiz.view,&v.wide.view),false);}
     }
     if !depth_cut&&observe{for (cut,_) in geo.cuts(){cut.schedule(e)}}
+    journal.end(e);
     // Treat the current depth prepass as the only occlusion authority for
     // streamed surfaces. A moving camera or blocker cannot invalidate it.
     let mut depth=z_attach_scene(&v.depth.view);
     if separate_depth{
         journal.add(Pass::Depth);
+        journal.part(e,"depthPrepass");
         let mut pass=e.begin_render_pass(&w::RenderPassDescriptor{label:Some(if depth_cut{"cluster visibility prepass"}else{"depth prepass"}),
             timestamp_writes:render(17),
             color_attachments:&v.depth_attachments(false)[..p.signals.formats().len()],depth_stencil_attachment:z_attach_scene(&v.depth.view),..Default::default()});
@@ -3608,6 +3636,7 @@ impl Renderer{
         if depth_cut||hide{
             if depth_cut{for (cut,_) in geo.cuts(){cut.clear(e,true)}}
             journal.add(Pass::Refine);
+            journal.part(e,"pyramid");
             // Split storage-texture writes (hiz, wide) from subsequent sampled reads into
             // separate compute passes to guarantee explicit cross-pass synchronization on Metal/Vulkan.
             dispatch(e,"depth pyramid",&p.pyramid,&v.pyramid,v.hiz.width.div_ceil(8),v.hiz.height.div_ceil(8),None);
@@ -3621,6 +3650,7 @@ impl Renderer{
             drop(pass);
             if depth_cut&&observe{for (cut,_) in geo.cuts(){cut.schedule(e)}}
         }
+        journal.end(e);
         depth.as_mut().unwrap().depth_ops.as_mut().unwrap().load=w::LoadOp::Load;
     }
     if let Some(b)=behind{b.schedule(e);}
@@ -3630,22 +3660,27 @@ impl Renderer{
         && let (Some(vis),Some(cut))=(&v.vis,geo.visuals.as_ref().and_then(|m|m.cuts.as_ref()))
     {
         journal.add(Pass::VisRaster);
+        journal.part(e,"geometryRaster");
         vis.encode(e,&p.vis,cut.nodes_end,timer);
+        journal.end(e);
     }
     if has_custom_gbuf && let Some(cg)=&v.custom_gbuf{
         journal.add(Pass::CustomGbuf);
+        journal.part(e,"customMaterials");
         if hide{
             let mut pass=e.begin_render_pass(&w::RenderPassDescriptor{label:Some("depth of late pieces"),timestamp_writes:None,
                 color_attachments:&v.depth_attachments(true)[..p.signals.formats().len()],depth_stencil_attachment:z_load(&v.depth.view),..Default::default()});
             self.record_model_coverage(&mut pass,Share::Late);
         }
         self.record_custom_gbuf(e,cg,&v.depth.view,seen);
+        journal.end(e);
     }
     let glossy=p.glossy.as_ref().zip(v.glossy.as_ref()).filter(|_|self.frame.occlusion_range.w>0.&&!ids);
     // Skin light also holds the notes of glossy surfaces.
     let light_kept=self.frame.shading[1]&1!=0||glossy.is_some();
     {
         journal.add(Pass::Forward);
+        journal.part(e,"forward");
         encoded|=1<<4;
         let mut pass=e.begin_render_pass(&w::RenderPassDescriptor{label:Some("sky and forward"),timestamp_writes:render(4),
             color_attachments:&v.forward_attachments(separate_depth,light_kept,!ids&&self.frame.settings[2]==0)[..p.signals.formats().len()],depth_stencil_attachment:depth,..Default::default()});
@@ -3673,6 +3708,7 @@ impl Renderer{
         if self.has_native_stage(crate::plugin::RenderStage::Opaque){
             drop(pass);
             encode_native_plugins(&mut self.native_plugins,crate::plugin::RenderStage::Opaque,e,&self.device,&self.queue,p,r,&v.depth,&v.motion,&v.color,&b.plugin_frame[i],Some(journal));
+            journal.part(e,"forward");
             pass=e.begin_render_pass(&w::RenderPassDescriptor{label:Some("sky and forward continuation"),timestamp_writes:None,
                 color_attachments:&v.continue_forward_attachments(light_kept,self.frame.settings[2]==0)[..p.signals.formats().len()],
                 depth_stencil_attachment:z_load(&v.depth.view),..Default::default()});
@@ -3681,8 +3717,10 @@ impl Renderer{
         if let Some((programs,targets))=glossy{
             drop(pass);
             journal.add(Pass::Glossy);
+            journal.part(e,"reflectionRays");
             targets.record(e,programs,i,&v.color.view,compute(crate::timing::Timer::lighting_pair(12)),false);
             // Transparent surfaces go on over the result.
+            journal.part(e,"forward");
             pass=e.begin_render_pass(&w::RenderPassDescriptor{label:Some("sky and forward after reflections"),timestamp_writes:None,
                 color_attachments:&v.continue_forward_attachments(self.frame.shading[1]&1!=0,self.frame.settings[2]==0)[..p.signals.formats().len()],
                 depth_stencil_attachment:z_load(&v.depth.view),..Default::default()});
@@ -3700,6 +3738,7 @@ impl Renderer{
                 drop(pass);
                 if let Some((filter,inputs))=spread{
                     journal.add(Pass::Subsurface);
+                    journal.part(e,"skin");
                     let mut pass=e.begin_render_pass(&w::RenderPassDescriptor{label:Some("skin diffusion"),
                         timestamp_writes:render(crate::timing::Timer::lighting_pair(5)),
                         color_attachments:&[attach(&v.color.view,true)],..Default::default()});
@@ -3707,10 +3746,12 @@ impl Renderer{
                 }
                 if refract{
                     journal.add(Pass::Refraction);
+                    journal.part(e,"refraction");
                     Self::copy_scene(e,p,&v.color,&v.scene,&v.scene_levels,m.frosted());
                 }
                 if through{
                 v.veiled.set(true);
+                journal.part(e,"transparent");
                 if !refract{journal.add(Pass::Transparent);}
                 self.record_transparent(e,i,[&v.color,&v.motion,&v.veil,&v.depth],refract.then_some((&v.scene,&v.scene_levels[..])),
                     &v.refract,&v.custom_refract,render(crate::timing::Timer::lighting_pair(4)));
@@ -3719,48 +3760,65 @@ impl Renderer{
         }
         }
     }
+    journal.end(e);
     // The coverage test has written every pixel's tile request by now.
     // Every view adds its own; the last one reads them back.
     // A film reads them after its `tilesOnly` draws instead.
     if self.film.is_none()&&let (Some(requests),Some(gather))=(v.signals.feedback.as_ref(),p.gather.as_ref()){
+        journal.part(e,"tileRequests");
         r.materials.tiles.encode(&self.device,&self.queue,e,gather,&requests.view,[requests.width,requests.height],crate::materials::tiles::STRIDE,compute(crate::timing::Timer::lighting_pair(6)),k==0,k+1>=self.ports.len());
+        journal.end(e);
     }
     if !journal.draws_transparent()&&v.veiled.replace(false){
+        journal.part(e,"transparent");
         e.begin_render_pass(&w::RenderPassDescriptor{label:Some("clear transparent veil"),color_attachments:&[attach(&v.veil.view,false)],..Default::default()});
+        journal.end(e);
     }
     if self.frame.air_counts[3]!=0{
         journal.add(Pass::Volume);
+        journal.part(e,"fog");
         let [x,y,z]=r.medium.size;
         dispatch_3d(e,"volumetric inject",&p.medium,&b.medium[i],x.div_ceil(4),y.div_ceil(4),z.div_ceil(4),compute(16));
         dispatch(e,"volumetric integrate",&p.medium_integrate,&b.medium_integrate[i],x.div_ceil(8),y.div_ceil(8),None);
+        journal.end(e);
     }
-    if !depth_cut&&!hide{journal.add(Pass::Pyramid);encoded|=1<<5;dispatch(e,"occlusion history",&p.pyramid,&v.pyramid,v.hiz.width.div_ceil(8),v.hiz.height.div_ceil(8),compute(5));}
+    if !depth_cut&&!hide{journal.add(Pass::Pyramid);journal.part(e,"pyramid");encoded|=1<<5;dispatch(e,"occlusion history",&p.pyramid,&v.pyramid,v.hiz.width.div_ceil(8),v.hiz.height.div_ceil(8),compute(5));journal.end(e);}
     if self.frame.settings[2]==0{
+        journal.part(e,"particles");
         if r.fx.sim_count()>0{journal.add(Pass::Particles)}
         r.fx.record_analytic(&self.device,e,&p.particles,b.simulate.as_ref(),timer,self.frames.wrapping_add(1),self.film.is_some()||k>0);
         let water_records=Self::resolve_water_records(&self.native_plugins,&self.water_records_fallback);
         r.fx.record_stateful(&self.device,e,&p.particles,&r.uniform,&r.transport.acceleration,&v.depth.view,water_records,timer,self.frames.wrapping_add(1),self.film.is_some()||k>0,k==0);
         r.fx.record_order(&self.device,e,&p.particles,&r.uniform);
+        journal.end(e);
         if self.film.is_none(){
             // The filter samples what the trace stored. Separate passes keep
             // that order explicit and give each its own timer pair.
             journal.add(Pass::Occlusion);
+            journal.part(e,"occlusion");
             let (x,y)=(v.contact.width.div_ceil(8),v.contact.height.div_ceil(8));
             dispatch(e,"contact shadow and ambient occlusion",&p.contact_half,&v.contact_pass,x,y,compute(crate::timing::Timer::lighting_pair(0)));
+            journal.part(e,"occlusionFilter");
             dispatch(e,"occlusion filter",&p.contact_filter,&v.contact_filter,x,y,compute(crate::timing::Timer::lighting_pair(1)));
+            journal.end(e);
         }
         if !r.transport.compact && v.signals.indirect.is_some() && self.frame.settings[3]!=3 {
             let (sx,sy)=(v.ssgi.width.div_ceil(8),v.ssgi.height.div_ceil(8));
+            journal.part(e,"screenBounce");
             dispatch(e,"screen-space near-field GI",&p.ssgi_half,&v.ssgi_pass[i],sx,sy,None);
             dispatch(e,"SSGI bilateral filter",&p.ssgi_filter,&v.ssgi_filter,sx,sy,None);
+            journal.end(e);
         }
         if self.frame.cloud_ctrl[0]!=0{
             journal.add(Pass::Clouds);
+            journal.part(e,"clouds");
             v.clouds.record(e,&p.clouds,i,timer);
+            journal.end(e);
         }
         let layer=v.particles.as_ref().and_then(|v|v.drawn(display.is_some()&&self.quality.anti_aliasing.temporal()&&r.fx.airborne()));
         {
             journal.add(Pass::Compose);
+            journal.part(e,"atmosphere");
             encoded|=1<<6;
             // Draw into the same HDR attachment to preserve tile memory and
             // retain the scene distance channel for temporal reconstruction.
@@ -3774,19 +3832,25 @@ impl Renderer{
                 if layer.is_some(){pass.draw(0..6,0..sprites)}else{r.fx.draw(&mut pass,0..sprites)}
             }
         }
+        journal.end(e);
         #[cfg(any(test,feature="path-tracer"))]let aside=self.path.set_aside(&mut self.native_plugins);
         encode_native_plugins(&mut self.native_plugins,crate::plugin::RenderStage::SkyAndAtmosphere,e,&self.device,&self.queue,p,r,&v.depth,&v.motion,&v.water,&b.plugin_frame[i],Some(journal));
         encode_native_plugins(&mut self.native_plugins,crate::plugin::RenderStage::Water,e,&self.device,&self.queue,p,r,&v.depth,&v.motion,&v.water,&b.plugin_frame[i],Some(journal));
         encode_native_plugins(&mut self.native_plugins,crate::plugin::RenderStage::Translucent,e,&self.device,&self.queue,p,r,&v.depth,&v.motion,&v.water,&b.plugin_frame[i],Some(journal));
         #[cfg(any(test,feature="path-tracer"))]self.path.put_back(&mut self.native_plugins,aside);
+        journal.part(e,"handsAndWeapons");
         self.record_viewmodel(e,i,&v.water.view,false);
+        journal.end(e);
         encode_native_plugins(&mut self.native_plugins,crate::plugin::RenderStage::PostLinear,e,&self.device,&self.queue,p,r,&v.depth,&v.motion,&v.water,&b.plugin_frame[i],Some(journal));
         if let Some(plan)=&v.custom.plan{for n in 0..plan.resources.len(){journal.add(Pass::Program(n))}}
+        journal.part(e,"screenPrograms");
         v.custom.record(&p.graph,e,&v.water,timer);
+        journal.end(e);
         // Offline samples stay in scene-linear HDR. Never apply the player
         // reconstruction filter, auto-upscaling or approximate lens blur.
         let Some(display)=display else{return encoded};
         encoded|=1<<7;
+        journal.part(e,"reconstruct");
         if self.path_resolve(e,&v.resolved().view,&v.history[i].view){
             // A traced picture has no motion to follow and no edges to smooth.
         }else if self.quality.anti_aliasing.temporal(){
@@ -3798,16 +3862,20 @@ impl Renderer{
         }
         let shown=layer.map_or(i,|layer|{
             journal.add(Pass::ParticleLayer);
+            journal.part(e,"particles");
             layer.record(e,&self.device,p,r,v.dust.as_ref(),&v.history,i)
         });
         v.shown.set(shown);
         let src_idx=if self.frame.motion_blur(){
+            journal.part(e,"motionBlur");
             dispatch(e,"velocity tile max",&p.vel_tile,&v.post.vel_tile_bg[shown],v.post.vel_tile.width,v.post.vel_tile.height,None);
             dispatch(e,"velocity neighbor max",&p.vel_neighbor,&v.post.vel_neighbor_bg,v.post.vel_max.width.div_ceil(8),v.post.vel_max.height.div_ceil(8),None);
             quad(e,"reconstruction motion blur",&p.motion_blur,&v.post.mb_bg[shown],&v.post.blur.view,None);
             2
         }else{shown};
+        journal.end(e);
         if self.frame.optics.x>0.{
+            journal.part(e,"depthOfField");
             quad(e,"dof prefilter",&p.dof_prefilter,&v.post.dof_pre_bg[src_idx],&v.post.dof_coc.view,None);
             dispatch(e,"dof near dilate",&p.dof_dilate,&v.post.dof_dilate_bg,v.post.dof_near_tile.width.div_ceil(8),v.post.dof_near_tile.height.div_ceil(8),None);
             let mut pass=e.begin_render_pass(&w::RenderPassDescriptor{label:Some("two-layer bokeh dof"),timestamp_writes:None,
@@ -3816,6 +3884,7 @@ impl Renderer{
         }
         if self.frame.display[3].z>0.{
             journal.add(Pass::Bloom);
+            journal.part(e,"bloom");
             encoded|=1<<8;
             let mut pass=e.begin_compute_pass(&w::ComputePassDescriptor{label:Some("bloom pyramid"),timestamp_writes:compute(8)});
             pass.set_pipeline(&p.bloom_prefilter);pass.set_bind_group(0,&v.post.filter[src_idx],&[]);
@@ -3826,14 +3895,18 @@ impl Renderer{
             pass.dispatch_workgroups(v.bloom_up1.width.div_ceil(8),v.bloom_up1.height.div_ceil(8),1);
         }
         if self.frame.display[4].z>0.5{
+            journal.part(e,"exposure");
             dispatch(e,"luminance histogram",&p.hist_build,&v.post.hist[src_idx],v.history[i].width.div_ceil(32),v.history[i].height.div_ceil(32),None);
             dispatch(e,"exposure adaptation",&p.hist_adapt,&v.post.adapt,1,1,None);
         }
+        journal.end(e);
         let overlay_color=match src_idx{0=>&v.history[0],1=>&v.history[1],_=>&v.post.blur};
         encode_native_plugins(&mut self.native_plugins,crate::plugin::RenderStage::Overlay,e,&self.device,&self.queue,p,r,&v.depth,&v.motion,overlay_color,&b.plugin_frame[i],Some(journal));
         journal.add(Pass::Present);
+        journal.part(e,"transfer");
         encoded|=1<<9;
         self.present(e,"color grade and transfer",&p.present,&v.post.out[src_idx],display,k,render(9));
+        journal.end(e);
     }else{
         self.record_viewmodel(e,i,&v.color.view,ids);
         if let Some(display)=display{journal.add(Pass::Debug);self.present(e,"diagnostic output",&p.present,&v.post.debug,display,k,None);}
@@ -4136,7 +4209,9 @@ fn encode_kept_plugins(
             if let Some(j)=journal.as_deref_mut(){
                 j.add(Pass::NativePlugin(idx,stage));
             }
+            if let Some(marks)=journal.as_deref_mut().and_then(|j|j.marks.as_mut()){marks.begin(e,crate::gpu_parts::Name::Plugin(plugin.id(),stage.name()));}
             plugin.encode(stage,e,&ctx);
+            if let Some(j)=journal.as_deref_mut(){j.end(e);}
         }
     }
 }

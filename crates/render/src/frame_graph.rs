@@ -45,6 +45,8 @@ pub(super) enum Pass {
 #[derive(Default)]
 pub(super) struct Journal {
     order: Vec<Pass>,
+    /// The timestamps between passes, while somebody measures.
+    pub marks: Option<crate::marks::Marks>,
 }
 impl Journal {
     pub fn has_refraction(&self) -> bool {
@@ -67,6 +69,18 @@ impl Journal {
     }
     pub fn add(&mut self, pass: Pass) {
         self.order.push(pass);
+    }
+    /// The GPU time of what `e` records from here on goes to `name`, until the next part or [`Self::end`].
+    pub fn part(&mut self, e: &mut wgpu::CommandEncoder, name: &'static str) {
+        if let Some(marks) = &mut self.marks {
+            marks.begin(e, crate::gpu_parts::Name::Pass(name));
+        }
+    }
+    /// What `e` records from here on has no name.
+    pub fn end(&mut self, e: &mut wgpu::CommandEncoder) {
+        if let Some(marks) = &mut self.marks {
+            marks.end(e);
+        }
     }
     pub fn native_stages_for(&self, index: usize) -> Vec<&'static str> {
         self.order
