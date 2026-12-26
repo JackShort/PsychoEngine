@@ -386,9 +386,12 @@ impl View {
         }
     }
     /// Only ordinary live play can omit the lamp caster lists. A capture,
-    /// inspector or plugin can inspect geometry even when the shader uses proxies.
-    pub(super) fn needs_casters(&self, camera: &super::Camera, offline: bool, inspecting: bool, plugins: bool) -> bool {
-        self.maps || !camera.live || offline || inspecting || plugins || camera.audit || camera.debug != 0 || camera.tiles_only || camera.settle
+    /// inspector or audit can ask for the geometry even when shading uses
+    /// proxies. RenderPassCtx exposes the sun maps, light buffers and BVH,
+    /// never the CPU caster lists for lamp maps. Installed render plugins
+    /// (including ordinary particles) do not make this a diagnostic view.
+    pub(super) fn needs_casters(&self, camera: &super::Camera, offline: bool, inspecting: bool) -> bool {
+        self.maps || !camera.live || offline || inspecting || camera.audit || camera.debug != 0 || camera.tiles_only || camera.settle
     }
 }
 #[cfg(test)]
@@ -407,11 +410,10 @@ mod tests {
         };
         frame.shading[0] = view(false);
         let off = View::of(&frame);
-        let ordinary = |camera: &Camera| off.needs_casters(camera, false, false, false);
+        let ordinary = |camera: &Camera| off.needs_casters(camera, false, false);
         assert!(!ordinary(&player));
-        assert!(off.needs_casters(&player, true, false, false));
-        assert!(off.needs_casters(&player, false, true, false));
-        assert!(off.needs_casters(&player, false, false, true));
+        assert!(off.needs_casters(&player, true, false));
+        assert!(off.needs_casters(&player, false, true));
         assert!(ordinary(&Camera::default()));
         player.audit = true;
         assert!(ordinary(&player));
@@ -420,7 +422,7 @@ mod tests {
         assert!(ordinary(&player));
         player.debug = 0;
         frame.shading[0] = view(true);
-        assert!(View::of(&frame).needs_casters(&player, false, false, false));
+        assert!(View::of(&frame).needs_casters(&player, false, false));
     }
 }
 impl Atlas {

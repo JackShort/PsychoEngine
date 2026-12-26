@@ -2542,7 +2542,7 @@ pub fn draw_beside(&mut self,game:&Game,options:&str,meanwhile:&mut dyn FnMut())
       let haze_view=r.haze.view.map(|v|v.frustum);
       if let Some(v)=&mut r.world.visuals{v.set_haze(haze_view);}
       let lamp_view=local_shadow::View::of(&f);
-      let gather_lamps=lamp_view.needs_casters(&camera,offline,live_active||want_attr,!self.native_plugins.is_empty());
+      let gather_lamps=lamp_view.needs_casters(&camera,offline,live_active||want_attr);
       r.world.set_sun_cascades(frustums,center,quality.cascades.pair(),gather_lamps&&r.local.plan.faces>0,look);
       r.world.set_shadow_attribution(need_build_attr);
       if let Some(v)=&mut r.world.visuals{v.hold(&game.project,&r.world.manifest,&camera.held);v.allow_strands(quality.has(quality::STRANDS));v.set_wind(weather.x,camera.seconds);v.set_presentation_sim(sim_dt,offline||run.is_some(),sim_reset&&run.is_none());v.set_viewmodel_views(&vm_sights);v.set_bends(&f);v.set_presentation_preview(preview.clone());v.set_sun(&self.queue,&f,self.program.signals.baked);}
