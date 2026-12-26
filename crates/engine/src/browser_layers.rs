@@ -1,8 +1,5 @@
-//! Material layers that a game needs and a browser does not have.
-//!
-//! A build holds `art::material::MAX_LAYERS`. The player in a browser asks its
-//! graphics card for the layers that every browser has, and a scene that needs
-//! more does not start there.
+//! Warn when a scene needs more material layers than WebGPU guarantees.
+//! The actual adapter limit is known only when the browser player starts.
 use anyhow::Result;
 use art::material::{BROWSER_LAYERS, Layer};
 use serde_json::{Value, json};
@@ -16,7 +13,7 @@ fn needed(layers: &[Layer]) -> usize {
     layers.iter().map(|l| l.slot as usize + 1).max().unwrap_or(0)
 }
 
-/// Scenes with more layers than a browser has, the largest first. The files are
+/// Scenes over the WebGPU baseline, the largest first. The files are
 /// those of a build by name, and `initial` is the one that the game opens with.
 fn over<'a>(files: impl Iterator<Item = (&'a str, impl AsRef<[u8]>)>) -> Result<Vec<(String, usize)>> {
     let mut found = vec![];
@@ -43,7 +40,7 @@ pub(crate) fn sentence(textures: &Value) -> Option<String> {
     (needs > BROWSER_LAYERS as u64).then(|| {
         let most = most(textures);
         let most = if most.is_empty() { String::new() } else { format!(" Most of them come from {most}.") };
-        format!("a scene needs {needs} material layers, but a browser has {BROWSER_LAYERS}, so the game does not start there.{most} Combine small maps into one atlas, reuse maps between models, or make the game for the desktop.")
+        format!("a scene needs {needs} material layers. WebGPU guarantees {BROWSER_LAYERS}. The scene loads only on adapters with enough layers.{most} For wider support, combine small maps into one atlas or reuse maps between models.")
     })
 }
 /// The models and surfaces with the most layers, in words.
@@ -60,7 +57,7 @@ fn most(textures: &Value) -> String {
     rows.iter().take(NAMED).map(|(name, n)| format!("{name} ({n})")).collect::<Vec<_>>().join(", ")
 }
 
-/// One warning for a build that no browser can start. A build for the desktop gets none.
+/// One portability warning for the build. A desktop-only build gets none.
 pub(crate) fn warning<'a>(p: &world::Project, root: &Path, files: impl Iterator<Item = (&'a str, impl AsRef<[u8]>)>) -> Result<Option<Value>> {
     if p.budgets().is_native() {
         return Ok(None);
@@ -87,12 +84,12 @@ fn told(over: &[(String, usize)], most: &str) -> Value {
     let of = if scene == "initial" { "The scene".to_owned() } else { format!("The scene {scene}") };
     let more = match over.len() - 1 {
         0 => String::new(),
-        1 => " One more scene has too many as well.".into(),
-        n => format!(" {n} more scenes have too many as well."),
+        1 => " One more scene exceeds the baseline.".into(),
+        n => format!(" {n} more scenes exceed the baseline."),
     };
     let most = if most.is_empty() { String::new() } else { format!(" Most of them come from {most}.") };
     json!({"severity":"warning","kind":"browser_material_layers","target":"assets",
-        "message":format!("{of} needs {layers} material layers, but a browser has {BROWSER_LAYERS}. The game does not start in a browser. A desktop game can have {}.{more}{most}", art::material::MAX_LAYERS),
+        "message":format!("{of} needs {layers} material layers. WebGPU guarantees {BROWSER_LAYERS}. The browser player requests up to {} on supported adapters. Devices with fewer layers than required cannot load this scene.{more}{most}", art::material::MAX_LAYERS),
         "hint":"Combine small maps into one atlas or reuse maps between models. build.plan with usage:true lists who holds which layers. A game that is only for the desktop sets game.budgets.target to \"native\".",
         "limit":BROWSER_LAYERS,"count":over.len(),
         "scenes":over.iter().take(32).map(|(scene,layers)|json!({"scene":scene,"layers":layers})).collect::<Vec<_>>()})
@@ -109,7 +106,7 @@ mod tests {
     }
 
     #[test]
-    fn a_scene_with_more_layers_than_a_browser_has_is_named() {
+    fn a_scene_above_the_webgpu_baseline_is_named() {
         let all = |count: u32| (0..count).collect::<Vec<_>>();
         let files = [
             ("levels/a/scenery.json", index(&all(300))),
@@ -123,7 +120,7 @@ mod tests {
         let told = exported(files(0)).unwrap().unwrap();
         assert_eq!(told["scenes"], json!([{"scene":"levels/c","layers":401},{"scene":"levels/a","layers":300},{"scene":"initial","layers":257}]));
         let message = told["message"].as_str().unwrap();
-        assert!(message.starts_with("The scene levels/c needs 401 material layers, but a browser has 256.") && message.contains("2 more scenes"), "{message}");
+        assert!(message.starts_with("The scene levels/c needs 401 material layers. WebGPU guarantees 256. The browser player requests up to 2016 on supported adapters.") && message.contains("2 more scenes"), "{message}");
         let told = exported(files(3)).unwrap().unwrap();
         assert!(told["message"].as_str().unwrap().starts_with("The scene needs 257 "), "{told}");
         assert_eq!(exported([("scenery.json", index(&all(256)))].into_iter()).unwrap(), None);
@@ -143,7 +140,7 @@ mod tests {
         assert_eq!(sentence(&textures), None);
         textures["browser"]["needs"] = json!(259);
         let said = sentence(&textures).unwrap();
-        assert!(said.contains("needs 259 material layers, but a browser has 256"), "{said}");
+        assert!(said.contains("needs 259 material layers. WebGPU guarantees 256."), "{said}");
         assert!(said.contains("from surfaces such as moss, slate, sand, … (130), hut (120), tower (9)."), "{said}");
     }
 }

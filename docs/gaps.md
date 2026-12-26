@@ -8,7 +8,7 @@ Open work on the engine: requests from the games, follow-ups from finished work,
 - **Paths.** `forest/…` is in the game project (Stillwater and Dreadnaught), not in this repository. Its `work/` folder holds generated evidence that may exist on one machine only, so each item says how to see the problem again.
 - **Size.** Small is about one file, medium is one subsystem with tests, large needs a design first.
 
-ER-108 blocks live editing of Meridian in the browser. Items marked *optional* have a workaround or an accepted limit.
+Items marked *optional* have a workaround or an accepted limit.
 
 ## Suggested order
 
@@ -100,30 +100,18 @@ Use the same interpolation fraction for effects and the camera, as the network p
 
 *Investigating.* On 3ebafbff with the layer fix, run the full first battle in Chrome 151 through `runtime.open` (1440×900, standard, editable). Follow Start, Begin Invasion, Washington DC, Invade. A single local instance measured 178 frame intervals averaging 147 ms. `runtime.window` reports 129 ms in the worker, including 73 ms in advance, 36 ms in instances, and 18 ms on the GPU measured independently. Inspect `web/runtime.mjs`, world tick costs and the renderer’s instance preparation. Compare the same scene and view in an uninstrumented player and on desktop before assigning causes. Use the desktop player in the meantime. Preserve content, play speed, timing and detail in the comparison.
 
-### ER-110 · Local CLI picks an incompatible Chromium ahead of the installed browser · Owner: Codex (Meridian)
-
-*Blocks browser play on this Mac.* On 3ebafbff and 18e64e398, `scripts/with-env` sets `CHROMIUM` from the Playwright cache even for `pe`. With Chrome for Testing 147.0.7727.15 cached and the engine's locked Chromium installed, run `pe browser status` with no browser variables set. It reports 147 as explicit. Open Washington in the F1 editor after ER-108. The first indirect dispatch in `cut casters` fails with `ImmediateAddressSpace feature is not enabled` and an invalid command buffer.
-
-A separate WebGPU test with one empty compute shader, workgroup size 1 and indirect counts [1,1,1] fails the same way on that build at both 256 and 2,016 layers. Direct dispatch passes. On Chrome 150.0.7871.130 both pass. Setting `CHROMIUM` to that browser allowed Washington to load and play. Have the CLI use its managed browser by default. Verify the locked browser in Washington and preserve explicit overrides.
-
 ## Streaming and materials
-
-### ER-108 · Request the layers the browser adapter supplies · Owner: Codex (Meridian)
-
-*Blocking live play.* On 3ebafbff, open Meridian’s Washington in the WebGPU editor (`runtime.open --editable`, build `8eef87a5096c39afcdb0`). It stops at tick 0 with `scene needs 2002 material layers, device supports 256`. The native player loads the same level. A local Chrome test on Apple Metal returned 2,048 layers from the adapter, 256 from the default device and 2,048 when requested explicitly.
-
-At 2bef1633e, `web_model_limits` in `crates/render/src/render.rs` still leaves the default in place. Request the supported array depth up to the engine limit, keep the check in `Materials::new`, and distinguish guaranteed capacity from available capacity in the build warnings. Check a baseline adapter, a larger adapter and the complete level in the editor. Until verified, use the native match. ER-51 covers hardware that really lacks the layers.
 
 ### ER-51 · More than 256 distinct materials in a browser
 
-*Large, optional.* An export holds 2,016 distinct texture layers (`MAX_LAYERS` in `crates/art/src/material.rs`), and the desktop player can use them all. A browser gets a device with the default limit of 256 texture layers (`web_model_limits` in `crates/render/src/render.rs`), so a game with more doesn't start there: `scene needs … material layers, device supports 256`. `build.plan`, the build and `export.web` [warn about it](delivery.md#check-the-asset-and-texture-budget-before-a-build). A higher limit where the browser's graphics card has one is small too. Four forest regions use 187. Memory budgets, eviction and fallback are already on `main` (see [graphics memory](graphics-memory.md)).
+*Large, optional.* An export holds 2,016 distinct texture layers (`MAX_LAYERS` in `crates/art/src/material.rs`). The browser player asks for as many as the adapter supplies up to that limit (`web_model_limits` in `crates/render/src/render.rs`). WebGPU guarantees only 256. A game that exceeds the adapter's limit still stops at startup. `build.plan`, the build and `export.web` [warn about the portability risk](delivery.md#check-the-asset-and-texture-budget-before-a-build). Four forest regions use 187. Memory budgets, eviction and fallback are already on `main` (see [graphics memory](graphics-memory.md)).
 
 **A start exists** as commit `ecbe9a64` on the branch `claude/er51-material-residency` on `origin`. It was never compiled or run. It holds the layer pool with 6 tests (nothing uses it yet), 12-bit material IDs per instance, linked IDs in `relief.rs`, and the shader side in `main.wgsl`, `material_virtual.wgsl`, `virtual_gather.wgsl` and `material_detail.wgsl`. Its paths are from before the renderer moved to `crates/render`.
 
 **Design**
 
 - A material's slot is its ID in the level and never changes. The array layer with its pixels is a separate number in its table entry, so moving a material is one table write.
-- A level with up to 256 layers works exactly as today. One with more is "paged", chosen by a constant when the shaders are linked, so ordinary levels pay nothing.
+- A level that fits the device works exactly as today. One with more layers is "paged", chosen by a constant when the shaders are linked, so ordinary levels pay nothing.
 - The first layers form an atlas with a 32-texel tile for every material, always resident. A material without a layer draws its tile: right colour and cutout, less detail, never another material's texture.
 - The other layers go to what covers most of the screen. A layer passes on from the material longest out of view, after 30 frames. One on screen loses its layer only to one covering 4 times as much, and not in its first 120 frames.
 - Texels and table are written between frames, and the table names a layer only when all of it is written.

@@ -1361,10 +1361,9 @@ type Canvas=web_sys::OffscreenCanvas;
 fn surface_target(canvas:Canvas)->w::SurfaceTarget<'static>{w::SurfaceTarget::OffscreenCanvas(canvas)}
 #[cfg(not(target_arch="wasm32"))]
 use native::{Canvas,surface_target};
-// The default WebGPU device can be smaller than its adapter. Ask only for
-// the two buffer limits used by this scene's model pages, as blocks of vertices
-// and words of indices. Shaders read both as storage. Cluster eviction may
-// shrink either allocation further, so leave the final check to Visuals::new.
+// The default WebGPU device can be smaller than its adapter. Size storage
+// buffers for this scene's model pages. Cluster eviction may shrink either
+// allocation further, so leave the final check to Visuals::new.
 #[cfg(any(target_arch = "wasm32", test))]
 fn web_model_limits(adapter: &w::Limits, pages: impl Iterator<Item = (u32, u32)>) -> w::Limits {
     let (blocks, words) = pages.fold((0u64, 0u64), |(v, i), (nv, ni)| {
@@ -1372,6 +1371,10 @@ fn web_model_limits(adapter: &w::Limits, pages: impl Iterator<Item = (u32, u32)>
     });
     let bytes = blocks.saturating_mul(crate::visual::BLOCK as u64).max(words.saturating_mul(4));
     let mut limits = w::Limits::default();
+    // One device serves later levels and live edits too. This limit reserves
+    // no memory: Materials::new allocates only the layers each scene needs.
+    limits.max_texture_array_layers = adapter.max_texture_array_layers
+        .min(art::material::MAX_LAYERS as u32);
     limits.max_buffer_size = limits.max_buffer_size.max(bytes).min(adapter.max_buffer_size);
     limits.max_storage_buffer_binding_size = limits.max_storage_buffer_binding_size
         .max(bytes).min(adapter.max_storage_buffer_binding_size).min(limits.max_buffer_size);
@@ -1436,6 +1439,18 @@ fn web_model_limits_follow_scene_and_adapter() {
     assert_eq!(capped.max_buffer_size, large.max_buffer_size);
     assert_eq!(capped.max_storage_buffer_binding_size, large.max_storage_buffer_binding_size);
 }
+
+#[test]
+fn web_model_limits_request_supported_material_layers_even_on_a_small_first_level() {
+    let base = w::Limits::default();
+    let ceiling = art::material::MAX_LAYERS as u32;
+    for (available, expected) in [(256, 256), (1024, 1024), (2002, 2002), (2048, ceiling)] {
+        let adapter = w::Limits { max_texture_array_layers: available, ..base.clone() };
+        let actual = web_model_limits(&adapter, std::iter::empty());
+        assert_eq!(actual, w::Limits { max_texture_array_layers: expected, ..base.clone() });
+    }
+}
+
 /// A browser keeps the device of its first level, and a later level can have
 /// far more pages.
 #[test]
@@ -1519,6 +1534,7 @@ async fn connect_surface(canvas:Option<Canvas>,w:u32,h:u32,options:&ConnectOptio
       let granted=device.limits();
       device_info["limits"]=json!({
          "maxTextureDimension2d":granted.max_texture_dimension_2d,
+         "maxTextureArrayLayers":granted.max_texture_array_layers,
          "maxStorageBuffersPerShaderStage":granted.max_storage_buffers_per_shader_stage,
          "maxSampledTexturesPerShaderStage":granted.max_sampled_textures_per_shader_stage,
          "maxBufferSize":granted.max_buffer_size,

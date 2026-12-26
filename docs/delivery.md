@@ -44,9 +44,11 @@ Part of the report for a game with 99 assets, with most rows left out:
 
 `usage.source` counts every asset in the project, used or not. `limit` is `game.budgets.assets.totalBytes`, or `null` when the project sets none. `users` is the number of places that refer to the asset; one with 0 can be removed.
 
-`usage.textures` counts material layers. A build holds 2,016 unique ones. **A browser holds 256**, and a game with more does not start there: `scene needs … material layers, device supports 256`. `browser.needs` is what the fullest level takes on the graphics card, and `browser.limit` what a browser has. It can be more than `unique`, because a slot that you left free below another one counts too.
+`usage.textures` counts material layers. A build holds 2,016 unique ones. **WebGPU guarantees 256**. The browser player requests as many as the adapter supports, up to 2,016. It keeps that device across level changes and live edits. Each scene allocates only the layers it needs.
 
-Three places warn when it is too much, unless `game.budgets.target` is `"native"`: `webPortabilityWarnings` of `build.plan` with `usage:true`, and `warnings` of a finished build and of `export.web`. The first two name the models and surfaces with the most layers. A build does not fail for it, since the same build can become a desktop game.
+`browser.limit` is the portable baseline. `browser.needs` is the largest layer count required by any level. It can exceed `unique` because unused slots below the highest slot count too. A device with fewer layers than a scene needs cannot load it and reports `scene needs … material layers, device supports …`.
+
+Three places warn when a scene exceeds the baseline, unless `game.budgets.target` is `"native"`: `webPortabilityWarnings` of `build.plan` with `usage:true`, and `warnings` of a finished build and of `export.web`. The first two name the models and surfaces with the most layers. The build still succeeds. Test the largest scene on each target device.
 
 - `stored` counts each model's layers separately. `unique` is what remains once export has pooled identical layers, and is the number the limit applies to. `over` is the excess.
 - Models are listed if a `Visual` in the scene uses them, as in export. `layers` is what the model stores and `onlyHere` how many of those no other model has. Models are sorted by `onlyHere`, since removing or merging those layers is what frees slots.

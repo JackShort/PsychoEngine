@@ -239,7 +239,7 @@ mod tests{
             (include_str!("recipes/gameplay.d.ts"),format!("At most {volumes} at once, {} of them drawn",world::MAX_BENDS)),
             (network,format!("sealed build for up to {seats} seats")),
             (network,format!("multiplayer listener for up to {seats} seats")),
-            (include_str!("../../../docs/delivery.md"),format!("A build holds {} unique ones. **A browser holds {}**",comma(art::material::MAX_LAYERS),art::material::BROWSER_LAYERS)),
+            (include_str!("../../../docs/delivery.md"),format!("A build holds {} unique ones. **WebGPU guarantees {}**",comma(art::material::MAX_LAYERS),art::material::BROWSER_LAYERS)),
         ]{
             assert!(text.contains(&said),"no text says \"{said}\"");
         }
