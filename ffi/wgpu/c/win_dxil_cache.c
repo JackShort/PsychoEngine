@@ -2,7 +2,7 @@
  *
  * Pure C23 COM proxy replacing `crates/render/src/dxil_cache.rs`:
  * - Exported from `targets/player-desktop` via `/EXPORT:DxcCreateInstance`.
- * - `WGPUInstanceExtras.dxcPath` points at the executable itself (`GetModuleFileNameW(NULL)`).
+ * - The path of the compiler (`context_create`) points at the executable itself (`GetModuleFileNameW(NULL)`).
  * - Wraps the real `dxcompiler.dll` `IDxcCompiler3` + `IDxcVersionInfo`, caching signed DXBC
  *   containers (`DXBC` header + non-zero 16-byte signature digest at bytes 4..20) under
  *   `%LOCALAPPDATA%\PsychoEngine\shader-cache` (or `PSYCHOENGINE_SHADER_CACHE`, `off` disables)
@@ -11,7 +11,7 @@
  *   `crates/render/src/dxil_cache.rs::DxilStats`.
  */
 #if defined(_WIN32)
-#include "pe_wgpu_shim.h"
+#include <stdint.h>
 
 #include <windows.h>
 #include <objbase.h>
@@ -27,6 +27,15 @@ static _Atomic uint64_t g_dxil_misses           = 0u;
 static _Atomic uint64_t g_dxil_unsigned_skipped = 0u;
 static _Atomic uint64_t g_dxil_compile_us       = 0u;
 static _Atomic uint64_t g_dxil_read_us          = 0u;
+
+/* As in raw.blood. */
+typedef struct PeWgpuDxilStats {
+    uint64_t hits;
+    uint64_t misses;
+    uint64_t unsigned_skipped;
+    uint64_t compile_us;
+    uint64_t read_us;
+} PeWgpuDxilStats;
 
 static _Thread_local PeWgpuDxilStats tl_dxil = { 0 };
 
@@ -80,7 +89,7 @@ static bool pe_dxil_is_signed(const uint8_t *dxil, size_t len) {
     return false;
 }
 
-/* Exported COM factory intercepted by wgpu-native when WGPUInstanceExtras.dxcPath == current_exe().
+/* Exported COM factory that wgpu loads when the compiler's path is this executable.
  * Delegates to dxcompiler.dll; Phase 3 wires full IDxcCompiler3 vtable wrapper around cache_dir.
  */
 __declspec(dllexport)

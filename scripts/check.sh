@@ -37,6 +37,7 @@ require_venom() {
 
 run_fast() {
   require_venom
+  "$ROOT/scripts/wgpu.sh"
   echo "==> [fast] venom check --all-errors (packages, plugins, ffi, targets)"
   (cd "$ROOT" && "$VENOM_BIN" check --all-errors --db "$VENOM_DB" packages/ plugins/ ffi/ targets/)
 

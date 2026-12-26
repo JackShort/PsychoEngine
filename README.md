@@ -12,7 +12,7 @@ An agent-first **Venom and WebGPU** engine for **games, real-time simulation, an
 
 No visual editor, no cloud service, no arbitrary host code: agents get compile-time confined Venom scripts (`caps: []` + `@deterministic` + `--fuel`), transactional revisions, warm WebGPU previews, and one bit-exact deterministic 60 Hz 3D world with three outputs:
 
-- **Play it** — real-time WebGPU games exported as standalone static browser builds (100% pure-Venom `wasm32` with `0` host imports, interpolated up to 120 FPS; no backend or LLM required) or native `SDL3` + `wgpu-native` desktop apps.
+- **Play it** — real-time WebGPU games exported as standalone static browser builds (100% pure-Venom `wasm32` with `0` host imports, interpolated up to 120 FPS; no backend or LLM required) or native `SDL3` + `wgpu` desktop apps.
 - **Simulate it** — faster-than-real-time headless physics (`SimPool` spin-then-park solver), counterfactual forks (`run.fork`, `run.intervene`), and telemetry sweeps (`run.measure`).
 - **Film it** — 24 FPS multi-shot virtual production with lens/DoF/shutter control, shot lighting, actor direction, and linear OpenEXR + stereo WAV masters.
 
@@ -28,13 +28,13 @@ Psycho Engine runs on the **Venom v4** compiler toolchain (`~/.blood/bin/venom`,
 
 - **Core & Plugins (`packages/*`, `plugins/*`):** 100% pure Venom (`caps: []`, zero `std.Unsafe`, zero FFI) with `--fp-strict` IEEE-754 determinism, `@deterministic` effect enforcement, `--fuel` step metering, `@pod`/`@gpu_layout` + `@derive(abi.Wgsl)` lockstep, `@component`/`@state`/`@world_coord` floating-origin rebasing, `@derive(std.SoA4)` + `SimPool` parallel physics, and all **22/22 compiled Tier 1 plugins**, **6/6 pure-Venom Tier 2 kits (`pe-kits`)**, **4/4 shipped example games (`pe-examples`)**, and **`pe-verify`** (finite-state model checking + shrinking PBT).
 - **Pure-Venom Scripting (`packages/pe-script/`):** Retires Psychoscript completely in favor of Baku-style `pe run *.venom` scripting — boilerplate-free `.venom` modules compiled into BLAKE3-cached `cdylib`s (`.dylib`/`.so`/`.dll`) with `world.ScriptAbiTag` / `--state-type` layout guards, `dlopen`ed in-place under atomic `checkpoint()` + rollback, confined via `caps: []` + `@deterministic`, and bounded by deterministic `--fuel` loop-backedge step metering.
-- **Isolated Native FFI (`ffi/*`):** Thin `allow_ffi: true` C shims strictly for native `wgpu-native`, `SDL3`, author-only codecs, audited TLS/QUIC, and OS crash/SEH handlers — **zero FFI and zero Rust staticlibs on `wasm32`**.
+- **Isolated Native FFI (`ffi/*`):** Thin `allow_ffi: true` shims strictly for native `wgpu` (`ffi/wgpu/native`, the one Rust library), `SDL3`, author-only codecs, audited TLS/QUIC, and OS crash/SEH handlers — **zero FFI and zero Rust staticlibs on `wasm32`**.
 
 | Metric | Legacy Rust Baseline | Venom v4 (`blood/`) | Improvement |
 | --- | ---: | ---: | ---: |
 | `pe` CLI + MCP host (22/22 plugins, `macos-arm64`) | `103.47 MiB` | **`10.27 MiB`** | **`10.08×` smaller (`-90.1%`)** |
 | `player-web.wasm.br` (15 runtime plugins + full `render` + `interface`) | `4.42 MiB` (`392` host imports) | **`1.28 MiB`** (**`0` host imports**) | **`3.47×` smaller (`-71.2%`)** |
-| `player-desktop` (`SDL3` + `wgpu-native`, 15 runtime plugins) | — | **`6.86 MiB`** (`20.93 s` build) | Native Metal/Vulkan/D3D12 |
+| `player-desktop` (`SDL3` + `wgpu`, 15 runtime plugins) | — | **`6.86 MiB`** (`20.93 s` build) | Native Metal/Vulkan/D3D12 |
 | Cold `--release` build (`pe`) | `416 s` | **`56 s`** (warm `5.98 s`) | **`7.43×` faster (`-86.5%`)** |
 | Warm workspace typecheck (`venom check`) | `41.0 s` (`cargo check`) | **`1.81 s`** (cold `22.4 s`) | **`22.6×` faster warm** |
 
@@ -112,7 +112,7 @@ Set up Psycho Engine, an agent-first Venom and WebGPU engine for games, simulati
 
 ## Authoring, scripting, and rendering
 
-The compiled **Venom** host (`targets/pe` + `packages/engine`) validates project edits, tracks transactional revisions on private session branches, compiles confined `.venom` scripts via `pe-script`, and cooks assets. A freestanding **pure-Venom WebAssembly player** (`targets/player-web`, `0` host imports) and **native `SDL3` + `wgpu-native` desktop player** (`targets/player-desktop`) run identical bit-exact 60 Hz simulation (interpolated up to 120 FPS on screen), portable UI (`interface`), animation, spatial audio, and WebGPU rendering through `pe-gpu-abi`. The same core runs faster-than-real-time headless routes and experiments (`run.step`, `run.fork`, `run.intervene`, `run.measure`), warm agent previews, live development inspection, and standalone static browser exports. No visual editor, cloud service, or language model is needed to run an exported game or simulation.
+The compiled **Venom** host (`targets/pe` + `packages/engine`) validates project edits, tracks transactional revisions on private session branches, compiles confined `.venom` scripts via `pe-script`, and cooks assets. A freestanding **pure-Venom WebAssembly player** (`targets/player-web`, `0` host imports) and **native `SDL3` + `wgpu` desktop player** (`targets/player-desktop`) run identical bit-exact 60 Hz simulation (interpolated up to 120 FPS on screen), portable UI (`interface`), animation, spatial audio, and WebGPU rendering through `pe-gpu-abi`. The same core runs faster-than-real-time headless routes and experiments (`run.step`, `run.fork`, `run.intervene`, `run.measure`), warm agent previews, live development inspection, and standalone static browser exports. No visual editor, cloud service, or language model is needed to run an exported game or simulation.
 
 Every mutation checks its base revision and requires a fresh `requestKey` (reuse a key only for an identical retry). Private branches isolate concurrent writers; `branch.merge` promotes changes to `main` and `workspace.sync` writes checked files to disk.
 
@@ -227,12 +227,12 @@ For the separately built reference collection, use `../outputs/play213` as the d
 
 ## Build from source
 
-Requires the **Venom v4 toolchain** (`~/.blood/bin/venom`, built from `/Users/aster/Documents/venom`; override with `VENOM_BIN` / `BLOOD_STD_STORE`), `wasm-ld` (LLD) for `wasm32-unknown-unknown` browser builds, and a C/C++ compiler with native `SDL3` / `wgpu-native` / OpenSSL libraries for native targets. **Zero Rust, Cargo, or `wasm-bindgen-cli` dependencies are required.** Local browser checks optionally use Node 24+, Playwright, and Python 3.9+ (none are needed by exported games). Film MP4 encoding on non-macOS hosts additionally uses FFmpeg.
+Requires the **Venom v4 toolchain** (`~/.blood/bin/venom`, built from `/Users/aster/Documents/venom`; override with `VENOM_BIN` / `BLOOD_STD_STORE`), `wasm-ld` (LLD) for `wasm32-unknown-unknown` browser builds, and a C/C++ compiler with native `SDL3` / OpenSSL libraries for native targets. Rust 1.88 or newer builds the graphics library of the desktop player, `scripts/wgpu.sh`; browser builds need no Rust. Local browser checks optionally use Node 24+, Playwright, and Python 3.9+ (none are needed by exported games). Film MP4 encoding on non-macOS hosts additionally uses FFmpeg.
 
 ```sh
 ./scripts/build.sh              # Build release Venom `pe` CLI + 0-import `player-web` Wasm player
 ./scripts/wasm.sh               # Build freestanding `player-web` wasm32-unknown-unknown (.wasm / .wasm.br)
-./scripts/native.sh             # Build native `player-desktop` (SDL3 + wgpu-native) & headless preview worker
+./scripts/native.sh             # Build native `player-desktop` (SDL3 + wgpu) & headless preview worker
 ./pe doctor
 ./pe --version
 ```

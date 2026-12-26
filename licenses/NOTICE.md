@@ -8,7 +8,7 @@ Node.js, Playwright Core, and Chromium are provisioned separately. Demo games, e
 
 ## Architecture Summary
 
-- **Venom Workspace (`workspace.blood`):** 51 packages (zero Rust crates, zero `Cargo.lock`, zero `wasm-bindgen`).
+- **Venom Workspace (`workspace.blood`):** 51 packages (zero `wasm-bindgen`). Its one Rust library is wgpu, `ffi/wgpu/native`, with the crates in `ffi/wgpu-crates.txt`.
 - **Browser WebGPU Player (`player-web`, `wasm32-unknown-unknown`):** 28 packages (10 core, 15 runtime plugins, vendored `pkg/{abi,gpu}`), `0` C-FFI packages, `0` Rust crates, `0` host imports. See [web/THIRD-PARTY-NOTICES.txt](web/THIRD-PARTY-NOTICES.txt).
 - **Desktop Player (`player-desktop`):** 34 packages (10 core, 15 runtime plugins, vendored `pkg/*`, 5 isolated `ffi/*` shims). See [native/NATIVE-THIRD-PARTY-NOTICES.txt](native/NATIVE-THIRD-PARTY-NOTICES.txt).
 - **Native CLI & MCP Daemon (`pe`):** 37 packages (10 core, 22 plugins, vendored `pkg/{abi,gpu}`, 2 isolated `ffi/*` shims + `pe-script` dynamic loader).
@@ -48,7 +48,7 @@ For Windows releases shipping `dxcompiler.dll`, also verify Microsoft's shader c
 | Library | FFI Shim | Requirement | Uses | License | Notices |
 |---|---|---|---|---|---|
 | [SDL3 3.4](https://github.com/libsdl-org/SDL) | `pe.ffi.sdl3` | Required | desktop | Zlib | [sdl3-zlib.txt](ffi/sdl3-zlib.txt) |
-| [wgpu-native v27.0.4.1](https://github.com/gfx-rs/wgpu-native) | `pe.ffi.wgpu` | Optional | desktop | MIT OR Apache-2.0 | [wgpu-native-mit.txt](ffi/wgpu-native-mit.txt) · [wgpu-native-apache-2.0.txt](ffi/wgpu-native-apache-2.0.txt) |
+| [wgpu 31.0.1](https://github.com/gfx-rs/wgpu) | `pe.ffi.wgpu` | Required | desktop | MIT OR Apache-2.0 | [wgpu-mit.txt](ffi/wgpu-mit.txt) · [wgpu-apache-2.0.txt](ffi/wgpu-apache-2.0.txt) · [wgpu-crates.txt](ffi/wgpu-crates.txt) |
 | [OpenSSL 3.x](https://github.com/openssl/openssl) | `pe.ffi.net-tls` | Required | native, desktop | Apache-2.0 | [openssl-apache-2.0.txt](ffi/openssl-apache-2.0.txt) |
 | [BoringSSL optional-tls-alternative](https://boringssl.googlesource.com/boringssl) | `pe.ffi.net-tls` | Optional | native, desktop | ISC AND OpenSSL AND MIT | [boringssl-license.txt](ffi/boringssl-license.txt) |
 | [MsQuic optional](https://github.com/microsoft/msquic) | `pe.ffi.net-tls` | Optional | native, desktop | MIT | [msquic-mit.txt](ffi/msquic-mit.txt) |

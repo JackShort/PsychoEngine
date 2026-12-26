@@ -99,7 +99,7 @@ def source_digest(root=ROOT):
         if not path.is_dir():
             continue
         for at, dirs, files in os.walk(path):
-            dirs[:] = [d for d in dirs if not d.startswith(".") and d not in ("tests", "target")]
+            dirs[:] = [d for d in dirs if not d.startswith(".") and d not in ("tests", "target", "lib")]
             names += [
                 (Path(at) / f).relative_to(root).as_posix()
                 for f in files
@@ -158,7 +158,7 @@ def write_notices(triple, out_path):
         "=" * (37 + len(triple)),
         "",
         "Pure-Venom desktop player (targets/player-desktop) with isolated C-FFI shims",
-        "(SDL3, wgpu-native, codecs, OpenSSL/net-tls, POSIX/Win32 crash handler).",
+        "(SDL3, wgpu, codecs, OpenSSL/net-tls, POSIX/Win32 crash handler).",
         "",
     ]
     for candidate in (ROOT / "LICENSE", ROOT / "THIRD-PARTY-NOTICES.txt"):

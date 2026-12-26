@@ -1,5 +1,5 @@
 /// Native GPU backend executing `pe-gpu-abi`'s 36-opcode `CommandStream` directly on real
-/// vendored `wgpu-native` (`Apple Metal` on macOS arm64), compiling real PsychoEngine WGSL shaders,
+/// `wgpu` (`Apple Metal` on macOS arm64), compiling real PsychoEngine WGSL shaders,
 /// dispatching real Metal compute + 3D lit scene/ocean render passes, reading back real GPU RGBA8
 /// pixels via 256-byte row-aligned `MapRead`, and querying live macOS Metal VRAM telemetry.
 namespace pe_player_desktop
@@ -159,13 +159,13 @@ pub fn NativeGpuBackend.open_headless(
         if pe.ffi.wgpu.WgpuRaw.context_adapter_info(wgpu_ctx, mut info) == 0i32 {
             gpu_adapter = adapter_name_str(info)
             if info.backend == pe.ffi.wgpu.BACKEND_METAL {
-                gpu_backend = "wgpu-native-metal"
+                gpu_backend = "wgpu-metal"
             } else if info.backend == pe.ffi.wgpu.BACKEND_VULKAN {
-                gpu_backend = "wgpu-native-vulkan"
+                gpu_backend = "wgpu-vulkan"
             } else if info.backend == pe.ffi.wgpu.BACKEND_DX12 {
-                gpu_backend = "wgpu-native-dx12"
+                gpu_backend = "wgpu-dx12"
             } else {
-                gpu_backend = "wgpu-native"
+                gpu_backend = "wgpu"
             }
         }
     }
@@ -183,7 +183,7 @@ pub fn NativeGpuBackend.open_headless(
     }
 }
 
-/// Opens a live windowed `wgpu-native` Metal/Vulkan/DX12 backend bound to an SDL3 native surface
+/// Opens a live windowed `wgpu` Metal/Vulkan/DX12 backend bound to an SDL3 native surface
 /// (`CAMetalLayer` on macOS, `HWND` on Windows, `wl_surface`/X11 window on Linux).
 pub fn NativeGpuBackend.open_surface(
     surf: pe.ffi.sdl3.PeSdlSurfaceHandles,
@@ -191,7 +191,7 @@ pub fn NativeGpuBackend.open_surface(
 ) -> Result<NativeGpuBackend, str> needs { pe.ffi.wgpu.WgpuRaw, pe.ffi.wgpu.MetalVramObjc, objc.ObjcArc } {
     pe.ffi.wgpu.elevate_pipeline_compiler_thread()
     if pe.ffi.wgpu.WgpuRaw.has_native_backend() == 0u32 {
-        return .Err("wgpu-native backend not compiled in; cannot open live GPU surface")
+        return .Err("wgpu backend not compiled in; cannot open live GPU surface")
     }
     let probed = pe.ffi.wgpu.probe_macos_metal_vram()
     let card_memory: Option<pe.ffi.wgpu.PeWgpuCardMemory> = match probed {
@@ -212,23 +212,23 @@ pub fn NativeGpuBackend.open_surface(
         pe.ffi.wgpu.MEMORY_HINT_PERFORMANCE,
     )
     if wgpu_ctx == 0u64 {
-        return .Err("wgpu-native failed to create surface GPU context")
+        return .Err("wgpu failed to create surface GPU context")
     }
 
     let info = pe.ffi.wgpu.PeWgpuAdapterInfo {
         backend: 0u32, card_kind: 0u32, vendor_id: 0u32, device_id: 0u32,
         features: 0u32, name_len: 0u32, name: [0u8; 96],
     }
-    let gpu_backend = "wgpu-native"
+    let gpu_backend = "wgpu"
     let gpu_adapter = "unknown"
     if pe.ffi.wgpu.WgpuRaw.context_adapter_info(wgpu_ctx, mut info) == 0i32 {
         gpu_adapter = adapter_name_str(info)
         if info.backend == pe.ffi.wgpu.BACKEND_METAL {
-            gpu_backend = "wgpu-native-metal"
+            gpu_backend = "wgpu-metal"
         } else if info.backend == pe.ffi.wgpu.BACKEND_VULKAN {
-            gpu_backend = "wgpu-native-vulkan"
+            gpu_backend = "wgpu-vulkan"
         } else if info.backend == pe.ffi.wgpu.BACKEND_DX12 {
-            gpu_backend = "wgpu-native-dx12"
+            gpu_backend = "wgpu-dx12"
         }
     }
 
@@ -246,7 +246,7 @@ pub fn NativeGpuBackend.open_surface(
     }
     if pe.ffi.wgpu.WgpuRaw.context_configure_surface(wgpu_ctx, scfg) != 0i32 {
         pe.ffi.wgpu.WgpuRaw.context_destroy(wgpu_ctx)
-        return .Err("wgpu-native failed to configure CAMetalLayer surface")
+        return .Err("wgpu failed to configure CAMetalLayer surface")
     }
 
     .Ok(NativeGpuBackend {
@@ -305,7 +305,7 @@ pub fn NativeGpuBackend.render_surface_frame(
         return .Err("surface backend not active")
     }
     if b.is_device_lost() {
-        return .Err("wgpu-native device lost during windowed render")
+        return .Err("wgpu device lost during windowed render")
     }
 
     pe.ffi.wgpu.WgpuRaw.clear_resources(b.wgpu_ctx)
@@ -413,7 +413,7 @@ pub fn NativeGpuBackend.is_device_lost(b: NativeGpuBackend) -> bool needs { pe.f
     pe.ffi.wgpu.WgpuRaw.context_is_device_lost(b.wgpu_ctx) != 0u32
 }
 
-/// Compiles an arbitrary WGSL shader module directly on the live hardware GPU (`wgpu-native`).
+/// Compiles an arbitrary WGSL shader module directly on the live hardware GPU (`wgpu`).
 pub fn NativeGpuBackend.compile_wgsl_shader(
     b: NativeGpuBackend,
     label: str,
@@ -425,14 +425,14 @@ pub fn NativeGpuBackend.compile_wgsl_shader(
 }
 
 /// Decodes and dispatches one encoded `pe_gpu_abi.CommandStream` frame onto the native backend,
-/// validating every opcode packet and verifying defensive `wgpu-native` device state.
+/// validating every opcode packet and verifying defensive `wgpu` device state.
 pub fn NativeGpuBackend.dispatch_frame(
     mut b: NativeGpuBackend,
     header: pe_gpu_abi.FrameHeader,
     stream: pe_gpu_abi.CommandStream,
 ) -> Result<NativeDispatchStats, str> needs { pe.ffi.wgpu.WgpuRaw } {
     if b.is_device_lost() {
-        return .Err("wgpu-native device lost before dispatch")
+        return .Err("wgpu device lost before dispatch")
     }
     if header.abi_version != pe_gpu_abi.ABI_VERSION {
         return .Err("ABI version mismatch")
@@ -522,7 +522,7 @@ priv fn fnv1a_u32(bytes: [u8]) -> u32 {
 }
 
 /// Compiles real `pe_render` linked WGSL shaders + real Metal compute + 3D coastal island/ocean
-/// scene render pass on Apple Metal (`wgpu-native`), reads back real GPU-rendered `width x height`
+/// scene render pass on Apple Metal (`wgpu`), reads back real GPU-rendered `width x height`
 /// RGBA8 pixels via 256-byte row-aligned `MapRead`, verifies non-black lit color variance across
 /// sky / 3D geometry / ocean water, and computes its BLAKE3 digest!
 pub fn NativeGpuBackend.render_metal_3d_scene(
@@ -534,10 +534,10 @@ pub fn NativeGpuBackend.render_metal_3d_scene(
     time_sec: f32,
 ) -> Result<MetalSceneRenderReport, str> needs { pe.ffi.wgpu.WgpuRaw } {
     if !b.has_wgpu_native || b.wgpu_ctx == 0u64 {
-        return .Err("wgpu-native hardware GPU context is not available")
+        return .Err("wgpu hardware GPU context is not available")
     }
     if b.is_device_lost() {
-        return .Err("wgpu-native device lost before Metal 3D render")
+        return .Err("wgpu device lost before Metal 3D render")
     }
 
     // 1. Compile real linked `pe_render` WGSL shaders directly on Apple Metal
@@ -694,7 +694,7 @@ pub fn NativeGpuBackend.render_metal_3d_scene(
         mut exec_rep,
     )
     if exec_st != 0i32 || exec_rep.validation_errors != 0u32 {
-        return .Err("wgpu-native Metal stream execution failed (st=${exec_st}, validation_errors=${exec_rep.validation_errors})")
+        return .Err("wgpu Metal stream execution failed (st=${exec_st}, validation_errors=${exec_rep.validation_errors})")
     }
     wgsl_ok += exec_rep.shader_modules_ok
 

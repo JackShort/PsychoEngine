@@ -16,12 +16,12 @@ Your own game code, independent plugins, and imported assets keep their own term
 
 ## Architecture and provenance (Pure Venom + Curated Native FFI)
 
-PsychoEngine is built from the 51-package Venom workspace in `workspace.blood` (zero Rust crates, zero `Cargo.lock`, zero `wasm-bindgen`).
+PsychoEngine is built from the 51-package Venom workspace in `workspace.blood` (zero `wasm-bindgen`). The one Rust library is wgpu, which the desktop player draws with.
 
 - **Browser WebGPU player (`targets/player-web`, `wasm32-unknown-unknown`):** 100% pure Venom (`caps: []`, zero Rust staticlibs, zero C libraries, zero `wasm-bindgen`, zero host imports). Its third-party attributions cover only the Venom (`anomalyco/blood`) compiler runtime / standard library, vendored `pkg/{abi,gpu}`, bundled interface fonts, and first-party `web/*.mjs` notices. Canonical notice: [`licenses/web/THIRD-PARTY-NOTICES.txt`](web/THIRD-PARTY-NOTICES.txt).
 - **Native CLI (`targets/pe`) and desktop player (`targets/player-desktop`):** Link only Venom's vendored `pkg/*` (`anomalyco/blood`, MIT) and five isolated native C-FFI boundaries under `ffi/{sdl3,wgpu,crash,codecs,net-tls}`:
   - `SDL3` 3.4 (Zlib, `ffi/sdl3`)
-  - `wgpu-native` (MIT OR Apache-2.0, `ffi/wgpu`)
+  - `wgpu` 31.0.1 (MIT OR Apache-2.0, built from `ffi/wgpu/native`), with the crates in [`wgpu-crates.txt`](ffi/wgpu-crates.txt)
   - `OpenSSL` 3.x (Apache-2.0) or optional `BoringSSL` (ISC AND OpenSSL AND MIT), plus optional `MsQuic` (MIT) / `quiche` (BSD-2-Clause) (`ffi/net-tls`)
   - Optional author-only codecs (`ffi/codecs`): `libbrotli` (MIT), `meshoptimizer` (MIT), `ufbx` (MIT OR Unlicense), `miniaudio` (MIT-0 OR Unlicense)
   - First-party MIT OS crash and dynamic-loader shims (`ffi/crash`, `packages/pe-script`) over platform OS system libraries and frameworks.
@@ -33,7 +33,7 @@ PsychoEngine is built from the 51-package Venom workspace in `workspace.blood` (
 
 [`third-party.json`](third-party.json) pins every third-party license text under `licenses/venom/`, `licenses/ffi/`, and interface font notices (`hack-font.txt`, `ubuntu-font.txt`) by lowercase SHA-256 and byte length.
 
-Maintainers can regenerate and verify all notices offline with zero Rust or Cargo dependencies:
+Maintainers can regenerate and verify all notices offline. Only a change to `ffi/wgpu/native/Cargo.lock` needs Cargo, for `scripts/wgpu_notices.py --write`:
 
 ```sh
 python3 -B scripts/release_licenses.py --write

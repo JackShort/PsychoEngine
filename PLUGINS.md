@@ -48,7 +48,7 @@ Hard architectural invariants enforced across the workspace:
 | Simulation | `pe_plugin` (`sim.blood`, `state.blood`, `ids.blood`) | `SimPlugin<S>`, `PluginState`, `PluginStateStore`, `SimRegistry`, `SimTickCtx`, `SimPhase` (`PrePhysics`, `Animation`, `PostPhysics`), `CarryInfo`, `PluginId`, `WorldPos`, `shift_place` |
 | Cross-domain services (5) | `pe_plugin` (`services.blood`) | Typed traits + zero-coupling effect services: `WaterField` / `WaterService`, `AtmosphereField` / `AtmosphereService`, `LightFeed` / `LightService`, `NavProvider` / `NavService`, `PoseProvider` / `PoseService` |
 | Compiler attributes & derives | Venom v4 (`compiler/pe_ext/`) | `@deterministic`, `--fp-strict`, `--fuel`, `@component`, `@state`, `@world_coord`, `@pod`, `@gpu_layout(std140 \| std430)`, `@derive(abi.C, abi.Wgsl)`, `@derive(std.SoA4)` + `std.sync.SimPool` |
-| Rendering | `pe_plugin` (`render.blood`) + `pe_gpu_abi` | `RenderPlugin<S, R>`, `RenderStage` (`0..=8`), `FrameView`, `RenderPassCtx`, `RenderRegistry` over unified native `wgpu-native` / 36-opcode Wasm WebGPU command stream |
+| Rendering | `pe_plugin` (`render.blood`) + `pe_gpu_abi` | `RenderPlugin<S, R>`, `RenderStage` (`0..=8`), `FrameView`, `RenderPassCtx`, `RenderRegistry` over unified native `wgpu` / 36-opcode Wasm WebGPU command stream |
 | Authoring | `pe_plugin` (`author.blood`) | `AuthorPlugin`, `CommandDef`, `CommandEffect`, `CommandRegistry`, `SchemaDef`, `SchemaRegistry`, `AuthorCtx`, `Grant` / `GrantSet` (`Read`, `Stage`, `Commit`, `Execute`, `Acquire`, `Native`) + static `GrantRead`..`GrantNative` services |
 
 ### Simulation (`SimPlugin<S>`, `PluginState`, `@deterministic`)
@@ -96,7 +96,7 @@ pub struct WaveParamsGpu {
 
 - **`@pod`** guarantees safe zero-copy byte serialization (`std.pod.*`) with no padding holes or `unsafe` casts.
 - **`@gpu_layout(std140 | std430)`** + **`@derive(abi.C, abi.Wgsl)`** verifies exact alignment, stride, and field offsets against `@group(0)` (`packages/render/shaders/global.wgsl`, `Frame` = `38,752 B`) and plugin `.wgsl` buffers during `venom check`.
-- **`RenderPlugin<S, R>`** declares its `RenderStage` hook points (`PreCompute`, `VertexDeform`, `PreShadow`, `Opaque`, `SkyAndAtmosphere`, `Water`, `Translucent`, `PostLinear`, `Overlay`), uploads typed uniforms in `prepare(...)`, and records compute/render passes in `encode(...)` against `pe_gpu_abi.CommandEncoder` — executing identically on native `wgpu-native` (`player-desktop`) and the 36-opcode linear-memory WebGPU command stream (`player-web` + `web/player.mjs`).
+- **`RenderPlugin<S, R>`** declares its `RenderStage` hook points (`PreCompute`, `VertexDeform`, `PreShadow`, `Opaque`, `SkyAndAtmosphere`, `Water`, `Translucent`, `PostLinear`, `Overlay`), uploads typed uniforms in `prepare(...)`, and records compute/render passes in `encode(...)` against `pe_gpu_abi.CommandEncoder` — executing identically on native `wgpu` (`player-desktop`) and the 36-opcode linear-memory WebGPU command stream (`player-web` + `web/player.mjs`).
 
 ### Authoring (`AuthorPlugin` & typed `Grant` capabilities)
 

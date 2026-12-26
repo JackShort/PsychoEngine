@@ -184,7 +184,7 @@ class NativePlayer(unittest.TestCase):
     def test_native_notices_render_and_detect_tamper(self):
         # Verify tracked native notices file exists, is non-empty, and documents the Venom + C-FFI stack.
         tracked = (ROOT / "licenses/native/NATIVE-THIRD-PARTY-NOTICES.txt").read_bytes()
-        for expected in (b"SDL3", b"wgpu-native", b"OpenSSL", b"Brotli", b"zero Rust crates"):
+        for expected in (b"SDL3", b"wgpu 31", b"OpenSSL", b"Brotli", b"one Rust library is wgpu"):
             self.assertIn(expected, tracked)
         self.assertIsNone(licenses.PRIVATE.search(tracked))
 
@@ -213,7 +213,7 @@ class NativePlayer(unittest.TestCase):
             book.put(rel, raw)
         body, open_review = notices.render(book, ROOT)
         self.assertEqual(open_review, [])
-        for expected in (b"SDL3", b"wgpu-native", b"OpenSSL", b"Brotli", b"zero Rust crates"):
+        for expected in (b"SDL3", b"wgpu 31", b"OpenSSL", b"Brotli", b"one Rust library is wgpu"):
             self.assertIn(expected, body)
 
 

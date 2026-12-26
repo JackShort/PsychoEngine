@@ -317,7 +317,7 @@ class Distribution(unittest.TestCase):
 
         native_raw, review = native_notices.render(self.book, ROOT)
         self.assertEqual(review, [])
-        self.assertIn(b"wgpu-native", native_raw)
+        self.assertIn(b"wgpu 31", native_raw)
 
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

@@ -3,4 +3,5 @@
 # Locked platform matrix: macos-arm64, linux-x64 (glibc), linux-arm64 (glibc), windows-x64, wasm32.
 set -eu
 cd "$(dirname "$0")/.."
+scripts/wgpu.sh
 exec scripts/with-env python3 -B scripts/native_player.py "$@"

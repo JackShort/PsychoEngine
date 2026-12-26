@@ -43,7 +43,7 @@ def render(book, root=ROOT):
     ffi_libs = [lib for lib in data["ffiLibraries"] if lib.get("activeForTarget", True)]
     ffi_ids = {lib["id"] for lib in ffi_libs}
     require(
-        {"sdl3", "wgpu-native", "openssl", "libbrotli", "meshoptimizer", "ufbx", "miniaudio"} <= ffi_ids,
+        {"sdl3", "wgpu", "openssl", "libbrotli", "meshoptimizer", "ufbx", "miniaudio"} <= ffi_ids,
         "incomplete native C-FFI library inventory",
     )
 
@@ -61,7 +61,7 @@ def render(book, root=ROOT):
         "",
         "This notice covers the native PsychoEngine executables (pe CLI / MCP host and",
         "player-desktop) built from the Venom workspace (workspace.blood).",
-        "PsychoEngine uses zero Rust crates and zero Cargo.lock dependencies.",
+        "Its one Rust library is wgpu, with the crates listed below.",
         f"  Target: {target} ({data['targetLabel']}, {data['targetFormat']})",
         f"  Workspace digest (SHA-256): {data['workspaceSha256']}",
         f"  player-desktop: {desk_t['totalPackages']} packages ({desk_t['corePackages']} core, "
