@@ -41,6 +41,8 @@ pub struct DaemonOptions {
     pub once: bool
     pub self_test: bool
     pub quiet: bool
+    /// Who works on background jobs. Without one `build.create` says that nobody does.
+    pub job_worker: Option<JobWorker> = .None
 }
 
 pub struct DaemonRunReport {
@@ -703,7 +705,7 @@ pub fn run_resident_daemon(
     reg_summary: PluginRegistrationSummary,
 ) -> Result<DaemonRunReport, engine.EngineFault>
 needs {
-    engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Random,
+    engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Random, std.sys.Clock,
     pe.ffi.sqlite.SqliteRaw,
 } {
     if (opts.socket_path is .None) && (opts.http_port is .None) {
@@ -711,6 +713,7 @@ needs {
     }
     let web_token = if opts.http_port is .None { "" } else { new_random_hex()? }
     svc.jobs.seed = new_random_hex()?
+    tell_time(mut svc)
 
     // Optional real SQLite WAL store backing the resident daemon
     let sqlite_db: Option<engine.SqliteProjectStore> = match opts.project_dir {
@@ -791,6 +794,8 @@ needs {
     }
 
     let events = Vec.with_capacity<std.sys.PollEvent>(64u64)
+    // Between here and `jobs.end` nothing may leave this function.
+    let jobs = ServiceJobs.new(mut svc, opts)
 
     loop {
         if shutdown_requested {
@@ -807,10 +812,11 @@ needs {
             shutdown_drain_ticks += 1u64
         }
 
-        let timeout_ns: u64 = if shutdown_requested { 25_000_000u64 } else { 250_000_000u64 }
+        let timeout_ns: u64 = if shutdown_requested { 25_000_000u64 } else { jobs.may_sleep_ns() }
         let nev = std.sys.Poll.wait(mut poller, mut events, .Some(timeout_ns)) catch {
             std.sys.IoError { .. } => 0u64
         }
+        tell_time(mut svc)
 
         for ei in 0u64..nev {
             let ev = events[ei]
@@ -1008,6 +1014,9 @@ needs {
             }
         }
 
+        // After the requests, so that a job begins in the same round in which it was asked for.
+        if !shutdown_requested { jobs.turn(mut svc, sqlite_db) }
+
         // Compact closed clients occasionally
         if clients.len() > 32u64 {
             let live = Vec.with_capacity<DaemonClient>(clients.len())
@@ -1044,6 +1053,7 @@ needs {
     let _ = try std.sys.Poll.close(mut poller)
     cleanup_unix_daemon_files(opts.socket_path)
 
+    jobs.end(mut svc)
     let has_wal = false
     let unsaved = save_changes(sqlite_db, mut svc)
     if sqlite_db is .Some(db) {
