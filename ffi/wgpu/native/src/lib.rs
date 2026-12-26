@@ -8,6 +8,8 @@ mod broken_off;
 mod codes;
 mod context;
 #[cfg(windows)]
+mod dxil_cache;
+#[cfg(windows)]
 mod loss;
 mod stream;
 
@@ -135,22 +137,30 @@ pub unsafe extern "C" fn pe_wgpu_layout_report(out: *mut [u32; 16]) {
     unsafe { put(out, sizes!(CardMemory, Limits, AdapterInfo, SurfaceConfig, DxilStats, RowCopy, SurfaceExtras, TlasInstance)) };
 }
 
-/// Only Direct3D 12 has a cache of compiled shaders: see c/win_dxil_cache.c.
-#[cfg(not(windows))]
+/// Only Direct3D 12 has a cache of compiled shaders: see dxil_cache.rs.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pe_wgpu_dxil_global_stats(out: *mut DxilStats) {
+    #[cfg(windows)]
+    let stats = dxil_cache::total();
+    #[cfg(not(windows))]
+    let stats = DxilStats::default();
     // SAFETY: the caller's promise.
-    unsafe { put(out, DxilStats::default()) };
+    unsafe { put(out, stats) };
 }
-#[cfg(not(windows))]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pe_wgpu_dxil_thread_stats(out: *mut DxilStats) {
+    #[cfg(windows)]
+    let stats = dxil_cache::here();
+    #[cfg(not(windows))]
+    let stats = DxilStats::default();
     // SAFETY: the caller's promise.
-    unsafe { put(out, DxilStats::default()) };
+    unsafe { put(out, stats) };
 }
-#[cfg(not(windows))]
 #[unsafe(no_mangle)]
 pub extern "C" fn pe_wgpu_dxil_is_available() -> u32 {
+    #[cfg(windows)]
+    return dxil_cache::available().into();
+    #[cfg(not(windows))]
     0
 }
 
