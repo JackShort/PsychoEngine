@@ -68,11 +68,14 @@ fn ControlsState.begin_tick(mut c: ControlsState) {
 }
 
 /// Puts an input in the place of what was held. What it does not name rests. Nothing of a wrong
-/// input is taken.
-fn ControlsState.apply(mut c: ControlsState, input_json: str) -> Result<(), str> {
-    c.held = read_controls_json(input_json)?
-    c.sync()
-    .Ok(())
+/// input is taken. Answers with the progress in it.
+fn ControlsState.apply(mut c: ControlsState, input_json: str) -> Result<Option<str>, str> {
+    let input = read_input(input_json)?
+    if input.says_controls {
+        c.held = input.held.clone_map()
+        c.sync()
+    }
+    .Ok(match input.progress { .Some(text) => .Some(text.clone()), .None => .None })
 }
 
 priv fn ControlsState.sync(mut c: ControlsState) {
@@ -95,10 +98,22 @@ fn ControlsState.push_state(c: ControlsState, mut jb: JsonBuf) {
     jb.push_byte(125u8)
 }
 
-/// The held controls of an input like `{"moveX":0.5,"throw":1}`, in thousandths.
-fn read_controls_json(input_json: str) -> Result<pe_codec.SortedMap<i64>, str> {
+/// What an input like `{"moveX":0.5,"throw":1}` says.
+struct InputRecord {
+    /// The held controls in thousandths
+    held: pe_codec.SortedMap<i64>
+    /// Whether it is about controls. One that only hands in progress lets everything be held as it is.
+    says_controls: bool
+    /// A checked document, as JSON
+    progress: Option<str>
+}
+
+fn read_input(input_json: str) -> Result<InputRecord, str> {
     let v = std.json.Value.parse(input_json) catch { std.json.Bad { .. } => return .Err("invalid input JSON") }
     let held = pe_codec.SortedMap.new<i64>()
+    let progress: Option<str> = .None
+    let axes = 0u64
+    let says_controls = true
     match v {
         .Object { keys, values } => {
             for i in 0u64..keys.len() {
@@ -106,6 +121,18 @@ fn read_controls_json(input_json: str) -> Result<pe_codec.SortedMap<i64>, str> {
             }
             if keys.len() > MAX_AXES { return .Err("at most 48 axes in an input record") }
             for i in 0u64..keys.len() {
+                // A number under this name is an axis like any other
+                if keys[i] == "progress" && values[i] is .Object { .. } {
+                    let jb = JsonBuf.with_capacity(256u64)
+                    let found = Vec.new<Issue>()
+                    push_value(mut jb, values[i], "progress", mut found)
+                    if !found.is_empty() { return .Err("${found[0u64].path} ${found[0u64].message}") }
+                    let text = jb.into_str()
+                    let _ = check_progress(text)?
+                    progress = .Some(move text)
+                    continue
+                }
+                axes += 1u64
                 let x = match values[i] {
                     .Number { value } => std.num.parse_f64(value.text) catch {
                         std.Malformed => return .Err("input action must be a number")
@@ -120,10 +147,11 @@ fn read_controls_json(input_json: str) -> Result<pe_codec.SortedMap<i64>, str> {
                 let q = std.f64.round(x * 1000.0).to_i64()
                 if q != 0i64 { let _ = held.insert(keys[i].clone(), q) }
             }
+            says_controls = axes > 0u64 || keys.is_empty()
         }
         _ => return .Err("input needs a record of normalized axes")
     }
-    .Ok(move held)
+    .Ok(InputRecord { held: move held, says_controls, progress: move progress })
 }
 
 /// What else `main` takes in an input: events of the interface, parameters, a headset, the seats of

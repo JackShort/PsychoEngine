@@ -1,0 +1,143 @@
+/// How progress goes into a run and comes out again (`crates/world/src/progress.rs`). The checks are
+/// in `progress.blood`. Whether anything was stored changes nothing in the state.
+namespace world
+
+/// The progress of one tick, between an input, the scripts and the run.
+pub struct TickProgress {
+    /// The document that an input of this tick handed in, as JSON. A script reads it as `progress`.
+    pub handed: Option<str>
+    /// What the scripts want stored.
+    priv returned: Option<Vec<ProgressSection>>
+    /// How many bytes this game may keep.
+    pub most: u64
+}
+
+pub fn TickProgress.new(most: u64) -> TickProgress {
+    TickProgress { handed: .None, returned: .None, most }
+}
+
+pub fn TickProgress.clone_progress(p: TickProgress) -> TickProgress {
+    TickProgress {
+        handed: match p.handed { .Some(text) => .Some(text.clone()), .None => .None }
+        returned: match p.returned { .Some(s) => .Some(copy_sections(s.view_of())), .None => .None }
+        most: p.most
+    }
+}
+
+priv fn copy_sections(sections: [ProgressSection]) -> Vec<ProgressSection> {
+    let out = Vec.with_capacity<ProgressSection>(sections.len())
+    for i in 0u64..sections.len() {
+        let s = sections[i]
+        out.push(ProgressSection { name: s.name.clone(), version: s.version, data: s.data.clone() })
+    }
+    out
+}
+
+/// Asks for progress to be stored, as `{"sections":{…}}`. The last one of a tick counts.
+pub fn Arcade.wish_progress(mut a: Arcade, text: str) -> Result<(), str> {
+    let sections = returned_progress(text, a.progress.most)?
+    a.progress.returned = .Some(move sections)
+    .Ok(())
+}
+
+/// Hands over what the scripts of the tick returned.
+fn TickProgress.take_returned(mut p: TickProgress) -> Option<Vec<ProgressSection>> {
+    std.mem.replace(mut p.returned, Option<Vec<ProgressSection>>.None)
+}
+
+/// What waits between a run and its player. It is no part of the state.
+struct ProgressExchange {
+    /// For the next tick that nobody recorded yet
+    offered: Option<str>
+    /// What the game returned last, and in which tick
+    returned: Option<ReturnedProgress>
+    /// Whether the player has not seen that yet
+    waiting: bool
+}
+
+struct ReturnedProgress {
+    tick: u32
+    sections: Vec<ProgressSection>
+}
+
+fn ProgressExchange.new() -> ProgressExchange {
+    ProgressExchange { offered: .None, returned: .None, waiting: false }
+}
+
+/// Hands a stored document to the game. It becomes an input of the next live tick. So it waits while
+/// a recording plays, until that ends or the player takes over.
+pub fn Run.offer_progress<M: GameplayModule>(mut r: Run<M>, document: ProgressDocument) -> Result<(), str> {
+    let text = document.text()
+    let _ = check_progress(text)?
+    r.exchange.offered = .Some(move text)
+    .Ok(())
+}
+
+/// Before a tick. A document that cannot be recorded is left out. The game then knows an older serial,
+/// and no player stores that over a newer document.
+fn Run.hand_progress<M: GameplayModule>(mut r: Run<M>) {
+    if r.state.tick < r.horizon || !(r.state.result is .None) { return }
+    let taken = std.mem.replace(mut r.exchange.offered, Option<str>.None)
+    let .Some(document) = move taken else { return }
+    let next = r.state.tick + 1u32
+    let row = r.inputs.at_tick(next).len()
+    let _ = r.input(Command.input("progress-${next}-${row}", next, 0u8, "{\"progress\":${document}}"))
+}
+
+/// After a tick that was played now, not repeated from a recording.
+fn Run.keep_progress<M: GameplayModule>(
+    mut r: Run<M>, tick: u32, commands: [Command], move returned: Option<Vec<ProgressSection>>,
+) {
+    // The store may hold something else since then, so the same answer counts again
+    for i in 0u64..commands.len() {
+        if handed_serial(commands[i]) is .Some(_) { r.exchange.returned = .None }
+    }
+    let .Some(sections) = move returned else { return }
+    let known = match r.exchange.returned {
+        .Some(last) => sections_text(last.sections.view_of()) == sections_text(sections.view_of())
+        .None => false
+    }
+    if known { return }
+    r.exchange.returned = .Some(ReturnedProgress { tick, sections: move sections })
+    r.exchange.waiting = true
+}
+
+/// What the game returned since the last call, for the player to store. Only live ticks count, never a
+/// replay, a seek or a restore.
+pub fn Run.take_progress<M: GameplayModule>(mut r: Run<M>) -> Option<ProgressWrite> {
+    if !r.exchange.waiting { return .None }
+    r.exchange.waiting = false
+    match r.exchange.returned {
+        .Some(last) => .Some(ProgressWrite { read: r.inputs.handed(last.tick), sections: copy_sections(last.sections.view_of()) })
+        .None => .None
+    }
+}
+
+/// The serial of the last progress that was handed in up to `tick`, or 0.
+fn Tape.handed(t: Tape, tick: u32) -> u64 {
+    let latest = 0u32
+    let serial = 0u64
+    for i in 0u64..t.commands.len() {
+        let c = t.commands[i]
+        if c.tick > tick || c.tick < latest { continue }
+        if handed_serial(c) is .Some(s) {
+            latest = c.tick
+            serial = s
+        }
+    }
+    serial
+}
+
+priv fn handed_serial(c: Command) -> Option<u64> {
+    // Most inputs are axes only, and need no reading for that
+    if !c.input_json.contains("\"progress\"") { return .None }
+    let .Ok(input) = read_input(c.input_json) else { return .None }
+    let .Some(text) = input.progress else { return .None }
+    match check_progress(text) { .Ok(d) => .Some(d.serial), .Err(_) => .None }
+}
+
+priv fn sections_text(sections: [ProgressSection]) -> str {
+    let jb = JsonBuf.with_capacity(256u64)
+    push_progress_sections(mut jb, sections)
+    jb.into_str()
+}
