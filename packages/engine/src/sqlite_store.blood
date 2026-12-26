@@ -631,6 +631,41 @@ pub fn SqliteProjectStore.open(
     actor: str,
     sync_mode: SqliteSyncMode,
 ) -> Result<SqliteProjectStore, EngineFault> needs { std.sys.Fs, pe.ffi.sqlite.SqliteRaw } {
+    open_as(root, initial, actor, sync_mode, true)
+}
+
+/// Opens the history of a project that another service has, see `job_hold.blood`. This writes nothing.
+/// Files that have changed outside are the matter of the other one.
+///
+/// Whoever opens must also `close`.
+pub fn SqliteProjectStore.look(root: str, actor: str, sync_mode: SqliteSyncMode) -> Result<SqliteProjectStore, EngineFault> needs { std.sys.Fs, pe.ffi.sqlite.SqliteRaw } {
+    // It would be made by opening it
+    if !has_history(root) { return .Err(history_not_ready()) }
+    open_as(root, .None, actor, sync_mode, false)
+}
+
+priv fn history_not_ready() -> EngineFault {
+    EngineFault.new("project_in_use", "Another service is just opening this project for the first time. Ask again in a second")
+}
+
+/// Whether somebody else has saved since this was read.
+fn SqliteProjectStore.is_behind(db: SqliteProjectStore) -> Result<bool, EngineFault> needs { pe.ffi.sqlite.SqliteRaw } {
+    let told = run_sql(db.handle, "SELECT (SELECT n FROM main.saves)<>(SELECT n FROM temp.seen);")?
+    .Ok(told.trim() == "1")
+}
+
+/// Everything read anew over the same connection, with `writes` as at the start of a service.
+fn SqliteProjectStore.reopened(db: SqliteProjectStore, actor: str, writes: bool) -> Result<SqliteProjectStore, EngineFault> needs { std.sys.Fs, pe.ffi.sqlite.SqliteRaw } {
+    open_with(db.handle, db.root, db.db_path, .None, actor, db.sync_mode, writes)
+}
+
+priv fn open_as(
+    root: str,
+    initial: Option<Project>,
+    actor: str,
+    sync_mode: SqliteSyncMode,
+    writes: bool,
+) -> Result<SqliteProjectStore, EngineFault> needs { std.sys.Fs, pe.ffi.sqlite.SqliteRaw } {
     let eng_dir = "${root}/.engine"
     if (try std.sys.Fs.make_dir_all(eng_dir)).is_err() {
         return .Err(EngineFault.new("io_error", "failed to create '${eng_dir}'"))
@@ -640,7 +675,7 @@ pub fn SqliteProjectStore.open(
         .Ok(h) => h
         .Err(e) => return .Err(EngineFault.new("sqlite_open", "cannot open '${db_path}': ${e.message}"))
     }
-    match open_with(handle, root, db_path, initial, actor, sync_mode) {
+    match open_with(handle, root, db_path, initial, actor, sync_mode, writes) {
         .Ok(db) => .Ok(move db)
         .Err(f) => {
             let _ = pe.ffi.sqlite.SqliteRaw.close(handle)
@@ -656,11 +691,13 @@ priv fn open_with(
     initial: Option<Project>,
     actor: str,
     sync_mode: SqliteSyncMode,
+    writes: bool,
 ) -> Result<SqliteProjectStore, EngineFault> needs { std.sys.Fs, pe.ffi.sqlite.SqliteRaw } {
     let found = parse_u64_or(run_sql(handle, "PRAGMA user_version;")?, 0u64)
     if found > SQLITE_STORE_USER_VERSION.to_u64() {
         return .Err(EngineFault.new("newer_project", "'${db_path}' was saved by a newer version of the engine"))
     }
+    if !writes { return look_with(handle, root, db_path, sync_mode, found) }
     let init_out = run_sql(handle, "PRAGMA journal_mode=WAL;\nPRAGMA synchronous=${sync_mode.as_pragma()};\nPRAGMA foreign_keys=ON;\nBEGIN IMMEDIATE;\n${SQLITE_STORAGE_SCHEMA_SQL}${SEEN_SAVE_SQL}SELECT 'H', exists(SELECT 1 FROM checkout);\nCOMMIT;\n")?
     let lines = parse_nonempty_lines(init_out)
     let jmode = if lines.len() > 0u64 { lines[0u64].clone() } else { "unknown" }
@@ -729,6 +766,27 @@ priv fn open_with(
         store: move loaded
         notices: move notices
         unfinished: move unfinished
+    })
+}
+
+/// The part of `open_with` that writes nothing.
+priv fn look_with(handle: u64, root: str, db_path: str, sync_mode: SqliteSyncMode, found: u64) -> Result<SqliteProjectStore, EngineFault> needs { std.sys.Fs, pe.ffi.sqlite.SqliteRaw } {
+    if found != SQLITE_STORE_USER_VERSION.to_u64() { return .Err(history_not_ready()) }
+    let told = run_sql(handle, "PRAGMA synchronous=${sync_mode.as_pragma()};\nPRAGMA foreign_keys=ON;\nPRAGMA journal_mode;\nSELECT exists(SELECT 1 FROM checkout);")?
+    let lines = parse_nonempty_lines(told)
+    if lines.len() != 2u64 || lines[0u64] != "wal" || lines[1u64] != "1" { return .Err(history_not_ready()) }
+    let notices = Vec.new<StoreNotice>()
+    if rust_history_notice(root) is .Some(n) { notices.push(n) }
+    .Ok(SqliteProjectStore {
+        root: root.clone()
+        db_path: db_path.clone()
+        handle
+        journal_mode: lines[0u64].clone()
+        sync_mode
+        user_version: SQLITE_STORE_USER_VERSION
+        store: load_project_store_from_sqlite(handle, root)?
+        notices: move notices
+        unfinished: read_unfinished(handle)?
     })
 }
 
