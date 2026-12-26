@@ -251,6 +251,23 @@ impl Context {
         (!bad).then_some(made)
     }
 
+    /// A shader from its text. Where it is refused, the last error names the line and
+    /// the reason, which wgpu leaves out of its own error.
+    pub fn shader(&self, label: Option<&str>, code: &str) -> Option<w::ShaderModule> {
+        let mut why = None;
+        let made = self.checked(|| {
+            let module = self.device.create_shader_module(w::ShaderModuleDescriptor { label, source: w::ShaderSource::Wgsl(code.into()) });
+            why = wait(module.get_compilation_info()).messages.into_iter().find(|m| m.message_type == w::CompilationMessageType::Error);
+            module
+        });
+        if made.is_none()
+            && let Some(why) = why
+        {
+            self.errors.lock().unwrap().last = why.message.trim().to_owned();
+        }
+        made
+    }
+
     pub fn store(&self, id: u32, slot: Slot) {
         let mut slots = self.slots.write().unwrap();
         let at = id as usize;
