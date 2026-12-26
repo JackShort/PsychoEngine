@@ -1,0 +1,280 @@
+/// The text of a save, to the byte as the player on `main` writes it. A save holds the input of the
+/// game and not its state: opening one plays the input again.
+namespace pe_player_desktop
+
+/// A number that leaves room for the next one. A file that says more is damaged.
+const MOST_GENERATIONS: u64 = 1_000_000_000_000u64
+
+/// What the player hands over for a save.
+pub struct PlayedSave {
+    pub tick: u64
+    /// The recording, as JSON.
+    pub record: str
+    /// What was chosen and where the camera stood, as JSON. `null` is nothing.
+    pub selection: str
+    pub camera: str
+    /// The number for the next input.
+    pub next_id: Option<u64>
+    /// The state of the interface.
+    pub interface: Option<str>
+}
+
+pub fn PlayedSave.of(tick: u64, record: str) -> PlayedSave {
+    PlayedSave { tick, record: record.clone(), selection: "null", camera: "null", next_id: .None, interface: .None }
+}
+
+/// Which of the two files of a slot, the number of the save in it, and its checksum. The pointer of
+/// a slot says the same about the newest one.
+@derive(Copy, Eq, Show)
+pub struct SavePlace {
+    pub index: u64
+    pub generation: u64
+    pub hash: u32
+}
+
+pub struct SavedGame {
+    pub game: str
+    pub build: str
+    pub played: PlayedSave
+    /// Nothing for a save that only this session holds.
+    pub place: Option<SavePlace>
+    /// The newest save of the slot was damaged. This is the one before it.
+    pub recovered: bool
+    /// The version of the game that wrote it, if it was another one.
+    pub from: Option<str>
+}
+
+fn SavePlace.text(p: SavePlace) -> str {
+    "{\"index\":${p.index},\"generation\":${p.generation},\"hash\":\"${hash_text(p.hash)}\"}"
+}
+
+fn SavePlace.read(text: str) -> Option<SavePlace> {
+    let .Some(parts) = SaveParts.read(text) else { return .None }
+    parts.place()
+}
+
+/// The text of a file of a slot, and its checksum. That comes last and covers what is before it.
+fn SavedGame.text(s: SavedGame, index: u64, generation: u64) -> (str, u32) {
+    let out = world.JsonBuf.with_capacity(s.played.record.len() + s.played.record.len() / 8u64 + 1024u64)
+    out.push_raw("{\"schema\":1,\"game\":")
+    out.push_str(s.game)
+    out.push_raw(",\"build\":")
+    out.push_str(s.build)
+    out.push_raw(",\"tick\":")
+    out.push_u64(s.played.tick)
+    out.push_raw(",\"record\":")
+    out.push_str(s.played.record)
+    out.push_raw(",\"selection\":")
+    out.push_raw(s.played.selection)
+    out.push_raw(",\"camera\":")
+    out.push_raw(s.played.camera)
+    out.push_raw(",\"nextId\":")
+    match s.played.next_id { .Some(id) => out.push_u64(id), .None => out.push_raw("null") }
+    out.push_raw(",\"interface\":")
+    match s.played.interface { .Some(state) => out.push_str(state), .None => out.push_raw("null") }
+    out.push_raw(",\"index\":")
+    out.push_u64(index)
+    out.push_raw(",\"generation\":")
+    out.push_u64(generation)
+    let hash = checksum(out.bytes.view_of())
+    out.push_raw(",\"hash\":\"${hash_text(hash)}\"}")
+    (out.into_str(), hash)
+}
+
+/// Reads such a text. Nothing if a part is missing or the checksum differs.
+fn SavedGame.read(text: str) -> Option<SavedGame> {
+    let .Some(parts) = SaveParts.read(text) else { return .None }
+    let .Some(place) = parts.place() else { return .None }
+    if parts.schema != 1u64 || sealed_hash(text) != .Some(place.hash) { return .None }
+    let .Some(tick) = parts.tick else { return .None }
+    let .Some(record) = parts.record else { return .None }
+    .Some(SavedGame {
+        game: parts.game.clone()
+        build: parts.build.clone()
+        played: PlayedSave {
+            tick
+            record: record.clone()
+            selection: parts.selection.clone()
+            camera: parts.camera.clone()
+            next_id: parts.next_id
+            interface: parts.interface.clone()
+        }
+        place: .Some(place)
+        recovered: false
+        from: .None
+    })
+}
+
+/// Whether the recording was made by this version of this game and ends at the tick of the save.
+fn SavedGame.fits(s: SavedGame, game: str, simulation: str) -> bool {
+    if s.game != game || s.played.record.len() >= LONGEST_FILE { return false }
+    match RecordOutline.read(s.played.record) {
+        .Some(r) => r.simulation == simulation && r.ticks == s.played.tick
+        .None => false
+    }
+}
+
+/// The members of a save or a pointer that were there.
+struct SaveParts {
+    schema: u64
+    game: str
+    build: str
+    tick: Option<u64>
+    record: Option<str>
+    selection: str
+    camera: str
+    next_id: Option<u64>
+    interface: Option<str>
+    index: Option<u64>
+    generation: Option<u64>
+    hash: Option<u32>
+}
+
+fn SaveParts.read(text: str) -> Option<SaveParts> {
+    let parts = save_parts(text) catch { _ => return .None }
+    parts
+}
+
+priv fn save_parts(text: str) -> Option<SaveParts> fails { std.json.Bad } {
+    let p = SaveParts {
+        schema: 0u64, game: "", build: "", tick: .None, record: .None, selection: "null", camera: "null",
+        next_id: .None, interface: .None, index: .None, generation: .None, hash: .None,
+    }
+    let all: [u8] = text
+    let c = std.json.Cursor.new(all)
+    while c.next_field()? is .Some(f) {
+        let name = std.text.from_utf8_lossy(f.key_raw)
+        let none = f.value.kind()? is .Null
+        if name == "selection" { p.selection = std.text.from_utf8_lossy(f.value.raw()?) }
+        else if name == "camera" { p.camera = std.text.from_utf8_lossy(f.value.raw()?) }
+        else if none { continue }
+        else if name == "schema" { p.schema = f.value.as_u64()? }
+        else if name == "game" { p.game = f.value.as_str()? }
+        else if name == "build" { p.build = f.value.as_str()? }
+        else if name == "tick" { p.tick = .Some(f.value.as_u64()?) }
+        else if name == "record" { p.record = .Some(f.value.as_str()?) }
+        else if name == "nextId" { p.next_id = .Some(f.value.as_u64()?) }
+        else if name == "interface" { p.interface = .Some(f.value.as_str()?) }
+        else if name == "index" { p.index = .Some(f.value.as_u64()?) }
+        else if name == "generation" { p.generation = .Some(f.value.as_u64()?) }
+        else if name == "hash" { p.hash = hash_of_text(f.value.as_str()?) }
+    }
+    if !c.at_end() { return .None }
+    .Some(move p)
+}
+
+fn SaveParts.place(p: SaveParts) -> Option<SavePlace> {
+    match (p.index, p.generation, p.hash) {
+        (.Some(index), .Some(generation), .Some(hash)) if index <= 1u64 && generation <= MOST_GENERATIONS => .Some(SavePlace { index, generation, hash })
+        _ => .None
+    }
+}
+
+/// What a save must know of its recording.
+struct RecordOutline {
+    simulation: str
+    ticks: u64
+}
+
+fn RecordOutline.read(record: str) -> Option<RecordOutline> {
+    let outline = record_outline(record) catch { _ => return .None }
+    outline
+}
+
+/// The input is only looked over. A recording that lacks a part is none.
+priv fn record_outline(record: str) -> Option<RecordOutline> fails { std.json.Bad } {
+    let all: [u8] = record
+    let c = std.json.Cursor.new(all)
+    let simulation: Option<str> = .None
+    let ticks: Option<u64> = .None
+    let (inputs, integrity) = (false, false)
+    while c.next_field()? is .Some(f) {
+        let name = std.text.from_utf8_lossy(f.key_raw)
+        if name == "simulation" { simulation = .Some(f.value.as_str()?) }
+        else if name == "ticks" { ticks = .Some(f.value.as_u64()?) }
+        else if name == "inputs" { inputs = f.value.kind()? is .Array }
+        else if name == "integrity" { integrity = f.value.kind()? is .Str }
+    }
+    if !c.at_end() || !inputs || !integrity { return .None }
+    match (simulation, ticks) {
+        (.Some(simulation), .Some(ticks)) => .Some(RecordOutline { simulation: simulation.clone(), ticks })
+        _ => .None
+    }
+}
+
+/// Whether a text is one JSON value and nothing else.
+fn is_one_json(text: str) -> bool {
+    let all: [u8] = text
+    let c = std.json.Cursor.new(all)
+    let whole = try { c.skip_value()?; true } catch { std.json.Bad { .. } => false }
+    whole && c.at_end()
+}
+
+/// The checksum at the end of a save, if it is that of the text before it.
+priv fn sealed_hash(text: str) -> Option<u32> {
+    let mark = ",\"hash\":\""
+    let all: [u8] = text
+    let at = std.text.rfind(text, mark) catch { _ => return .None }
+    // Eight digits and `"}`.
+    let from = at + mark.len()
+    if all.len() != from + 10u64 || !text.ends_with("\"}") { return .None }
+    let hash = checksum(all[0u64..at])
+    if hash_of_text(std.text.from_utf8_lossy(all[from..from + 8u64])) == .Some(hash) { .Some(hash) } else { .None }
+}
+
+/// The checksum of a JSON object without its closing brace, which counts as if it were there. The
+/// browser player counts in the 16-bit units of its strings, so every player does.
+fn checksum(object: [u8]) -> u32 {
+    let h: u32 = 2_166_136_261u32
+    let i: u64 = 0u64
+    while i < object.len() {
+        let b = object[i].to_u32()
+        if b < 0x80u32 {
+            h = mixed(h, b)
+            i += 1u64
+        } else if b < 0xe0u32 {
+            h = mixed(h, ((b & 0x1fu32) << 6u32) | rest_of_a_letter(object, i + 1u64))
+            i += 2u64
+        } else if b < 0xf0u32 {
+            let high = ((b & 0x0fu32) << 6u32) | rest_of_a_letter(object, i + 1u64)
+            h = mixed(h, (high << 6u32) | rest_of_a_letter(object, i + 2u64))
+            i += 3u64
+        } else {
+            let high = ((b & 0x07u32) << 6u32) | rest_of_a_letter(object, i + 1u64)
+            let low = (rest_of_a_letter(object, i + 2u64) << 6u32) | rest_of_a_letter(object, i + 3u64)
+            // Two units for a letter beyond the first 65536.
+            let over = ((high << 12u32) | low) - 0x10000u32
+            h = mixed(h, 0xd800u32 | (over >> 10u32))
+            h = mixed(h, 0xdc00u32 | (over & 0x3ffu32))
+            i += 4u64
+        }
+    }
+    mixed(h, 125u32)
+}
+
+@inline priv fn mixed(h: u32, unit: u32) -> u32 { std.u32.wrapping_mul(h ^ unit, 16_777_619u32) }
+
+@inline priv fn rest_of_a_letter(text: [u8], at: u64) -> u32 {
+    if at < text.len() { text[at].to_u32() & 0x3fu32 } else { 0u32 }
+}
+
+/// Eight digits.
+fn hash_text(hash: u32) -> str {
+    let digits: [u8] = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(8u64)
+    for i in 0u32..8u32 { out.push_byte(digits[((hash >> (28u32 - 4u32 * i)) & 15u32).to_u64()]) }
+    out.into_str_lossy()
+}
+
+fn hash_of_text(text: str) -> Option<u32> {
+    let all: [u8] = text
+    if all.len() != 8u64 { return .None }
+    let out: u32 = 0u32
+    for i in 0u64..8u64 {
+        let b = all[i]
+        if b >= 'A' && b <= 'F' { return .None }
+        let .Some(digit) = hex_value(b) else { return .None }
+        out = (out << 4u32) | digit.to_u32()
+    }
+    .Some(out)
+}
