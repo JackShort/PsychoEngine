@@ -1,0 +1,136 @@
+/// Particles in the air, drawn once the picture is finished and kept out of what is gathered over
+/// several pictures. They have no motion of their own there, so the pictures before would show what is
+/// behind them a second time (`ParticleLayer` in `crates/render/src/render.rs`, `01d63e8e`).
+///
+/// `draw` fills the layer at the size that the scene is drawn at. Then either `lay` puts it over the
+/// resolved picture, or the last pass does, which `present` stands for.
+namespace pe_render
+
+pub struct LayerPrograms {
+    overlay: pe_gpu_abi.RenderPipeline
+    present: pe_gpu_abi.RenderPipeline
+}
+
+/// `screen` is the module of `screen_text`, `display` the format of what is shown.
+pub fn LayerPrograms.new(mut k: Keeper, screen: pe_gpu_abi.ShaderModule, display: u32) -> LayerPrograms fails { pe_gpu_abi.AbiError } {
+    LayerPrograms { overlay: layer_program(mut k, screen, "particle_overlay", HDR)?, present: layer_program(mut k, screen, "present_aloft", display)? }
+}
+
+priv fn layer_program(mut k: Keeper, screen: pe_gpu_abi.ShaderModule, entry: str, format: u32) -> pe_gpu_abi.RenderPipeline fails { pe_gpu_abi.AbiError } {
+    k.dev.create_wide_pipeline(pe_gpu_abi.PipelineDesc {
+        label: entry.clone(), vertex: screen, vertex_entry: "fullscreen", fragment: .Some(screen), fragment_entry: entry.clone()
+        targets: [pe_gpu_abi.Target { format }, pe_gpu_abi.Target { format: pe_gpu_abi.FMT_R8UNORM }]
+    })?
+}
+
+/// What lies under the layer, and what the last pass reads with it.
+pub struct LayerReads {
+    /// The frame block of the passes that finish a picture
+    pub frame: pe_gpu_abi.Buffer
+    /// The resolved pictures, which take turns
+    pub history: [pe_gpu_abi.ImageView; 2]
+    pub motion: pe_gpu_abi.ImageView
+    pub sampler: pe_gpu_abi.Sampler
+    /// The glow at a half and at a quarter of the size
+    pub bloom: [pe_gpu_abi.ImageView; 2]
+    pub exposure: pe_gpu_abi.Buffer
+}
+
+pub struct ParticleLayer {
+    /// The particles, and in alpha how much of the scene shows through them. The glow reads it as well.
+    pub image: pe_gpu_abi.ImageView
+    /// Opacity that things in front of the particles hide
+    pub hidden: pe_gpu_abi.ImageView
+    /// How much of the particles outlines let through, held over time for steady edges
+    open: [pe_gpu_abi.ImageView; 2]
+    images: [pe_gpu_abi.Image; 4]
+    history: [pe_gpu_abi.ImageView; 2]
+    overlay: [pe_gpu_abi.BindGroup; 2]
+    last: [pe_gpu_abi.BindGroup; 2]
+    /// The last picture had no particles, so `open` is out of date and `image` shows older ones
+    pub idle: bool
+    /// The particles of this picture are in `image`
+    pub drawn: bool
+}
+
+/// `scene` is the size that the scene is drawn at, `shown` that of the resolved pictures.
+pub fn ParticleLayer.new(mut k: Keeper, p: LayerPrograms, scene: [u32; 2], shown: [u32; 2], reads: LayerReads) -> ParticleLayer fails { KeepError, pe_gpu_abi.AbiError } {
+    let of = |size: [u32; 2], format: u32| pe_gpu_abi.ImageDesc { width: size[0u64], height: size[1u64], format, usage: DRAWN | gpu.TEX_COPY_SRC }
+    let (a, image) = k.seen(.Rest, "particle layer", of(scene, HDR), pe_gpu_abi.VIEW_2D)?
+    let (b, hidden) = k.seen(.Rest, "particle layer hidden", of(scene, pe_gpu_abi.FMT_R8UNORM), pe_gpu_abi.VIEW_2D)?
+    let (c, first) = k.seen(.Rest, "particle outlines A", of(shown, pe_gpu_abi.FMT_R8UNORM), pe_gpu_abi.VIEW_2D)?
+    let (d, second) = k.seen(.Rest, "particle outlines B", of(shown, pe_gpu_abi.FMT_R8UNORM), pe_gpu_abi.VIEW_2D)?
+    let open = [first, second]
+    let auto = pe_gpu_abi.BG_LAYOUT_RENDER_AUTO
+    let overlay: Vec<pe_gpu_abi.BindGroup> = []
+    let last: Vec<pe_gpu_abi.BindGroup> = []
+    for i in 0u64..2u64 {
+        let entries: Vec<pe_gpu_abi.BindGroupEntry> = [
+            whole(0u32, reads.frame), view(1u32, reads.history[i]), view(2u32, reads.motion), sampler(4u32, reads.sampler)
+            view(5u32, open[1u64 - i]), view(54u32, image), view(55u32, hidden)
+        ]
+        overlay.push(k.dev.create_bind_group(p.overlay.id, auto, 0u32, entries.view_of())?)
+        entries.push(view(6u32, reads.bloom[0u64]))
+        entries.push(view(10u32, reads.bloom[1u64]))
+        entries.push(whole(15u32, reads.exposure))
+        last.push(k.dev.create_bind_group(p.present.id, auto, 0u32, entries.view_of())?)
+    }
+    ParticleLayer {
+        image, hidden, open, images: [a, b, c, d], history: reads.history, overlay: [overlay[0u64], overlay[1u64]], last: [last[0u64], last[1u64]]
+        idle: true, drawn: false
+    }
+}
+
+/// Gives back all memory, for another size of the picture.
+pub fn ParticleLayer.leave(l: ParticleLayer, mut k: Keeper) {
+    for i in 0u64..4u64 { k.release(.Rest, l.images[i]) }
+    k.let_go([l.image.lease, l.hidden.lease, l.open[0u64].lease, l.open[1u64].lease])
+    k.let_go([l.overlay[0u64].lease, l.overlay[1u64].lease, l.last[0u64].lease, l.last[1u64].lease])
+}
+
+/// The image behind `image`.
+pub fn ParticleLayer.picture(l: ParticleLayer) -> pe_gpu_abi.Image { l.images[0u64] }
+
+/// Call this for a picture that draws nothing into the layer: without particles, or without the passes
+/// that gather over time.
+pub fn ParticleLayer.rest(mut l: ParticleLayer) {
+    l.idle = true
+    l.drawn = false
+}
+
+/// Draws the particles of the `i`th of the two pictures that take turns, once the scene is finished.
+pub fn ParticleLayer.draw(mut l: ParticleLayer, mut e: pe_gpu_abi.CommandEncoder, c: ParticleCard, p: ParticlePrograms, groups: SpriteGroups, i: u64) {
+    if l.idle {
+        l.idle = false
+        e.begin_wide_pass("particle outlines reset", [pe_gpu_abi.PassColor { view: l.open[1u64 - i].id }], .None, pe_gpu_abi.PassExtra {})
+        e.end_render_pass()
+    }
+    // Alpha begins with all of the scene showing.
+    let empty = pe_gpu_abi.PassColor { view: l.image.id, clear: [0.0f32, 0.0f32, 0.0f32, 1.0f32] }
+    e.begin_wide_pass("particle layer", [empty, pe_gpu_abi.PassColor { view: l.hidden.id }], .None, pe_gpu_abi.PassExtra {})
+    c.draw(mut e, p, groups, true)
+    e.end_render_pass()
+    l.drawn = true
+}
+
+/// Lays the particles over the resolved `history[i]`. The result replaces the other of the two, which
+/// this picture has finished reading and the next one overwrites. Gives its number.
+pub fn ParticleLayer.lay(mut l: ParticleLayer, mut e: pe_gpu_abi.CommandEncoder, p: LayerPrograms, i: u64) -> u64 {
+    l.over(mut e, "particle overlay", p.overlay, l.overlay[i], l.history[1u64 - i].id, i)
+    1u64 - i
+}
+
+/// The last pass of a picture that nothing else reads with its particles: `present` of the painter
+/// and `lay` in one.
+pub fn ParticleLayer.present(mut l: ParticleLayer, mut e: pe_gpu_abi.CommandEncoder, p: LayerPrograms, display: u32, i: u64) {
+    l.over(mut e, "color grade and transfer", p.present, l.last[i], display, i)
+}
+
+priv fn ParticleLayer.over(mut l: ParticleLayer, mut e: pe_gpu_abi.CommandEncoder, name: str, pipeline: pe_gpu_abi.RenderPipeline, group: pe_gpu_abi.BindGroup, target: u32, i: u64) {
+    e.begin_wide_pass(name, [pe_gpu_abi.PassColor { view: target }, pe_gpu_abi.PassColor { view: l.open[i].id }], .None, pe_gpu_abi.PassExtra {})
+    e.set_render_pipeline(pipeline)
+    e.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, group, [])
+    e.draw(3u32, 1u32, 0u32, 0u32)
+    e.end_render_pass()
+    l.drawn = false
+}

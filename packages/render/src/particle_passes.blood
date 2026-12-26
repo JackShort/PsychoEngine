@@ -1,0 +1,557 @@
+/// What moves, sorts and draws the particles of a scene on the graphics card
+/// (`plugins/vfx/src/particles/{mod,emission,gather}.rs`, `01d63e8e`).
+///
+/// A picture takes these steps: `send` brings what the processor worked out, `move_on` writes every
+/// particle as a sprite, `sort` puts those with a film in order and leaves out the empty places, and
+/// `draw` draws what is left with one indirect call.
+namespace pe_render
+
+/// What the emitters of a scene ask of the shader that draws them.
+@derive(Copy, Eq, Show)
+pub struct SpriteLook {
+    /// One takes the light of the scene
+    pub lamps: bool = false
+    /// One plays a film
+    pub films: bool = false
+    /// The surfaces of the scene have detail maps
+    pub detail: bool = false
+}
+
+priv fn SpriteLook.slot(l: SpriteLook) -> u64 {
+    let maps = if l.films && l.detail { 2u64 } else if l.films { 1u64 } else { 0u64 }
+    maps + if l.lamps { 3u64 } else { 0u64 }
+}
+
+priv const DETAIL_FILM_PAIR: str = r#"if config.x>512.{
+        let layer=i32(u32(config.z)>>8u)*2;
+        if config.x==1024.{
+            color=textureSampleLevel(surface_1024,tile,uv,layer,lod);
+            response=textureSampleLevel(surface_1024,tile,uv,layer+1,lod);
+        }else{
+            color=textureSampleLevel(surface_2048,tile,uv,layer,lod);
+            response=textureSampleLevel(surface_2048,tile,uv,layer+1,lod);
+        }
+    }else"#
+
+/// The shader that draws particles.
+pub fn sprite_text(look: SpriteLook) -> str fails { ShaderError } {
+    let text = WGSL_PARTICLES.clone()
+    if look.lamps { text = put_code(text, "fn dust_lamps(p:vec3f)->vec3f{return vec3f(0.);}", WGSL_PARTICLE_LAMPS, 1u64)? }
+    if look.films {
+        text = put_code(text, "fn sheet_card(a:Sprite,t:vec2f,blank:Billboard)->Billboard{return blank;}\n", "", 1u64)?
+        text = put_code(text, "fn sheet_color(v:Billboard)->vec4f{return vec4f(0.);}", film_text(WGSL_PARTICLE_SHEETS), 1u64)?
+        if look.detail {
+            text = put_code(text, "/*OE_SHEET_DETAIL*/", WGSL_PARTICLE_SHEETS_DETAIL, 1u64)?
+            text = put_code(text, "/*OE_SHEET_DETAIL_PAIR*/", DETAIL_FILM_PAIR, 1u64)?
+        }
+    }
+    linked_text(text, TextOptions { lighting: look.lamps })?
+}
+
+/// A shader that reads the table of the films.
+priv fn film_text(source: str) -> str { join_text([WGSL_PARTICLE_SHEET_TABLE, source.clone()]) }
+
+/// The shader that moves particles.
+pub fn flight_text() -> str fails { ShaderError } { linked_text(film_text(WGSL_EMISSION), TextOptions {})? }
+
+pub fn film_order_text() -> str fails { ShaderError } { linked_text(film_text(WGSL_PARTICLE_ORDER), TextOptions {})? }
+
+pub fn sprite_gather_text() -> str fails { ShaderError } { linked_text(film_text(WGSL_PARTICLE_GATHER), TextOptions {})? }
+
+/// The programs that draw: into the scene, and into the layer above the finished picture.
+@derive(Copy)
+priv struct SpritePair {
+    scene: pe_gpu_abi.RenderPipeline
+    layer: pe_gpu_abi.RenderPipeline
+}
+
+@derive(Copy)
+priv struct FilmPrograms {
+    rank: pe_gpu_abi.ComputePipeline
+    far: pe_gpu_abi.ComputePipeline
+    near: pe_gpu_abi.ComputePipeline
+    write: pe_gpu_abi.ComputePipeline
+}
+
+/// They hold for every scene.
+pub struct ParticlePrograms {
+    emit: pe_gpu_abi.ComputePipeline
+    moving: pe_gpu_abi.BindGroupLayout
+    sparks: pe_gpu_abi.ComputePipeline
+    fly: pe_gpu_abi.ComputePipeline
+    tally: pe_gpu_abi.ComputePipeline
+    place: pe_gpu_abi.ComputePipeline
+    gather: pe_gpu_abi.ComputePipeline
+    /// Compiled when a scene first needs them
+    films: Option<FilmPrograms>
+    pairs: [Option<SpritePair>; 6]
+}
+
+pub fn ParticlePrograms.new(mut k: Keeper) -> ParticlePrograms fails { ShaderError, pe_gpu_abi.AbiError } {
+    let flight = k.dev.create_shader_module("particle trajectories", flight_text()?)?
+    let gather = k.dev.create_shader_module("particle gathering", sprite_gather_text()?)?
+    let on = pe_gpu_abi.STAGE_COMPUTE
+    let (read, write) = (pe_gpu_abi.BIND_READ_STORAGE, pe_gpu_abi.BIND_STORAGE)
+    let moving = k.dev.create_layout([
+        pe_gpu_abi.Slot.buffer(0u32, on, pe_gpu_abi.BIND_UNIFORM), pe_gpu_abi.Slot.buffer(9u32, on, read)
+        pe_gpu_abi.Slot.buffer(2u32, on, write), pe_gpu_abi.Slot.buffer(3u32, on, write)
+        pe_gpu_abi.Slot.buffer(5u32, on, read), pe_gpu_abi.Slot.buffer(6u32, on, read)
+        pe_gpu_abi.Slot.buffer(7u32, on, write), pe_gpu_abi.Slot.texture(8u32, on, pe_gpu_abi.SAMPLE_DEPTH, pe_gpu_abi.VIEW_2D)
+        pe_gpu_abi.Slot.buffer(10u32, on, pe_gpu_abi.BIND_UNIFORM), pe_gpu_abi.Slot.buffer(13u32, on, read)
+        pe_gpu_abi.Slot.buffer(27u32, on, read)
+    ])?
+    let shared = k.dev.create_pipeline_layout([moving])?
+    ParticlePrograms {
+        emit: k.dev.create_compute_pipeline(0u32, flight, "emit_particles", false)?, moving
+        sparks: k.dev.create_compute_pipeline(shared.id, flight, "simulate_sub_particles", false)?
+        fly: k.dev.create_compute_pipeline(shared.id, flight, "simulate_particles", false)?
+        tally: k.dev.create_compute_pipeline(0u32, gather, "tally", false)?
+        place: k.dev.create_compute_pipeline(0u32, gather, "place", false)?
+        gather: k.dev.create_compute_pipeline(0u32, gather, "gather", false)?
+        films: .None, pairs: [.None; 6]
+    }
+}
+
+/// Compiles what a scene of this look draws and sorts with, if nothing else has yet.
+pub fn ParticlePrograms.prepare(mut p: ParticlePrograms, mut k: Keeper, look: SpriteLook) fails { ShaderError, pe_gpu_abi.AbiError } {
+    if look.films && p.films is .None {
+        let order = k.dev.create_shader_module("particle order", film_order_text()?)?
+        // `rank` and `merge_near` write all that they read of their shared memory, so it need not be
+        // cleared before. The card's interface has no word for that yet.
+        p.films = .Some(FilmPrograms {
+            rank: k.dev.create_compute_pipeline(0u32, order, "rank", false)?
+            far: k.dev.create_compute_pipeline(0u32, order, "merge_far", false)?
+            near: k.dev.create_compute_pipeline(0u32, order, "merge_near", false)?
+            write: k.dev.create_compute_pipeline(0u32, order, "write_order", false)?
+        })
+    }
+    let at = look.slot()
+    if p.pairs[at] is .Some(_) { return }
+    let module = k.dev.create_shader_module("particles", sprite_text(look)?)?
+    let over = pe_gpu_abi.BlendPart { src: pe_gpu_abi.FACTOR_SRC_ALPHA, dst: pe_gpu_abi.FACTOR_ONE_MINUS_SRC_ALPHA }
+    let cover = pe_gpu_abi.BlendPart { src: pe_gpu_abi.FACTOR_ONE, dst: pe_gpu_abi.FACTOR_ONE_MINUS_SRC_ALPHA }
+    // The layer's alpha holds how much of the scene behind it still shows.
+    let share = pe_gpu_abi.BlendPart { src: pe_gpu_abi.FACTOR_ZERO, dst: pe_gpu_abi.FACTOR_ONE_MINUS_SRC_ALPHA }
+    // The second target gathers the opacity that things in front hide.
+    let hides = pe_gpu_abi.BlendPart { src: pe_gpu_abi.FACTOR_ONE_MINUS_DST, dst: pe_gpu_abi.FACTOR_ONE }
+    p.pairs[at] = .Some(SpritePair {
+        scene: k.dev.create_wide_pipeline(pe_gpu_abi.PipelineDesc {
+            label: "particle", vertex: module, vertex_entry: "particle", fragment: .Some(module), fragment_entry: "dust"
+            targets: [pe_gpu_abi.Target { format: HDR, write: pe_gpu_abi.WRITE_COLOR, blend: .Some(pe_gpu_abi.Blend { color: over, alpha: cover }) }]
+        })?
+        layer: k.dev.create_wide_pipeline(pe_gpu_abi.PipelineDesc {
+            label: "particle_layer", vertex: module, vertex_entry: "particle_layer", fragment: .Some(module), fragment_entry: "dust_layer"
+            targets: [
+                pe_gpu_abi.Target { format: HDR, blend: .Some(pe_gpu_abi.Blend { color: over, alpha: share }) }
+                pe_gpu_abi.Target { format: pe_gpu_abi.FMT_R8UNORM, write: pe_gpu_abi.WRITE_COLOR, blend: .Some(pe_gpu_abi.Blend { color: hides, alpha: hides }) }
+            ]
+        })?
+    })
+}
+
+/// What the passes that move particles read of the scene.
+@derive(Copy, Eq, Show)
+pub struct FlightReads {
+    /// The frame block
+    pub frame: pe_gpu_abi.Buffer
+    /// The records of the water
+    pub water: pe_gpu_abi.Buffer
+    /// The boxes and trees that rays go through
+    pub boxes: pe_gpu_abi.Buffer
+    pub depth: pe_gpu_abi.ImageView
+}
+
+@derive(Copy)
+priv struct FlightGroups {
+    reads: FlightReads
+    emit: pe_gpu_abi.BindGroup
+    /// Reading the first state buffer, and the second
+    fly: [pe_gpu_abi.BindGroup; 2]
+    rank: Option<pe_gpu_abi.BindGroup>
+}
+
+/// The bytes between two steps of merging, which every card takes as an offset
+priv const MERGE_STRIDE: u64 = 256u64
+
+/// A step of merging, as long as `MERGE_STRIDE`.
+@pod
+@repr(C, nopad)
+priv struct MergeRow { block: u32, gap: u32, pad: [u32; 62] }
+
+/// What stands before the rows of the films.
+@pod
+@repr(C, nopad)
+priv struct FilmHead { zero: u32, count: u32, runs: u32, places: u32 }
+
+/// Places that one workgroup of particle_gather.wgsl looks through
+priv const GATHER_STRETCH: u32 = 1024u32
+/// Bytes that are compared and sent together
+priv const SEND_STRETCH: u64 = 4096u64
+
+/// A buffer and what the card has in it.
+priv struct Mirror {
+    buffer: pe_gpu_abi.Buffer
+    had: Vec<u8>
+}
+
+priv fn Mirror.new(mut k: Keeper, label: str, size: u64, usage: u32) -> Mirror fails { KeepError, pe_gpu_abi.AbiError } {
+    let buffer = k.buffer(.Rest, label, size, usage)?
+    // The card begins with zeros.
+    Mirror { buffer, had: std.Vec.zeroed_u8(buffer.size) }
+}
+
+/// Sends the stretches that differ from what the card has, those next to each other at once.
+priv fn Mirror.send(mut m: Mirror, mut k: Keeper, first: u64, bytes: [u8]) fails { pe_gpu_abi.AbiError } {
+    let at = 0u64
+    while at < bytes.len {
+        let from = at
+        while at < bytes.len {
+            let end = std.num.min(at + SEND_STRETCH, bytes.len)
+            if std.slice.eq(m.had[first + at..first + end], bytes[at..end]) { break }
+            at = end
+        }
+        if at > from {
+            k.dev.queue_write_buffer(m.buffer, (first + from).to_u32(), bytes[from..at])?
+            m.had.copy_from_slice(first + from, bytes, from, at - from)
+        }
+        at = std.num.min(at + SEND_STRETCH, bytes.len)
+    }
+}
+
+/// The particles of one scene on the card.
+pub struct ParticleCard {
+    /// All of them, each emitter's in places of its own
+    pub sprites: pe_gpu_abi.Buffer
+    /// Those to draw: with a film from the farthest to the nearest, then the others
+    pub drawn: pe_gpu_abi.Buffer
+    /// Of the one indirect draw
+    pub arguments: pe_gpu_abi.Buffer
+    /// The eight numbers of `FlightCounters`
+    pub counters: pe_gpu_abi.Buffer
+    /// What the particles with a state were and will be
+    pub states: [pe_gpu_abi.Buffer; 2]
+    /// Which of them holds the last step
+    pub now: u64
+    stretches: pe_gpu_abi.Buffer
+    ranks: pe_gpu_abi.Buffer
+    merges: pe_gpu_abi.Buffer
+    steps: Vec<FilmMerge>
+    blocks: Mirror
+    points: Mirror
+    emitters: Mirror
+    step: Mirror
+    air: Mirror
+    /// The head of 16 bytes, then a row for each film
+    films: Mirror
+    head: Vec<FilmHead>
+    runs: Mirror
+    /// Sprites of the emitters without a simulation, which come first
+    airborne: u32
+    /// Places of all particles of this picture
+    places: u32
+    analytic: u32
+    flying: bool
+    films_shown: u32
+    film_rows: u64
+    groups: Option<FlightGroups>
+    order: Option<FilmGroups>
+    gathers: Option<[pe_gpu_abi.BindGroup; 3]>
+}
+
+/// The groups that sort, which read nothing of the scene.
+priv struct FilmGroups {
+    near: pe_gpu_abi.BindGroup
+    /// For each step that joins stretches
+    far: Vec<Option<pe_gpu_abi.BindGroup>>
+    write: pe_gpu_abi.BindGroup
+}
+
+pub fn ParticleCard.new(mut k: Keeper, f: Flights, air: Air, binding: u64) -> ParticleCard fails { KeepError, pe_gpu_abi.AbiError } {
+    let (store, from) = (gpu.BUF_STORAGE, gpu.BUF_COPY_SRC)
+    let slots = sprite_slots(air.capacity, f.capacity, binding)
+    let steps = film_merges(f.film_capacity)
+    let rows = [MergeRow { block: s.block, gap: s.gap, pad: [0u32; 62] } for s in steps]
+    let films = std.num.max(f.films.len(), 1u64)
+    let sprites = Mirror.new(mut k, "effects", std.num.max(slots, 1u64) * SPRITE_BYTES, store | from)?
+    // Only the sprites at its start come from here.
+    sprites.had = std.Vec.zeroed_u8(std.num.min(air.capacity * SPRITE_BYTES, sprites.buffer.size))
+    ParticleCard {
+        sprites: sprites.buffer
+        drawn: k.buffer(.Rest, "drawn particles", std.num.max(slots, 1u64) * SPRITE_BYTES, store | from)?
+        arguments: k.buffer(.Rest, "particle draw", 16u64, store | gpu.BUF_INDIRECT | from)?
+        counters: k.buffer(.Rest, "particle counters", FLIGHT_COUNTERS, store | from)?
+        states: [
+            k.buffer(.Rest, "stateful particles A", std.num.max(f.state_slots, 1u32).to_u64() * std.mem.size_of<FlightState>(), store | from)?
+            k.buffer(.Rest, "stateful particles B", std.num.max(f.state_slots, 1u32).to_u64() * std.mem.size_of<FlightState>(), store | from)?
+        ]
+        now: 0u64
+        stretches: k.buffer(.Rest, "particle stretches", (slots + GATHER_STRETCH.to_u64() - 1u64) / GATHER_STRETCH.to_u64() * 8u64, store)?
+        ranks: k.buffer(.Rest, "particle sheet order", std.num.max(f.film_capacity, 1u32).to_u64() * 8u64, store)?
+        merges: k.filled(.Rest, "particle sheet merges", gpu.BUF_UNIFORM, std.pod.vec_as_bytes<MergeRow>(rows))?
+        steps
+        blocks: Mirror.new(mut k, "particle emitter descriptors", std.num.max(f.block_rows, 1u32).to_u64() * std.mem.size_of<BirthBlock>(), store)?
+        points: Mirror.new(mut k, "particle emitter trails", std.num.max(f.point_slots, 1u64) * std.mem.size_of<TrailPoint>(), store)?
+        emitters: Mirror.new(mut k, "stateful particle emitters", std.num.max(f.flying_count(), 1u64) * std.mem.size_of<FlightEmitter>(), store)?
+        step: Mirror.new(mut k, "stateful particle params", std.mem.size_of<FlightStep>(), gpu.BUF_UNIFORM)?
+        air: move sprites
+        films: Mirror.new(mut k, "particle sheets", 16u64 + films * std.mem.size_of<FilmRow>(), store)?, head: [FilmHead { zero: 0u32, count: 0u32, runs: 0u32, places: 0u32 }]
+        runs: Mirror.new(mut k, "particle sheet runs", films * std.mem.size_of<FilmRun>(), store)?
+        airborne: 0u32, places: 0u32, analytic: 0u32, flying: false, films_shown: 0u32, film_rows: f.films.len(), groups: .None, order: .None, gathers: .None
+    }
+}
+
+/// Gives back all memory.
+pub fn ParticleCard.leave(mut c: ParticleCard, mut k: Keeper) {
+    for b in [
+        c.sprites, c.drawn, c.arguments, c.counters, c.states[0u64], c.states[1u64], c.stretches, c.ranks, c.merges, c.blocks.buffer
+        c.points.buffer, c.emitters.buffer, c.step.buffer, c.films.buffer, c.runs.buffer,
+    ] { k.release_buffer(.Rest, b) }
+    c.drop_groups(mut k)
+    if c.gathers is .Some(g) { k.let_go([g[0u64].lease, g[1u64].lease, g[2u64].lease]) }
+    if c.order is .Some(o) {
+        k.let_go([o.near.lease, o.write.lease])
+        for i in 0u64..o.far.len() { if o.far[i] is .Some(g) { k.let_go([g.lease]) } }
+    }
+    c.gathers = .None
+    c.order = .None
+}
+
+priv fn ParticleCard.drop_groups(mut c: ParticleCard, mut k: Keeper) {
+    if c.groups is .Some(g) {
+        k.let_go([g.emit.lease, g.fly[0u64].lease, g.fly[1u64].lease])
+        if g.rank is .Some(r) { k.let_go([r.lease]) }
+    }
+    c.groups = .None
+}
+
+/// Tells the passes what to read. This does nothing as long as it stays the same.
+pub fn ParticleCard.read_from(mut c: ParticleCard, mut k: Keeper, p: ParticlePrograms, reads: FlightReads) fails { pe_gpu_abi.AbiError } {
+    // The programs that order films may be ready later than the others.
+    let films = p.films is .Some(_) && c.has_films()
+    let same = match c.groups { .Some(g) => g.reads == reads && (g.rank is .Some(_) || !films), .None => false }
+    if same { return }
+    c.drop_groups(mut k)
+    let auto = pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO
+    let emit = k.dev.create_bind_group(p.emit.id, auto, 0u32, [
+        whole(0u32, reads.frame), whole(1u32, c.blocks.buffer), whole(2u32, c.sprites), whole(3u32, c.counters), whole(4u32, c.points.buffer)
+        whole(9u32, c.films.buffer), whole(27u32, reads.water)
+    ])?
+    let fly = [c.flying_group(mut k, p, reads, 0u64)?, c.flying_group(mut k, p, reads, 1u64)?]
+    let rank: Option<pe_gpu_abi.BindGroup> = .None
+    if p.films is .Some(films) && c.has_films() {
+        rank = .Some(k.dev.create_bind_group(films.rank.id, auto, 0u32, [
+            whole(0u32, reads.frame), whole(2u32, c.sprites), whole(9u32, c.films.buffer), whole(10u32, c.runs.buffer), whole(11u32, c.ranks)
+        ])?)
+        if c.order is .None { c.order = .Some(c.film_groups(mut k, films)?) }
+    }
+    if c.gathers is .None {
+        let (table, sprites, stretches) = (whole(9u32, c.films.buffer), whole(2u32, c.sprites), whole(14u32, c.stretches))
+        c.gathers = .Some([
+            k.dev.create_bind_group(p.tally.id, auto, 0u32, [table, sprites, stretches])?
+            k.dev.create_bind_group(p.place.id, auto, 0u32, [table, whole(11u32, c.ranks), stretches, whole(15u32, c.arguments)])?
+            k.dev.create_bind_group(p.gather.id, auto, 0u32, [table, sprites, whole(13u32, c.drawn), stretches])?
+        ])
+    }
+    c.groups = .Some(FlightGroups { reads, emit, fly, rank })
+}
+
+priv fn ParticleCard.has_films(c: ParticleCard) -> bool { c.film_rows > 0u64 }
+
+priv fn ParticleCard.flying_group(c: ParticleCard, mut k: Keeper, p: ParticlePrograms, reads: FlightReads, from: u64) -> pe_gpu_abi.BindGroup fails { pe_gpu_abi.AbiError } {
+    k.dev.create_bind_group(p.moving.id, pe_gpu_abi.BG_LAYOUT_EXPLICIT, 0u32, [
+        whole(0u32, reads.frame), whole(2u32, c.sprites), whole(3u32, c.counters), whole(5u32, c.emitters.buffer), whole(6u32, c.states[from])
+        whole(7u32, c.states[1u64 - from]), view(8u32, reads.depth), whole(9u32, c.films.buffer), whole(10u32, c.step.buffer)
+        whole(13u32, reads.boxes), whole(27u32, reads.water)
+    ])?
+}
+
+priv fn ParticleCard.film_groups(c: ParticleCard, mut k: Keeper, p: FilmPrograms) -> FilmGroups fails { pe_gpu_abi.AbiError } {
+    let auto = pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO
+    let (table, ranks) = (whole(9u32, c.films.buffer), whole(11u32, c.ranks))
+    let far: Vec<Option<pe_gpu_abi.BindGroup>> = []
+    for i in 0u64..c.steps.len() {
+        if c.steps[i].gap == 0u32 {
+            far.push(.None)
+            continue
+        }
+        let step = pe_gpu_abi.BindGroupEntry { offset: (i * MERGE_STRIDE).to_u32(), size: 16u32, ..whole(12u32, c.merges) }
+        far.push(.Some(k.dev.create_bind_group(p.far.id, auto, 0u32, [table, ranks, step])?))
+    }
+    FilmGroups {
+        near: k.dev.create_bind_group(p.near.id, auto, 0u32, [table, ranks])?, far
+        write: k.dev.create_bind_group(p.write.id, auto, 0u32, [whole(2u32, c.sprites), table, whole(10u32, c.runs.buffer), ranks, whole(13u32, c.drawn)])?
+    }
+}
+
+/// Sends what `Flights.prepare` and `Air.prepare` worked out for this picture.
+pub fn ParticleCard.send(mut c: ParticleCard, mut k: Keeper, f: Flights, air: Air) fails { pe_gpu_abi.AbiError } {
+    c.airborne = air.sprites.len().to_u32()
+    c.places = f.places
+    c.analytic = f.analytic_count
+    c.flying = f.stateful_count > 0u32 && f.has_stateful()
+    c.films_shown = f.film_count
+    c.air.send(mut k, 0u64, std.pod.vec_as_bytes<AirSprite>(air.sprites))?
+    c.blocks.send(mut k, 0u64, std.pod.vec_as_bytes<BirthBlock>(f.blocks))?
+    c.points.send(mut k, 0u64, std.pod.vec_as_bytes<TrailPoint>(f.points))?
+    if f.has_stateful() {
+        c.emitters.send(mut k, 0u64, std.pod.vec_as_bytes<FlightEmitter>(f.emitters))?
+        c.step.send(mut k, 0u64, std.pod.to_bytes<FlightStep>(f.step).view_of())?
+        let born = std.pod.vec_as_bytes<FlightState>(f.born)
+        let row = std.mem.size_of<FlightState>()
+        for i in 0u64..f.states.len() {
+            let s = f.states[i]
+            k.dev.queue_write_buffer(c.states[c.now], s.slot * row.to_u32(), born[s.from * row..(s.from + s.count) * row])?
+        }
+    }
+    c.head[0u64] = FilmHead { zero: 0u32, count: f.film_count, runs: f.film_runs.len().to_u32(), places: f.places }
+    c.films.send(mut k, 0u64, std.pod.vec_as_bytes<FilmHead>(c.head))?
+    c.films.send(mut k, 16u64, std.pod.vec_as_bytes<FilmRow>(f.films))?
+    c.runs.send(mut k, 0u64, std.pod.vec_as_bytes<FilmRun>(f.film_runs))?
+}
+
+/// Moves the particles and writes them as sprites. Particles with a state look for the ground in
+/// the depth of the scene. `advance` is false for the second view of one picture: a state moves once.
+pub fn ParticleCard.move_on(mut c: ParticleCard, mut e: pe_gpu_abi.CommandEncoder, p: ParticlePrograms, mut f: Flights, advance: bool) {
+    let .Some(g) = c.groups else { return }
+    if c.analytic > 0u32 {
+        e.clear_buffer(c.counters, 0u32, FLIGHT_COUNTERS_FRAME.to_u32())
+        run_over(mut e, "particle simulation", p.emit, g.emit, f.blocks.len().to_u32(), 1u32)
+    }
+    if !advance || !c.flying { return }
+    // The last two counters last as long as the state.
+    let (from, to) = (if c.analytic > 0u32 { FLIGHT_COUNTERS_FRAME } else { 0u64 }, if f.reset_pending { FLIGHT_COUNTERS } else { FLIGHT_COUNTERS_FRAME })
+    if to > from { e.clear_buffer(c.counters, from.to_u32(), (to - from).to_u32()) }
+    if f.spark_slots > 0u32 { run_over(mut e, "stateful sub-particle simulation", p.sparks, g.fly[c.now], shares(f.spark_slots, 64u32), 1u32) }
+    run_over(mut e, "stateful particle simulation", p.fly, g.fly[c.now], shares(f.primary_slots, 64u32), 1u32)
+    c.now = 1u64 - c.now
+    f.stepped_on()
+}
+
+/// Sorts and gathers what `move_on` wrote, in one pass: to begin and to end a pass takes the card
+/// longer than most of the steps.
+pub fn ParticleCard.sort(c: ParticleCard, mut e: pe_gpu_abi.CommandEncoder, p: ParticlePrograms) {
+    if c.places == 0u32 {
+        e.clear_buffer(c.arguments, 0u32, 16u32)
+        return
+    }
+    let .Some(gathers) = c.gathers else { return }
+    e.begin_compute_pass("particle order")
+    if c.films_shown > 0u32 && p.films is .Some(films) && c.groups is .Some(g) && g.rank is .Some(rank) && c.order is .Some(order) {
+        let stretches = shares(c.films_shown, FILM_STRETCH)
+        step_over(mut e, films.rank, rank, stretches)
+        let block = FILM_STRETCH
+        for i in 0u64..c.steps.len() {
+            // The steps of a full buffer begin with those of any smaller number.
+            if c.steps[i].block > block && block >= c.films_shown { break }
+            block = c.steps[i].block
+            if order.far[i] is .Some(far) {
+                let pairs = shares(c.films_shown, block) * (block / 2u32)
+                step_over(mut e, films.far, far, shares(pairs, 256u32))
+            } else {
+                step_over(mut e, films.near, order.near, stretches)
+            }
+        }
+        step_over(mut e, films.write, order.write, shares(c.films_shown, 256u32))
+    }
+    let groups = shares(c.places, GATHER_STRETCH)
+    step_over(mut e, p.tally, gathers[0u64], groups)
+    step_over(mut e, p.place, gathers[1u64], 1u32)
+    step_over(mut e, p.gather, gathers[2u64], groups)
+    e.end_compute_pass()
+}
+
+/// How many groups of `size` it takes for `count`.
+priv fn shares(count: u32, size: u32) -> u32 { count / size + if count % size > 0u32 { 1u32 } else { 0u32 } }
+
+priv fn step_over(mut e: pe_gpu_abi.CommandEncoder, pipeline: pe_gpu_abi.ComputePipeline, group: pe_gpu_abi.BindGroup, groups: u32) {
+    e.set_compute_pipeline(pipeline)
+    e.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, group, [])
+    e.dispatch_workgroups(groups, 1u32, 1u32)
+}
+
+/// Whether the picture has particles.
+pub fn ParticleCard.any(c: ParticleCard) -> bool { c.places > 0u32 }
+
+/// The inputs of the draw, for the scene and for the layer.
+@derive(Copy)
+pub struct SpriteGroups {
+    look: SpriteLook
+    scene: pe_gpu_abi.BindGroup
+    layer: pe_gpu_abi.BindGroup
+}
+
+/// What a draw reads of the scene. The numbers are the bindings of the entries.
+pub struct SpriteReads {
+    /// 0 the frame block, 2 the depth, 3 the noise, 4 and 23 the sampler that repeats, 6 the veil, 22 the sky
+    pub scene: Vec<pe_gpu_abi.BindGroupEntry>
+    /// 5 the picture with its water, which only the layer reads
+    pub water: pe_gpu_abi.BindGroupEntry
+    /// 10 and 11 the maps of the surfaces, 12 their table, and with detail maps 35 and 36
+    pub surfaces: Vec<pe_gpu_abi.BindGroupEntry>
+    /// 13 the boxes, 28 the lamps, 29 their cells, 33 their shadow maps, 34 the sampler that compares, 44, 45 and 46
+    pub lamps: Vec<pe_gpu_abi.BindGroupEntry>
+}
+
+/// Make them again when an image or a buffer in `reads` is another. `prepare` comes before.
+pub fn ParticleCard.sprite_groups(c: ParticleCard, mut k: Keeper, p: ParticlePrograms, look: SpriteLook, reads: SpriteReads) -> SpriteGroups fails { ShaderError, pe_gpu_abi.AbiError } {
+    let .Some(pair) = p.pairs[look.slot()] else { fail .Mark { mark: "particles of a look that was not prepared", found: 0u64 } }
+    let entries: Vec<pe_gpu_abi.BindGroupEntry> = [whole(1u32, c.drawn)]
+    entries.append_copy(reads.scene)
+    if look.films {
+        entries.push(whole(9u32, c.films.buffer))
+        entries.append_copy(reads.surfaces)
+    }
+    if look.lamps { entries.append_copy(reads.lamps) }
+    let scene = k.dev.create_bind_group(pair.scene.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 0u32, entries.view_of())?
+    entries.push(reads.water)
+    SpriteGroups { look, scene, layer: k.dev.create_bind_group(pair.layer.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 0u32, entries.view_of())? }
+}
+
+/// Draws the particles in the pass that is open, over the scene or into the layer above it.
+pub fn ParticleCard.draw(c: ParticleCard, mut e: pe_gpu_abi.CommandEncoder, p: ParticlePrograms, groups: SpriteGroups, layer: bool) {
+    let .Some(pair) = p.pairs[groups.look.slot()] else { return }
+    e.set_render_pipeline(if layer { pair.layer } else { pair.scene })
+    e.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, if layer { groups.layer } else { groups.scene }, [])
+    e.draw_indirect(c.arguments, 0u32)
+}
+
+/// A copy of all states, for a film that goes back to a moment.
+@derive(Copy)
+pub struct ParticlesHeld {
+    pub states: pe_gpu_abi.Buffer
+    pub counters: pe_gpu_abi.Buffer
+}
+
+/// Keeps what the last step left. `Flights.hold` keeps the other half.
+pub fn ParticleCard.hold(c: ParticleCard, mut k: Keeper, mut e: pe_gpu_abi.CommandEncoder) -> ParticlesHeld fails { KeepError, pe_gpu_abi.AbiError } {
+    let held = ParticlesHeld {
+        states: k.buffer(.Rest, "held particles", c.states[0u64].size, gpu.BUF_COPY_SRC)?
+        counters: k.buffer(.Rest, "held particle counters", c.counters.size, gpu.BUF_COPY_SRC)?
+    }
+    e.copy_buffer_to_buffer(c.states[c.now], 0u32, held.states, 0u32, held.states.size.to_u32())
+    e.copy_buffer_to_buffer(c.counters, 0u32, held.counters, 0u32, held.counters.size.to_u32())
+    held
+}
+
+/// Goes on from there. Submit `e` before the next `send`. The particles must be of the same scene.
+pub fn ParticleCard.go_on(c: ParticleCard, mut e: pe_gpu_abi.CommandEncoder, held: ParticlesHeld) {
+    e.copy_buffer_to_buffer(held.states, 0u32, c.states[c.now], 0u32, held.states.size.to_u32())
+    e.copy_buffer_to_buffer(held.counters, 0u32, c.counters, 0u32, held.counters.size.to_u32())
+}
+
+/// Numbers that the card counts, in the order of their words.
+@pod
+@repr(C, nopad)
+@derive(Eq, Show)
+pub struct FlightCounters {
+    pub evaluated: u32
+    pub on_floor: u32
+    pub submerged: u32
+    pub in_view: u32
+    pub scene_hits: u32
+    pub sparks: u32
+    pub kept: [u32; 2]
+}
+
+/// Asks for the counters. The answer has the bytes of a `FlightCounters`.
+pub fn ParticleCard.ask_counters(c: ParticleCard, mut e: pe_gpu_abi.CommandEncoder, request: u32) { e.read_later(request, c.counters, 0u32, FLIGHT_COUNTERS.to_u32()) }
