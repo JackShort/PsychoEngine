@@ -1,0 +1,251 @@
+/// The commands about who needs what in a revision, and in the finished builds of it. See
+/// `dependencies.blood` for the graph.
+namespace engine
+
+/// A finished build as the graph needs it.
+struct BuildFiles {
+    id: str
+    /// The logical name of each file with its SHA-256 and size.
+    files: pe_codec.SortedMap<(str, u64)>
+    /// The index of every scene of it: the folder in the build, and its text.
+    scenes: Vec<(str, str)>
+}
+
+fn is_dependency_read(op: str) -> bool {
+    op == "project.files" || op == "dependencies.list" || op == "dependencies.walk" || op == "dependencies.edges" || op == "dependencies.impact"
+}
+
+/// The answer from the project and its builds. `warnings` say what is missing of these.
+fn read_dependencies(p: Project, revision: str, builds: [BuildFiles], warnings: Vec<str>, op: str, args: std.json.Value) -> Result<str, EngineFault> {
+    let g = DependencyGraph.from_project(p)
+    let names = Vec.new<str>()
+    for i in 0u64..builds.len() {
+        let b = builds[i]
+        names.push(b.id.clone())
+        if op == "project.files" { continue }
+        g.attach_build_chunks(b.id, b.files)
+        for k in 0u64..b.scenes.len() {
+            let (folder, text) = b.scenes[k]
+            let level: Option<str> = if folder.starts_with("levels/") { .Some(folder.replace("levels/", "").replace("/", "")) } else { .None }
+            g.attach_scene_foundation(b.id, level, folder, text, b.files, p)
+        }
+    }
+
+    let rows = Vec.new<std.json.Value>()
+    let details = empty_object()
+    if op == "dependencies.edges" {
+        let id = j_req_str(args, "id")?
+        let _ = known_node(g, id)?
+        add_edges(g, g.inputs, id, "inputs", mut rows)
+        add_edges(g, g.outputs, id, "users", mut rows)
+    } else if op == "dependencies.walk" || op == "dependencies.impact" {
+        let id = j_req_str(args, "id")?
+        let direction = j_opt_str(args, "direction") ?? "users"
+        if direction != "users" && direction != "inputs" { return .Err(EngineFault.new("invalid_request", "direction is 'users' or 'inputs'")) }
+        let depth = if j_opt_bool(args, "recursive", true) { j_opt_u64(args, "depth", 64u64)? } else { 1u64 }
+        if depth < 1u64 || depth > 128u64 { return .Err(EngineFault.new("invalid_request", "depth is 1 to 128")) }
+        set_member(mut details, "root", known_node(g, id)?)
+        set_member(mut details, "direction", text_value(direction))
+        let walked = g.walk(id, direction == "users", depth)?
+        for i in 0u64..walked.len() {
+            let row = object_value(walked[i].node.to_json())
+            set_member(mut row, "via", text_value(walked[i].via))
+            set_member(mut row, "reason", text_value(walked[i].reason))
+            set_member(mut row, "depth", std.json.Value.from_u64(walked[i].depth))
+            rows.push(move row)
+        }
+        if op == "dependencies.impact" {
+            if direction != "users" { return .Err(EngineFault.new("invalid_request", "an impact follows users")) }
+            set_member(mut details, "preview", impact_preview(g, id, walked))
+        }
+    } else {
+        for i in 0u64..g.nodes.len() {
+            if g.nodes.val_at_view(i) is .Some(n) {
+                if op != "project.files" || n.kind == "file" { rows.push(object_value(n.to_json())) }
+            }
+        }
+    }
+
+    let kept = Vec.new<str>()
+    for i in 0u64..rows.len() { if is_wanted(rows[i], args) { kept.push(std.json.encode<std.json.Value>(rows[i])) } }
+    // A cursor is only good for the same question about the same builds
+    let question = args.clone()
+    drop_member(mut question, "cursor")
+    let in_builds = std.text.join(names, ",")
+    let asked = std.json.encode<std.json.Value>(question)
+    let source = pe_codec.digest_str("${revision}|${in_builds}|${op}|${request_hash(asked)}")
+    let page = paginate_rows(kept.view_of(), source, j_opt_str(args, "cursor"), j_opt_u64(args, "limit", 25u64)?)?
+    let out = parse_json_obj(page.to_json())?
+    overlay_json(mut out, details)
+    set_member(mut out, "revision", text_value(revision))
+    set_member(mut out, "builds", texts_value(names.view_of()))
+    set_member(mut out, "warnings", texts_value(warnings.view_of()))
+    set_member(mut out, "basis", text_value("canonical revision and sealed builds for that revision"))
+    .Ok(std.json.encode<std.json.Value>(out))
+}
+
+priv fn known_node(g: DependencyGraph, id: str) -> Result<std.json.Value, EngineFault> {
+    match g.nodes.get_view(id) {
+        .Some(n) => .Ok(object_value(n.to_json()))
+        .None => .Err(EngineFault.new("unknown_dependency", "unknown dependency ID '${id}'. See dependencies.list or project.files"))
+    }
+}
+
+priv fn add_edges(g: DependencyGraph, edges: pe_codec.SortedMap<Vec<DepEdge>>, id: str, direction: str, mut rows: Vec<std.json.Value>) {
+    let .Some(all) = edges.get_view(id) else { return }
+    for i in 0u64..all.len() {
+        let .Some(other) = g.nodes.get_view(all[i].target) else { continue }
+        let row = object_value(other.to_json())
+        set_member(mut row, "direction", text_value(direction))
+        set_member(mut row, "reason", text_value(all[i].reason))
+        rows.push(move row)
+    }
+}
+
+priv fn is_wanted(row: std.json.Value, args: std.json.Value) -> bool {
+    for part in ["kind", "role", "digest"] {
+        if j_opt_str(args, part) is .Some(wanted) && (j_opt_str(row, part) ?? "") != wanted { return false }
+    }
+    match j_opt_str(args, "query") {
+        .Some(phrase) => ascii_lower(std.json.encode<std.json.Value>(row)).contains(ascii_lower(phrase))
+        .None => true
+    }
+}
+
+/// What a change of `id` leaves of the files of the builds. The page of a game names every other file,
+/// so it is always made anew.
+priv fn impact_preview(g: DependencyGraph, id: str, walked: Vec<DepWalkRow>) -> std.json.Value {
+    let hit = pe_codec.SortedMap.new<bool>()
+    let _ = hit.insert(id.clone(), true)
+    for i in 0u64..walked.len() { let _ = hit.insert(walked[i].node.id.clone(), true) }
+    let again = 0u64
+    let page = 0u64
+    let free = 0u64
+    let bytes = 0u64
+    for i in 0u64..g.nodes.len() {
+        let .Some(n) = g.nodes.val_at_view(i) else { continue }
+        if n.kind != "chunk" { continue }
+        if hit.contains(n.id) { again += 1u64 } else if n.role == "index.html" { page += 1u64 } else { free += 1u64; bytes += n.bytes }
+    }
+    let counts = empty_object()
+    for part in [("entryRebind", page), ("independent", free), ("recheck", again)] {
+        if part.1 > 0u64 { set_member(mut counts, part.0, std.json.Value.from_u64(part.1)) }
+    }
+    let out = empty_object()
+    set_member(mut out, "counts", move counts)
+    set_member(mut out, "independentBytes", std.json.Value.from_u64(bytes))
+    set_member(mut out, "basis", text_value("Dependency candidates at fixed layout and slot allocation. Confirm actual reuse by comparing sealed file digests."))
+    set_member(mut out, "proof", text_value("dependencies.compare"))
+    move out
+}
+
+// ---------------------------------------------------------------------------
+// Finished builds
+// ---------------------------------------------------------------------------
+
+/// These commands with the finished builds of the revision, or only with `build`.
+fn EngineService.dependencies_with_builds(mut svc: EngineService, op: str, args_json: str) -> Result<str, EngineFault> needs { Errands } {
+    let args = parse_json_obj(args_json)?
+    let sess = svc.session_with(args, .Read)?
+    let revision = j_opt_str(args, "revision") ?? svc.store.branch_head(sess.branch)?
+    let builds = Vec.new<BuildFiles>()
+    let warnings = Vec.new<str>()
+    let only = j_opt_str(args, "build")
+    for i in 0u64..svc.jobs.seals.len() {
+        let .Some(seal) = svc.jobs.seals.val_at_view(i) else { continue }
+        let asked = match only { .Some(id) => id == seal.build_id, .None => true }
+        if seal.revision != revision || !asked { continue }
+        let id = seal.build_id.clone()
+        match svc.build_files(id, op != "project.files", mut warnings) {
+            .Ok(found) => builds.push(move found)
+            .Err(f) => warnings.push("build ${id}: ${f.message}")
+        }
+    }
+    read_dependencies(svc.store.read_revision(revision)?, revision, builds.view_of(), warnings, op, args)
+}
+
+/// The files of a build by its manifest.
+priv fn EngineService.build_files(svc: EngineService, id: str, with_scenes: bool, mut warnings: Vec<str>) -> Result<BuildFiles, EngineFault> needs { Errands } {
+    let manifest = parse_json_obj(svc.manifest_text(id)?)?
+    if (j_opt_str(manifest, "build") ?? "") != id { return .Err(EngineFault.new("invalid_manifest", "its manifest.json is of another build")) }
+    let files = pe_codec.SortedMap.new<(str, u64)>()
+    let scenes = Vec.new<(str, str)>()
+    if manifest.get_view("entry") is .Some(page) { let _ = files.insert("index.html", (j_req_str(page, "sha256")?, j_opt_u64(page, "bytes", 0u64)?)) }
+    if manifest.get_view("files") is .Some(.Object { keys, values }) {
+        for i in 0u64..keys.len() {
+            let sha = j_req_str(values[i], "sha256")?
+            let _ = files.insert(keys[i].clone(), (sha, j_opt_u64(values[i], "bytes", 0u64)?))
+            if !with_scenes || !(keys[i] == "scenery.json" || keys[i].ends_with("/scenery.json")) { continue }
+            let place = j_opt_str(values[i], "path") ?? keys[i].clone()
+            let path = ".engine/builds/${id}/${place}"
+            match Errands.run(svc.store.root_label, pe_plugin.Ask.File { path }) {
+                .Text { text } => {
+                    if pe_codec.sha256_str(text) == sha { scenes.push((keys[i].replace("scenery.json", ""), text.clone())) } else { warnings.push("build ${id}: ${keys[i]} was changed") }
+                }
+                _ => warnings.push("build ${id}: ${keys[i]} cannot be read, so its models are missing here")
+            }
+        }
+    }
+    .Ok(BuildFiles { id: id.clone(), files: move files, scenes: move scenes })
+}
+
+priv fn EngineService.manifest_text(svc: EngineService, id: str) -> Result<str, EngineFault> needs { Errands } {
+    if svc.jobs.sealed_builds.get_view(id) is .Some(known) { return .Ok(known.manifest_json.clone()) }
+    if !svc.jobs.seals.contains(id) { return .Err(EngineFault.new("unknown_build", "there is no finished build '${id}'")) }
+    match Errands.run(svc.store.root_label, pe_plugin.Ask.File { path: ".engine/builds/${id}/manifest.json" }) {
+        .Text { text } => .Ok(text.clone())
+        .Refused { code, message, details: _ } => .Err(EngineFault.new(code, message))
+        _ => .Err(EngineFault.new("missing_build", "the files of build '${id}' are gone"))
+    }
+}
+
+/// `dependencies.compare`: which files of a build an earlier one has already.
+fn EngineService.compare_builds(mut svc: EngineService, args_json: str) -> Result<str, EngineFault> needs { Errands } {
+    let args = parse_json_obj(args_json)?
+    let _ = svc.session_with(args, .Read)?
+    let before_id = j_req_str(args, "before")?
+    let after_id = j_req_str(args, "after")?
+    let wanted = j_opt_str(args, "status") ?? ""
+    let none = Vec.new<str>()
+    let one = svc.build_files(before_id, false, mut none)?
+    let two = svc.build_files(after_id, false, mut none)?
+    let sums = compare_build_manifests(one.files, two.files)
+
+    let names = pe_codec.SortedMap.new<bool>()
+    for i in 0u64..one.files.len() { if one.files.key_at(i) is .Some(name) { let _ = names.insert(name.to_owned(), true) } }
+    for i in 0u64..two.files.len() { if two.files.key_at(i) is .Some(name) { let _ = names.insert(name.to_owned(), true) } }
+    let rows = Vec.new<str>()
+    for i in 0u64..names.len() {
+        let .Some(key) = names.key_at(i) else { continue }
+        let name = key.to_owned()
+        let old: Option<str> = match one.files.get_view(name) { .Some(file) => .Some(file.0.clone()), .None => .None }
+        let new: Option<str> = match two.files.get_view(name) { .Some(file) => .Some(file.0.clone()), .None => .None }
+        let status = if old is .None { "added" } else if new is .None { "removed" } else if old == new { "reusable" } else { "changed" }
+        if !wanted.is_empty() && wanted != status { continue }
+        let bytes = match two.files.get_view(name) { .Some(file) => file.1, .None => 0u64 }
+        let row = empty_object()
+        set_member(mut row, "logical", text_value(name))
+        set_member(mut row, "status", text_value(status))
+        set_member(mut row, "before", match old { .Some(sha) => text_value(sha), .None => std.json.Value.Null })
+        set_member(mut row, "after", match new { .Some(sha) => text_value(sha), .None => std.json.Value.Null })
+        set_member(mut row, "bytes", std.json.Value.from_u64(bytes))
+        rows.push(std.json.encode<std.json.Value>(row))
+    }
+    let source = pe_codec.digest_str("${before_id}|${after_id}|${wanted}")
+    let page = paginate_rows(rows.view_of(), source, j_opt_str(args, "cursor"), j_opt_u64(args, "limit", 25u64)?)?
+    let counts = empty_object()
+    for part in [("added", sums.added), ("changed", sums.changed), ("removed", sums.removed), ("reusable", sums.reusable)] {
+        if part.1 > 0u64 { set_member(mut counts, part.0, std.json.Value.from_u64(part.1)) }
+    }
+    let summary = empty_object()
+    set_member(mut summary, "files", move counts)
+    set_member(mut summary, "before", text_value(before_id))
+    set_member(mut summary, "after", text_value(after_id))
+    set_member(mut summary, "algorithm", text_value("sha256"))
+    set_member(mut summary, "reusableBytes", std.json.Value.from_u64(sums.reusable_bytes))
+    set_member(mut summary, "totalBytes", std.json.Value.from_u64(sums.total_bytes))
+    set_member(mut summary, "basis", text_value("sealed delivery manifests"))
+    let out = parse_json_obj(page.to_json())?
+    set_member(mut out, "summary", move summary)
+    .Ok(std.json.encode<std.json.Value>(out))
+}

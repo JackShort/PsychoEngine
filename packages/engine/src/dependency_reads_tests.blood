@@ -1,0 +1,58 @@
+/// The commands about who needs what, with finished builds in the project's folder.
+namespace engine
+
+test "a change is followed to the files of a finished build" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, pe.ffi.sqlite.SqliteRaw, pe_script.ScriptDlRaw, pe_script.LibraryScripts.Live, Errands.Folder(words()) } {
+        ended_well(follows_a_change())
+    }
+}
+
+/// A build with a world, a sound and a page.
+priv fn write_build(root: str, id: str, world: str) -> str needs { std.sys.Fs, std.test.Asserts } {
+    let manifest = "{\"build\":\"${id}\",\"entry\":{\"path\":\"index.html\",\"sha256\":\"page-${id}\",\"bytes\":5},\"files\":{\"world.json\":{\"path\":\"app/world.json\",\"sha256\":\"${world}\",\"bytes\":100},\"audio/bell.wav\":{\"path\":\"app/bell.wav\",\"sha256\":\"sound\",\"bytes\":40}}}"
+    assert (try std.sys.Fs.make_dir_all("${root}/.engine/builds/${id}")).is_ok()
+    write_text(root, ".engine/builds/${id}/manifest.json", manifest)
+    pe_codec.sha256_str(manifest)
+}
+
+fn follows_a_change() -> Result<(), EngineFault> needs { Errands, std.sys.Fs, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
+    let (svc, db, sid) = service_with_folder("needs")?
+    let rev = svc.store.branch_head("main")?
+    let asked = "{\"session\":\"${sid}\""
+    svc.jobs.pin_build_seal("b1", rev, write_build(db.root, "b1", "one"), "{}")?
+    svc.jobs.pin_build_seal("b2", rev, write_build(db.root, "b2", "two"), "{}")?
+
+    let edges = svc.run("dependencies.edges", "${asked},\"id\":\"scene\",\"build\":\"b1\",\"kind\":\"chunk\"}")?
+    assert edges.contains("\"id\":\"chunk:b1/world.json\"") && edges.contains("\"direction\":\"users\"") && edges.contains("\"total\":1")
+    assert edges.contains("\"builds\":[\"b1\"],\"warnings\":[]")
+
+    let impact = svc.run("dependencies.impact", "${asked},\"id\":\"file:game.json\",\"build\":\"b1\"}")?
+    assert impact.contains("\"root\":{\"id\":\"file:game.json\"") && impact.contains("\"counts\":{\"independent\":1,\"recheck\":2},\"independentBytes\":40")
+
+    let both = svc.run("dependencies.compare", "${asked},\"before\":\"b1\",\"after\":\"b2\"}")?
+    assert both.contains("{\"logical\":\"world.json\",\"status\":\"changed\",\"before\":\"one\",\"after\":\"two\",\"bytes\":100}")
+    assert both.contains("\"files\":{\"changed\":2,\"reusable\":1}") && both.contains("\"reusableBytes\":40,\"totalBytes\":145")
+    assert svc.run("dependencies.compare", "${asked},\"before\":\"b1\",\"after\":\"b2\",\"status\":\"reusable\"}")?.contains("\"total\":1")
+    assert (match svc.run("dependencies.compare", "${asked},\"before\":\"b1\",\"after\":\"b3\"}") { .Ok(_) => "", .Err(f) => f.code.clone() }) == "unknown_build"
+
+    // A build whose folder is gone is named, and the rest is still told
+    let _ = try std.sys.Fs.remove_tree("${db.root}/.engine/builds/b2")
+    let rest = svc.run("dependencies.list", "${asked},\"kind\":\"chunk\"}")?
+    assert rest.contains("\"total\":3") && rest.contains("\"warnings\":[\"build b2: the files of build 'b2' are gone\"]")
+    end_service(mut svc, db)
+}
+
+test "files and users of a project are told page by page" {
+    provide { std.sys.SystemFs } {
+        let .Some((svc, sid)) = yard_service() else { assert false; return }
+        let first = read_with(mut svc, sid, "project.files", ",\"limit\":2")
+        assert first.contains("\"truncated\":true") && first.contains("\"kind\":\"file\"") && !first.contains("\"kind\":\"entity\"")
+        let cursor = value_in(first, "cursor")
+        assert read_with(mut svc, sid, "project.files", ",\"limit\":2,\"cursor\":\"${cursor}\"").contains("\"rows\":[{")
+        assert read_with(mut svc, sid, "project.files", ",\"limit\":2,\"role\":\"replay\",\"cursor\":\"${cursor}\"").starts_with("cursor_expired\n")
+        assert read_with(mut svc, sid, "project.files", ",\"role\":\"replay\"").contains("\"total\":2")
+        assert read_with(mut svc, sid, "dependencies.walk", ",\"id\":\"scene\",\"recursive\":false,\"query\":\"RING\"").contains("\"id\":\"file:routes/ring.json\"")
+        assert read_with(mut svc, sid, "dependencies.walk", ",\"id\":\"scene\",\"direction\":\"up\"").starts_with("invalid_request\n")
+        assert read_with(mut svc, sid, "dependencies.edges", ",\"id\":\"asset:none\"").starts_with("unknown_dependency\n")
+    }
+}
