@@ -91,7 +91,7 @@ pub fn AvoidMover.from_other<B: WalkBodies>(mesh: NavMesh, physics: B, place: u6
         radius
         velocity: vel
         wish: vel
-        priority: 3.4e38f32
+        priority: std.f32.MAX
         layer: b.layer
         mask: b.mask
         steer: false
@@ -117,6 +117,11 @@ pub struct AvoidLimit {
     most: f32
 }
 
+/// Both parts divided, which can differ in the last bit from a product with the inverse
+@deterministic
+@inline
+priv fn parted(v: pe_math.Vec2, by: f32) -> pe_math.Vec2 { pe_math.Vec2.new(v.x / by, v.y / by) }
+
 /// Exact f32 IEEE-754 half-plane escape vector (`avoid.rs::escape`).
 @deterministic
 pub fn avoid_escape(offset: pe_math.Vec2, relative: pe_math.Vec2, reach: f32, horizon: f32, flip: bool) -> (pe_math.Vec2, pe_math.Vec2) {
@@ -125,14 +130,14 @@ pub fn avoid_escape(offset: pe_math.Vec2, relative: pe_math.Vec2, reach: f32, ho
     if dist2 <= reach * reach {
         let w = relative.sub(offset.scale(SIM_HZ))
         let len = w.length()
-        let normal = if len > AVOID_EPS { w.scale(1.0f32 / len) } else { tie }
+        let normal = if len > AVOID_EPS { parted(w, len) } else { tie }
         return (normal.scale(reach * SIM_HZ - len), normal)
     }
-    let w = relative.sub(offset.scale(1.0f32 / horizon))
+    let w = relative.sub(parted(offset, horizon))
     let along = w.dot(offset)
     if along < 0.0f32 && along * along > reach * reach * w.length_squared() {
         let len = w.length()
-        let normal = w.scale(1.0f32 / len)
+        let normal = parted(w, len)
         return (normal.scale(reach / horizon - len), normal)
     }
     let leg = std.f32.sqrt(dist2 - reach * reach)
@@ -252,15 +257,15 @@ pub fn avoid_choose(
     for oi in 0u64..options.len() {
         let v = options[oi]
         if !v.is_finite() || v.length_squared() > sp_lim { continue }
-        if !avoid_cand_allowed(v, wish, limits, mode.use_layer_bound, layer_opt, here_opt, at, mode.crossing) { continue }
         let score = pe_math.f32_max(avoid_worst(lines, v) - AVOID_EPS, 0.0f32)
         let far = v.sub(wish).length_squared()
-        if !found || score < best_score || (score == best_score && far < best_far) {
-            found = true
-            best_score = score
-            best_far = far
-            best_v = v
-        }
+        if found && !(score < best_score || (score == best_score && far < best_far)) { continue }
+        // Last, since it looks for the floor under the step
+        if !avoid_cand_allowed(v, wish, limits, mode.use_layer_bound, layer_opt, here_opt, at, mode.crossing) { continue }
+        found = true
+        best_score = score
+        best_far = far
+        best_v = v
     }
     if found { best_v } else { pe_math.Vec2.zero() }
 }
@@ -295,25 +300,98 @@ pub struct AvoidOutcome {
     pub crowded: bool
 }
 
-/// Solves deterministic local velocity-obstacle steering for `movers[me]` (`avoid.rs::solve`).
-/// It looks at every other mover, so the cost of a tick grows with the square of those that avoid: 0.6 ms for 400.
+/// Which movers may be in reach of which. A cell is as wide as the furthest two of them can matter to each
+/// other, so the nine cells around one hold all its neighbours. The few that are much wider than a person are
+/// looked at every time.
+struct AvoidGrid {
+    cell: f64
+    /// The cells that hold somebody, in order, and where their movers begin in `members`
+    keys: Vec<(i64, i64)>
+    begins: Vec<u32>
+    members: Vec<u32>
+    wide: Vec<u32>
+}
+
 @deterministic
-pub fn avoid_solve(
-    me: u64,
-    movers: [AvoidMover],
-    c: Avoidance,
-    speed: f32,
-    mode: AvoidMode,
-    layer_opt: Option<view NavLayer>,
-    here_opt: Option<u32>,
-    at: [f32; 3],
-) -> AvoidOutcome {
+fn AvoidGrid.of(movers: [AvoidMover], range: f32) -> AvoidGrid {
+    // A little more than the reach, which is compared after rounding
+    let g = AvoidGrid { cell: (range + 2.0f32 * AVOID_WIDE_RADIUS).to_f64() * 1.001f64, keys: [], begins: [], members: [], wide: [] }
+    let rows: Vec<(i64, i64, u32)> = []
+    for i in 0u64..movers.len() {
+        if movers[i].radius <= AVOID_WIDE_RADIUS {
+            let (x, z) = g.cell_of(movers[i].at)
+            rows.push((x, z, i.to_u32()))
+        } else {
+            g.wide.push(i.to_u32())
+        }
+    }
+    rows.sort_by(|a, b| a.0.cmp(b.0).then(a.1.cmp(b.1)).then(a.2.cmp(b.2)))
+    for (x, z, i) in rows {
+        if g.keys.is_empty() || g.keys[g.keys.len() - 1u64] != (x, z) {
+            g.keys.push((x, z))
+            g.begins.push(g.members.len().to_u32())
+        }
+        g.members.push(i)
+    }
+    g.begins.push(g.members.len().to_u32())
+    g
+}
+
+@deterministic
+priv fn AvoidGrid.cell_of(g: AvoidGrid, at: pe_math.Vec2) -> (i64, i64) {
+    (std.f64.floor(at.x.to_f64() / g.cell).to_i64(), std.f64.floor(at.y.to_f64() / g.cell).to_i64())
+}
+
+/// Every mover in reach of `a`, and others
+@deterministic
+fn AvoidGrid.around(g: AvoidGrid, a: AvoidMover, mut out: Vec<u32>) {
+    out.clear()
+    if a.radius > AVOID_WIDE_RADIUS {
+        out.append_copy(g.members)
+    } else {
+        let (x, z) = g.cell_of(a.at)
+        for column in x - 1i64..=x + 1i64 {
+            let lo = 0u64
+            let hi = g.keys.len()
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2u64
+                let k = g.keys[mid]
+                if k.0 < column || (k.0 == column && k.1 < z - 1i64) { lo = mid + 1u64 } else { hi = mid }
+            }
+            while lo < g.keys.len() && g.keys[lo].0 == column && g.keys[lo].1 <= z + 1i64 {
+                for i in g.members[g.begins[lo].to_u64()..g.begins[lo + 1u64].to_u64()] { out.push(i) }
+                lo += 1u64
+            }
+        }
+    }
+    out.append_copy(g.wide)
+}
+
+/// What the neighbours of one mover leave it. Kept from one mover to the next, so that nobody asks for memory.
+struct AvoidRoom {
+    found: Vec<u32>
+    near: Vec<(f32, u32)>
+    lines: Vec<AvoidLine>
+    limits: Vec<AvoidLimit>
+    outranked: bool
+    crowded: bool
+}
+
+fn AvoidRoom.new() -> AvoidRoom { AvoidRoom { found: [], near: [], lines: [], limits: [], outranked: false, crowded: false } }
+
+/// Looks at the neighbours of `movers[me]`, the nearest first (`avoid.rs::solve`)
+@deterministic
+fn AvoidRoom.look(mut r: AvoidRoom, me: u64, movers: [AvoidMover], grid: AvoidGrid, c: Avoidance) {
     let a = movers[me]
-    let near_gap = Vec.new<f32>()
-    let near_idx = Vec.new<u64>()
-    for j in 0u64..movers.len() {
-        if j == me { continue }
-        let b = movers[j]
+    r.near.clear()
+    r.lines.clear()
+    r.limits.clear()
+    r.outranked = false
+    r.crowded = false
+    grid.around(a, mut r.found)
+    for j in r.found {
+        if j.to_u64() == me { continue }
+        let b = movers[j.to_u64()]
         if a.span[0u64] > b.span[1u64] || b.span[0u64] > a.span[1u64]
             || (a.mask & b.layer) == 0u32 || (b.mask & a.layer) == 0u32
         {
@@ -321,78 +399,62 @@ pub fn avoid_solve(
         }
         let reach = c.range + a.radius + b.radius
         let gap = b.at.sub(a.at).length_squared()
-        if gap <= reach * reach {
-            near_gap.push(gap)
-            near_idx.push(j)
+        if gap > reach * reach { continue }
+        // Only the nearest ones count, of two that are as near the first by name
+        if r.near.len() == c.neighbors {
+            let (g, k) = r.near[c.neighbors - 1u64]
+            if gap > g || (gap == g && b.order > movers[k.to_u64()].order) { continue }
+            r.near.truncate(c.neighbors - 1u64)
+        }
+        let at = r.near.len()
+        r.near.push((gap, j))
+        while at > 0u64 {
+            let (g, k) = r.near[at - 1u64]
+            let nearer = match total_cmp_f32(gap, g) { .Less => true, .Equal => b.order < movers[k.to_u64()].order, .Greater => false }
+            if !nearer { break }
+            r.near.swap(at, at - 1u64)
+            at -= 1u64
         }
     }
-    // Sort neighbors by (gap, order)
-    let nn = near_gap.len()
-    for i in 1u64..nn {
-        let j = i
-        while j > 0u64 {
-            let cmp_g = total_cmp_f32(near_gap[j], near_gap[j - 1u64])
-            let less = match cmp_g {
-                .Less => true
-                .Equal => movers[near_idx[j]].order < movers[near_idx[j - 1u64]].order
-                .Greater => false
-            }
-            if less {
-                near_gap.swap(j, j - 1u64)
-                near_idx.swap(j, j - 1u64)
-                j -= 1u64
-            } else { break }
-        }
-    }
-    let kept = if nn > c.neighbors { c.neighbors } else { nn }
-    let lines = Vec.with_capacity<AvoidLine>(kept)
-    let limits = Vec.with_capacity<AvoidLimit>(kept)
-    let outranked = false
-    let crowded = false
-    for ni in 0u64..kept {
-        let gap = near_gap[ni]
-        let j = near_idx[ni]
-        let b = movers[j]
+    for (gap, j) in r.near {
+        let b = movers[j.to_u64()]
         let reach = a.radius + b.radius
         let close = gap <= (reach + 0.6f32) * (reach + 0.6f32)
-        if close { crowded = true }
+        if close { r.crowded = true }
+        // Both bodies move in the same tick. Each may close at most its part of the gap, so neither steps into the other.
         let centres = std.f32.sqrt(gap)
         if centres > AVOID_EPS {
-            let toward = b.at.sub(a.at).scale(1.0f32 / centres)
+            let toward = parted(b.at.sub(a.at), centres)
             let room = pe_math.f32_max(centres - reach, 0.0f32) * SIM_HZ
             let most = if b.steer {
                 room * 0.5f32
             } else {
                 pe_math.f32_max(room + pe_math.f32_min(b.velocity.dot(toward), 0.0f32), 0.0f32)
             }
-            limits.push(AvoidLimit { toward, most })
+            r.limits.push(AvoidLimit { toward, most })
         }
+        // A yielding neighbour clears the way by itself
         if b.steer && b.give && a.outranks(b) { continue }
-        let other = if !b.steer {
-            b.velocity
-        } else if a.give && b.outranks(a) {
-            b.wish
-        } else {
-            b.velocity
-        }
-        let share = if !b.steer || (a.give && b.outranks(a)) {
-            1.0f32
-        } else {
-            b.priority / (a.priority + b.priority)
-        }
-        if b.steer && close && b.outranks(a) { outranked = true }
-        let flip = a.order > b.order
-        let (change, normal) = avoid_escape(b.at.sub(a.at), a.velocity.sub(other), reach, c.horizon, flip)
-        lines.push(AvoidLine { point: a.velocity.add(change.scale(share)), normal })
+        let yields = b.steer && a.give && b.outranks(a)
+        let other = if yields { b.wish } else { b.velocity }
+        let share = if !b.steer || yields { 1.0f32 } else { b.priority / (a.priority + b.priority) }
+        if b.steer && close && b.outranks(a) { r.outranked = true }
+        let (change, normal) = avoid_escape(b.at.sub(a.at), a.velocity.sub(other), reach, c.horizon, a.order > b.order)
+        r.lines.push(AvoidLine { point: a.velocity.add(change.scale(share)), normal })
     }
-    let vel = avoid_choose(lines.view_of(), a.wish, speed, limits.view_of(), mode, layer_opt, here_opt, at)
+}
+
+/// The best velocity that they leave
+@deterministic
+fn AvoidRoom.choose(r: AvoidRoom, a: AvoidMover, speed: f32, mode: AvoidMode, layer: Option<view NavLayer>, here: Option<u32>, at: [f32; 3]) -> AvoidOutcome {
+    let velocity = avoid_choose(r.lines, a.wish, speed, r.limits, mode, layer, here, at)
     AvoidOutcome {
-        velocity: vel
-        neighbors: kept.to_u8()
-        nearest: if kept > 0u64 { .Some(near_idx[0u64]) } else { .None }
-        pressed: vel.x != a.wish.x || vel.y != a.wish.y
-        outranked
-        crowded
+        velocity
+        neighbors: r.near.len().to_u8()
+        nearest: if r.near.is_empty() { .None } else { .Some(r.near[0u64].1.to_u64()) }
+        pressed: velocity.x != a.wish.x || velocity.y != a.wish.y
+        outranked: r.outranked
+        crowded: r.crowded
     }
 }
 
@@ -632,6 +694,91 @@ priv fn NavAgent.astray(a: NavAgent, layer: NavLayer, config: WalkConfig, at: [f
     true
 }
 
+/// Where somebody who looks ahead goes next
+@derive(Copy)
+priv struct Aim {
+    /// The next point of the route after that
+    next: u64
+    to: [f32; 3]
+    /// Whether it is off its route and sees no way back
+    lost: bool
+    /// Whether that is the end of the route
+    end: bool
+}
+
+/// The furthest point of the route that a straight way leads to. Nothing while a link is in use or begins
+/// here, since these take exact steps.
+@deterministic
+priv fn NavAgent.ahead<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>>(a: NavAgent, v: LiveView<G, X, B>, layer: NavLayer, at: [f32; 3]) -> Option<Aim> {
+    let look = a.goal.look_ahead
+    if !(look > 0.0f32) || !(a.track.phase is .Ground) || !layer.profile.medium.is_walk() { return .None }
+    let .Some(path) = a.route else { return .None }
+    let n = path.cells.len()
+    let index = if a.track.index < n { a.track.index } else { n }
+    if index > 0u64 && path.link_at_index(index - 1u64) is .Some(_) { return .None }
+    let place = |k: u64| -> [f32; 3] { if k < n { layer.at(path.cells[k]) } else { path.to } }
+    // The corridor is open up to the next link, or to the end
+    let stop = path.next_link_from(index) ?? n
+    if stop < n && horiz_dist(at, place(stop)) <= a.goal.acceptance { return .None }
+    // How far along it the body has come. It never counts as further back than before.
+    let first = if index > 0u64 { index - 1u64 } else { 0u64 }
+    let feet = horiz_vec2(at)
+    let off = std.f32.MAX
+    let leg = first
+    let part = 0.0f32
+    let run = 0.0f32
+    for k in first..stop {
+        let from = horiz_vec2(place(k))
+        let edge = horiz_vec2(place(k + 1u64)).sub(from)
+        let length = edge.length()
+        let t = if length > 0.0f32 { pe_math.f32_clamp(feet.sub(from).dot(edge) / (length * length), 0.0f32, 1.0f32) } else { 1.0f32 }
+        let d = feet.sub(from.add(edge.scale(t))).length()
+        if d < off - 0.0001f32 {
+            off = d
+            leg = k
+            part = t
+        }
+        run += length
+        if run > 2.0f32 * look + off { break }
+    }
+    if first == stop {
+        off = horiz_dist(at, place(stop))
+        part = 0.0f32
+    }
+    let on = |k: u64, t: f32| -> [f32; 3] { point_lerp(place(k), place(if k + 1u64 < stop { k + 1u64 } else { stop }), t) }
+    // A leg close by can be on the other side of a wall
+    if leg > first && !v.straight(layer, at, on(leg, part)) {
+        leg = first
+        part = 0.0f32
+    }
+    let next = stop
+    if first != stop {
+        next = if leg + 1u64 > index { leg + 1u64 } else { index }
+        if next > stop { next = stop }
+    }
+    // The whole distance, then shorter ones
+    for share in [1.0f32, 0.6f32, 0.35f32, 0.15f32] {
+        let k = leg
+        let t = part
+        let left = look * share
+        while k < stop {
+            let length = horiz_dist(place(k), place(k + 1u64))
+            if (1.0f32 - t) * length > left {
+                t += left / length
+                break
+            }
+            left -= (1.0f32 - t) * length
+            k += 1u64
+            t = 0.0f32
+        }
+        let to = if k < stop { on(k, t) } else { place(stop) }
+        if v.straight(layer, at, to) { return .Some(Aim { next, to, lost: false, end: stop == n && k >= stop }) }
+    }
+    let far = off > pe_math.f32_max(layer.grid.spacing[0u64], layer.grid.spacing[1u64]) + layer.profile.radius
+    let to = place(next)
+    .Some(Aim { next, to, lost: far && !v.straight(layer, at, to), end: next == n })
+}
+
 @deterministic
 priv fn NavAgent.direct<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>>(
     mut a: NavAgent,
@@ -643,7 +790,12 @@ priv fn NavAgent.direct<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>>(
 ) -> CharacterMove fails { NavError } {
     let profile = layer.profile
     let stationary = profile.controller([0.0f32, 0.0f32, 0.0f32])
-    if a.steer.loose > 0u8 && !a.steer.crowded && (a.track.phase is .Ground) && a.astray(layer, mesh.config, at) {
+    let aim = a.ahead(v, layer, at)
+    let lost = match aim {
+        .Some(ahead) => ahead.lost
+        .None => a.steer.loose > 0u8 && !a.steer.crowded && (a.track.phase is .Ground) && a.astray(layer, mesh.config, at)
+    }
+    if lost {
         a.invalidate_with(Block.new("displaced", .None, .None))
         a.track.status = "planning"
         return stationary
@@ -660,8 +812,12 @@ priv fn NavAgent.direct<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>>(
     a.track.link = .None
     a.steer.free = true
 
+    if aim is .Some(ahead) {
+        a.track.index = ahead.next
+        target = ahead.to
+    }
     // Loose sidestep advancement
-    if a.steer.loose > 0u8 {
+    if aim is .None && a.steer.loose > 0u8 {
         if layer.pick(at) is .Some(here) {
             let from = a.track.index
             let ahead = if from + 4u64 < path.cells.len() { from + 4u64 } else { path.cells.len() }
@@ -681,7 +837,7 @@ priv fn NavAgent.direct<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>>(
         }
     }
 
-    while a.track.index < path.cells.len() {
+    while aim is .None && a.track.index < path.cells.len() {
         let i = a.track.index
         let next = layer.at(path.cells[i])
         if i > 0u64 {
@@ -809,7 +965,7 @@ priv fn NavAgent.direct<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>>(
         break
     }
 
-    let at_end = a.track.index >= path.cells.len()
+    let at_end = match aim { .Some(ahead) => ahead.end, .None => a.track.index >= path.cells.len() }
     let reached_goal = if volume {
         pe_math.Vec3.from_array(at).sub(pe_math.Vec3.from_array(target)).length() <= a.goal.acceptance
     } else {
@@ -835,6 +991,40 @@ priv fn NavAgent.direct<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>>(
     let delta = horiz_vec2(target).sub(horiz_vec2(at))
     let d2 = vec2_clamp_len_max(delta, step_speed)
     profile.controller([d2.x, 0.0f32, d2.y])
+}
+
+/// Somebody whose foot lost its floor on the rounded edge of a step gets neither up nor down by walking on.
+/// It sinks beside the edge, but only onto a fixed floor that lies less than a step below.
+@deterministic
+priv fn NavAgent.settle<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>>(mut a: NavAgent, v: LiveView<G, X, B>, layer: NavLayer, at: [f32; 3]) -> Option<CharacterMove> {
+    let p = layer.profile
+    let me = v.place.to_u64()
+    if WalkBodies.look<B>(v.physics, me).grounded || !(p.step_height > 0.0f32) { return .None }
+    if a.track.hop == 0u16 && !WalkBodies.on_edge<B>(v.physics, me, p.floor_normal()) { return .None }
+    let f = p.filter(v.place)
+    f.terrain = p.terrain
+    let hits: Vec<BodyHit> = []
+    let here = v.whole()
+    WalkQuestions.ray<B>(here.bodies, here.index, here.ground, at, [0.0f32, -1.0f32, 0.0f32], p.step_height, f, mut hits)
+    if hits.is_empty() { return .None }
+    let h = hits[0u64]
+    if h.normal[1u64] < p.floor_normal() || !(h.distance > 0.0f32) { return .None }
+    if h.place != NO_PLACE && !(WalkBodies.look<B>(v.physics, h.place.to_u64()).kind is .Static) { return .None }
+    if a.track.hop == 0u16 {
+        a.invalidate_with(Block.new("supportLost", .None, .None))
+        a.track.next = .None
+        a.track.expansions = 0u64
+        a.track.status = "falling"
+    }
+    a.last = at
+    a.track.hop += 1u16
+    if a.track.hop > 60u16 {
+        a.fail_with(Block.new("startBlocked", .None, .None))
+        return .Some(p.controller([0.0f32, 0.0f32, 0.0f32]))
+    }
+    let fall = hop_fall(p, a.track.hop.to_u32())
+    fall.displacement[1u64] = pe_math.f32_max(fall.displacement[1u64], -h.distance)
+    .Some(fall)
 }
 
 /// Begins the tick with what the actor wants now; another aim ends the way that it was on
@@ -888,6 +1078,10 @@ fn NavAgent.step<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>>(
         if a.on_mesh != mesh.version { a.invalidate_with(Block.new("meshChanged", .None, .None)) }
     }
     a.steer.free = false
+    if (a.track.phase is .Ground) && layer.profile.medium.is_walk() {
+        if a.settle(v, layer, at) is .Some(down) { return .Some(down) }
+        a.track.hop = 0u16
+    }
     if a.track.phase is .Fall {
         a.last = at
         a.track.expansions = 0u64
@@ -1645,7 +1839,9 @@ fn steer_all<B: WalkBodies>(
             give: list[i].steer.give > 0u16
         })
     }
-    for o in others { movers.push(o) }
+    movers.append_copy(others)
+    let grid = AvoidGrid.of(movers, mesh.config.avoidance.range)
+    let room = AvoidRoom.new()
     for i in 0u64..n {
         if !movers[i].steer {
             list[i].steer = SteerState.default()
@@ -1658,9 +1854,10 @@ fn steer_all<B: WalkBodies>(
         let crossing = list[i].on_crossing(layer, mesh.config, at)
         let use_bound = list[i].steer.loose > 0u8
         let speed = list[i].goal.speed
-        let ao = avoid_solve(i, movers.view_of(), mesh.config.avoidance, speed, AvoidMode { use_layer_bound: use_bound, crossing }, .Some(layer), here, at)
+        room.look(i, movers, grid, mesh.config.avoidance)
+        let ao = room.choose(movers[i], speed, AvoidMode { use_layer_bound: use_bound, crossing }, .Some(layer), here, at)
         if ao.pressed && !use_bound {
-            ao = avoid_solve(i, movers.view_of(), mesh.config.avoidance, speed, AvoidMode { use_layer_bound: true, crossing }, .Some(layer), here, at)
+            ao = room.choose(movers[i], speed, AvoidMode { use_layer_bound: true, crossing }, .Some(layer), here, at)
         }
         let moved_len = movers[i].velocity.length() / SIM_HZ
         let wish_len = movers[i].wish.length() / SIM_HZ

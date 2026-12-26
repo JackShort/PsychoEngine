@@ -1,0 +1,61 @@
+/// Tests of the way round others.
+namespace pe_walk
+
+priv fn line_at(x: f32, y: f32, nx: f32, ny: f32) -> AvoidLine {
+    AvoidLine { point: pe_math.Vec2.new(x, y), normal: pe_math.Vec2.new(nx, ny).normalize_or_zero() }
+}
+
+priv fn chosen(lines: [AvoidLine], wish: pe_math.Vec2, speed: f32) -> pe_math.Vec2 {
+    avoid_choose(lines, wish, speed, [], AvoidMode.free(), .None, .None, [0.0f32; 3])
+}
+
+test "the closest permitted velocity is exact, and a wall leaves the slide along it" {
+    let wish = pe_math.Vec2.new(1.0f32, 0.0f32)
+    assert chosen([], wish, 2.0f32) == wish
+    // One wall ahead: slide along it
+    assert chosen([line_at(0.5f32, 0.0f32, -1.0f32, 0.0f32)], wish, 2.0f32).sub(pe_math.Vec2.new(0.5f32, 0.0f32)).length() < 0.0001f32
+    // A corner: the meeting point of both lines
+    let corner = chosen([line_at(0.5f32, 0.0f32, -1.0f32, 0.0f32), line_at(0.0f32, -0.25f32, 0.0f32, -1.0f32)], pe_math.Vec2.new(1.0f32, 1.0f32), 2.0f32)
+    assert corner.sub(pe_math.Vec2.new(0.5f32, -0.25f32)).length() < 0.0001f32
+    // Lines that contradict each other still leave an answer within the speed
+    assert chosen([line_at(1.0f32, 0.0f32, 1.0f32, 0.0f32), line_at(-1.0f32, 0.0f32, -1.0f32, 0.0f32)], wish, 0.5f32).length() <= 0.5001f32
+    // What is not allowed falls back to a slower one that is
+    let most: [AvoidLimit; 1] = [AvoidLimit { toward: wish, most: 0.7f32 }]
+    assert avoid_choose([], wish, 2.0f32, most, AvoidMode.free(), .None, .None, [0.0f32; 3]) == pe_math.Vec2.new(0.5f32, 0.0f32)
+}
+
+test "the grid holds every mover in reach, each once" {
+    let seed = 7u32
+    let spans: [(f32, f32); 4] = [(0.25f32, 3.0f32), (3.0f32, 20.0f32), (3.0f32, 100000.0f32), (20.0f32, 60.0f32)]
+    let sizes: [f32; 4] = [0.3f32, 1.5f32, 0.05f32, 6.0f32]
+    for (range, span) in spans {
+        let movers: Vec<AvoidMover> = []
+        for i in 0u32..200u32 {
+            let place: [f32; 2] = [0.0f32; 2]
+            for k in 0u64..2u64 {
+                seed = seed.wrapping_mul(1664525u32).wrapping_add(1013904223u32)
+                place[k] = ((seed >> 8u32).to_f32() / 16777216.0f32 - 0.5f32) * span
+            }
+            // Some stand exactly on the edge of a cell
+            if i % 5u32 == 0u32 {
+                place = [((i / 5u32 % 6u32).to_f32() - 3.0f32) * (range + 3.0f32), ((i / 30u32).to_f32() - 3.0f32) * (range + 3.0f32)]
+            }
+            let still = pe_math.Vec2.zero()
+            movers.push(AvoidMover {
+                order: i, at: pe_math.Vec2.new(place[0u64], place[1u64]), span: [0.0f32, 1.8f32], radius: sizes[(i % 4u32).to_u64()]
+                velocity: still, wish: still, priority: 1.0f32, layer: 1u32, mask: 1u32, steer: true, give: false
+            })
+        }
+        let grid = AvoidGrid.of(movers, range)
+        let found: Vec<u32> = []
+        for a in movers {
+            grid.around(a, mut found)
+            found.sort_by(|x, y| x.cmp(y))
+            for i in 1u64..found.len() { assert found[i - 1u64] < found[i] }
+            for b in movers {
+                let reach = range + a.radius + b.radius
+                if b.at.sub(a.at).length_squared() <= reach * reach { assert found.any(|x| x == b.order) }
+            }
+        }
+    }
+}

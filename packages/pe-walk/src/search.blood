@@ -1179,6 +1179,54 @@ pub fn NavSearch.matches_tiles(s: NavSearch, mesh: NavMesh) -> bool {
     }
 }
 
+/// Beside the side of a step the floor of a cell can lie higher than whoever stands in it. Then the way
+/// begins at the nearest floor next to it that goes on from the feet, if the body gets there itself: over no
+/// gap, through no wall and past no link.
+@deterministic
+priv fn LiveView.recover_start<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>>(
+    v: LiveView<G, X, B>, mesh: NavMesh, layer: NavLayer, from: [f32; 3], start: u32,
+) -> Option<u32> {
+    let p = layer.profile
+    let cell = layer.spans[start.to_u64()]
+    let f = p.filter(v.place)
+    f.terrain = p.terrain
+    // Whoever moves gets out of the way by itself, and is no floor
+    let nobody: [u32; 0] = []
+    let fixed = WalkQuestions.index_beside<B>(v.physics, nobody)
+    let still: Among<G, X, B> = Among { ground: v.terrain, bodies: v.physics, index: fixed }
+    let round = Round { radius: p.radius, half_height: p.height * 0.5f32 - p.radius }
+    let middle: [f32; 3] = [from[0u64], from[1u64] + p.height * 0.5f32 + 0.003f32, from[2u64]]
+    let hits: Vec<BodyHit> = []
+    let best: Option<(f32, u32)> = .None
+    let sides: [(i32, i32); 4] = [(-1i32, 0i32), (1i32, 0i32), (0i32, -1i32), (0i32, 1i32)]
+    for (x, z) in sides {
+        let .Some(column) = layer.grid.offset(cell.column, x, z) else { continue }
+        for n in layer.columns[column] {
+            let next = layer.at(n)
+            let distance = horiz_dist(from, next)
+            // Of the floor there the plane counts, since a floor may rise all the way
+            let normal = pe_math.Vec3.from_array(layer.spans[n.to_u64()].normal)
+            let way = way_of(from, next)
+            if std.f32.abs(pe_math.Vec3.from_array(way).dot(normal)) > 0.004f32 * normal.y { continue }
+            if distance >= horiz_dist(cell.at, next) { continue }
+            if best is .Some((d, c)) && (distance > d || (distance == d && n >= c)) { continue }
+            if mesh.config.links.any(|l| !l.kind.hop() && l.crosses(from, next, p.radius)) { continue }
+            if WalkQuestions.touches<B>(v.physics, fixed, round, middle, way, f) { continue }
+            if WalkQuestions.touches_ground<B>(v.physics, v.terrain, round, middle, way, f) { continue }
+            if v.wedged(layer, from, next) { continue }
+            let samples = pe_math.f32_clamp(std.f32.ceil(distance / 0.32f32), 2.0f32, 20.0f32).to_u64()
+            let lift = 0.01f32 - p.radius * (1.0f32 / normal.y - 1.0f32)
+            let supported = for i in 1u64..samples {
+                let at = point_lerp(from, next, i.to_f32() / samples.to_f32())
+                WalkQuestions.ray<B>(still.bodies, still.index, still.ground, [at[0u64], at[1u64] + lift, at[2u64]], [0.0f32, -1.0f32, 0.0f32], 0.02f32, f, mut hits)
+                if hits.is_empty() || hits[0u64].normal[1u64] < p.floor_normal() { break false }
+            } else { true }
+            if supported { best = .Some((distance, n)) }
+        }
+    }
+    match best { .Some((_, n)) => .Some(n), .None => .None }
+}
+
 @deterministic
 pub fn NavSearch.begin<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>>(
     v: LiveView<G, X, B>,
@@ -1192,6 +1240,16 @@ pub fn NavSearch.begin<G: Ground, X, B: WalkBodies + WalkQuestions<G, X>>(
         return .Blocked { block: Block.new("startOffMesh", .None, .None) }
     }
     let stood: Option<u32> = .None
+    let under = layer.spans[start.to_u64()]
+    if v.place != NO_PLACE && layer.profile.medium.is_walk() && under.normal[1u64] >= 0.99999f32
+        && under.at[1u64] > from[1u64] + layer.profile.step_height + 0.004f32
+    {
+        let .Some(next) = v.recover_start(mesh, layer, from, start) else {
+            return .Blocked { block: Block.new("startBlocked", .None, .None) }
+        }
+        stood = .Some(start)
+        start = next
+    }
     let end_opt: Option<u32> = match to {
         .Some(tp) => match layer.pick(tp) {
             .Some(ec) => .Some(ec)

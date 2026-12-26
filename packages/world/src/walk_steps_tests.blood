@@ -1,0 +1,303 @@
+/// Walkers at the edges of steps, and those that look ahead. Every line of these tests is what main walks, with a
+/// digest of the places after each tick.
+namespace world
+
+priv fn block_of(mut p: Physics, name: str, lo: [f32; 3], hi: [f32; 3]) {
+    let half: [f32; 3] = [0.0f32; 3]
+    let middle: [f32; 3] = [0.0f32; 3]
+    for k in 0u64..3u64 {
+        half[k] = (hi[k] - lo[k]) * 0.5f32
+        middle[k] = (lo[k] + hi[k]) * 0.5f32
+    }
+    let b = Body.default()
+    b.kind = .Static
+    b.shape = .Box { half_extents: half }
+    assert p.insert(name, b, middle, [0.0f32, 0.0f32, 0.0f32, 1.0f32]) is .Ok(_)
+}
+
+priv fn somebody(mut p: Physics, radius: f32, half_height: f32, terrain: bool, at: [f32; 3]) {
+    let b = Body.default()
+    b.kind = .Kinematic
+    b.terrain = terrain
+    b.shape = .Capsule { radius, half_height }
+    assert p.insert("walker", b, at, [0.0f32, 0.0f32, 0.0f32, 1.0f32]) is .Ok(_)
+}
+
+/// What lies under the stairs
+priv enum Floor {
+    Level { y: f32 }
+    /// Two floors with 20 cm of nothing between them
+    Parted
+    /// It rises along x
+    Tilted { slope: f32, angle: f32 }
+    Nothing
+}
+
+/// Three steps that lead up to a deck under a roof
+priv fn stairs(start: [f32; 3], floor: Floor) -> Physics {
+    let p = Physics.default()
+    match floor {
+        .Level { y } => block_of(mut p, "ground", [-5.0f32, 15.0f32, -5.0f32], [5.0f32, y, 7.5f32])
+        .Parted => {
+            block_of(mut p, "in", [-5.0f32, 15.0f32, -5.0f32], [1.26f32, 16.0f32, 7.5f32])
+            block_of(mut p, "out", [1.46f32, 15.0f32, -5.0f32], [5.0f32, 16.0f32, 7.5f32])
+        }
+        .Tilted { slope, angle } => {
+            let b = Body.default()
+            b.kind = .Static
+            b.shape = .Box { half_extents: [5.0f32, 0.5f32, 7.5f32] }
+            let turn: [f32; 4] = [0.0f32, 0.0f32, pe_math.libm_sin_f32(angle * 0.5f32), pe_math.libm_cos_f32(angle * 0.5f32)]
+            assert p.insert("ground", b, [0.0f32, 16.0f32 - 1.2301109f32 * slope - 0.5f32 / pe_math.libm_cos_f32(angle), 0.0f32], turn) is .Ok(_)
+        }
+        .Nothing => {}
+    }
+    block_of(mut p, "roof", [-4.0f32, 18.5f32, -4.0f32], [4.0f32, 18.65f32, 3.75f32])
+    block_of(mut p, "deck", [-4.0f32, 16.37f32, -5.0f32], [4.0f32, 16.54f32, 2.35f32])
+    for i in 0u32..3u32 {
+        let z = 2.35f32 + i.to_f32() * 1.15f32 / 3.0f32
+        block_of(mut p, "riser${i}", [-1.0f32, 15.88f32, z], [1.0f32, 16.405f32 - 0.135f32 * i.to_f32(), z + 1.15f32 / 3.0f32])
+    }
+    somebody(mut p, 0.23f32, 0.54f32, false, start)
+    p
+}
+
+/// The mesh for whoever climbs steps of that height
+priv fn stair_mesh(p: Physics, step: f32, support: f32) -> pe_walk.NavMesh fails { pe_walk.NavError } {
+    let c = pe_walk.WalkConfig.new([-5.0f32, -5.0f32, 5.0f32, 7.5f32], 0.625f32)
+    c.avoidance.enabled = false
+    let how = pe_walk.Profile.default()
+    how.radius = 0.23f32
+    how.height = 1.54f32
+    how.step_height = step
+    how.max_slope_degrees = 47.0f32
+    how.support_radius = .Some(support)
+    how.padding = 0.012f32
+    how.terrain = false
+    let _ = c.profiles.insert("walk", how)
+    pe_walk.NavMesh.bake(c, dry(), -2.0f32, p)?
+}
+
+priv fn dry() -> Terrain {
+    let t = Terrain.default()
+    t.form = .Flat
+    t.water = .Dry
+    t
+}
+
+priv fn goal_at(to: [f32; 3], speed: f32, acceptance: f32, look_ahead: f32) -> pe_walk.Goal {
+    let g = pe_walk.Goal.to_point(to)
+    g.speed = speed
+    g.acceptance = acceptance
+    g.look_ahead = look_ahead
+    g
+}
+
+/// How somebody walks there. Whoever is `heavy` needs time to turn and to stop, and takes a step as a wish.
+priv fn journey(m: pe_walk.NavMesh, mut p: Physics, move goal: pe_walk.Goal, ticks: u32, heavy: bool) -> str fails { pe_walk.NavError } {
+    let t = dry()
+    let water = pe_walk.NavWaterSource.from_terrain(t, -2.0f32)
+    let agents = pe_walk.NavAgents.new()
+    let goals = pe_codec.SortedMap.new<pe_walk.Goal>()
+    let _ = goals.insert("walker", move goal)
+    let h = pe_codec.Blake3Hasher.new()
+    let speed = pe_math.Vec2.zero()
+    let far = 0.0f32
+    let fell = 0u32
+    let there = 0u32
+    let (_, me) = p.find_body("walker")
+    let last = p.entries[me].pose.translation
+    let end = ""
+    for tick in 1u32..=ticks {
+        let moves = agents.travel(m, t, p, tick, goals, pe_walk.LevelFrame.empty(), water)?
+        let .Some(step) = moves.get_view("walker") else { return "no move" }
+        let push = step.displacement
+        if heavy {
+            let more = pe_math.Vec2.new(push[0u64] * 60.0f32 - speed.x, push[2u64] * 60.0f32 - speed.y)
+            let most = 5.0f32 / 60.0f32
+            let length = more.length()
+            if more.length_squared() > most * most { more = pe_math.Vec2.new(most * (more.x / length), most * (more.y / length)) }
+            speed = speed.add(more)
+            push[0u64] = speed.x / 60.0f32
+            push[2u64] = speed.y / 60.0f32
+        }
+        let .Some(body) = p.body_ref("walker") else { return "nobody" }
+        let rows: [WalkRow; 1] = [WalkRow {
+            body, displacement: push, step_height: step.step_height, snap_distance: step.snap_distance
+            max_slope_degrees: step.max_slope_degrees, max_slides: 5u32, carry: step.carry
+        }]
+        assert p.walk_rows_each(rows) == 0u32
+        assert p.step(t, -2.0f32) is .Ok(_)
+        let at = p.entries[me].pose.translation
+        for x in at { h.update_f32_le(x) }
+        far += pe_math.Vec2.new(at[0u64], at[2u64]).sub(pe_math.Vec2.new(last[0u64], last[2u64])).length()
+        last = at
+        let .Some(a) = agents.followers.get_view("walker") else { return "nobody" }
+        end = "${a.track.status} at ${there}, ${a.track.plans} plans"
+        if a.track.status == "falling" { fell += 1u32 }
+        if a.track.status == "arrived" {
+            end = "arrived at ${tick}, ${a.track.plans} plans"
+            break
+        }
+    }
+    "${end}, fell ${fell}, ${far} m, ${h.finish_hex()[0u64..16u64]}"
+}
+
+test "stairs that begin higher than a step are climbed from their foot, from both sides" {
+    // The middle of the cell beside the stairs lies on the first tread, but a foot of 23 cm touches the next one
+    // there. It would have to rise by 39.1 cm.
+    let lines: [str; 8] = [
+        "arrived at 132, 1 plans, fell 0, 4.3406935 m, 139f52144cdbaeb6", "arrived at 148, 1 plans, fell 0, 4.89485 m, a242abfd56ff0a30"
+        "arrived at 73, 1 plans, fell 0, 2.4223294 m, e937f5e38667a027", "arrived at 154, 1 plans, fell 0, 5.0583405 m, 93b587d4bb5ac62c"
+        "arrived at 132, 1 plans, fell 0, 4.3406935 m, 0177f3449cbb28f3", "arrived at 148, 1 plans, fell 0, 4.89485 m, c1fb62d71229ace5"
+        "arrived at 73, 1 plans, fell 0, 2.4223294 m, 35d006994e634cab", "arrived at 154, 1 plans, fell 0, 5.0583405 m, 2c8730fca1be889b"
+    ]
+    let starts: [(f32, f32, f32); 4] = [
+        (1.2301109f32, 2.798106f32, 0.295f32), (2.8125f32, 2.8125f32, 0.295f32), (1.2301109f32, 2.798106f32, 0.4f32), (0.3125f32, 6.0f32, 0.295f32)
+    ]
+    for i in 0u64..8u64 {
+        let sign = if i < 4u64 { -1.0f32 } else { 1.0f32 }
+        let (x, z, step) = starts[i % 4u64]
+        let p = stairs([x * sign, 16.770733f32, z], .Level { y: 16.0f32 })
+        let m = stair_mesh(p, step, 0.088f32)?
+        assert journey(m, mut p, goal_at([0.3125f32 * sign, 16.54f32, 0.9375f32], 2.0694563f32, 0.13f32, 0.0f32), 210u32, false)? == lines[i]
+    }
+}
+
+test "somebody beside a curb walks on along it, and nobody takes a gap or a step that is too high" {
+    let p = stairs([2.8125f32, 17.04f32, 2.8125f32], .Level { y: 16.27f32 })
+    let m = stair_mesh(p, 0.295f32, 0.088f32)?
+    let went = journey(m, mut p, goal_at([0.3125f32, 16.27f32, 2.8125f32], 2.0694563f32, 0.13f32, 0.0f32), 100u32, false)?
+    assert went == "arrived at 74, 1 plans, fell 0, 2.4975362 m, 41e1cc69c9414c70"
+    let up = || goal_at([0.3125f32, 16.54f32, 0.9375f32], 2.0694563f32, 0.13f32, 0.0f32)
+    let high = stairs([2.8125f32, 16.770733f32, 2.798106f32], .Level { y: 16.0f32 })
+    let m = stair_mesh(high, 0.1f32, 0.088f32)?
+    assert journey(m, mut high, up(), 120u32, false)? == "blocked at 0, 1 plans, fell 0, 0.0 m, 4197ac833ae25c33"
+    let gap = stairs([1.2301109f32, 16.770733f32, 2.798106f32], .Parted)
+    let m = stair_mesh(gap, 0.295f32, 0.088f32)?
+    assert journey(m, mut gap, up(), 120u32, false)? == "blocked at 0, 1 plans, fell 0, 0.0 m, fe7dad6f0bd1b8c9"
+    // A floor that rises all the way is as good as a level one
+    for (slope, line) in [
+        (0.05f32, "arrived at 132, 1 plans, fell 0, 4.3406367 m, 4fcfdfc064367ad6"), (-0.05f32, "arrived at 132, 1 plans, fell 0, 4.3361096 m, cee4a6420a66aacc")
+    ] {
+        let angle = if slope > 0.0f32 { 0.0499583957f32 } else { -0.0499583957f32 }
+        let tilted = stairs([1.2301109f32, 16.77012f32 + 0.23f32 * (1.0f32 / pe_math.libm_cos_f32(angle) - 1.0f32), 2.798106f32], .Tilted { slope, angle })
+        let m = stair_mesh(tilted, 0.295f32, 0.088f32)?
+        assert journey(m, mut tilted, up(), 210u32, false)? == line
+    }
+}
+
+test "a foot on the edge of a step sinks to the floor beside it, but never to one far below" {
+    let lines: [str; 6] = [
+        "arrived at 84, 2 plans, fell 7, 2.4344993 m, ac9a68f52e1f5725", "arrived at 125, 2 plans, fell 10, 3.7815905 m, d2aeb99f306b70ef"
+        "arrived at 124, 2 plans, fell 10, 3.718505 m, 147a578def215f36", "arrived at 84, 2 plans, fell 7, 2.4344993 m, 9756eb3ca7447b64"
+        "arrived at 125, 2 plans, fell 10, 3.7815905 m, 3c57d163b7874049", "arrived at 124, 2 plans, fell 10, 3.718505 m, 1e7bbc004a1ac73a"
+    ]
+    let starts: [[f32; 3]; 3] = [[1.1946499f32, 16.02754f32, 3.4893508f32], [1.2183949f32, 16.112494f32, 3.0074413f32], [1.2183949f32, 16.112494f32, 2.8125f32]]
+    for i in 0u64..6u64 {
+        let sign = if i < 3u64 { -1.0f32 } else { 1.0f32 }
+        let at = starts[i % 3u64]
+        let p = stairs([at[0u64] * sign, at[1u64] + 0.77f32, at[2u64]], .Level { y: 16.0f32 })
+        let m = stair_mesh(p, 0.295f32, 0.088f32)?
+        assert journey(m, mut p, goal_at([0.3125f32 * sign, 16.54f32, 1.5625f32], 2.0694563f32, 0.13f32, 0.0f32), 220u32, false)? == lines[i]
+    }
+    for below in 0u32..2u32 {
+        let floor: Floor = if below == 0u32 { .Level { y: 15.5f32 } } else { .Nothing }
+        let p = stairs([1.1946499f32, 16.79754f32, 3.4893508f32], floor)
+        let m = stair_mesh(p, 0.295f32, 0.03f32)?
+        let went = journey(m, mut p, goal_at([0.3125f32, 16.135f32, 3.4375f32], 2.0694563f32, 0.13f32, 0.0f32), 10u32, false)?
+        assert went == "moving at 0, 1 plans, fell 0, 0.03942275 m, f1a5d85846597cc9"
+    }
+}
+
+test "looking ahead cuts corners, walks straight over open ground and keeps a giant off the walls" {
+    let config = pe_walk.WalkConfig.new([-6.0f32, -4.0f32, 6.0f32, 4.0f32], 0.5f32)
+    // A body that cannot stop at once runs past the cells and comes back for them, unless it looks ahead
+    for (ahead, line) in [
+        (1.5f32, "arrived at 256, 1 plans, fell 0, 11.265017 m, 6f7f9910e5026562"), (0.0f32, "moving at 0, 1 plans, fell 0, 12.64028 m, 7d705cd0ad963668")
+    ] {
+        let p = Physics.default()
+        block_of(mut p, "wall", [-0.1f32, 0.0f32, -4.0f32], [0.1f32, 2.0f32, 1.0f32])
+        somebody(mut p, 0.3f32, 0.6f32, true, [-3.25f32, 0.9f32, -2.25f32])
+        let m = pe_walk.NavMesh.bake(config, dry(), -2.0f32, p)?
+        assert journey(m, mut p, goal_at([3.25f32, 0.0f32, -2.25f32], 3.0f32, 0.35f32, ahead), 600u32, true)? == line
+    }
+    for (ahead, line) in [
+        (4.0f32, "arrived at 189, 1 plans, fell 0, 9.396073 m, 0b9d76e382cca1d8"), (0.0f32, "arrived at 205, 1 plans, fell 0, 10.1272 m, 6878e19508f018ba")
+    ] {
+        let p = Physics.default()
+        somebody(mut p, 0.3f32, 0.6f32, true, [-4.25f32, 0.9f32, -3.25f32])
+        let m = pe_walk.NavMesh.bake(config, dry(), -2.0f32, p)?
+        assert journey(m, mut p, goal_at([4.25f32, 0.0f32, 0.75f32], 3.0f32, 0.04f32, ahead), 600u32, false)? == line
+    }
+    // The nearer gap is 14 m wide, the one further on 40 m. The body is 19.2 m across.
+    let p = Physics.default()
+    block_of(mut p, "north", [-1.0f32, 0.0f32, -60.0f32], [1.0f32, 24.0f32, -10.0f32])
+    block_of(mut p, "south", [-1.0f32, 0.0f32, 4.0f32], [1.0f32, 24.0f32, 20.0f32])
+    somebody(mut p, 9.6f32, 0.4f32, true, [-35.0f32, 10.0f32, -3.0f32])
+    let wide = pe_walk.WalkConfig.new([-60.0f32, -60.0f32, 60.0f32, 60.0f32], 2.0f32)
+    wide.expansions_per_tick = 20000u64
+    let how = pe_walk.Profile.default()
+    how.radius = 9.6f32
+    how.height = 20.0f32
+    how.support_radius = .Some(2.0f32)
+    let _ = wide.profiles.insert("walk", how)
+    let m = pe_walk.NavMesh.bake(wide, dry(), -2.0f32, p)?
+    let went = journey(m, mut p, goal_at([35.0f32, 0.0f32, -3.0f32], 12.0f32, 1.0f32, 12.0f32), 1500u32, false)?
+    assert went == "arrived at 499, 1 plans, fell 0, 99.599625 m, 69a6f3d71908a8af"
+}
+
+test "forty people cross a yard of posts and each other as on main" {
+    let p = Physics.default()
+    for i in 0u32..9u32 {
+        let (x, z) = ((i % 3u32).to_f32() * 4.0f32 - 4.0f32, (i / 3u32).to_f32() * 4.0f32 - 4.0f32)
+        block_of(mut p, "post${i}", [x - 0.4f32, 0.0f32, z - 0.4f32], [x + 0.4f32, 2.0f32, z + 0.4f32])
+    }
+    let goals = pe_codec.SortedMap.new<pe_walk.Goal>()
+    for i in 0u32..40u32 {
+        let along = (i / 4u32).to_f32() * 1.7f32 - 7.65f32
+        let sides: [[f32; 2]; 4] = [[along, -9.0f32], [9.0f32, along], [along, 9.0f32], [-9.0f32, along]]
+        let from = sides[(i % 4u32).to_u64()]
+        let (x, z) = (from[0u64], from[1u64])
+        let b = Body.default()
+        b.kind = .Kinematic
+        b.shape = .Capsule { radius: 0.3f32, half_height: 0.6f32 }
+        assert p.insert("w${10u32 + i}", b, [x, 0.9f32, z], [0.0f32, 0.0f32, 0.0f32, 1.0f32]) is .Ok(_)
+        let g = goal_at([-x, 0.0f32, -z], 2.0f32 + (i % 3u32).to_f32() * 0.5f32, 0.3f32, if i % 5u32 == 0u32 { 0.0f32 } else { 3.0f32 })
+        g.priority = (1u32 + i % 2u32).to_f32()
+        g.partial = true
+        let _ = goals.insert("w${10u32 + i}", move g)
+    }
+    let c = pe_walk.WalkConfig.new([-11.0f32, -11.0f32, 11.0f32, 11.0f32], 0.5f32)
+    c.avoidance.horizon = 2.0f32
+    c.avoidance.range = 5.0f32
+    let t = dry()
+    let m = pe_walk.NavMesh.bake(c, t, -2.0f32, p)?
+    let water = pe_walk.NavWaterSource.from_terrain(t, -2.0f32)
+    let agents = pe_walk.NavAgents.new()
+    let h = pe_codec.Blake3Hasher.new()
+    for tick in 1u32..=600u32 {
+        let moves = agents.travel(m, t, p, tick, goals, pe_walk.LevelFrame.empty(), water)?
+        for id in goals.keys_view() {
+            let .Some(step) = moves.get_view(id) else { continue }
+            let .Some(body) = p.body_ref(id) else { continue }
+            let rows: [WalkRow; 1] = [WalkRow {
+                body, displacement: step.displacement, step_height: step.step_height, snap_distance: step.snap_distance
+                max_slope_degrees: step.max_slope_degrees, max_slides: 5u32, carry: step.carry
+            }]
+            assert p.walk_rows_each(rows) == 0u32
+        }
+        assert p.step(t, -2.0f32) is .Ok(_)
+        for id in goals.keys_view() {
+            let (_, place) = p.find_body(id)
+            for x in p.entries[place].pose.translation { h.update_f32_le(x) }
+        }
+    }
+    let there = 0u32
+    let plans = 0u32
+    for id in goals.keys_view() {
+        let .Some(a) = agents.followers.get_view(id) else { continue }
+        if a.track.status == "arrived" { there += 1u32 }
+        plans += a.track.plans
+    }
+    assert "${there} there, ${plans} plans, ${h.finish_hex()[0u64..16u64]}" == "14 there, 45 plans, a48abf4530fc07a9"
+}
