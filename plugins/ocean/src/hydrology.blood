@@ -406,7 +406,39 @@ pub fn CompiledHydrology.moved(mut c: CompiledHydrology, bodies: pe_math.Vec3, d
     }
 }
 
+pub fn CompiledHydrology.update_decks_ref(mut c: CompiledHydrology, world: HydroWorld) {
+    if c.dry_defs.is_empty() {
+        if !c.dry.is_empty() { c.dry.clear() }
+        return
+    }
+    c.dry.clear()
+    for i in 0u64..c.dry_defs.len() {
+        let deck = c.dry_defs[i]
+        let center = pe_math.Vec3.from_array(deck.center)
+        let orientation = pe_math.Quat.from_rotation_y(deck.yaw)
+        let owner_opt: Option<str> = match deck.follow {
+            .Some(ref_id) => {
+                let .Some((dp, dq)) = world.pose(ref_id) else { continue }
+                center = dp.add(dq.mul_vec3(center))
+                orientation = dq.mul_quat(orientation)
+                .Some(ref_id.clone())
+            }
+            .None => .None
+        }
+        c.dry.push(Exclusion {
+            owner: move owner_opt
+            center
+            half: pe_math.Vec3.from_array(deck.size).scale(0.5f32)
+            inverse: orientation.conjugate()
+        })
+    }
+}
+
 pub fn CompiledHydrology.update_decks(mut c: CompiledHydrology, world: Option<HydroWorld>) {
+    if c.dry_defs.is_empty() {
+        if !c.dry.is_empty() { c.dry.clear() }
+        return
+    }
     c.dry.clear()
     for i in 0u64..c.dry_defs.len() {
         let deck = c.dry_defs[i]
@@ -744,29 +776,29 @@ priv fn body_span_along(body: HydroBody, axis: pe_math.Vec3) -> f32 {
     }
 }
 
-pub fn CompiledHydrology.update_wakes(mut c: CompiledHydrology, terrain: TerrainSurface, world_opt: Option<HydroWorld>, seconds: f32) {
-    c.wakes.clear()
+pub fn CompiledHydrology.update_wakes_ref(mut c: CompiledHydrology, terrain: TerrainSurface, w: HydroWorld, seconds: f32) {
+    if !c.wakes.is_empty() { c.wakes.clear() }
     if !c.configured { return }
-    let .Some(w) = world_opt else { return }
-    let ids = w.bodies.keys_cloned()
-    for i in 0u64..ids.len() {
-        let id = ids[i]
-        let .Some(body) = w.get_cloned(id) else { continue }
+    let nb = w.bodies.len()
+    for i in 0u64..nb {
+        let .Some(id) = w.bodies.key_at(i) else { continue }
+        let .Some(body) = w.bodies.val_at_view(i) else { continue }
         if !body.enabled || body.buoyancy <= 0.0f32 || (body.kind is .Static) { continue }
         let center = pe_math.Vec3.from_array(body.translation)
-        let .Some(s) = c.for_body_bounded(pe_math.Vec2.new(center.x, center.z), seconds, .Some(id.clone()), .None) else { continue }
+        let .Some(s) = c.for_body_bounded(pe_math.Vec2.new(center.x, center.z), seconds, .Some(id.to_owned()), .None) else { continue }
         let diff = pe_math.Vec3.from_array(body.linear_velocity).sub(s.velocity)
         let diff_xz = pe_math.Vec2.new(diff.x, diff.z)
         let speed = diff_xz.length()
         if speed < 0.25f32 { continue }
         let dir = diff_xz.scale(1.0f32 / speed)
-        let half = std.f32.max(body_span_along(body, pe_math.Vec3.unit_y()), 0.001f32)
+        let body_cp = body.clone()
+        let half = std.f32.max(body_span_along(body_cp, pe_math.Vec3.unit_y()), 0.001f32)
         let coverage = 1.0f32 - shelf_smooth(0.72f32, 1.15f32, std.f32.abs(center.y - s.height) / half)
         if coverage == 0.0f32 { continue }
         if terrain.ground(center.x, center.z) is .Some(gh) {
             if gh >= s.height { continue }
         }
-        let radius = pe_math.f32_clamp(body_span_along(body, pe_math.Vec3.new(-dir.y, 0.0f32, dir.x)), 0.05f32, 32.0f32)
+        let radius = pe_math.f32_clamp(body_span_along(body_cp, pe_math.Vec3.new(-dir.y, 0.0f32, dir.x)), 0.05f32, 32.0f32)
         c.wakes.push(HydroWake {
             center: pe_math.Vec2.new(center.x, center.z)
             dir
@@ -777,6 +809,13 @@ pub fn CompiledHydrology.update_wakes(mut c: CompiledHydrology, terrain: Terrain
         })
         if c.wakes.len() >= MAX_SAFE_COUNT { break }
     }
+}
+
+pub fn CompiledHydrology.update_wakes(mut c: CompiledHydrology, terrain: TerrainSurface, world_opt: Option<HydroWorld>, seconds: f32) {
+    if !c.wakes.is_empty() { c.wakes.clear() }
+    if !c.configured { return }
+    let .Some(w) = world_opt else { return }
+    c.update_wakes_ref(terrain, w, seconds)
 }
 
 /// Packs dynamically sized GPU hydrology records (`Vec<[f32; 4]>`), using legacy `[4, 124, 188, 224]`

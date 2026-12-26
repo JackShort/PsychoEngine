@@ -23,44 +23,27 @@ priv fn pair_less(x: BodyPair, y: BodyPair) -> bool {
 pub fn sort_body_pairs(mut xs: Vec<BodyPair>) {
     let n = xs.len()
     if n <= 1u64 { return }
-    let gap: u64 = n / 2u64
-    while gap > 0u64 {
-        for i in gap..n {
-            let tmp = xs[i]
-            let j = i
-            while j >= gap && pair_less(tmp, xs[j - gap]) {
-                xs[j] = xs[j - gap]
-                j -= gap
-            }
-            xs[j] = tmp
-        }
-        gap /= 2u64
-    }
-}
-
-@deterministic
-priv fn interval_less_x(a: BroadInterval, b: BroadInterval) -> bool {
-    let c = f64_total_cmp(a.bounds.min.x, b.bounds.min.x)
-    if c != 0i32 { c < 0i32 } else { a.index < b.index }
+    std.slice.sort_unstable_by(mut xs.slice_mut(0u64, n), |x, y| {
+        if x.a < y.a { Ordering.Less }
+        else if x.a > y.a { Ordering.Greater }
+        else if x.b < y.b { Ordering.Less }
+        else if x.b > y.b { Ordering.Greater }
+        else { Ordering.Equal }
+    })
 }
 
 @deterministic
 priv fn sort_intervals_x(mut xs: Vec<BroadInterval>) {
     let n = xs.len()
     if n <= 1u64 { return }
-    let gap: u64 = n / 2u64
-    while gap > 0u64 {
-        for i in gap..n {
-            let tmp = xs[i]
-            let j = i
-            while j >= gap && interval_less_x(tmp, xs[j - gap]) {
-                xs[j] = xs[j - gap]
-                j -= gap
-            }
-            xs[j] = tmp
-        }
-        gap /= 2u64
-    }
+    std.slice.sort_unstable_by(mut xs.slice_mut(0u64, n), |a, b| {
+        let c = f64_total_cmp(a.bounds.min.x, b.bounds.min.x)
+        if c < 0i32 { Ordering.Less }
+        else if c > 0i32 { Ordering.Greater }
+        else if a.index < b.index { Ordering.Less }
+        else if a.index > b.index { Ordering.Greater }
+        else { Ordering.Equal }
+    })
 }
 
 /// Deterministic X-axis sweep-and-prune collecting all overlapping `(mobile, mobile)` and
@@ -155,6 +138,310 @@ pub fn broad_collect_pairs(
 }
 
 // ---------------------------------------------------------------------------
+// Cached Flat-Array Query BVH (`FixedCache` + `RestingBvh` + `FrameTree`)
+// matching `crates/world/src/physics/query_index.rs`
+// ---------------------------------------------------------------------------
+
+priv const QUERY_BVH_LEAF: u64 = 6u64
+priv const NO_IGNORE_IDX: u64 = 0xffffffff_ffffffffu64
+
+@derive(Copy)
+pub struct QueryBvhItem {
+    pub bounds: Bounds
+    pub entry_idx: u32
+}
+
+@derive(Copy)
+pub struct QueryBvhNode {
+    pub bounds: Bounds
+    /// Leaf (`count > 0`): `items[first .. first + count]`.
+    /// Branch (`count == 0`): left child `first`, right child `right`.
+    pub first: u32
+    pub right: u32
+    pub count: u32
+}
+
+pub struct QueryBvh {
+    pub items: Vec<QueryBvhItem>
+    pub nodes: Vec<QueryBvhNode>
+}
+
+pub fn QueryBvh.empty() -> QueryBvh {
+    QueryBvh { items: Vec.new<QueryBvhItem>(), nodes: Vec.new<QueryBvhNode>() }
+}
+
+@inline(always)
+pub fn QueryBvh.is_empty(b: QueryBvh) -> bool {
+    b.nodes.is_empty()
+}
+
+@deterministic
+@inline(always)
+priv fn bvh_item_lt(a: QueryBvhItem, b: QueryBvhItem, axis: u64) -> bool {
+    let va = if axis == 0u64 { a.bounds.min.x + a.bounds.max.x }
+             else if axis == 1u64 { a.bounds.min.y + a.bounds.max.y }
+             else { a.bounds.min.z + a.bounds.max.z }
+    let vb = if axis == 0u64 { b.bounds.min.x + b.bounds.max.x }
+             else if axis == 1u64 { b.bounds.min.y + b.bounds.max.y }
+             else { b.bounds.min.z + b.bounds.max.z }
+    let c = f64_total_cmp(va, vb)
+    if c != 0i32 { c < 0i32 } else { a.entry_idx < b.entry_idx }
+}
+
+@deterministic
+priv fn qselect_bvh_items(mut items: [QueryBvhItem], lo_in: u64, hi_in: u64, target: u64, axis: u64) {
+    let lo = lo_in
+    let hi = hi_in
+    while hi - lo > 1u64 {
+        let mid = lo + (hi - lo) / 2u64
+        let last = hi - 1u64
+        if bvh_item_lt(items[mid], items[lo], axis) { items.swap(lo, mid) }
+        if bvh_item_lt(items[last], items[lo], axis) { items.swap(lo, last) }
+        if bvh_item_lt(items[mid], items[last], axis) { items.swap(mid, last) }
+        let pivot = items[last]
+        let store = lo
+        for i in lo..last {
+            if bvh_item_lt(items[i], pivot, axis) {
+                items.swap(store, i)
+                store += 1u64
+            }
+        }
+        items.swap(store, last)
+        if store == target { return }
+        if store < target { lo = store + 1u64 } else { hi = store }
+    }
+}
+
+@deterministic
+priv fn build_query_bvh_rec(mut items: [QueryBvhItem], mut nodes: Vec<QueryBvhNode>, lo: u64, hi: u64) -> u32 {
+    let b = items[lo].bounds
+    for i in (lo + 1u64)..hi {
+        b = b.union_b(items[i].bounds)
+    }
+    let len = hi - lo
+    let ni = nodes.len().to_u32()
+    if len <= QUERY_BVH_LEAF {
+        nodes.push(QueryBvhNode { bounds: b, first: lo.to_u32(), right: 0u32, count: len.to_u32() })
+        return ni
+    }
+    let ext = b.max.sub(b.min)
+    let axis: u64 = if ext.z > pe_math.f64_max(ext.x, ext.y) {
+        2u64
+    } else if ext.y > ext.x {
+        1u64
+    } else {
+        0u64
+    }
+    let half = lo + len / 2u64
+    qselect_bvh_items(mut items, lo, hi, half, axis)
+    nodes.push(QueryBvhNode { bounds: b, first: 0u32, right: 0u32, count: 0u32 })
+    let left_ni = build_query_bvh_rec(mut items, mut nodes, lo, half)
+    let right_ni = build_query_bvh_rec(mut items, mut nodes, half, hi)
+    nodes[ni.to_u64()].first = left_ni
+    nodes[ni.to_u64()].right = right_ni
+    ni
+}
+
+@deterministic
+pub fn QueryBvh.build(move items: Vec<QueryBvhItem>) -> QueryBvh {
+    let n = items.len()
+    if n == 0u64 { return QueryBvh.empty() }
+    let est_nodes = (n / 3u64) + 8u64
+    let nodes = Vec.with_capacity<QueryBvhNode>(est_nodes)
+    let isl = items.slice_mut(0u64, n)
+    let _ = build_query_bvh_rec(mut isl, mut nodes, 0u64, n)
+    QueryBvh { items: move items, nodes: move nodes }
+}
+
+@inline(always)
+priv fn entry_in_fixed_bvh(e: BodyEntry) -> bool {
+    e.pose.enabled && (e.body.kind is .Static) && (e.target is .None)
+}
+
+@inline(always)
+priv fn entry_in_resting_bvh(e: BodyEntry) -> bool {
+    e.pose.enabled && (e.body.kind is .Dynamic) && e.pose.sleeping
+        && (e.target is .None) && (e.controller is .None) && (e.pose.frame is .None)
+}
+
+pub fn build_fixed_query_bvh(entries: [BodyEntry]) -> QueryBvh {
+    let items = Vec.new<QueryBvhItem>()
+    for i in 0u64..entries.len() {
+        if entries[i].pose.enabled && (entries[i].body.kind is .Static) && (entries[i].target is .None) {
+            let b = shape_bounds(
+                entries[i].body.shape, entries[i].mesh_tree,
+                vec3_d(entries[i].pose.translation), quat_d(entries[i].pose.rotation),
+            )
+            items.push(QueryBvhItem { bounds: b, entry_idx: i.to_u32() })
+        }
+    }
+    QueryBvh.build(move items)
+}
+
+/// Static broadphase BVH (enabled static bodies grown by `PHYS_MARGIN`), cached across ticks.
+pub fn build_static_broad_bvh(entries: [BodyEntry]) -> QueryBvh {
+    let items = Vec.new<QueryBvhItem>()
+    for i in 0u64..entries.len() {
+        if entries[i].pose.enabled && (entries[i].body.kind is .Static) {
+            let b = shape_bounds(
+                entries[i].body.shape, entries[i].mesh_tree,
+                vec3_d(entries[i].pose.translation), quat_d(entries[i].pose.rotation),
+            ).grow(PHYS_MARGIN)
+            items.push(QueryBvhItem { bounds: b, entry_idx: i.to_u32() })
+        }
+    }
+    QueryBvh.build(move items)
+}
+
+@deterministic
+priv fn query_bvh_pairs_one(
+    bvh: QueryBvh,
+    idx: u64,
+    box_b: Bounds,
+    strict_gt: bool,
+    bodies: [Rigid],
+    excluded: [BodyPair],
+    mut out: Vec<BodyPair>,
+) {
+    if bvh.nodes.is_empty() { return }
+    let a = bodies[idx]
+    let a_layer = a.layer
+    let a_mask = a.mask
+    let a_group = a.group
+    let stack: [u32; 64] = [0u32; 64]
+    let sp: u64 = 1u64
+    stack[0u64] = 0u32
+    while sp > 0u64 {
+        sp -= 1u64
+        let ni = stack[sp].to_u64()
+        if !bvh.nodes[ni].bounds.intersects(box_b) { continue }
+        let cnt = bvh.nodes[ni].count.to_u64()
+        if cnt > 0u64 {
+            let lo_k = bvh.nodes[ni].first.to_u64()
+            for k in lo_k..(lo_k + cnt) {
+                if !bvh.items[k].bounds.intersects(box_b) { continue }
+                let other = bvh.items[k].entry_idx.to_u64()
+                if strict_gt {
+                    if other <= idx { continue }
+                } else if other == idx {
+                    continue
+                }
+                let lo = if idx < other { idx } else { other }
+                let hi = if idx < other { other } else { idx }
+                let b = bodies[other]
+                if (a_layer & b.mask) != 0u32
+                    && (b.layer & a_mask) != 0u32
+                    && (a_group == 0u32 || a_group != b.group)
+                    && !pair_is_excluded(excluded, lo, hi)
+                {
+                    out.push(BodyPair { a: lo, b: hi })
+                }
+            }
+        } else {
+            let left = bvh.nodes[ni].first
+            let right = bvh.nodes[ni].right
+            if bvh.nodes[right.to_u64()].bounds.intersects(box_b) && sp < 64u64 {
+                stack[sp] = right; sp += 1u64
+            }
+            if bvh.nodes[left.to_u64()].bounds.intersects(box_b) && sp < 64u64 {
+                stack[sp] = left; sp += 1u64
+            }
+        }
+    }
+}
+
+/// 2-tree 3D BVH broadphase matching Rust's `BroadPhaseCache::collect_sorted_pairs`:
+/// queries each mobile body against cached `static_bvh` and `mobile_bvh`, parallelized
+/// via `SimPool` when `nm >= 256`, then sorts into canonical `(lo, hi)` order.
+@deterministic
+pub fn broad_collect_pairs_bvh(
+    mobile_in: [BroadInterval],
+    static_bvh: QueryBvh,
+    bodies: [Rigid],
+    excluded: [BodyPair],
+    mut out: Vec<BodyPair>,
+) {
+    let nm = mobile_in.len()
+    if nm == 0u64 { return }
+    let m_items = Vec.with_capacity<QueryBvhItem>(nm)
+    for i in 0u64..nm {
+        m_items.push(QueryBvhItem { bounds: mobile_in[i].bounds, entry_idx: mobile_in[i].index.to_u32() })
+    }
+    let mobile_bvh = QueryBvh.build(move m_items)
+    let threads = std.sync.SimPool.configured_threads()
+    if nm >= 256u64 && threads > 1u64 {
+        let n_tasks = threads * 2u64
+        let chunk_raw = (nm + n_tasks - 1u64) / n_tasks
+        let chunk_len = if chunk_raw < 32u64 { 32u64 } else { chunk_raw }
+        let actual_tasks = (nm + chunk_len - 1u64) / chunk_len
+        let buckets = Vec.with_capacity<Vec<BodyPair>>(actual_tasks)
+        for _ in 0u64..actual_tasks { buckets.push(Vec.new<BodyPair>()) }
+        let bsl = buckets.slice_mut(0u64, actual_tasks)
+        std.sync.SimPool.par_chunks_mut(mut bsl, 1u64, |ti, mut chunk| {
+            let start = ti * chunk_len
+            let stop = start + chunk_len
+            let hi = if stop < nm { stop } else { nm }
+            for i in start..hi {
+                let iv = mobile_in[i]
+                query_bvh_pairs_one(mobile_bvh, iv.index, iv.bounds, true, bodies, excluded, mut chunk[0u64])
+                query_bvh_pairs_one(static_bvh, iv.index, iv.bounds, false, bodies, excluded, mut chunk[0u64])
+            }
+        })
+        for ti in 0u64..actual_tasks {
+            for k in 0u64..buckets[ti].len() {
+                out.push(buckets[ti][k])
+            }
+        }
+    } else {
+        for i in 0u64..nm {
+            let iv = mobile_in[i]
+            query_bvh_pairs_one(mobile_bvh, iv.index, iv.bounds, true, bodies, excluded, mut out)
+            query_bvh_pairs_one(static_bvh, iv.index, iv.bounds, false, bodies, excluded, mut out)
+        }
+    }
+    sort_body_pairs(mut out)
+}
+
+pub fn build_resting_query_bvh(entries: [BodyEntry]) -> QueryBvh {
+    let items = Vec.new<QueryBvhItem>()
+    for i in 0u64..entries.len() {
+        if entries[i].pose.enabled && (entries[i].body.kind is .Dynamic) && entries[i].pose.sleeping
+            && (entries[i].target is .None) && (entries[i].controller is .None) && (entries[i].pose.frame is .None)
+        {
+            let b = shape_bounds(
+                entries[i].body.shape, entries[i].mesh_tree,
+                vec3_d(entries[i].pose.translation), quat_d(entries[i].pose.rotation),
+            )
+            items.push(QueryBvhItem { bounds: b, entry_idx: i.to_u32() })
+        }
+    }
+    QueryBvh.build(move items)
+}
+
+pub fn build_moving_query_bvh(entries: [BodyEntry]) -> QueryBvh {
+    let items = Vec.new<QueryBvhItem>()
+    for i in 0u64..entries.len() {
+        if !entries[i].pose.enabled { continue }
+        if (entries[i].body.kind is .Static) && (entries[i].target is .None) { continue }
+        if (entries[i].body.kind is .Dynamic) && entries[i].pose.sleeping
+            && (entries[i].target is .None) && (entries[i].controller is .None) && (entries[i].pose.frame is .None)
+        {
+            continue
+        }
+        let b = shape_bounds(
+            entries[i].body.shape, entries[i].mesh_tree,
+            vec3_d(entries[i].pose.translation), quat_d(entries[i].pose.rotation),
+        )
+        if entries[i].target is .Some((tt, tr)) {
+            let bt = shape_bounds(entries[i].body.shape, entries[i].mesh_tree, vec3_d(tt), quat_d(tr))
+            b = b.union_b(bt)
+        }
+        items.push(QueryBvhItem { bounds: b, entry_idx: i.to_u32() })
+    }
+    QueryBvh.build(move items)
+}
+
+// ---------------------------------------------------------------------------
 // Character Locomotion (`MoveAndSlide`) matching `crates/world/src/physics/controller.rs`
 // ---------------------------------------------------------------------------
 
@@ -214,6 +501,210 @@ priv fn hit_better(a: Hit, b: Hit) -> bool {
     pe_codec.cmp_str_bytes(a.id, b.id) is .Less
 }
 
+priv fn test_scan_candidate(
+    entries: [BodyEntry],
+    ei: u64,
+    from_bvh: bool,
+    shape: Shape,
+    p: pe_math.DVec3,
+    q: pe_math.DQuat,
+    d: pe_math.DVec3,
+    d_zero: bool,
+    travel_len: f64,
+    sweep_b: Bounds,
+    filter_layer: u32,
+    filter_mask: u32,
+    filter_sensors: bool,
+    ignore_idx: u64,
+    ignore_id: Option<str>,
+    ignore_extra: Option<str>,
+    use_target: bool,
+    mut best: Option<Hit>,
+) {
+    if ei == ignore_idx { return }
+    if !entries[ei].pose.enabled { return }
+    if (entries[ei].body.layer & filter_mask) == 0u32 || (entries[ei].body.mask & filter_layer) == 0u32 { return }
+    if !filter_sensors && entries[ei].body.sensor { return }
+    if ignore_id is .Some(ig) {
+        if ig == entries[ei].id { return }
+    }
+    if ignore_extra is .Some(ig2) {
+        if ig2 == entries[ei].id { return }
+    }
+    let ep = vec3_d(entries[ei].pose.translation)
+    let eq = quat_d(entries[ei].pose.rotation)
+    let has_target = false
+    if entries[ei].target is .Some((tt, tr)) {
+        has_target = true
+        if use_target {
+            ep = vec3_d(tt)
+            eq = quat_d(tr)
+        }
+    }
+    if !from_bvh || has_target {
+        let eb = shape_bounds(entries[ei].body.shape, entries[ei].mesh_tree, ep, eq)
+        if !sweep_b.intersects(eb) { return }
+    }
+
+    let ch_opt: Option<CastHit> = if d_zero {
+        let patch = pair_contacts(shape, .None, p, q, entries[ei].body.shape, entries[ei].mesh_tree, ep, eq, 0.0)
+        match patch.deepest_feature() {
+            .Some((c, feat)) => {
+                if (-c.gap) > 0.00001 {
+                    .Some(CastHit { fraction: 0.0, contact: c, feature: feat })
+                } else {
+                    .None
+                }
+            }
+            .None => .None
+        }
+    } else {
+        match entries[ei].body.shape {
+            .Mesh { .. } => .None
+            _ => {
+                match cast_prim_linear(shape, p, q, d, entries[ei].body.shape, ep, eq) {
+                    .Some(ch) => {
+                        if ch.fraction > 0.0 || d.dot(ch.contact.n) < -1.0e-9 {
+                            .Some(ch)
+                        } else {
+                            .None
+                        }
+                    }
+                    .None => .None
+                }
+            }
+        }
+    }
+    if ch_opt is .Some(ch) {
+        let surf: Option<str> = match entries[ei].body.surface { .Some(s) => .Some(s.clone()), .None => .None }
+        let h = hit_from_cast(entries[ei].id.clone(), entries[ei].body.sensor, move surf, ch, travel_len)
+        let take = match best {
+            .None => true
+            .Some(old) => hit_better(h, old)
+        }
+        if take { best = .Some(move h) }
+    }
+}
+
+priv fn scan_bvh_tree(
+    bvh: QueryBvh,
+    entries: [BodyEntry],
+    shape: Shape,
+    p: pe_math.DVec3,
+    q: pe_math.DQuat,
+    d: pe_math.DVec3,
+    d_zero: bool,
+    travel_len: f64,
+    sweep_b: Bounds,
+    filter_layer: u32,
+    filter_mask: u32,
+    filter_sensors: bool,
+    ignore_idx: u64,
+    ignore_id: Option<str>,
+    ignore_extra: Option<str>,
+    use_target: bool,
+    mut best: Option<Hit>,
+) {
+    if bvh.nodes.is_empty() { return }
+    let stack: [u32; 64] = [0u32; 64]
+    let sp: u64 = 1u64
+    stack[0u64] = 0u32
+    while sp > 0u64 {
+        sp -= 1u64
+        let ni = stack[sp].to_u64()
+        if !bvh.nodes[ni].bounds.intersects(sweep_b) { continue }
+        let cnt = bvh.nodes[ni].count.to_u64()
+        if cnt > 0u64 {
+            let lo = bvh.nodes[ni].first.to_u64()
+            for k in lo..(lo + cnt) {
+                if bvh.items[k].bounds.intersects(sweep_b) {
+                    test_scan_candidate(
+                        entries, bvh.items[k].entry_idx.to_u64(), true,
+                        shape, p, q, d, d_zero, travel_len, sweep_b,
+                        filter_layer, filter_mask, filter_sensors,
+                        ignore_idx, ignore_id, ignore_extra, use_target, mut best,
+                    )
+                }
+            }
+        } else {
+            let left = bvh.nodes[ni].first
+            let right = bvh.nodes[ni].right
+            if bvh.nodes[right.to_u64()].bounds.intersects(sweep_b) && sp < 64u64 {
+                stack[sp] = right
+                sp += 1u64
+            }
+            if bvh.nodes[left.to_u64()].bounds.intersects(sweep_b) && sp < 64u64 {
+                stack[sp] = left
+                sp += 1u64
+            }
+        }
+    }
+}
+
+/// BVH-accelerated scan for the closest solid hit along `d` from `(shape, p, q)`.
+/// Produces 100% bit-exact results identical to linear `physics_scan_first`.
+pub fn physics_scan_first_indexed(
+    entries: [BodyEntry],
+    terrain_layer: u32,
+    terrain_surface: Option<str>,
+    terrain: Terrain,
+    use_bvh: bool,
+    fixed_bvh: QueryBvh,
+    resting_bvh: QueryBvh,
+    moving_bvh: QueryBvh,
+    shape: Shape,
+    p: pe_math.DVec3,
+    q: pe_math.DQuat,
+    d: pe_math.DVec3,
+    filter_layer: u32,
+    filter_mask: u32,
+    filter_sensors: bool,
+    filter_terrain: bool,
+    ignore_idx: u64,
+    ignore_id: Option<str>,
+    use_target: bool,
+    ignore_extra: Option<str>,
+) -> Option<Hit> {
+    let d_zero = dvec3_is_zero(d)
+    let travel_len = d.length()
+    let sweep_b = shape_swept_bounds(shape, .None, p, q, d, pe_math.DVec3.zero(), pe_math.DVec3.zero()).grow(CAST_EPS)
+    let best: Option<Hit> = .None
+
+    // Check terrain first
+    if filter_terrain && !(terrain.form is .Void) && (terrain_layer & filter_mask) != 0u32 {
+        let skip_g = match ignore_extra { .Some(ig) => ig == GROUND_ID, .None => false }
+        if !skip_g {
+            if surface_cast_linear(shape, p, q, d, terrain, d_zero) is .Some(ch) {
+                let surf: Option<str> = match terrain_surface { .Some(s) => .Some(s.clone()), .None => .None }
+                best = .Some(hit_from_cast(GROUND_ID, false, move surf, ch, travel_len))
+            }
+        }
+    }
+
+    if use_bvh {
+        scan_bvh_tree(
+            fixed_bvh, entries, shape, p, q, d, d_zero, travel_len, sweep_b,
+            filter_layer, filter_mask, filter_sensors, ignore_idx, ignore_id, ignore_extra, use_target, mut best,
+        )
+        scan_bvh_tree(
+            resting_bvh, entries, shape, p, q, d, d_zero, travel_len, sweep_b,
+            filter_layer, filter_mask, filter_sensors, ignore_idx, ignore_id, ignore_extra, use_target, mut best,
+        )
+        scan_bvh_tree(
+            moving_bvh, entries, shape, p, q, d, d_zero, travel_len, sweep_b,
+            filter_layer, filter_mask, filter_sensors, ignore_idx, ignore_id, ignore_extra, use_target, mut best,
+        )
+    } else {
+        for i in 0u64..entries.len() {
+            test_scan_candidate(
+                entries, i, false, shape, p, q, d, d_zero, travel_len, sweep_b,
+                filter_layer, filter_mask, filter_sensors, ignore_idx, ignore_id, ignore_extra, use_target, mut best,
+            )
+        }
+    }
+    best
+}
+
 /// Scans `Physics` for the closest solid hit along `d` from `(shape, p, q)`.
 pub fn physics_scan_first(
     w: Physics,
@@ -226,80 +717,14 @@ pub fn physics_scan_first(
     use_target: bool,
     ignore_extra: Option<str>,
 ) -> Option<Hit> {
-    let d_zero = dvec3_is_zero(d)
-    let travel_len = d.length()
-    let sweep_b = shape_swept_bounds(shape, .None, p, q, d, pe_math.DVec3.zero(), pe_math.DVec3.zero()).grow(CAST_EPS)
-    let best: Option<Hit> = .None
-
-    // Check terrain first
-    if filter.terrain && !(terrain.form is .Void) && (w.config.terrain_layer & filter.mask) != 0u32 {
-        let skip_g = match ignore_extra { .Some(ig) => ig == GROUND_ID, .None => false }
-        if !skip_g {
-            if surface_cast_linear(shape, p, q, d, terrain, d_zero) is .Some(ch) {
-                let surf: Option<str> = match w.config.terrain_surface { .Some(s) => .Some(s.clone()), .None => .None }
-                best = .Some(hit_from_cast(GROUND_ID, false, move surf, ch, travel_len))
-            }
-        }
-    }
-
-    for i in 0u64..w.entries.len() {
-        let e = w.entries[i]
-        if !e.pose.enabled { continue }
-        if !filter_admits(filter, e.id, e.body) { continue }
-        if ignore_extra is .Some(ig) {
-            if ig == e.id { continue }
-        }
-        let ep = vec3_d(e.pose.translation)
-        let eq = quat_d(e.pose.rotation)
-        if use_target {
-            if e.target is .Some((tt, tr)) {
-                ep = vec3_d(tt)
-                eq = quat_d(tr)
-            }
-        }
-        let eb = shape_bounds(e.body.shape, e.mesh_tree, ep, eq)
-        if !sweep_b.intersects(eb) { continue }
-
-        let ch_opt: Option<CastHit> = if d_zero {
-            let patch = pair_contacts(shape, .None, p, q, e.body.shape, e.mesh_tree, ep, eq, 0.0)
-            match patch.deepest_feature() {
-                .Some((c, feat)) => {
-                    if (-c.gap) > 0.00001 {
-                        .Some(CastHit { fraction: 0.0, contact: c, feature: feat })
-                    } else {
-                        .None
-                    }
-                }
-                .None => .None
-            }
-        } else {
-            match e.body.shape {
-                .Mesh { .. } => .None
-                _ => {
-                    match cast_prim_linear(shape, p, q, d, e.body.shape, ep, eq) {
-                        .Some(ch) => {
-                            if ch.fraction > 0.0 || d.dot(ch.contact.n) < -1.0e-9 {
-                                .Some(ch)
-                            } else {
-                                .None
-                            }
-                        }
-                        .None => .None
-                    }
-                }
-            }
-        }
-        if ch_opt is .Some(ch) {
-            let surf: Option<str> = match e.body.surface { .Some(s) => .Some(s.clone()), .None => .None }
-            let h = hit_from_cast(e.id.clone(), e.body.sensor, move surf, ch, travel_len)
-            let take = match best {
-                .None => true
-                .Some(old) => hit_better(h, old)
-            }
-            if take { best = .Some(move h) }
-        }
-    }
-    best
+    let empty = QueryBvh.empty()
+    physics_scan_first_indexed(
+        w.entries.view_of(), w.config.terrain_layer, w.config.terrain_surface, terrain,
+        false, empty, empty, empty,
+        shape, p, q, d,
+        filter.layer, filter.mask, filter.sensors, filter.terrain,
+        NO_IGNORE_IDX, filter.ignore, use_target, ignore_extra,
+    )
 }
 
 @deterministic
@@ -310,31 +735,40 @@ priv fn ctrl_travel(p: pe_math.DVec3, d: pe_math.DVec3, hit: Option<Hit>) -> pe_
     }
 }
 
-/// Executes `CharacterMove` (`MoveAndSlide`) for kinematic body `idx` matching `controller.rs::plan`.
-pub fn physics_plan_move(w: Physics, terrain: Terrain, idx: u64, req: CharacterMove) -> Movement {
-    let e = w.entries[idx]
-    let filter = QueryFilter {
-        layer: e.body.layer
-        mask: e.body.mask
-        ignore: .Some(e.id.clone())
-        sensors: false
-        terrain: e.body.terrain
-        limit: 1u64
-    }
+/// Executes `CharacterMove` (`MoveAndSlide`) for kinematic body `idx` using BVH acceleration.
+pub fn physics_plan_move_indexed(
+    entries: [BodyEntry],
+    terrain_layer: u32,
+    terrain_surface: Option<str>,
+    terrain: Terrain,
+    use_bvh: bool,
+    fixed_bvh: QueryBvh,
+    resting_bvh: QueryBvh,
+    moving_bvh: QueryBvh,
+    idx: u64,
+    req: CharacterMove,
+) -> Movement {
+    let filter_layer = entries[idx].body.layer
+    let filter_mask = entries[idx].body.mask
+    let filter_terrain = entries[idx].body.terrain
+    let shape = entries[idx].body.shape
     let up = pe_math.DVec3.unit_y()
     let angle_rad = req.max_slope_degrees.to_f64() * (pe_math.PI_F64 / 180.0)
     let (_, floor_y) = pe_math.libm_sin_cos(angle_rad)
 
-    let start = vec3_d(e.pose.translation)
+    let start = vec3_d(entries[idx].pose.translation)
     let p = start
-    let facing = quat_d(e.pose.rotation)
+    let facing = quat_d(entries[idx].pose.rotation)
     let requested_raw = vec3_d(req.displacement)
-    // One that falls by its script stays at the edge of the world, too (`eb89a7473`).
     let requested = if physics_leaves(start, requested_raw) { pe_math.DVec3.zero() } else { requested_raw }
     let remaining = requested
     let snap = req.snap_distance.to_f64() + 3.0 * CTRL_SKIN
 
-    let floor = physics_scan_first(w, terrain, e.body.shape, p, facing, up.scale(-snap), filter, false, .None)
+    let floor = physics_scan_first_indexed(
+        entries, terrain_layer, terrain_surface, terrain, use_bvh, fixed_bvh, resting_bvh, moving_bvh,
+        shape, p, facing, up.scale(-snap),
+        filter_layer, filter_mask, false, filter_terrain, idx, .None, false, .None,
+    )
     let standing = match floor {
         .Some(h) => vec3_d(h.normal).dot(up) + 1.0e-6 >= floor_y
         .None => false
@@ -345,7 +779,11 @@ pub fn physics_plan_move(w: Physics, terrain: Terrain, idx: u64, req: CharacterM
 
     // Depenetration pass (up to 4 iterations)
     for _ in 0u64..4u64 {
-        let .Some(h) = physics_scan_first(w, terrain, e.body.shape, p, facing, pe_math.DVec3.zero(), filter, true, .None) else {
+        let .Some(h) = physics_scan_first_indexed(
+            entries, terrain_layer, terrain_surface, terrain, use_bvh, fixed_bvh, resting_bvh, moving_bvh,
+            shape, p, facing, pe_math.DVec3.zero(),
+            filter_layer, filter_mask, false, filter_terrain, idx, .None, true, .None,
+        ) else {
             break
         }
         p = p.add(vec3_d(h.normal).scale(h.penetration.to_f64() + CTRL_SKIN))
@@ -359,7 +797,11 @@ pub fn physics_plan_move(w: Physics, terrain: Terrain, idx: u64, req: CharacterM
 
     for _ in 0u64..max_slides {
         if remaining.length_squared() < 1.0e-14 { break }
-        let .Some(h) = physics_scan_first(w, terrain, e.body.shape, p, facing, remaining, filter, true, .None) else {
+        let .Some(h) = physics_scan_first_indexed(
+            entries, terrain_layer, terrain_surface, terrain, use_bvh, fixed_bvh, resting_bvh, moving_bvh,
+            shape, p, facing, remaining,
+            filter_layer, filter_mask, false, filter_terrain, idx, .None, true, .None,
+        ) else {
             p = p.add(remaining)
             remaining = pe_math.DVec3.zero()
             break
@@ -373,7 +815,11 @@ pub fn physics_plan_move(w: Physics, terrain: Terrain, idx: u64, req: CharacterM
             && remaining.sub(up.scale(remaining.dot(up))).length_squared() > 1.0e-12
         {
             let lift = up.scale(2.0 * CTRL_SKIN)
-            let ceil_hit = physics_scan_first(w, terrain, e.body.shape, p, facing, lift, filter, true, .Some(GROUND_ID))
+            let ceil_hit = physics_scan_first_indexed(
+                entries, terrain_layer, terrain_surface, terrain, use_bvh, fixed_bvh, resting_bvh, moving_bvh,
+                shape, p, facing, lift,
+                filter_layer, filter_mask, false, filter_terrain, idx, .None, true, .Some(GROUND_ID),
+            )
             p = ctrl_travel(p, lift, ceil_hit)
             lifted = true
         }
@@ -407,7 +853,11 @@ pub fn physics_plan_move(w: Physics, terrain: Terrain, idx: u64, req: CharacterM
     let ground: Option<Hit> = .None
     if requested.dot(up) <= 0.0 {
         let depth = if allow_snap { snap } else { 3.0 * CTRL_SKIN }
-        if physics_scan_first(w, terrain, e.body.shape, p, facing, up.scale(-depth), filter, true, .None) is .Some(h) {
+        if physics_scan_first_indexed(
+            entries, terrain_layer, terrain_surface, terrain, use_bvh, fixed_bvh, resting_bvh, moving_bvh,
+            shape, p, facing, up.scale(-depth),
+            filter_layer, filter_mask, false, filter_terrain, idx, .None, true, .None,
+        ) is .Some(h) {
             if vec3_d(h.normal).dot(up) + 1.0e-6 >= floor_y {
                 p = ctrl_travel(p, up.scale(-depth), .Some(h.clone_hit()))
                 ground = .Some(move h)
@@ -430,4 +880,13 @@ pub fn physics_plan_move(w: Physics, terrain: Terrain, idx: u64, req: CharacterM
         blocked: blocked
         hits: move hits
     }
+}
+
+/// Executes `CharacterMove` (`MoveAndSlide`) for kinematic body `idx` matching `controller.rs::plan`.
+pub fn physics_plan_move(w: Physics, terrain: Terrain, idx: u64, req: CharacterMove) -> Movement {
+    let empty = QueryBvh.empty()
+    physics_plan_move_indexed(
+        w.entries.view_of(), w.config.terrain_layer, w.config.terrain_surface, terrain,
+        false, empty, empty, empty, idx, req,
+    )
 }

@@ -163,23 +163,37 @@ pub fn JointAxis.angular(a: SolverBody, b: SolverBody, n: pe_math.DVec3) -> Join
 }
 
 @deterministic
-@inline
+@inline(always)
 pub fn JointAxis.is_angular(ax: JointAxis) -> bool {
     dvec3_is_zero(ax.n)
 }
 
 @deterministic
-@inline
+@inline(always)
 pub fn JointAxis.speed(ax: JointAxis, a: SolverBody, b: SolverBody) -> f64 {
     ax.n.dot(a.v.sub(b.v)) + ax.ra.dot(a.w) - ax.rb.dot(b.w)
 }
 
 @deterministic
-@inline
+@inline(always)
+pub fn JointAxis.speed_vel(ax: JointAxis, va: SolverVel, vb: SolverVel) -> f64 {
+    ax.n.dot(va.v.sub(vb.v)) + ax.ra.dot(va.w) - ax.rb.dot(vb.w)
+}
+
+@deterministic
+@inline(always)
 pub fn JointAxis.apply(ax: JointAxis, mut a: SolverBody, mut b: SolverBody, j: f64) {
     if std.f64.abs(j) < 1.0e-14 { return }
     a.apply_axis_impulse(ax.n, ax.ia, j, 1.0)
     b.apply_axis_impulse(ax.n, ax.ib, j, -1.0)
+}
+
+@deterministic
+@inline(always)
+pub fn JointAxis.apply_vel(ax: JointAxis, mut va: SolverVel, mut vb: SolverVel, j: f64) {
+    if std.f64.abs(j) < 1.0e-14 { return }
+    va.apply_axis_impulse(ax.n, ax.ia, j, 1.0)
+    vb.apply_axis_impulse(ax.n, ax.ib, j, -1.0)
 }
 
 @derive(Copy, Eq, Show)
@@ -203,7 +217,7 @@ priv const F64_INF: f64 = 1.0e308
 priv const F64_NEG_INF: f64 = -1.0e308
 
 @deterministic
-@inline
+@inline(always)
 priv fn is_unbounded(v: f64) -> bool {
     std.f64.abs(v) >= 1.0e300
 }
@@ -277,7 +291,7 @@ priv fn JointRow.spring(pair: LocalPair, joint_index: u32, axis: JointAxis, err:
 }
 
 @deterministic
-@inline
+@inline(always)
 pub fn JointRow.wakes_sleeper(r: JointRow) -> bool {
     match r.kind {
         .Rigid => r.rest_error > JOINT_REST
@@ -288,7 +302,7 @@ pub fn JointRow.wakes_sleeper(r: JointRow) -> bool {
 }
 
 @deterministic
-@inline
+@inline(always)
 pub fn JointRow.pushes(r: JointRow, use_bias: bool) -> bool {
     if r.axis.eff_mass <= 0.0 { return false }
     match r.kind {
@@ -300,7 +314,7 @@ pub fn JointRow.pushes(r: JointRow, use_bias: bool) -> bool {
 }
 
 @deterministic
-@inline
+@inline(always)
 pub fn JointRow.target(r: JointRow, inv_h: f64) -> f64 {
     if r.kind is .Limit && r.slack > 0.0 {
         -r.limit_sign * r.slack * inv_h
@@ -310,7 +324,7 @@ pub fn JointRow.target(r: JointRow, inv_h: f64) -> f64 {
 }
 
 @deterministic
-@inline
+@inline(always)
 priv fn JointRow.is_idle(r: JointRow, speed: f64, inv_h: f64, use_bias: bool) -> bool {
     if !(r.kind is .Limit) || r.impulse != 0.0 { return false }
     let tgt = if use_bias { r.target(inv_h) } else { 0.0 }
@@ -318,7 +332,7 @@ priv fn JointRow.is_idle(r: JointRow, speed: f64, inv_h: f64, use_bias: bool) ->
 }
 
 @deterministic
-@inline
+@inline(always)
 priv fn JointRow.can_warm_start(r: JointRow) -> bool {
     match r.kind {
         .Rigid => true
@@ -540,32 +554,54 @@ pub fn wakes_dormant_joint(joint: Joint, a: SolverBody, b: SolverBody, h: f64, d
 @deterministic
 pub fn warm_start_joint_rows(rows: [JointRow], mut bodies: [SolverBody]) {
     for i in 0u64..rows.len() {
-        let r = rows[i]
-        if r.impulse == 0.0 { continue }
-        let ai = r.pair.a.to_u64()
-        let bi = r.pair.b.to_u64()
-        let ba = bodies[ai]
-        let bb = bodies[bi]
-        r.axis.apply(mut ba, mut bb, r.impulse)
-        bodies[ai] = ba
-        bodies[bi] = bb
+        let j = rows[i].impulse
+        if j == 0.0 || std.f64.abs(j) < 1.0e-14 { continue }
+        let ai = rows[i].pair.a.to_u64()
+        let bi = rows[i].pair.b.to_u64()
+        let n = rows[i].axis.n
+        if bodies[ai].dynamic {
+            bodies[ai].v = bodies[ai].v.add(n.scale(j * bodies[ai].mass_inv))
+            bodies[ai].w = bodies[ai].w.add(rows[i].axis.ia.scale(j))
+            bodies[ai].woken = true
+        }
+        if bodies[bi].dynamic {
+            let s = -j
+            bodies[bi].v = bodies[bi].v.add(n.scale(s * bodies[bi].mass_inv))
+            bodies[bi].w = bodies[bi].w.add(rows[i].axis.ib.scale(s))
+            bodies[bi].woken = true
+        }
     }
 }
 
 @deterministic
-@inline
+pub fn warm_start_joint_rows_pair(rows: [JointRow], mut bodies: [SolverBody], ai: u64, bi: u64) {
+    let va = solver_vel_load(bodies, ai)
+    let vb = solver_vel_load(bodies, bi)
+    for i in 0u64..rows.len() {
+        let j = rows[i].impulse
+        if j == 0.0 || std.f64.abs(j) < 1.0e-14 { continue }
+        let n = rows[i].axis.n
+        va.apply_axis_impulse(n, rows[i].axis.ia, j, 1.0)
+        vb.apply_axis_impulse(n, rows[i].axis.ib, j, -1.0)
+    }
+    solver_vel_store(mut bodies, ai, va)
+    solver_vel_store(mut bodies, bi, vb)
+}
+
+@deterministic
+@inline(always)
 pub fn vel_change_size(push: pe_math.DVec3, turn: pe_math.DVec3) -> f64 {
     pe_math.f64_max(push.length_squared(), SETTLED_ARM * SETTLED_ARM * turn.length_squared())
 }
 
 @deterministic
-@inline
-priv fn same_rigid_block(a: JointRow, b: JointRow) -> bool {
-    a.kind is .Rigid && b.kind is .Rigid
-        && a.pair.a == b.pair.a && a.pair.b == b.pair.b
-        && a.axis.is_angular() == b.axis.is_angular()
-        && is_unbounded(a.min_j) && is_unbounded(a.max_j)
-        && is_unbounded(b.min_j) && is_unbounded(b.max_j)
+@inline(always)
+priv fn same_rigid_block_at(group: [JointRow], a: u64, b: u64) -> bool {
+    group[a].kind is .Rigid && group[b].kind is .Rigid
+        && group[a].pair.a == group[b].pair.a && group[a].pair.b == group[b].pair.b
+        && group[a].axis.is_angular() == group[b].axis.is_angular()
+        && is_unbounded(group[a].min_j) && is_unbounded(group[a].max_j)
+        && is_unbounded(group[b].min_j) && is_unbounded(group[b].max_j)
 }
 
 @derive(Copy)
@@ -576,37 +612,60 @@ priv struct PinCoupling {
 }
 
 @deterministic
-priv fn pin_coupling_vec(pc: PinCoupling, pin: [JointRow], ang: JointAxis) -> pe_math.DVec3 {
-    let c0 = pin[0u64].axis.ra.dot(ang.ia) + pin[0u64].axis.rb.dot(ang.ib)
-    let c1 = pin[1u64].axis.ra.dot(ang.ia) + pin[1u64].axis.rb.dot(ang.ib)
-    let c2 = if pc.dim == 3u64 { pin[2u64].axis.ra.dot(ang.ia) + pin[2u64].axis.rb.dot(ang.ib) } else { 0.0 }
+@inline(always)
+priv fn pin_coupling_vec_in(pc: PinCoupling, group: [JointRow], ia: pe_math.DVec3, ib: pe_math.DVec3) -> pe_math.DVec3 {
+    let c0 = group[0u64].axis.ra.dot(ia) + group[0u64].axis.rb.dot(ib)
+    let c1 = group[1u64].axis.ra.dot(ia) + group[1u64].axis.rb.dot(ib)
+    let c2 = if pc.dim == 3u64 { group[2u64].axis.ra.dot(ia) + group[2u64].axis.rb.dot(ib) } else { 0.0 }
     pe_math.DVec3 { x: c0, y: c1, z: c2 }
 }
 
 @deterministic
+@inline(always)
 priv fn pin_reaction(pc: PinCoupling, c: pe_math.DVec3) -> pe_math.DVec3 {
     let p = pc.k_inv.mul_vec3(c)
     if pc.dim == 2u64 { pe_math.DVec3 { x: p.x, y: p.y, z: 0.0 } } else { p }
 }
 
 @deterministic
-priv fn apply_pin_reaction(pc: PinCoupling, mut pin: [JointRow], mut a: SolverBody, mut b: SolverBody, react: pe_math.DVec3) {
+@inline(always)
+priv fn apply_pin_reaction_in(pc: PinCoupling, mut group: [JointRow], mut va: SolverVel, mut vb: SolverVel, react: pe_math.DVec3) {
     let vals: [f64; 3] = [react.x, react.y, react.z]
     for k in 0u64..pc.dim {
-        pin[k].impulse += vals[k]
-        pin[k].axis.apply(mut a, mut b, vals[k])
+        let vk = vals[k]
+        group[k].impulse += vk
+        if std.f64.abs(vk) >= 1.0e-14 {
+            let n = group[k].axis.n
+            va.apply_axis_impulse(n, group[k].axis.ia, vk, 1.0)
+            vb.apply_axis_impulse(n, group[k].axis.ib, vk, -1.0)
+        }
     }
 }
 
 @deterministic
-priv fn solve_rigid_block_3(mut r0: JointRow, mut r1: JointRow, mut r2: JointRow, mut a: SolverBody, mut b: SolverBody, use_bias: bool) -> Option<pe_math.DMat3> {
-    let ma_mb = (if a.dynamic { a.mass_inv } else { 0.0 }) + (if b.dynamic { b.mass_inv } else { 0.0 })
-    let k00 = r0.axis.inv_mass
-    let k11 = r1.axis.inv_mass
-    let k22 = r2.axis.inv_mass
-    let k01 = ma_mb * r0.axis.n.dot(r1.axis.n) + r0.axis.ra.dot(r1.axis.ia) + r0.axis.rb.dot(r1.axis.ib)
-    let k02 = ma_mb * r0.axis.n.dot(r2.axis.n) + r0.axis.ra.dot(r2.axis.ia) + r0.axis.rb.dot(r2.axis.ib)
-    let k12 = ma_mb * r1.axis.n.dot(r2.axis.n) + r1.axis.ra.dot(r2.axis.ia) + r1.axis.rb.dot(r2.axis.ib)
+@inline(always)
+priv fn row_speed_at(group: [JointRow], i: u64, va: SolverVel, vb: SolverVel) -> f64 {
+    group[i].axis.n.dot(va.v.sub(vb.v)) + group[i].axis.ra.dot(va.w) - group[i].axis.rb.dot(vb.w)
+}
+
+@deterministic
+@inline(always)
+priv fn row_apply_at(group: [JointRow], i: u64, mut va: SolverVel, mut vb: SolverVel, j: f64) {
+    if std.f64.abs(j) < 1.0e-14 { return }
+    let n = group[i].axis.n
+    va.apply_axis_impulse(n, group[i].axis.ia, j, 1.0)
+    vb.apply_axis_impulse(n, group[i].axis.ib, j, -1.0)
+}
+
+@deterministic
+priv fn solve_rigid_block_3_in(mut group: [JointRow], i0: u64, i1: u64, i2: u64, mut va: SolverVel, mut vb: SolverVel, use_bias: bool) -> Option<pe_math.DMat3> {
+    let ma_mb = (if va.dynamic { va.mass_inv } else { 0.0 }) + (if vb.dynamic { vb.mass_inv } else { 0.0 })
+    let k00 = group[i0].axis.inv_mass
+    let k11 = group[i1].axis.inv_mass
+    let k22 = group[i2].axis.inv_mass
+    let k01 = ma_mb * group[i0].axis.n.dot(group[i1].axis.n) + group[i0].axis.ra.dot(group[i1].axis.ia) + group[i0].axis.rb.dot(group[i1].axis.ib)
+    let k02 = ma_mb * group[i0].axis.n.dot(group[i2].axis.n) + group[i0].axis.ra.dot(group[i2].axis.ia) + group[i0].axis.rb.dot(group[i2].axis.ib)
+    let k12 = ma_mb * group[i1].axis.n.dot(group[i2].axis.n) + group[i1].axis.ra.dot(group[i2].axis.ia) + group[i1].axis.rb.dot(group[i2].axis.ib)
     let k = pe_math.DMat3.from_cols(
         pe_math.DVec3 { x: k00, y: k01, z: k02 },
         pe_math.DVec3 { x: k01, y: k11, z: k12 },
@@ -615,64 +674,64 @@ priv fn solve_rigid_block_3(mut r0: JointRow, mut r1: JointRow, mut r2: JointRow
     let det = k.determinant()
     if det <= 1.0e-24 || det <= 1.0e-12 * (k00 * k11 * k22) { return .None }
     let k_inv = dmat3_inverse(k)
-    let v0 = r0.axis.speed(a, b)
-    let v1 = r1.axis.speed(a, b)
-    let v2 = r2.axis.speed(a, b)
+    let v0 = row_speed_at(group, i0, va, vb)
+    let v1 = row_speed_at(group, i1, va, vb)
+    let v2 = row_speed_at(group, i2, va, vb)
     let rhs = if use_bias {
-        pe_math.DVec3 { x: r0.bias - v0, y: r1.bias - v1, z: r2.bias - v2 }
+        pe_math.DVec3 { x: group[i0].bias - v0, y: group[i1].bias - v1, z: group[i2].bias - v2 }
     } else {
         pe_math.DVec3 { x: -v0, y: -v1, z: -v2 }
     }
     let solved = k_inv.mul_vec3(rhs)
     let delta = if use_bias {
-        let ms = r0.softness.mass_scale
-        let is = r0.softness.impulse_scale
+        let ms = group[i0].softness.mass_scale
+        let is = group[i0].softness.impulse_scale
         pe_math.DVec3 {
-            x: ms * solved.x - is * r0.impulse
-            y: ms * solved.y - is * r1.impulse
-            z: ms * solved.z - is * r2.impulse
+            x: ms * solved.x - is * group[i0].impulse
+            y: ms * solved.y - is * group[i1].impulse
+            z: ms * solved.z - is * group[i2].impulse
         }
     } else {
         solved
     }
-    r0.impulse += delta.x
-    r1.impulse += delta.y
-    r2.impulse += delta.z
-    r0.axis.apply(mut a, mut b, delta.x)
-    r1.axis.apply(mut a, mut b, delta.y)
-    r2.axis.apply(mut a, mut b, delta.z)
+    group[i0].impulse += delta.x
+    group[i1].impulse += delta.y
+    group[i2].impulse += delta.z
+    row_apply_at(group, i0, mut va, mut vb, delta.x)
+    row_apply_at(group, i1, mut va, mut vb, delta.y)
+    row_apply_at(group, i2, mut va, mut vb, delta.z)
     .Some(k_inv)
 }
 
 @deterministic
-priv fn solve_rigid_block_2(mut r0: JointRow, mut r1: JointRow, mut a: SolverBody, mut b: SolverBody, use_bias: bool) -> Option<pe_math.DMat3> {
-    let ma_mb = (if a.dynamic { a.mass_inv } else { 0.0 }) + (if b.dynamic { b.mass_inv } else { 0.0 })
-    let k00 = r0.axis.inv_mass
-    let k11 = r1.axis.inv_mass
-    let k01 = ma_mb * r0.axis.n.dot(r1.axis.n) + r0.axis.ra.dot(r1.axis.ia) + r0.axis.rb.dot(r1.axis.ib)
+priv fn solve_rigid_block_2_in(mut group: [JointRow], i0: u64, i1: u64, mut va: SolverVel, mut vb: SolverVel, use_bias: bool) -> Option<pe_math.DMat3> {
+    let ma_mb = (if va.dynamic { va.mass_inv } else { 0.0 }) + (if vb.dynamic { vb.mass_inv } else { 0.0 })
+    let k00 = group[i0].axis.inv_mass
+    let k11 = group[i1].axis.inv_mass
+    let k01 = ma_mb * group[i0].axis.n.dot(group[i1].axis.n) + group[i0].axis.ra.dot(group[i1].axis.ia) + group[i0].axis.rb.dot(group[i1].axis.ib)
     let det = k00 * k11 - k01 * k01
     if det <= 1.0e-24 || det <= 1.0e-12 * (k00 * k11) { return .None }
     let inv_det = 1.0 / det
     let i00 = k11 * inv_det
     let i01 = -k01 * inv_det
     let i11 = k00 * inv_det
-    let v0 = r0.axis.speed(a, b)
-    let v1 = r1.axis.speed(a, b)
-    let rhs0 = if use_bias { r0.bias - v0 } else { -v0 }
-    let rhs1 = if use_bias { r1.bias - v1 } else { -v1 }
+    let v0 = row_speed_at(group, i0, va, vb)
+    let v1 = row_speed_at(group, i1, va, vb)
+    let rhs0 = if use_bias { group[i0].bias - v0 } else { -v0 }
+    let rhs1 = if use_bias { group[i1].bias - v1 } else { -v1 }
     let s0 = i00 * rhs0 + i01 * rhs1
     let s1 = i01 * rhs0 + i11 * rhs1
     let (d0, d1) = if use_bias {
-        let ms = r0.softness.mass_scale
-        let is = r0.softness.impulse_scale
-        (ms * s0 - is * r0.impulse, ms * s1 - is * r1.impulse)
+        let ms = group[i0].softness.mass_scale
+        let is = group[i0].softness.impulse_scale
+        (ms * s0 - is * group[i0].impulse, ms * s1 - is * group[i1].impulse)
     } else {
         (s0, s1)
     }
-    r0.impulse += d0
-    r1.impulse += d1
-    r0.axis.apply(mut a, mut b, d0)
-    r1.axis.apply(mut a, mut b, d1)
+    group[i0].impulse += d0
+    group[i1].impulse += d1
+    row_apply_at(group, i0, mut va, mut vb, d0)
+    row_apply_at(group, i1, mut va, mut vb, d1)
     .Some(pe_math.DMat3.from_cols(
         pe_math.DVec3 { x: i00, y: i01, z: 0.0 },
         pe_math.DVec3 { x: i01, y: i11, z: 0.0 },
@@ -681,24 +740,24 @@ priv fn solve_rigid_block_2(mut r0: JointRow, mut r1: JointRow, mut a: SolverBod
 }
 
 @deterministic
-priv fn solve_coupled_angular_block_3(
-    mut pin: [JointRow], pc: PinCoupling,
-    mut r0: JointRow, mut r1: JointRow, mut r2: JointRow,
-    mut a: SolverBody, mut b: SolverBody, use_bias: bool,
+priv fn solve_coupled_angular_block_3_in(
+    mut group: [JointRow], pc: PinCoupling,
+    i0: u64, i1: u64, i2: u64,
+    mut va: SolverVel, mut vb: SolverVel, use_bias: bool,
 ) -> bool {
-    let c0 = pin_coupling_vec(pc, pin, r0.axis)
-    let c1 = pin_coupling_vec(pc, pin, r1.axis)
-    let c2 = pin_coupling_vec(pc, pin, r2.axis)
+    let c0 = pin_coupling_vec_in(pc, group, group[i0].axis.ia, group[i0].axis.ib)
+    let c1 = pin_coupling_vec_in(pc, group, group[i1].axis.ia, group[i1].axis.ib)
+    let c2 = pin_coupling_vec_in(pc, group, group[i2].axis.ia, group[i2].axis.ib)
     let p0 = pin_reaction(pc, c0)
     let p1 = pin_reaction(pc, c1)
     let p2 = pin_reaction(pc, c2)
     let ms_p = pc.ms_p
-    let k00 = r0.axis.inv_mass - ms_p * c0.dot(p0)
-    let k11 = r1.axis.inv_mass - ms_p * c1.dot(p1)
-    let k22 = r2.axis.inv_mass - ms_p * c2.dot(p2)
-    let k01 = r0.axis.ra.dot(r1.axis.ia) + r0.axis.rb.dot(r1.axis.ib) - ms_p * c0.dot(p1)
-    let k02 = r0.axis.ra.dot(r2.axis.ia) + r0.axis.rb.dot(r2.axis.ib) - ms_p * c0.dot(p2)
-    let k12 = r1.axis.ra.dot(r2.axis.ia) + r1.axis.rb.dot(r2.axis.ib) - ms_p * c1.dot(p2)
+    let k00 = group[i0].axis.inv_mass - ms_p * c0.dot(p0)
+    let k11 = group[i1].axis.inv_mass - ms_p * c1.dot(p1)
+    let k22 = group[i2].axis.inv_mass - ms_p * c2.dot(p2)
+    let k01 = group[i0].axis.ra.dot(group[i1].axis.ia) + group[i0].axis.rb.dot(group[i1].axis.ib) - ms_p * c0.dot(p1)
+    let k02 = group[i0].axis.ra.dot(group[i2].axis.ia) + group[i0].axis.rb.dot(group[i2].axis.ib) - ms_p * c0.dot(p2)
+    let k12 = group[i1].axis.ra.dot(group[i2].axis.ia) + group[i1].axis.rb.dot(group[i2].axis.ib) - ms_p * c1.dot(p2)
     let k = pe_math.DMat3.from_cols(
         pe_math.DVec3 { x: k00, y: k01, z: k02 },
         pe_math.DVec3 { x: k01, y: k11, z: k12 },
@@ -708,126 +767,142 @@ priv fn solve_coupled_angular_block_3(
     if k00 <= 1.0e-14 || k11 <= 1.0e-14 || k22 <= 1.0e-14 || det <= 1.0e-24 || det <= 1.0e-12 * (k00 * k11 * k22) {
         return false
     }
-    let v0 = r0.axis.speed(a, b)
-    let v1 = r1.axis.speed(a, b)
-    let v2 = r2.axis.speed(a, b)
+    let v0 = row_speed_at(group, i0, va, vb)
+    let v1 = row_speed_at(group, i1, va, vb)
+    let v2 = row_speed_at(group, i2, va, vb)
     let rhs = if use_bias {
-        pe_math.DVec3 { x: r0.bias - v0, y: r1.bias - v1, z: r2.bias - v2 }
+        pe_math.DVec3 { x: group[i0].bias - v0, y: group[i1].bias - v1, z: group[i2].bias - v2 }
     } else {
         pe_math.DVec3 { x: -v0, y: -v1, z: -v2 }
     }
     let solved = dmat3_inverse(k).mul_vec3(rhs)
     let delta = if use_bias {
-        let ms = r0.softness.mass_scale
-        let is = r0.softness.impulse_scale
+        let ms = group[i0].softness.mass_scale
+        let is = group[i0].softness.impulse_scale
         pe_math.DVec3 {
-            x: ms * solved.x - is * r0.impulse
-            y: ms * solved.y - is * r1.impulse
-            z: ms * solved.z - is * r2.impulse
+            x: ms * solved.x - is * group[i0].impulse
+            y: ms * solved.y - is * group[i1].impulse
+            z: ms * solved.z - is * group[i2].impulse
         }
     } else {
         solved
     }
-    r0.impulse += delta.x
-    r1.impulse += delta.y
-    r2.impulse += delta.z
-    r0.axis.apply(mut a, mut b, delta.x)
-    r1.axis.apply(mut a, mut b, delta.y)
-    r2.axis.apply(mut a, mut b, delta.z)
+    group[i0].impulse += delta.x
+    group[i1].impulse += delta.y
+    group[i2].impulse += delta.z
+    row_apply_at(group, i0, mut va, mut vb, delta.x)
+    row_apply_at(group, i1, mut va, mut vb, delta.y)
+    row_apply_at(group, i2, mut va, mut vb, delta.z)
     let react = p0.scale(delta.x).add(p1.scale(delta.y)).add(p2.scale(delta.z)).scale(-ms_p)
-    apply_pin_reaction(pc, mut pin, mut a, mut b, react)
+    apply_pin_reaction_in(pc, mut group, mut va, mut vb, react)
     true
 }
 
 @deterministic
-priv fn solve_coupled_angular_block_2(
-    mut pin: [JointRow], pc: PinCoupling,
-    mut r0: JointRow, mut r1: JointRow,
-    mut a: SolverBody, mut b: SolverBody, use_bias: bool,
+priv fn solve_coupled_angular_block_2_in(
+    mut group: [JointRow], pc: PinCoupling,
+    i0: u64, i1: u64,
+    mut va: SolverVel, mut vb: SolverVel, use_bias: bool,
 ) -> bool {
-    let c0 = pin_coupling_vec(pc, pin, r0.axis)
-    let c1 = pin_coupling_vec(pc, pin, r1.axis)
+    let c0 = pin_coupling_vec_in(pc, group, group[i0].axis.ia, group[i0].axis.ib)
+    let c1 = pin_coupling_vec_in(pc, group, group[i1].axis.ia, group[i1].axis.ib)
     let p0 = pin_reaction(pc, c0)
     let p1 = pin_reaction(pc, c1)
     let ms_p = pc.ms_p
-    let k00 = r0.axis.inv_mass - ms_p * c0.dot(p0)
-    let k11 = r1.axis.inv_mass - ms_p * c1.dot(p1)
-    let k01 = r0.axis.ra.dot(r1.axis.ia) + r0.axis.rb.dot(r1.axis.ib) - ms_p * c0.dot(p1)
+    let k00 = group[i0].axis.inv_mass - ms_p * c0.dot(p0)
+    let k11 = group[i1].axis.inv_mass - ms_p * c1.dot(p1)
+    let k01 = group[i0].axis.ra.dot(group[i1].axis.ia) + group[i0].axis.rb.dot(group[i1].axis.ib) - ms_p * c0.dot(p1)
     let det = k00 * k11 - k01 * k01
     if k00 <= 1.0e-14 || k11 <= 1.0e-14 || det <= 1.0e-24 || det <= 1.0e-12 * (k00 * k11) {
         return false
     }
     let inv_det = 1.0 / det
-    let v0 = r0.axis.speed(a, b)
-    let v1 = r1.axis.speed(a, b)
-    let rhs0 = if use_bias { r0.bias - v0 } else { -v0 }
-    let rhs1 = if use_bias { r1.bias - v1 } else { -v1 }
+    let v0 = row_speed_at(group, i0, va, vb)
+    let v1 = row_speed_at(group, i1, va, vb)
+    let rhs0 = if use_bias { group[i0].bias - v0 } else { -v0 }
+    let rhs1 = if use_bias { group[i1].bias - v1 } else { -v1 }
     let s0 = (k11 * rhs0 - k01 * rhs1) * inv_det
     let s1 = (-k01 * rhs0 + k00 * rhs1) * inv_det
     let (d0, d1) = if use_bias {
-        let ms = r0.softness.mass_scale
-        let is = r0.softness.impulse_scale
-        (ms * s0 - is * r0.impulse, ms * s1 - is * r1.impulse)
+        let ms = group[i0].softness.mass_scale
+        let is = group[i0].softness.impulse_scale
+        (ms * s0 - is * group[i0].impulse, ms * s1 - is * group[i1].impulse)
     } else {
         (s0, s1)
     }
-    r0.impulse += d0
-    r1.impulse += d1
-    r0.axis.apply(mut a, mut b, d0)
-    r1.axis.apply(mut a, mut b, d1)
+    group[i0].impulse += d0
+    group[i1].impulse += d1
+    row_apply_at(group, i0, mut va, mut vb, d0)
+    row_apply_at(group, i1, mut va, mut vb, d1)
     let react = p0.scale(d0).add(p1.scale(d1)).scale(-ms_p)
-    apply_pin_reaction(pc, mut pin, mut a, mut b, react)
+    apply_pin_reaction_in(pc, mut group, mut va, mut vb, react)
     true
 }
 
 @deterministic
-priv fn solve_coupled_angular_row(
-    mut pin: [JointRow], pc: PinCoupling, mut row: JointRow,
-    mut a: SolverBody, mut b: SolverBody, inv_h: f64, use_bias: bool,
+priv fn solve_coupled_angular_row_in(
+    mut group: [JointRow], pc: PinCoupling, idx: u64,
+    mut va: SolverVel, mut vb: SolverVel, inv_h: f64, use_bias: bool,
 ) {
-    if row.axis.eff_mass == 0.0 { return }
-    if (row.kind is .Motor || row.kind is .Spring) && !use_bias { return }
-    if row.kind is .Limit && row.slack > 0.0 && !use_bias && row.impulse == 0.0 { return }
-    let vn = row.axis.speed(a, b)
-    if row.is_idle(vn, inv_h, use_bias) { return }
-    let c = pin_coupling_vec(pc, pin, row.axis)
+    if group[idx].axis.eff_mass == 0.0 { return }
+    let kind = group[idx].kind
+    if (kind is .Motor || kind is .Spring) && !use_bias { return }
+    if kind is .Limit && group[idx].slack > 0.0 && !use_bias && group[idx].impulse == 0.0 { return }
+    let vn = row_speed_at(group, idx, va, vb)
+    let imp = group[idx].impulse
+    let slack = group[idx].slack
+    let limit_sign = group[idx].limit_sign
+    let is_idle: bool = match kind {
+        .Limit => if slack > 0.0 {
+            if imp != 0.0 { false }
+            else if use_bias { (-limit_sign * slack * inv_h - vn) * limit_sign <= 0.0 }
+            else { true }
+        } else { false }
+        .Motor => !use_bias
+        .Spring => !use_bias
+        .Rigid => false
+    }
+    if is_idle { return }
+    let c = pin_coupling_vec_in(pc, group, group[idx].axis.ia, group[idx].axis.ib)
     let p = pin_reaction(pc, c)
     let ms_p = pc.ms_p
-    let s_eff = row.axis.inv_mass - ms_p * c.dot(p)
-    let (eff_inv_mass, use_pin_react) = if s_eff > 1.0e-14 { (s_eff, true) } else { (row.axis.inv_mass, false) }
+    let inv_m = group[idx].axis.inv_mass
+    let s_eff = inv_m - ms_p * c.dot(p)
+    let (eff_inv_mass, use_pin_react) = if s_eff > 1.0e-14 { (s_eff, true) } else { (inv_m, false) }
     let eff_mass = 1.0 / eff_inv_mass
-    let delta: f64 = match row.kind {
+    let delta: f64 = match kind {
         .Rigid => if use_bias {
-            row.softness.mass_scale * eff_mass * (row.bias - vn) - row.softness.impulse_scale * row.impulse
+            group[idx].softness.mass_scale * eff_mass * (group[idx].bias - vn) - group[idx].softness.impulse_scale * imp
         } else {
             -eff_mass * vn
         }
-        .Limit => if row.slack > 0.0 {
-            let bias = if use_bias { -row.limit_sign * row.slack * inv_h } else { 0.0 }
+        .Limit => if slack > 0.0 {
+            let bias = if use_bias { -limit_sign * slack * inv_h } else { 0.0 }
             eff_mass * (bias - vn)
         } else if use_bias {
-            row.softness.mass_scale * eff_mass * (row.bias - vn) - row.softness.impulse_scale * row.impulse
+            group[idx].softness.mass_scale * eff_mass * (group[idx].bias - vn) - group[idx].softness.impulse_scale * imp
         } else {
             -eff_mass * vn
         }
-        .Motor => eff_mass * (row.bias - vn)
-        .Spring => (row.bias - vn - row.gamma * row.impulse) / (eff_inv_mass + row.gamma)
+        .Motor => eff_mass * (group[idx].bias - vn)
+        .Spring => (group[idx].bias - vn - group[idx].gamma * imp) / (eff_inv_mass + group[idx].gamma)
     }
-    let next = pe_math.f64_clamp(row.impulse + delta, row.min_j, row.max_j)
-    let applied = next - row.impulse
-    row.impulse = next
-    row.axis.apply(mut a, mut b, applied)
+    let next = pe_math.f64_clamp(imp + delta, group[idx].min_j, group[idx].max_j)
+    let applied = next - imp
+    group[idx].impulse = next
+    row_apply_at(group, idx, mut va, mut vb, applied)
     if use_pin_react && std.f64.abs(applied) >= 1.0e-14 {
-        apply_pin_reaction(pc, mut pin, mut a, mut b, p.scale(-ms_p).scale(applied))
+        apply_pin_reaction_in(pc, mut group, mut va, mut vb, p.scale(-ms_p).scale(applied))
     }
 }
 
 @deterministic
-priv fn solve_scalar_row_pair(mut row: JointRow, mut a: SolverBody, mut b: SolverBody, inv_h: f64, use_bias: bool) {
+@inline(always)
+priv fn solve_scalar_row_vel(mut row: JointRow, mut va: SolverVel, mut vb: SolverVel, inv_h: f64, use_bias: bool) {
     if row.axis.eff_mass == 0.0 { return }
     match row.kind {
         .Rigid => {
-            let vn = row.axis.speed(a, b)
+            let vn = row.axis.n.dot(va.v.sub(vb.v)) + row.axis.ra.dot(va.w) - row.axis.rb.dot(vb.w)
             let delta = if use_bias {
                 row.softness.mass_scale * row.axis.eff_mass * (row.bias - vn) - row.softness.impulse_scale * row.impulse
             } else {
@@ -836,20 +911,20 @@ priv fn solve_scalar_row_pair(mut row: JointRow, mut a: SolverBody, mut b: Solve
             let next = pe_math.f64_clamp(row.impulse + delta, row.min_j, row.max_j)
             let applied = next - row.impulse
             row.impulse = next
-            row.axis.apply(mut a, mut b, applied)
+            row.axis.apply_vel(mut va, mut vb, applied)
         }
         .Limit => {
             if row.slack > 0.0 {
                 if !use_bias && row.impulse == 0.0 { return }
-                let vn = row.axis.speed(a, b)
+                let vn = row.axis.n.dot(va.v.sub(vb.v)) + row.axis.ra.dot(va.w) - row.axis.rb.dot(vb.w)
                 let bias = if use_bias { -row.limit_sign * row.slack * inv_h } else { 0.0 }
                 let delta = row.axis.eff_mass * (bias - vn)
                 let next = pe_math.f64_clamp(row.impulse + delta, row.min_j, row.max_j)
                 let applied = next - row.impulse
                 row.impulse = next
-                row.axis.apply(mut a, mut b, applied)
+                row.axis.apply_vel(mut va, mut vb, applied)
             } else {
-                let vn = row.axis.speed(a, b)
+                let vn = row.axis.n.dot(va.v.sub(vb.v)) + row.axis.ra.dot(va.w) - row.axis.rb.dot(vb.w)
                 let delta = if use_bias {
                     row.softness.mass_scale * row.axis.eff_mass * (row.bias - vn) - row.softness.impulse_scale * row.impulse
                 } else {
@@ -858,39 +933,43 @@ priv fn solve_scalar_row_pair(mut row: JointRow, mut a: SolverBody, mut b: Solve
                 let next = pe_math.f64_clamp(row.impulse + delta, row.min_j, row.max_j)
                 let applied = next - row.impulse
                 row.impulse = next
-                row.axis.apply(mut a, mut b, applied)
+                row.axis.apply_vel(mut va, mut vb, applied)
             }
         }
         .Motor => {
             if !use_bias { return }
-            let vn = row.axis.speed(a, b)
+            let vn = row.axis.n.dot(va.v.sub(vb.v)) + row.axis.ra.dot(va.w) - row.axis.rb.dot(vb.w)
             let delta = row.axis.eff_mass * (row.bias - vn)
             let next = pe_math.f64_clamp(row.impulse + delta, row.min_j, row.max_j)
             let applied = next - row.impulse
             row.impulse = next
-            row.axis.apply(mut a, mut b, applied)
+            row.axis.apply_vel(mut va, mut vb, applied)
         }
         .Spring => {
             if !use_bias { return }
-            let vn = row.axis.speed(a, b)
+            let vn = row.axis.n.dot(va.v.sub(vb.v)) + row.axis.ra.dot(va.w) - row.axis.rb.dot(vb.w)
             let delta = (row.bias - vn - row.gamma * row.impulse) / (row.axis.inv_mass + row.gamma)
             let next = pe_math.f64_clamp(row.impulse + delta, row.min_j, row.max_j)
             let applied = next - row.impulse
             row.impulse = next
-            row.axis.apply(mut a, mut b, applied)
+            row.axis.apply_vel(mut va, mut vb, applied)
         }
     }
 }
 
 @deterministic
-pub fn solve_joint_group(mut group: [JointRow], mut a: SolverBody, mut b: SolverBody, inv_h: f64, use_bias: bool) {
+pub fn solve_joint_group_vel(mut group: [JointRow], mut va: SolverVel, mut vb: SolverVel, inv_h: f64, use_bias: bool) {
     let n = group.len()
+    if n == 1u64 {
+        solve_scalar_row_vel(mut group[0u64], mut va, mut vb, inv_h, use_bias)
+        return
+    }
     let leading_pin_dim: u64 = if n > 3u64 && !group[0u64].axis.is_angular()
-        && same_rigid_block(group[0u64], group[1u64])
-        && same_rigid_block(group[0u64], group[2u64])
+        && same_rigid_block_at(group, 0u64, 1u64)
+        && same_rigid_block_at(group, 0u64, 2u64)
     {
         3u64
-    } else if n > 2u64 && !group[0u64].axis.is_angular() && same_rigid_block(group[0u64], group[1u64]) {
+    } else if n > 2u64 && !group[0u64].axis.is_angular() && same_rigid_block_at(group, 0u64, 1u64) {
         2u64
     } else {
         0u64
@@ -898,78 +977,85 @@ pub fn solve_joint_group(mut group: [JointRow], mut a: SolverBody, mut b: Solver
 
     if leading_pin_dim > 0u64 {
         let ms_p = if use_bias { group[0u64].softness.mass_scale } else { 1.0 }
-        let p0 = group[0u64]
-        let p1 = group[1u64]
-        let p2 = if leading_pin_dim == 3u64 { group[2u64] } else { group[0u64] }
         let k_inv_opt = if leading_pin_dim == 3u64 {
-            solve_rigid_block_3(mut p0, mut p1, mut p2, mut a, mut b, use_bias)
+            solve_rigid_block_3_in(mut group, 0u64, 1u64, 2u64, mut va, mut vb, use_bias)
         } else {
-            solve_rigid_block_2(mut p0, mut p1, mut a, mut b, use_bias)
+            solve_rigid_block_2_in(mut group, 0u64, 1u64, mut va, mut vb, use_bias)
         }
-        let pin_buf: [JointRow; 3] = [p0, p1, p2]
         if k_inv_opt is .Some(k_inv) {
             let pc = PinCoupling { k_inv, dim: leading_pin_dim, ms_p }
             let i = leading_pin_dim
             while i < n {
                 if i + 3u64 <= n && group[i].axis.is_angular()
-                    && same_rigid_block(group[i], group[i + 1u64])
-                    && same_rigid_block(group[i], group[i + 2u64])
+                    && same_rigid_block_at(group, i, i + 1u64)
+                    && same_rigid_block_at(group, i, i + 2u64)
                 {
-                    let r0 = group[i]
-                    let r1 = group[i + 1u64]
-                    let r2 = group[i + 2u64]
-                    if solve_coupled_angular_block_3(mut pin_buf, pc, mut r0, mut r1, mut r2, mut a, mut b, use_bias) {
-                        group[i] = r0; group[i + 1u64] = r1; group[i + 2u64] = r2
+                    if solve_coupled_angular_block_3_in(mut group, pc, i, i + 1u64, i + 2u64, mut va, mut vb, use_bias) {
                         i += 3u64
                         continue
                     }
                 } else if i + 2u64 <= n && group[i].axis.is_angular()
-                    && same_rigid_block(group[i], group[i + 1u64])
+                    && same_rigid_block_at(group, i, i + 1u64)
                 {
-                    let r0 = group[i]
-                    let r1 = group[i + 1u64]
-                    if solve_coupled_angular_block_2(mut pin_buf, pc, mut r0, mut r1, mut a, mut b, use_bias) {
-                        group[i] = r0; group[i + 1u64] = r1
+                    if solve_coupled_angular_block_2_in(mut group, pc, i, i + 1u64, mut va, mut vb, use_bias) {
                         i += 2u64
                         continue
                     }
                 }
-                let ri = group[i]
-                if ri.axis.is_angular() {
-                    solve_coupled_angular_row(mut pin_buf, pc, mut ri, mut a, mut b, inv_h, use_bias)
+                if group[i].axis.is_angular() {
+                    solve_coupled_angular_row_in(mut group, pc, i, mut va, mut vb, inv_h, use_bias)
                 } else {
-                    solve_scalar_row_pair(mut ri, mut a, mut b, inv_h, use_bias)
+                    solve_scalar_row_vel(mut group[i], mut va, mut vb, inv_h, use_bias)
                 }
-                group[i] = ri
                 i += 1u64
             }
-            for k in 0u64..leading_pin_dim { group[k] = pin_buf[k] }
             return
         }
     }
 
     let i: u64 = 0u64
     while i < n {
-        if i + 3u64 <= n && same_rigid_block(group[i], group[i + 1u64]) && same_rigid_block(group[i], group[i + 2u64]) {
-            let r0 = group[i]; let r1 = group[i + 1u64]; let r2 = group[i + 2u64]
-            if solve_rigid_block_3(mut r0, mut r1, mut r2, mut a, mut b, use_bias) is .Some(_) {
-                group[i] = r0; group[i + 1u64] = r1; group[i + 2u64] = r2
+        if i + 3u64 <= n && same_rigid_block_at(group, i, i + 1u64) && same_rigid_block_at(group, i, i + 2u64) {
+            if solve_rigid_block_3_in(mut group, i, i + 1u64, i + 2u64, mut va, mut vb, use_bias) is .Some(_) {
                 i += 3u64
                 continue
             }
-        } else if i + 2u64 <= n && same_rigid_block(group[i], group[i + 1u64]) {
-            let r0 = group[i]; let r1 = group[i + 1u64]
-            if solve_rigid_block_2(mut r0, mut r1, mut a, mut b, use_bias) is .Some(_) {
-                group[i] = r0; group[i + 1u64] = r1
+        } else if i + 2u64 <= n && same_rigid_block_at(group, i, i + 1u64) {
+            if solve_rigid_block_2_in(mut group, i, i + 1u64, mut va, mut vb, use_bias) is .Some(_) {
                 i += 2u64
                 continue
             }
         }
-        let ri = group[i]
-        solve_scalar_row_pair(mut ri, mut a, mut b, inv_h, use_bias)
-        group[i] = ri
+        solve_scalar_row_vel(mut group[i], mut va, mut vb, inv_h, use_bias)
         i += 1u64
     }
+}
+
+@deterministic
+pub fn solve_joint_group(mut group: [JointRow], mut a: SolverBody, mut b: SolverBody, inv_h: f64, use_bias: bool) {
+    let va = SolverVel { v: a.v, w: a.w, mass_inv: a.mass_inv, dynamic: a.dynamic, woken: a.woken }
+    let vb = SolverVel { v: b.v, w: b.w, mass_inv: b.mass_inv, dynamic: b.dynamic, woken: b.woken }
+    solve_joint_group_vel(mut group, mut va, mut vb, inv_h, use_bias)
+    if va.dynamic { a.v = va.v; a.w = va.w; a.woken = va.woken }
+    if vb.dynamic { b.v = vb.v; b.w = vb.w; b.woken = vb.woken }
+}
+
+@deterministic
+@inline(always)
+pub fn solve_joint_measured_at(mut group: [JointRow], mut bodies: [SolverBody], ai: u64, bi: u64, inv_h: f64, use_bias: bool, measure: bool) -> f64 {
+    let va = solver_vel_load(bodies, ai)
+    let vb = solver_vel_load(bodies, bi)
+    if !measure {
+        solve_joint_group_vel(mut group, mut va, mut vb, inv_h, use_bias)
+        solver_vel_store(mut bodies, ai, va)
+        solver_vel_store(mut bodies, bi, vb)
+        return 0.0
+    }
+    let av = va.v; let aw = va.w; let bv = vb.v; let bw = vb.w
+    solve_joint_group_vel(mut group, mut va, mut vb, inv_h, use_bias)
+    solver_vel_store(mut bodies, ai, va)
+    solver_vel_store(mut bodies, bi, vb)
+    pe_math.f64_max(vel_change_size(va.v.sub(av), va.w.sub(aw)), vel_change_size(vb.v.sub(bv), vb.w.sub(bw)))
 }
 
 @deterministic
@@ -987,45 +1073,66 @@ pub fn solve_joint_measured(mut group: [JointRow], mut a: SolverBody, mut b: Sol
 pub fn solve_rows_dir(mut rows: [JointRow], mut bodies: [SolverBody], inv_h: f64, use_bias: bool, forward: bool, measure: bool) -> f64 {
     let n = rows.len()
     if n == 0u64 { return 0.0 }
-    // Locate joint group spans
-    let starts = Vec.with_capacity<u64>(n)
-    let ends = Vec.with_capacity<u64>(n)
-    let cur: u64 = 0u64
-    while cur < n {
-        let ji = rows[cur].joint_index
-        let end = cur + 1u64
-        while end < n && rows[end].joint_index == ji { end += 1u64 }
-        starts.push(cur)
-        ends.push(end)
-        cur = end
-    }
-    let ng = starts.len()
     let change: f64 = 0.0
     if forward {
-        for g in 0u64..ng {
-            let lo = starts[g]
-            let hi = ends[g]
-            let pair = rows[lo].pair
-            let ba = bodies[pair.a.to_u64()]
-            let bb = bodies[pair.b.to_u64()]
-            let c = solve_joint_measured(mut rows[lo..hi], mut ba, mut bb, inv_h, use_bias, measure)
-            bodies[pair.a.to_u64()] = ba
-            bodies[pair.b.to_u64()] = bb
+        let cur: u64 = 0u64
+        while cur < n {
+            let ji = rows[cur].joint_index
+            let end = cur + 1u64
+            while end < n && rows[end].joint_index == ji { end += 1u64 }
+            let pair = rows[cur].pair
+            let ai = pair.a.to_u64()
+            let bi = pair.b.to_u64()
+            let c: f64 = if end == cur + 1u64 {
+                let va = solver_vel_load(bodies, ai)
+                let vb = solver_vel_load(bodies, bi)
+                if !measure {
+                    solve_scalar_row_vel(mut rows[cur], mut va, mut vb, inv_h, use_bias)
+                    solver_vel_store(mut bodies, ai, va)
+                    solver_vel_store(mut bodies, bi, vb)
+                    0.0
+                } else {
+                    let av = va.v; let aw = va.w; let bv = vb.v; let bw = vb.w
+                    solve_scalar_row_vel(mut rows[cur], mut va, mut vb, inv_h, use_bias)
+                    solver_vel_store(mut bodies, ai, va)
+                    solver_vel_store(mut bodies, bi, vb)
+                    pe_math.f64_max(vel_change_size(va.v.sub(av), va.w.sub(aw)), vel_change_size(vb.v.sub(bv), vb.w.sub(bw)))
+                }
+            } else {
+                solve_joint_measured_at(mut rows[cur..end], mut bodies, ai, bi, inv_h, use_bias, measure)
+            }
             if c > change { change = c }
+            cur = end
         }
     } else {
-        let g = ng
-        while g > 0u64 {
-            g -= 1u64
-            let lo = starts[g]
-            let hi = ends[g]
-            let pair = rows[lo].pair
-            let ba = bodies[pair.a.to_u64()]
-            let bb = bodies[pair.b.to_u64()]
-            let c = solve_joint_measured(mut rows[lo..hi], mut ba, mut bb, inv_h, use_bias, measure)
-            bodies[pair.a.to_u64()] = ba
-            bodies[pair.b.to_u64()] = bb
+        let end: u64 = n
+        while end > 0u64 {
+            let ji = rows[end - 1u64].joint_index
+            let cur = end - 1u64
+            while cur > 0u64 && rows[cur - 1u64].joint_index == ji { cur -= 1u64 }
+            let pair = rows[cur].pair
+            let ai = pair.a.to_u64()
+            let bi = pair.b.to_u64()
+            let c: f64 = if end == cur + 1u64 {
+                let va = solver_vel_load(bodies, ai)
+                let vb = solver_vel_load(bodies, bi)
+                if !measure {
+                    solve_scalar_row_vel(mut rows[cur], mut va, mut vb, inv_h, use_bias)
+                    solver_vel_store(mut bodies, ai, va)
+                    solver_vel_store(mut bodies, bi, vb)
+                    0.0
+                } else {
+                    let av = va.v; let aw = va.w; let bv = vb.v; let bw = vb.w
+                    solve_scalar_row_vel(mut rows[cur], mut va, mut vb, inv_h, use_bias)
+                    solver_vel_store(mut bodies, ai, va)
+                    solver_vel_store(mut bodies, bi, vb)
+                    pe_math.f64_max(vel_change_size(va.v.sub(av), va.w.sub(aw)), vel_change_size(vb.v.sub(bv), vb.w.sub(bw)))
+                }
+            } else {
+                solve_joint_measured_at(mut rows[cur..end], mut bodies, ai, bi, inv_h, use_bias, measure)
+            }
             if c > change { change = c }
+            end = cur
         }
     }
     change
@@ -1149,23 +1256,62 @@ priv struct TreeLink {
 }
 
 @deterministic
-priv fn side6(row: JointRow, body: u32) -> [f64; 6] {
-    if body == row.pair.a {
-        [row.axis.n.x, row.axis.n.y, row.axis.n.z, row.axis.ra.x, row.axis.ra.y, row.axis.ra.z]
+@inline(always)
+priv fn side6_at(rows: [JointRow], idx: u64, body: u32) -> [f64; 6] {
+    if body == rows[idx].pair.a {
+        [rows[idx].axis.n.x, rows[idx].axis.n.y, rows[idx].axis.n.z, rows[idx].axis.ra.x, rows[idx].axis.ra.y, rows[idx].axis.ra.z]
     } else {
-        [-row.axis.n.x, -row.axis.n.y, -row.axis.n.z, -row.axis.rb.x, -row.axis.rb.y, -row.axis.rb.z]
+        [-rows[idx].axis.n.x, -rows[idx].axis.n.y, -rows[idx].axis.n.z, -rows[idx].axis.rb.x, -rows[idx].axis.rb.y, -rows[idx].axis.rb.z]
     }
 }
 
 @deterministic
-@inline
+@inline(always)
 priv fn dot6(a: [f64; 6], b: [f64; 6]) -> f64 {
     a[0u64] * b[0u64] + a[1u64] * b[1u64] + a[2u64] * b[2u64]
         + a[3u64] * b[3u64] + a[4u64] * b[4u64] + a[5u64] * b[5u64]
 }
 
 @deterministic
-priv fn invert_block(m: [[f64; 8]; 8], n: u64) -> Option<[[f64; 8]; 8]> {
+priv fn invert_block_into(mut m: [[f64; 8]; 8], n: u64, mut out: [[f64; 8]; 8]) -> bool {
+    if n <= 3u64 {
+        let lower: [[f64; 3]; 3] = [[0.0; 3]; 3]
+        let d: [f64; 3] = [0.0; 3]
+        for i in 0u64..n {
+            for j in 0u64..(i + 1u64) {
+                let x = m[i][j]
+                for k in 0u64..j {
+                    x -= lower[i][k] * lower[j][k] * d[k]
+                }
+                if i > j {
+                    lower[i][j] = x / d[j]
+                } else if x > 1.0e-12 * m[i][i] {
+                    d[i] = x
+                } else {
+                    return false
+                }
+            }
+        }
+        for col in 0u64..n {
+            let y: [f64; 3] = [0.0; 3]
+            y[col] = 1.0
+            for i in (col + 1u64)..n {
+                for k in col..i {
+                    y[i] -= lower[i][k] * y[k]
+                }
+            }
+            let i = n
+            while i > 0u64 {
+                i -= 1u64
+                y[i] /= d[i]
+                for k in (i + 1u64)..n {
+                    y[i] -= lower[k][i] * y[k]
+                }
+                out[i][col] = y[i]
+            }
+        }
+        return true
+    }
     let lower: [[f64; 8]; 8] = [[0.0; 8]; 8]
     let d: [f64; 8] = [0.0; 8]
     for i in 0u64..n {
@@ -1179,11 +1325,10 @@ priv fn invert_block(m: [[f64; 8]; 8], n: u64) -> Option<[[f64; 8]; 8]> {
             } else if x > 1.0e-12 * m[i][i] {
                 d[i] = x
             } else {
-                return .None
+                return false
             }
         }
     }
-    let out: [[f64; 8]; 8] = [[0.0; 8]; 8]
     for col in 0u64..n {
         let y: [f64; 8] = [0.0; 8]
         y[col] = 1.0
@@ -1202,27 +1347,30 @@ priv fn invert_block(m: [[f64; 8]; 8], n: u64) -> Option<[[f64; 8]; 8]> {
             out[i][col] = y[i]
         }
     }
-    .Some(out)
+    true
 }
 
 @deterministic
-pub fn block_softness(held: HeldJoint, rows: [JointRow], bodies: [SolverBody], bias: bool) -> [[f64; 8]; 8] {
+priv fn block_softness_into(held: HeldJoint, rows: [JointRow], bodies: [SolverBody], bias: bool, mut out: [[f64; 8]; 8]) {
     let n = held.count
-    let out: [[f64; 8]; 8] = [[0.0; 8]; 8]
     for r in 0u64..n {
-        let row = rows[held.rows[r].to_u64()]
-        out[r][r] = LEAST_SOFTNESS * row.axis.inv_mass + row.gamma
+        for c in 0u64..n { out[r][c] = 0.0 }
+        let ru = held.rows[r].to_u64()
+        out[r][r] = LEAST_SOFTNESS * rows[ru].axis.inv_mass + rows[ru].gamma
     }
-    if !bias { return out }
+    if !bias { return }
     let ma = if bodies[held.pair.a.to_u64()].dynamic { bodies[held.pair.a.to_u64()].mass_inv } else { 0.0 }
     let mb = if bodies[held.pair.b.to_u64()].dynamic { bodies[held.pair.b.to_u64()].mass_inv } else { 0.0 }
     let sum = ma + mb
     let own: [[f64; 8]; 8] = [[0.0; 8]; 8]
     for r in 0u64..n {
+        let ru = held.rows[r].to_u64()
+        let xn = rows[ru].axis.n
+        let xra = rows[ru].axis.ra
+        let xrb = rows[ru].axis.rb
         for c in 0u64..(r + 1u64) {
-            let x = rows[held.rows[r].to_u64()].axis
-            let y = rows[held.rows[c].to_u64()].axis
-            let v = sum * x.n.dot(y.n) + x.ra.dot(y.ia) + x.rb.dot(y.ib)
+            let cu = held.rows[c].to_u64()
+            let v = sum * xn.dot(rows[cu].axis.n) + xra.dot(rows[cu].axis.ia) + xrb.dot(rows[cu].axis.ib)
             own[r][c] = v
             own[c][r] = v
         }
@@ -1230,39 +1378,46 @@ pub fn block_softness(held: HeldJoint, rows: [JointRow], bodies: [SolverBody], b
     let first = held.rows[0u64].to_u64()
     let pin: u64 = 0u64
     while pin < n {
-        let r = rows[held.rows[pin].to_u64()]
-        if r.kind is .Rigid && !r.axis.is_angular() { pin += 1u64 } else { break }
+        let pu = held.rows[pin].to_u64()
+        if (rows[pu].kind is .Rigid) && !rows[pu].axis.is_angular() { pin += 1u64 } else { break }
     }
     let leads = first == 0u64 || rows[first - 1u64].joint_index != held.joint
-    let pinned: Option<[[f64; 8]; 8]> = if leads && pin == 2u64 && n > 2u64 {
-        invert_block(own, 2u64)
+    let hm: [[f64; 8]; 8] = [[0.0; 8]; 8]
+    let has_pinned = if leads && pin == 2u64 && n > 2u64 {
+        invert_block_into(mut own, 2u64, mut hm)
     } else if leads && pin == 3u64 && n > 3u64 {
-        invert_block(own, 3u64)
+        invert_block_into(mut own, 3u64, mut hm)
     } else {
-        .None
+        false
     }
     let ms0 = rows[held.rows[0u64].to_u64()].softness.mass_scale
     for r in 0u64..n {
-        let rr = rows[held.rows[r].to_u64()]
-        let ratio = rr.softness.impulse_scale / rr.softness.mass_scale
+        let ru = held.rows[r].to_u64()
+        let ratio = rows[ru].softness.impulse_scale / rows[ru].softness.mass_scale
         if ratio == 0.0 { continue }
+        let r_rigid = rows[ru].kind is .Rigid
+        let r_ang = rows[ru].axis.is_angular()
         for c in 0u64..n {
-            let rc = rows[held.rows[c].to_u64()]
-            let blk = (rr.kind is .Rigid) && (rc.kind is .Rigid) && (rr.axis.is_angular() == rc.axis.is_angular())
+            let cu = held.rows[c].to_u64()
+            let blk = r_rigid && (rows[cu].kind is .Rigid) && (r_ang == rows[cu].axis.is_angular())
             if !(blk || r == c) { continue }
             let x = own[r][c]
-            if r >= pin {
-                if pinned is .Some(hm) {
-                    for ii in 0u64..pin {
-                        for kk in 0u64..pin {
-                            x -= ms0 * own[r][ii] * hm[ii][kk] * own[c][kk]
-                        }
+            if r >= pin && has_pinned {
+                for ii in 0u64..pin {
+                    for kk in 0u64..pin {
+                        x -= ms0 * own[r][ii] * hm[ii][kk] * own[c][kk]
                     }
                 }
             }
             out[r][c] += ratio * x
         }
     }
+}
+
+@deterministic
+pub fn block_softness(held: HeldJoint, rows: [JointRow], bodies: [SolverBody], bias: bool) -> [[f64; 8]; 8] {
+    let out: [[f64; 8]; 8] = [[0.0; 8]; 8]
+    block_softness_into(held, rows, bodies, bias, mut out)
     out
 }
 
@@ -1289,6 +1444,8 @@ pub struct JointTree {
     pub ready_has: bool
     pub ready_bias: bool
     pub inertia: Vec<pe_math.DMat3>
+    pub mass_scratch: Vec<[[f64; 6]; 6]>
+    pub push_scratch: Vec<[f64; 6]>
 }
 
 @deterministic
@@ -1302,6 +1459,8 @@ pub fn JointTree.new() -> JointTree {
         ready_has: false
         ready_bias: false
         inertia: Vec.new<pe_math.DMat3>()
+        mass_scratch: Vec.new<[[f64; 6]; 6]>()
+        push_scratch: Vec.new<[f64; 6]>()
     }
 }
 
@@ -1413,30 +1572,56 @@ priv fn JointTree.plan(mut jt: JointTree, nb: u64) {
 @deterministic
 priv fn fold_tree_link(mut link: TreeLink, mut mass: [[[f64; 6]; 6]]) -> bool {
     let n = link.held.count
-    let resist = link.soft
+    let resist: [[f64; 8]; 8] = [[0.0; 8]; 8]
+    for r in 0u64..n {
+        for c in 0u64..n { resist[r][c] = link.soft[r][c] }
+    }
     if link.child != TREE_NOBODY {
-        let far = mass[link.child.to_u64()]
+        let ci = link.child.to_u64()
         for c in 0u64..n {
-            let moved: [f64; 6] = [0.0; 6]
-            for i in 0u64..6u64 { moved[i] = dot6(far[i], link.to_child[c]) }
-            for r in 0u64..n { resist[r][c] += dot6(link.to_child[r], moved) }
+            let b0 = link.to_child[c][0u64]; let b1 = link.to_child[c][1u64]; let b2 = link.to_child[c][2u64]
+            let b3 = link.to_child[c][3u64]; let b4 = link.to_child[c][4u64]; let b5 = link.to_child[c][5u64]
+            let m0 = mass[ci][0u64][0u64] * b0 + mass[ci][0u64][1u64] * b1 + mass[ci][0u64][2u64] * b2
+                + mass[ci][0u64][3u64] * b3 + mass[ci][0u64][4u64] * b4 + mass[ci][0u64][5u64] * b5
+            let m1 = mass[ci][1u64][0u64] * b0 + mass[ci][1u64][1u64] * b1 + mass[ci][1u64][2u64] * b2
+                + mass[ci][1u64][3u64] * b3 + mass[ci][1u64][4u64] * b4 + mass[ci][1u64][5u64] * b5
+            let m2 = mass[ci][2u64][0u64] * b0 + mass[ci][2u64][1u64] * b1 + mass[ci][2u64][2u64] * b2
+                + mass[ci][2u64][3u64] * b3 + mass[ci][2u64][4u64] * b4 + mass[ci][2u64][5u64] * b5
+            let m3 = mass[ci][3u64][0u64] * b0 + mass[ci][3u64][1u64] * b1 + mass[ci][3u64][2u64] * b2
+                + mass[ci][3u64][3u64] * b3 + mass[ci][3u64][4u64] * b4 + mass[ci][3u64][5u64] * b5
+            let m4 = mass[ci][4u64][0u64] * b0 + mass[ci][4u64][1u64] * b1 + mass[ci][4u64][2u64] * b2
+                + mass[ci][4u64][3u64] * b3 + mass[ci][4u64][4u64] * b4 + mass[ci][4u64][5u64] * b5
+            let m5 = mass[ci][5u64][0u64] * b0 + mass[ci][5u64][1u64] * b1 + mass[ci][5u64][2u64] * b2
+                + mass[ci][5u64][3u64] * b3 + mass[ci][5u64][4u64] * b4 + mass[ci][5u64][5u64] * b5
+            for r in 0u64..n {
+                resist[r][c] += link.to_child[r][0u64] * m0 + link.to_child[r][1u64] * m1 + link.to_child[r][2u64] * m2
+                    + link.to_child[r][3u64] * m3 + link.to_child[r][4u64] * m4 + link.to_child[r][5u64] * m5
+            }
         }
     }
-    let near = mass[link.parent.to_u64()]
+    let pi = link.parent.to_u64()
     let moved_p: [[f64; 6]; 8] = [[0.0; 6]; 8]
     for r in 0u64..n {
-        for i in 0u64..6u64 { moved_p[r][i] = dot6(near[i], link.to_parent[r]) }
-    }
-    for r in 0u64..n {
-        for c in 0u64..n {
-            resist[r][c] += dot6(link.to_parent[r], moved_p[c])
+        let b0 = link.to_parent[r][0u64]; let b1 = link.to_parent[r][1u64]; let b2 = link.to_parent[r][2u64]
+        let b3 = link.to_parent[r][3u64]; let b4 = link.to_parent[r][4u64]; let b5 = link.to_parent[r][5u64]
+        for i in 0u64..6u64 {
+            moved_p[r][i] = mass[pi][i][0u64] * b0 + mass[pi][i][1u64] * b1 + mass[pi][i][2u64] * b2
+                + mass[pi][i][3u64] * b3 + mass[pi][i][4u64] * b4 + mass[pi][i][5u64] * b5
         }
     }
-    let .Some(inv) = invert_block(resist, n) else { return false }
+    for r in 0u64..n {
+        let a0 = link.to_parent[r][0u64]; let a1 = link.to_parent[r][1u64]; let a2 = link.to_parent[r][2u64]
+        let a3 = link.to_parent[r][3u64]; let a4 = link.to_parent[r][4u64]; let a5 = link.to_parent[r][5u64]
+        for c in 0u64..n {
+            resist[r][c] += a0 * moved_p[c][0u64] + a1 * moved_p[c][1u64] + a2 * moved_p[c][2u64]
+                + a3 * moved_p[c][3u64] + a4 * moved_p[c][4u64] + a5 * moved_p[c][5u64]
+        }
+    }
+    if !invert_block_into(mut resist, n, mut link.inverse) { return false }
     for i in 0u64..6u64 {
         for c in 0u64..n {
             let s: f64 = 0.0
-            for r in 0u64..n { s += moved_p[r][i] * inv[r][c] }
+            for r in 0u64..n { s += moved_p[r][i] * link.inverse[r][c] }
             link.carry[i][c] = s
         }
     }
@@ -1444,14 +1629,150 @@ priv fn fold_tree_link(mut link: TreeLink, mut mass: [[[f64; 6]; 6]]) -> bool {
         for k in 0u64..(i + 1u64) {
             let s: f64 = 0.0
             for c in 0u64..n { s += link.carry[i][c] * moved_p[c][k] }
-            let x = near[i][k] - s
-            near[i][k] = x
-            near[k][i] = x
+            let x = mass[pi][i][k] - s
+            mass[pi][i][k] = x
+            mass[pi][k][i] = x
         }
     }
-    mass[link.parent.to_u64()] = near
-    link.inverse = inv
     true
+}
+
+@deterministic
+priv fn prepare_tree_link(mut link: TreeLink, rows: [JointRow], bodies: [SolverBody], bias: bool, mut mass: [[[f64; 6]; 6]]) -> bool {
+    let n = link.held.count
+    let parent = link.parent
+    let child = link.child
+    for r in 0u64..n {
+        let rk = link.held.rows[r].to_u64()
+        link.to_parent[r] = side6_at(rows, rk, parent)
+        if child != TREE_NOBODY { link.to_child[r] = side6_at(rows, rk, child) }
+    }
+    block_softness_into(link.held, rows, bodies, bias, mut link.soft)
+    fold_tree_link(mut link, mut mass)
+}
+
+@deterministic
+priv fn solve_tree_link_up(mut link: TreeLink, rows: [JointRow], bodies: [SolverBody], inv_h: f64, bias: bool, mut push: [[f64; 6]]) {
+    let n = link.held.count
+    let ai = link.held.pair.a.to_u64()
+    let bi = link.held.pair.b.to_u64()
+    let av = bodies[ai].v
+    let aw = bodies[ai].w
+    let bv = bodies[bi].v
+    let bw = bodies[bi].w
+    let dv = av.sub(bv)
+    let parent = link.parent.to_u64()
+    let child = link.child
+    let has_child = child != TREE_NOBODY
+    let child_u = child.to_u64()
+    for r in 0u64..n {
+        let rk = link.held.rows[r].to_u64()
+        let spd = rows[rk].axis.n.dot(dv) + rows[rk].axis.ra.dot(aw) - rows[rk].axis.rb.dot(bw)
+        let x = -spd
+        if bias {
+            x += rows[rk].target(inv_h)
+            for c in 0u64..n { x -= link.soft[r][c] * rows[link.held.rows[c].to_u64()].impulse }
+        }
+        if has_child { x -= dot6(link.to_child[r], push[child_u]) }
+        link.rest[r] = x - dot6(link.to_parent[r], push[parent])
+    }
+    for i in 0u64..6u64 {
+        let s: f64 = 0.0
+        for r in 0u64..n { s += link.carry[i][r] * link.rest[r] }
+        push[parent][i] += s
+    }
+}
+
+@deterministic
+priv fn solve_tree_link_down(mut link: TreeLink, mut push: [[f64; 6]]) {
+    let n = link.held.count
+    let parent = link.parent.to_u64()
+    let near = push[parent]
+    let imp: [f64; 8] = [0.0; 8]
+    for r in 0u64..n {
+        let s1: f64 = 0.0
+        for c in 0u64..n { s1 += link.inverse[r][c] * link.rest[c] }
+        let s2: f64 = 0.0
+        for i in 0u64..6u64 { s2 += link.carry[i][r] * near[i] }
+        imp[r] = s1 - s2
+    }
+    for r in 0u64..n {
+        let ir = imp[r]
+        for i in 0u64..6u64 { push[parent][i] += link.to_parent[r][i] * ir }
+    }
+    if link.child != TREE_NOBODY {
+        let child_u = link.child.to_u64()
+        for r in 0u64..n {
+            let ir = imp[r]
+            for i in 0u64..6u64 { push[child_u][i] += link.to_child[r][i] * ir }
+        }
+    }
+    for r in 0u64..n { link.rest[r] = imp[r] }
+}
+
+@deterministic
+priv fn tree_link_check_limits(
+    mut link: TreeLink,
+    rows: [JointRow],
+    mut share: f64,
+    mut has_stop: bool,
+    mut stop_k: u32,
+    mut stop_bound: f64,
+) {
+    let n = link.held.count
+    for r in 0u64..n {
+        let k = link.held.rows[r]
+        let ku = k.to_u64()
+        let add = link.rest[r]
+        let imp = rows[ku].impulse
+        let bound = if add < 0.0 { rows[ku].min_j } else { rows[ku].max_j }
+        if (imp + add - bound) * add > 0.0 {
+            let reach = pe_math.f64_max((bound - imp) / add, 0.0)
+            if reach < share {
+                share = reach
+                has_stop = true
+                stop_k = k
+                stop_bound = bound
+            }
+        }
+    }
+}
+
+@deterministic
+priv fn tree_link_apply(
+    mut link: TreeLink,
+    mut rows: [JointRow],
+    mut bodies: [SolverBody],
+    share: f64,
+    has_stop: bool,
+    stop_k: u32,
+    stop_bound: f64,
+) {
+    let ai = link.held.pair.a.to_u64()
+    let bi = link.held.pair.b.to_u64()
+    let va = solver_vel_load(bodies, ai)
+    let vb = solver_vel_load(bodies, bi)
+    let n = link.held.count
+    for r in 0u64..n {
+        let k = link.held.rows[r]
+        let ku = k.to_u64()
+        let add = link.rest[r]
+        let imp = rows[ku].impulse
+        let next = if has_stop && stop_k == k {
+            stop_bound
+        } else {
+            pe_math.f64_clamp(imp + share * add, rows[ku].min_j, rows[ku].max_j)
+        }
+        let dj = next - imp
+        rows[ku].impulse = next
+        if std.f64.abs(dj) >= 1.0e-14 {
+            let ax_n = rows[ku].axis.n
+            va.apply_axis_impulse(ax_n, rows[ku].axis.ia, dj, 1.0)
+            vb.apply_axis_impulse(ax_n, rows[ku].axis.ib, dj, -1.0)
+        }
+    }
+    solver_vel_store(mut bodies, ai, va)
+    solver_vel_store(mut bodies, bi, vb)
 }
 
 @deterministic
@@ -1493,38 +1814,31 @@ priv fn JointTree.prepare(mut jt: JointTree, rows: [JointRow], bodies: [SolverBo
     if jt.ready_has && jt.ready_bias == bias { return true }
     jt.ready_has = false
     let nb = bodies.len()
-    let mass = Vec.with_capacity<[[f64; 6]; 6]>(nb)
-    for _ in 0u64..nb { mass.push([[0.0; 6]; 6]) }
-    for li in 0u64..jt.links.len() {
-        let link = jt.links[li]
-        let ids: [u32; 2] = [link.parent, link.child]
+    while jt.mass_scratch.len() < nb { jt.mass_scratch.push([[0.0; 6]; 6]) }
+    let nlinks = jt.links.len()
+    let mass_sl = jt.mass_scratch.slice_mut(0u64, nb)
+    let links_sl = jt.links.slice_mut(0u64, nlinks)
+    let inertia_s = jt.inertia.view_of()
+    for li in 0u64..nlinks {
+        let ids: [u32; 2] = [links_sl[li].parent, links_sl[li].child]
         for ii in 0u64..2u64 {
             let bid = ids[ii]
             if bid == TREE_NOBODY { continue }
             let bi = bid.to_u64()
-            let m: [[f64; 6]; 6] = [[0.0; 6]; 6]
-            let inv_i = jt.inertia[bi]
-            for r in 0u64..3u64 {
-                m[r][r] = bodies[bi].mass_inv
-                for c in 0u64..3u64 {
-                    m[3u64 + r][3u64 + c] = dvec3_get(dmat3_col(inv_i, c), r)
-                }
-            }
-            mass[bi] = m
+            let inv_i = inertia_s[bi]
+            let mi = bodies[bi].mass_inv
+            mass_sl[bi][0u64] = [mi, 0.0, 0.0, 0.0, 0.0, 0.0]
+            mass_sl[bi][1u64] = [0.0, mi, 0.0, 0.0, 0.0, 0.0]
+            mass_sl[bi][2u64] = [0.0, 0.0, mi, 0.0, 0.0, 0.0]
+            mass_sl[bi][3u64] = [0.0, 0.0, 0.0, inv_i.x_axis.x, inv_i.y_axis.x, inv_i.z_axis.x]
+            mass_sl[bi][4u64] = [0.0, 0.0, 0.0, inv_i.x_axis.y, inv_i.y_axis.y, inv_i.z_axis.y]
+            mass_sl[bi][5u64] = [0.0, 0.0, 0.0, inv_i.x_axis.z, inv_i.y_axis.z, inv_i.z_axis.z]
         }
     }
-    let li = jt.links.len()
+    let li = nlinks
     while li > 0u64 {
         li -= 1u64
-        let link = jt.links[li]
-        for r in 0u64..link.held.count {
-            let row = rows[link.held.rows[r].to_u64()]
-            link.to_parent[r] = side6(row, link.parent)
-            if link.child != TREE_NOBODY { link.to_child[r] = side6(row, link.child) }
-        }
-        link.soft = block_softness(link.held, rows, bodies, bias)
-        if !fold_tree_link(mut link, mut mass.slice_mut(0u64, nb)) { return false }
-        jt.links[li] = link
+        if !prepare_tree_link(mut links_sl[li], rows, bodies, bias, mut mass_sl) { return false }
     }
     jt.ready_has = true
     jt.ready_bias = bias
@@ -1534,110 +1848,33 @@ priv fn JointTree.prepare(mut jt: JointTree, rows: [JointRow], bodies: [SolverBo
 @deterministic
 pub fn JointTree.solve(mut jt: JointTree, mut rows: [JointRow], mut bodies: [SolverBody], inv_h: f64, bias: bool) -> bool {
     let nb = bodies.len()
+    while jt.push_scratch.len() < nb { jt.push_scratch.push([0.0; 6]) }
     for _ in 0u64..TREE_STEPS {
         if !jt.prepare(rows, bodies, bias) { return false }
-        let push = Vec.with_capacity<[f64; 6]>(nb)
-        for _ in 0u64..nb { push.push([0.0; 6]) }
-        let li = jt.links.len()
+        let nlinks = jt.links.len()
+        let push_sl = jt.push_scratch.slice_mut(0u64, nb)
+        let links_sl = jt.links.slice_mut(0u64, nlinks)
+        for i in 0u64..nb { push_sl[i] = [0.0; 6] }
+        let li = nlinks
         while li > 0u64 {
             li -= 1u64
-            let link = jt.links[li]
-            let n = link.held.count
-            let ba = bodies[link.held.pair.a.to_u64()]
-            let bb = bodies[link.held.pair.b.to_u64()]
-            for r in 0u64..n {
-                let row = rows[link.held.rows[r].to_u64()]
-                let x = -row.axis.speed(ba, bb)
-                if bias {
-                    x += row.target(inv_h)
-                    for c in 0u64..n { x -= link.soft[r][c] * rows[link.held.rows[c].to_u64()].impulse }
-                }
-                if link.child != TREE_NOBODY { x -= dot6(link.to_child[r], push[link.child.to_u64()]) }
-                link.rest[r] = x - dot6(link.to_parent[r], push[link.parent.to_u64()])
-            }
-            let pp = push[link.parent.to_u64()]
-            for i in 0u64..6u64 {
-                let s: f64 = 0.0
-                for r in 0u64..n { s += link.carry[i][r] * link.rest[r] }
-                pp[i] += s
-            }
-            push[link.parent.to_u64()] = pp
-            jt.links[li] = link
+            solve_tree_link_up(mut links_sl[li], rows, bodies, inv_h, bias, mut push_sl)
         }
-        for i in 0u64..nb { push[i] = [0.0; 6] }
-        for li in 0u64..jt.links.len() {
-            let link = jt.links[li]
-            let n = link.held.count
-            let near = push[link.parent.to_u64()]
-            let imp: [f64; 8] = [0.0; 8]
-            for r in 0u64..n {
-                let s1: f64 = 0.0
-                for c in 0u64..n { s1 += link.inverse[r][c] * link.rest[c] }
-                let s2: f64 = 0.0
-                for i in 0u64..6u64 { s2 += link.carry[i][r] * near[i] }
-                imp[r] = s1 - s2
-            }
-            let pp = push[link.parent.to_u64()]
-            for r in 0u64..n {
-                for i in 0u64..6u64 { pp[i] += link.to_parent[r][i] * imp[r] }
-            }
-            push[link.parent.to_u64()] = pp
-            if link.child != TREE_NOBODY {
-                let cp = push[link.child.to_u64()]
-                for r in 0u64..n {
-                    for i in 0u64..6u64 { cp[i] += link.to_child[r][i] * imp[r] }
-                }
-                push[link.child.to_u64()] = cp
-            }
-            for r in 0u64..n { link.rest[r] = imp[r] }
-            jt.links[li] = link
+        for i in 0u64..nb { push_sl[i] = [0.0; 6] }
+        for li2 in 0u64..nlinks {
+            solve_tree_link_down(mut links_sl[li2], mut push_sl)
         }
         let share: f64 = 1.0
         let has_stop = false
         let stop_k: u32 = 0u32
         let stop_bound: f64 = 0.0
         if !jt.all_rigid {
-            for li in 0u64..jt.links.len() {
-                let link = jt.links[li]
-                for r in 0u64..link.held.count {
-                    let k = link.held.rows[r]
-                    let add = link.rest[r]
-                    let row = rows[k.to_u64()]
-                    let bound = if add < 0.0 { row.min_j } else { row.max_j }
-                    if (row.impulse + add - bound) * add > 0.0 {
-                        let reach = pe_math.f64_max((bound - row.impulse) / add, 0.0)
-                        if reach < share {
-                            share = reach
-                            has_stop = true
-                            stop_k = k
-                            stop_bound = bound
-                        }
-                    }
-                }
+            for li3 in 0u64..nlinks {
+                tree_link_check_limits(mut links_sl[li3], rows, mut share, mut has_stop, mut stop_k, mut stop_bound)
             }
         }
-        for li in 0u64..jt.links.len() {
-            let link = jt.links[li]
-            let ai = link.held.pair.a.to_u64()
-            let bi = link.held.pair.b.to_u64()
-            let ba = bodies[ai]
-            let bb = bodies[bi]
-            for r in 0u64..link.held.count {
-                let k = link.held.rows[r]
-                let add = link.rest[r]
-                let row = rows[k.to_u64()]
-                let next = if has_stop && stop_k == k {
-                    stop_bound
-                } else {
-                    pe_math.f64_clamp(row.impulse + share * add, row.min_j, row.max_j)
-                }
-                let dj = next - row.impulse
-                row.impulse = next
-                row.axis.apply(mut ba, mut bb, dj)
-                rows[k.to_u64()] = row
-            }
-            bodies[ai] = ba
-            bodies[bi] = bb
+        for li4 in 0u64..nlinks {
+            tree_link_apply(mut links_sl[li4], mut rows, mut bodies, share, has_stop, stop_k, stop_bound)
         }
         if !has_stop { return jt.all_rigid && !jt.has_loops }
     }
@@ -1754,14 +1991,13 @@ pub fn JointGradient.before(mut g: JointGradient, rows: [JointRow], bodies: [Sol
     g.ready = true
     g.known = true
     let nb = bodies.len()
-    g.speeds_v.clear()
-    g.speeds_w.clear()
+    while g.speeds_v.len() < nb { g.speeds_v.push(pe_math.DVec3.zero()); g.speeds_w.push(pe_math.DVec3.zero()) }
+    while g.step_v.len() < nb { g.step_v.push(pe_math.DVec3.zero()); g.step_w.push(pe_math.DVec3.zero()) }
+    let sp_v = g.speeds_v.slice_mut(0u64, nb)
+    let sp_w = g.speeds_w.slice_mut(0u64, nb)
     for i in 0u64..nb {
-        g.speeds_v.push(bodies[i].v)
-        g.speeds_w.push(bodies[i].w)
-    }
-    if g.step_v.len() < nb {
-        while g.step_v.len() < nb { g.step_v.push(pe_math.DVec3.zero()); g.step_w.push(pe_math.DVec3.zero()) }
+        sp_v[i] = bodies[i].v
+        sp_w[i] = bodies[i].w
     }
     let nr = rows.len()
     if !was_ready {
@@ -1780,48 +2016,74 @@ pub fn JointGradient.before(mut g: JointGradient, rows: [JointRow], bodies: [Sol
                 g.joint_cnt.push(cnt.to_u32())
             }
             for r in 0u64..cnt {
-                let row = rows[cur + r]
+                let ru = cur + r
                 g.soft.push(soft_m[r][r])
                 if cnt > 1u64 {
                     for c in 0u64..cnt {
                         g.shared.push(if c == r { 0.0 } else { soft_m[r][c] })
                     }
                 }
-                if !(row.kind is .Rigid) {
+                if !(rows[ru].kind is .Rigid) {
                     g.bound_idx.push(g.axes.len().to_u32())
-                    g.bound_min.push(row.min_j)
-                    g.bound_max.push(row.max_j)
+                    g.bound_min.push(rows[ru].min_j)
+                    g.bound_max.push(rows[ru].max_j)
                 }
-                g.axes.push(GradAxis { pair, n: row.axis.n, ra: row.axis.ra, rb: row.axis.rb })
+                g.axes.push(GradAxis { pair, n: rows[ru].axis.n, ra: rows[ru].axis.ra, rb: rows[ru].axis.rb })
             }
             cur = end
         }
     }
-    g.impulses.clear(); g.rest.clear()
+    while g.impulses.len() < nr { g.impulses.push(0.0); g.rest.push(0.0) }
+    while g.guess_imp.len() < nr { g.guess_imp.push(0.0); g.guess_taken.push(0.0) }
+    while g.step_imp.len() < nr { g.step_imp.push(0.0); g.step_taken.push(0.0) }
+    let axes_s = g.axes.view_of()
+    let soft_s = g.soft.view_of()
+    let imp_m = g.impulses.slice_mut(0u64, nr)
+    let rest_m = g.rest.slice_mut(0u64, nr)
     for i in 0u64..nr {
-        let row = rows[i]
-        let ax = g.axes[i]
-        let tgt = if bias { row.target(inv_h) - g.soft[i] * row.impulse } else { 0.0 }
-        let ba = bodies[ax.pair.a.to_u64()]
-        let bb = bodies[ax.pair.b.to_u64()]
-        let spd = ax.n.dot(ba.v.sub(bb.v)) + ax.ra.dot(ba.w) - ax.rb.dot(bb.w)
-        g.rest.push(tgt - spd)
-        g.impulses.push(row.impulse)
+        let ax = axes_s[i]
+        let imp = rows[i].impulse
+        let tgt = if bias { rows[i].target(inv_h) - soft_s[i] * imp } else { 0.0 }
+        let ai = ax.pair.a.to_u64()
+        let bi = ax.pair.b.to_u64()
+        let spd = ax.n.dot(bodies[ai].v.sub(bodies[bi].v)) + ax.ra.dot(bodies[ai].w) - ax.rb.dot(bodies[bi].w)
+        rest_m[i] = tgt - spd
+        imp_m[i] = imp
     }
     if bias && !g.joint_at.is_empty() {
-        grad_share(g.joint_at.view_of(), g.joint_cnt.view_of(), g.shared.view_of(), g.impulses.view_of(), mut g.rest.slice_mut(0u64, nr), -1.0)
+        grad_share(g.joint_at.view_of(), g.joint_cnt.view_of(), g.shared.view_of(), g.impulses.view_of()[0u64..nr], mut g.rest.slice_mut(0u64, nr), -1.0)
     }
 }
 
 @deterministic
-priv fn grad_reach(g: JointGradient, mix_v: f64) -> f64 {
+@inline(always)
+priv fn grad_reach_slices(
+    b_idx: [u32],
+    b_min: [f64],
+    b_max: [f64],
+    g_imp: [f64],
+    s_imp: [f64],
+    imp: [f64],
+    mix_v: f64,
+) -> f64 {
     let len: f64 = F64_INF
-    for i in 0u64..g.bound_idx.len() {
-        let k = g.bound_idx[i].to_u64()
-        let step = g.guess_imp[k] + if mix_v > 0.0 { mix_v * g.step_imp[k] } else { 0.0 }
-        let bound = if step < 0.0 { g.bound_min[i] } else { g.bound_max[i] }
-        let until = (bound - g.impulses[k]) / step
-        if until < len { len = until }
+    let nb = b_idx.len()
+    if mix_v > 0.0 {
+        for i in 0u64..nb {
+            let k = b_idx[i].to_u64()
+            let step = g_imp[k] + mix_v * s_imp[k]
+            let bound = if step < 0.0 { b_min[i] } else { b_max[i] }
+            let until = (bound - imp[k]) / step
+            if until < len { len = until }
+        }
+    } else {
+        for i in 0u64..nb {
+            let k = b_idx[i].to_u64()
+            let step = g_imp[k]
+            let bound = if step < 0.0 { b_min[i] } else { b_max[i] }
+            let until = (bound - imp[k]) / step
+            if until < len { len = until }
+        }
     }
     len
 }
@@ -1830,90 +2092,143 @@ priv fn grad_reach(g: JointGradient, mix_v: f64) -> f64 {
 pub fn JointGradient.after(mut g: JointGradient, mut rows: [JointRow], mut bodies: [SolverBody]) -> f64 {
     let nr = rows.len()
     let nb = bodies.len()
-    g.guess_imp.clear(); g.guess_taken.clear()
-    for i in 0u64..nr {
-        let di = rows[i].impulse - g.impulses[i]
-        g.guess_imp.push(di)
-        let ax = g.axes[i]
-        let ai = ax.pair.a.to_u64()
-        let bi = ax.pair.b.to_u64()
-        let dva = bodies[ai].v.sub(g.speeds_v[ai])
-        let dwa = bodies[ai].w.sub(g.speeds_w[ai])
-        let dvb = bodies[bi].v.sub(g.speeds_v[bi])
-        let dwb = bodies[bi].w.sub(g.speeds_w[bi])
-        let ch_spd = ax.n.dot(dva.sub(dvb)) + ax.ra.dot(dwa) - ax.rb.dot(dwb)
-        g.guess_taken.push(ch_spd + g.soft[i] * di)
+    while g.guess_imp.len() < nr { g.guess_imp.push(0.0); g.guess_taken.push(0.0) }
+    while g.step_imp.len() < nr { g.step_imp.push(0.0); g.step_taken.push(0.0) }
+    {
+        let axes_s = g.axes.view_of()
+        let soft_s = g.soft.view_of()
+        let imp_s = g.impulses.view_of()
+        let sp_v = g.speeds_v.view_of()
+        let sp_w = g.speeds_w.view_of()
+        let gi_m = g.guess_imp.slice_mut(0u64, nr)
+        let gt_m = g.guess_taken.slice_mut(0u64, nr)
+        for i in 0u64..nr {
+            let di = rows[i].impulse - imp_s[i]
+            gi_m[i] = di
+            let ax = axes_s[i]
+            let ai = ax.pair.a.to_u64()
+            let bi = ax.pair.b.to_u64()
+            let dva = bodies[ai].v.sub(sp_v[ai])
+            let dwa = bodies[ai].w.sub(sp_w[ai])
+            let dvb = bodies[bi].v.sub(sp_v[bi])
+            let dwb = bodies[bi].w.sub(sp_w[bi])
+            let ch_spd = ax.n.dot(dva.sub(dvb)) + ax.ra.dot(dwa) - ax.rb.dot(dwb)
+            gt_m[i] = ch_spd + soft_s[i] * di
+        }
     }
     if !g.joint_at.is_empty() {
-        grad_share(g.joint_at.view_of(), g.joint_cnt.view_of(), g.shared.view_of(), g.guess_imp.view_of(), mut g.guess_taken.slice_mut(0u64, nr), 1.0)
+        grad_share(g.joint_at.view_of(), g.joint_cnt.view_of(), g.shared.view_of(), g.guess_imp.view_of()[0u64..nr], mut g.guess_taken.slice_mut(0u64, nr), 1.0)
     }
-    let slope = grad_dot4(g.rest.view_of(), g.guess_imp.view_of())
-    let stiff = grad_dot4(g.guess_taken.view_of(), g.guess_imp.view_of())
+    let rest_s = g.rest.view_of()[0u64..nr]
+    let gi_s = g.guess_imp.view_of()[0u64..nr]
+    let gt_s = g.guess_taken.view_of()[0u64..nr]
+    let st_s = g.step_taken.view_of()[0u64..nr]
+    let si_s = g.step_imp.view_of()[0u64..nr]
+    let imp_s = g.impulses.view_of()[0u64..nr]
+    let b_idx_s = g.bound_idx.view_of()
+    let b_min_s = g.bound_min.view_of()
+    let b_max_s = g.bound_max.view_of()
+    let slope = grad_dot4(rest_s, gi_s)
+    let stiff = grad_dot4(gt_s, gi_s)
     let mix_v: f64 = 0.0
     let best = slope / stiff
     let length: f64 = 0.0
     if g.last > 0.0 {
-        let mixed = grad_dot4(g.step_taken.view_of(), g.guess_imp.view_of())
+        let mixed = grad_dot4(st_s, gi_s)
         mix_v = -mixed / g.last
         best = slope / (stiff + mix_v * mixed)
         if mix_v > 0.0 && slope > 0.0 && best > 0.0 && std.f64.is_finite(best) {
-            length = pe_math.f64_min(best, grad_reach(g, mix_v))
+            length = pe_math.f64_min(best, grad_reach_slices(b_idx_s, b_min_s, b_max_s, gi_s, si_s, imp_s, mix_v))
         }
     }
     if !(mix_v > 0.0 && slope > 0.0 && best > 0.0 && std.f64.is_finite(best) && length == best) {
         mix_v = 0.0
         best = slope / stiff
-        length = pe_math.f64_max(pe_math.f64_min(best, grad_reach(g, 0.0)), 0.0)
+        length = pe_math.f64_max(pe_math.f64_min(best, grad_reach_slices(b_idx_s, b_min_s, b_max_s, gi_s, si_s, imp_s, 0.0)), 0.0)
     }
     let is_useful = slope > 0.0 && best > 0.0 && std.f64.is_finite(best)
     if is_useful {
+        let gi_s2 = g.guess_imp.view_of()
+        let gt_s2 = g.guess_taken.view_of()
+        let si_m = g.step_imp.slice_mut(0u64, nr)
+        let st_m = g.step_taken.slice_mut(0u64, nr)
+        let imp_m = g.impulses.slice_mut(0u64, nr)
+        let rest_m = g.rest.slice_mut(0u64, nr)
         if mix_v > 0.0 {
             for i in 0u64..nr {
-                g.step_imp[i] = g.guess_imp[i] + mix_v * g.step_imp[i]
-                g.step_taken[i] = g.guess_taken[i] + mix_v * g.step_taken[i]
+                let nsi = gi_s2[i] + mix_v * si_m[i]
+                let nst = gt_s2[i] + mix_v * st_m[i]
+                si_m[i] = nsi
+                st_m[i] = nst
+                imp_m[i] += length * nsi
+                rest_m[i] -= length * nst
             }
         } else {
-            g.step_imp.clear(); g.step_taken.clear()
             for i in 0u64..nr {
-                g.step_imp.push(g.guess_imp[i])
-                g.step_taken.push(g.guess_taken[i])
+                let nsi = gi_s2[i]
+                let nst = gt_s2[i]
+                si_m[i] = nsi
+                st_m[i] = nst
+                imp_m[i] += length * nsi
+                rest_m[i] -= length * nst
             }
         }
-        for i in 0u64..nr {
-            g.impulses[i] += length * g.step_imp[i]
-        }
-        for i in 0u64..g.bound_idx.len() {
-            let k = g.bound_idx[i].to_u64()
-            g.impulses[k] = pe_math.f64_clamp(g.impulses[k], g.bound_min[i], g.bound_max[i])
+        let nb_idx = b_idx_s.len()
+        for i in 0u64..nb_idx {
+            let k = b_idx_s[i].to_u64()
+            imp_m[k] = pe_math.f64_clamp(imp_m[k], b_min_s[i], b_max_s[i])
         }
         for i in 0u64..nr {
-            g.rest[i] -= length * g.step_taken[i]
-            rows[i].impulse = g.impulses[i]
+            rows[i].impulse = imp_m[i]
         }
     }
     let change: f64 = 0.0
-    for i in 0u64..nb {
-        let gv = bodies[i].v.sub(g.speeds_v[i])
-        let gw = bodies[i].w.sub(g.speeds_w[i])
-        let ch = vel_change_size(gv, gw)
-        if ch > change { change = ch }
-        if is_useful {
-            if mix_v > 0.0 {
-                g.step_v[i] = gv.add(g.step_v[i].scale(mix_v))
-                g.step_w[i] = gw.add(g.step_w[i].scale(mix_v))
-            } else {
-                g.step_v[i] = gv
-                g.step_w[i] = gw
-            }
-            g.speeds_v[i] = g.speeds_v[i].add(g.step_v[i].scale(length))
-            g.speeds_w[i] = g.speeds_w[i].add(g.step_w[i].scale(length))
-            bodies[i].v = g.speeds_v[i]
-            bodies[i].w = g.speeds_w[i]
-        }
-    }
+    let sp_v_m = g.speeds_v.slice_mut(0u64, nb)
+    let sp_w_m = g.speeds_w.slice_mut(0u64, nb)
+    let st_v_m = g.step_v.slice_mut(0u64, nb)
+    let st_w_m = g.step_w.slice_mut(0u64, nb)
     if is_useful {
+        if mix_v > 0.0 {
+            for i in 0u64..nb {
+                let gv = bodies[i].v.sub(sp_v_m[i])
+                let gw = bodies[i].w.sub(sp_w_m[i])
+                let ch = vel_change_size(gv, gw)
+                if ch > change { change = ch }
+                let nv = gv.add(st_v_m[i].scale(mix_v))
+                let nw = gw.add(st_w_m[i].scale(mix_v))
+                st_v_m[i] = nv
+                st_w_m[i] = nw
+                let sv = sp_v_m[i].add(nv.scale(length))
+                let sw = sp_w_m[i].add(nw.scale(length))
+                sp_v_m[i] = sv
+                sp_w_m[i] = sw
+                bodies[i].v = sv
+                bodies[i].w = sw
+            }
+        } else {
+            for i in 0u64..nb {
+                let gv = bodies[i].v.sub(sp_v_m[i])
+                let gw = bodies[i].w.sub(sp_w_m[i])
+                let ch = vel_change_size(gv, gw)
+                if ch > change { change = ch }
+                st_v_m[i] = gv
+                st_w_m[i] = gw
+                let sv = sp_v_m[i].add(gv.scale(length))
+                let sw = sp_w_m[i].add(gw.scale(length))
+                sp_v_m[i] = sv
+                sp_w_m[i] = sw
+                bodies[i].v = sv
+                bodies[i].w = sw
+            }
+        }
         g.last = if length < best { 0.0 } else { slope / best }
     } else {
+        for i in 0u64..nb {
+            let gv = bodies[i].v.sub(sp_v_m[i])
+            let gw = bodies[i].w.sub(sp_w_m[i])
+            let ch = vel_change_size(gv, gw)
+            if ch > change { change = ch }
+        }
         g.interrupt()
     }
     change

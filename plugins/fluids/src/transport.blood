@@ -24,8 +24,43 @@ pub fn InterpStencil.default() -> InterpStencil {
 }
 
 /// Linear weights on cell centres with one-sided extension at the edge.
-@deterministic
+@deterministic @inline @overflow(wrap)
 pub fn Domain.stencil(a: Domain, x: [f32; 3]) -> InterpStencil {
+    let sx = a.shape[0u64]; let sy = a.shape[1u64]; let sz = a.shape[2u64]
+    if sx > 1u64 && sy > 1u64 && sz > 1u64 {
+        let ux = clamp_f32(x[0u64] / a.dx[0u64] - 0.5f32, 0.0f32, sx.to_f32() - 1.0f32)
+        let ix = min_u64(if ux <= 0.0f32 { 0u64 } else { ux.to_u64() }, sx - 2u64)
+        let tx = ux - ix.to_f32()
+        let wx0 = 1.0f32 - tx
+        let wx1 = tx
+
+        let uy = clamp_f32(x[1u64] / a.dx[1u64] - 0.5f32, 0.0f32, sy.to_f32() - 1.0f32)
+        let iy = min_u64(if uy <= 0.0f32 { 0u64 } else { uy.to_u64() }, sy - 2u64)
+        let ty = uy - iy.to_f32()
+        let wy0 = 1.0f32 - ty
+        let wy1 = ty
+
+        let uz = clamp_f32(x[2u64] / a.dx[2u64] - 0.5f32, 0.0f32, sz.to_f32() - 1.0f32)
+        let iz = min_u64(if uz <= 0.0f32 { 0u64 } else { uz.to_u64() }, sz - 2u64)
+        let tz = uz - iz.to_f32()
+        let wz0 = 1.0f32 - tz
+        let wz1 = tz
+
+        let st0 = a.stride[0u64]; let st1 = a.stride[1u64]; let st2 = a.stride[2u64]
+        let b0 = ix * st0 + iy * st1 + iz * st2
+        let b1 = b0 + st0
+        let b2 = b0 + st1
+        let b3 = b1 + st1
+        let w00 = wx0 * wy0
+        let w10 = wx1 * wy0
+        let w01 = wx0 * wy1
+        let w11 = wx1 * wy1
+        return InterpStencil {
+            n: 8u64
+            i: [b0, b1, b2, b3, b0 + st2, b1 + st2, b2 + st2, b3 + st2]
+            w: [w00 * wz0, w10 * wz0, w01 * wz0, w11 * wz0, w00 * wz1, w10 * wz1, w01 * wz1, w11 * wz1]
+        }
+    }
     let s = InterpStencil.default()
     s.w[0u64] = 1.0f32
     s.n = 1u64
@@ -48,7 +83,7 @@ pub fn Domain.stencil(a: Domain, x: [f32; 3]) -> InterpStencil {
     s
 }
 
-@deterministic @inline
+@deterministic @inline @overflow(wrap)
 pub fn Domain.links(a: Domain, i: u64, k: u64) -> (u64, u64) {
     let j = a.coord(i, k)
     let lo = if j > 0u64 { i - a.stride[k] } else { i }
@@ -80,8 +115,10 @@ pub fn FluidRegion.transport(mut reg: FluidRegion, mut w: Work, t: u32, dt: f32,
     }
     if a.solver >= SOLVER_FLIP2D {
         reg.deposit(w)
+        let cells_ro = reg.cells.view_of()
+        let prior_m = w.prior.items.slice_mut(0u64, a.cells)
         for i in 0u64..a.cells {
-            w.prior[i] = reg.cells[i].v
+            prior_m[i] = cells_ro[i].v
         }
     }
     reg.advect(mut w, t, dt)
@@ -544,23 +581,84 @@ priv fn FluidRegion.advect(mut reg: FluidRegion, mut w: Work, t: u32, dt: f32) {
     let fast_gas3d = !liquid && nd == 3u64 && fields_ro.len() == 0u64
         && a.shape[0u64] > 1u64 && a.shape[1u64] > 1u64 && a.shape[2u64] > 1u64
     if fast_gas3d {
-        let prev_vx = Vec.with_capacity<f32>(n)
-        let prev_vy = Vec.with_capacity<f32>(n)
-        let prev_vz = Vec.with_capacity<f32>(n)
-        let prev_sol = Vec.with_capacity<f32>(n)
+        let pvx_m = w.prev_vx.items.slice_mut(0u64, n)
+        let pvy_m = w.prev_vy.items.slice_mut(0u64, n)
+        let pvz_m = w.prev_vz.items.slice_mut(0u64, n)
+        let psol_m = w.prev_sol.items.slice_mut(0u64, n)
         let cur_ro = reg.cells.view_of()
         for i in 0u64..n {
-            prev_vx.push(cur_ro[i].v[0u64])
-            prev_vy.push(cur_ro[i].v[1u64])
-            prev_vz.push(cur_ro[i].v[2u64])
-            prev_sol.push(cur_ro[i].solid)
+            pvx_m[i] = cur_ro[i].v[0u64]
+            pvy_m[i] = cur_ro[i].v[1u64]
+            pvz_m[i] = cur_ro[i].v[2u64]
+            psol_m[i] = cur_ro[i].solid
         }
         let cells_m = reg.cells.items.slice_mut(0u64, n)
         advect_gas3d_simd4(
             a, m, mut cells_m,
-            prev_vx.view_of(), prev_vy.view_of(), prev_vz.view_of(), prev_sol.view_of(),
+            w.prev_vx.view_of(), w.prev_vy.view_of(), w.prev_vz.view_of(), w.prev_sol.view_of(),
             wind, use_wind, dt,
         )
+    } else if liquid && fields_ro.len() == 0u64 {
+        // Fast serial FLIP advection: avoids SimPool thread wakeup on sparse wet cells & skips
+        // `w.prev` copy when viscosity is negligible!
+        let use_visc = m.viscosity > 0.00001f32
+        let cells_m = reg.cells.items.slice_mut(0u64, n)
+        let planar = a.planar()
+        let gx = a.gravity[0u64]; let gy = a.gravity[1u64]; let gz = a.gravity[2u64]
+        if !use_visc {
+            let inv_den = 1.0f32 / (1.0f32 + 0.0f32 + m.drag * dt)
+            for i in 0u64..n {
+                let c = cells_m[i]
+                if c.solid != 0.0f32 || c.d <= 0.0f32 { continue }
+                let force: [f32; 3] = [gx, gy, gz]
+                if use_wind {
+                    force = v_add(force, v_mul(v_sub(wind, c.v), 0.2f32))
+                }
+                let nv = v_mul(v_add(v_add(c.v, v_mul(force, dt)), ZERO), inv_den)
+                if planar { nv[2u64] = 0.0f32 }
+                cells_m[i].v = nv
+            }
+        } else {
+            let prev_m = w.prev.items.slice_mut(0u64, n)
+            for i in 0u64..n { prev_m[i] = cells_m[i] }
+            let prev_ro = w.prev.view_of()
+            let sx = a.shape[0u64]; let sy = a.shape[1u64]; let sz = a.shape[2u64]
+            let st_y = a.stride[1u64]; let st_z = a.stride[2u64]
+            let amt0 = m.viscosity * dt / (a.dx[0u64] * a.dx[0u64])
+            let amt1 = m.viscosity * dt / (a.dx[1u64] * a.dx[1u64])
+            let amt2 = if nd == 3u64 { m.viscosity * dt / (a.dx[2u64] * a.dx[2u64]) } else { 0.0f32 }
+            let scale = 2.0f32 * amt0 + 2.0f32 * amt1 + (if nd == 3u64 { 2.0f32 * amt2 } else { 0.0f32 })
+            let inv_den = 1.0f32 / (1.0f32 + scale + m.drag * dt)
+            for z in 0u64..sz {
+                let zlo_off = if z > 0u64 { st_z } else { 0u64 }
+                let zhi_off = if z + 1u64 < sz { st_z } else { 0u64 }
+                let base_z = z * st_z
+                for y in 0u64..sy {
+                    let ylo_off = if y > 0u64 { st_y } else { 0u64 }
+                    let yhi_off = if y + 1u64 < sy { st_y } else { 0u64 }
+                    let row = base_z + y * st_y
+                    for x in 0u64..sx {
+                        let i = row + x
+                        let c = cells_m[i]
+                        if c.solid != 0.0f32 || c.d <= 0.0f32 { continue }
+                        let force: [f32; 3] = [gx, gy, gz]
+                        let xl = if x > 0u64 { i - 1u64 } else { i }
+                        let xh = if x + 1u64 < sx { i + 1u64 } else { i }
+                        let sum = v_mul(v_add(prev_ro[xl].v, prev_ro[xh].v), amt0)
+                        sum = v_add(sum, v_mul(v_add(prev_ro[i - ylo_off].v, prev_ro[i + yhi_off].v), amt1))
+                        if nd == 3u64 {
+                            sum = v_add(sum, v_mul(v_add(prev_ro[i - zlo_off].v, prev_ro[i + zhi_off].v), amt2))
+                        }
+                        if use_wind {
+                            force = v_add(force, v_mul(v_sub(wind, c.v), 0.2f32))
+                        }
+                        let nv = v_mul(v_add(v_add(c.v, v_mul(force, dt)), sum), inv_den)
+                        if planar { nv[2u64] = 0.0f32 }
+                        cells_m[i].v = nv
+                    }
+                }
+            }
+        }
     } else {
         let prev_m = w.prev.items.slice_mut(0u64, n)
         let cur_ro = reg.cells.view_of()
@@ -849,6 +947,7 @@ priv fn flip_cell_live(c: Cell, liquid: bool) -> bool {
 }
 
 @deterministic
+@overflow(wrap)
 priv fn FluidRegion.project_flip(mut reg: FluidRegion, mut w: Work) {
     let a = reg.domain
     let n = a.cells
@@ -869,26 +968,51 @@ priv fn FluidRegion.project_flip(mut reg: FluidRegion, mut w: Work) {
     let two4 = std.simd.f32x4.splat(2.0f32)
     let c82 = std.simd.f32x4.splat(0.82f32)
 
-    // Precompute flat SoA arrays for pressure, solid, and live mask for contiguous f32x4 Jacobi relaxation!
-    let p_cur = Vec.filled<f32>(n, 0.0f32)
-    let p_cur_m = p_cur.items.slice_mut(0u64, n)
+    // Reuse persistent SoA buffers from `Work` (ZERO per-tick heap allocations!)
+    let p_cur_m = w.p_cur.items.slice_mut(0u64, n)
     let pres_m = w.pressure.items.slice_mut(0u64, n)
     let div_m = w.div.items.slice_mut(0u64, n)
-    let solid_ok = Vec.filled<f32>(n, 0.0f32)
-    let solid_ok_m = solid_ok.items.slice_mut(0u64, n)
-    let live_f = Vec.filled<f32>(n, 0.0f32)
-    let live_f_m = live_f.items.slice_mut(0u64, n)
+    let solid_ok_m = w.solid_ok.items.slice_mut(0u64, n)
+    let live_f_m = w.live_f.items.slice_mut(0u64, n)
     let cells_init = reg.cells.items.slice_mut(0u64, n)
-    for i in 0u64..n {
-        cells_init[i].p = 0.0f32
-        pres_m[i] = 0.0f32
-        solid_ok_m[i] = if cells_init[i].solid == 0.0f32 { 1.0f32 } else { 0.0f32 }
-        live_f_m[i] = if flip_cell_live(cells_init[i], liquid) { 1.0f32 } else { 0.0f32 }
+    let active_row_z = Vec.with_capacity<u64>(sy * sz)
+    let active_row_y = Vec.with_capacity<u64>(sy * sz)
+    let active_row_off = Vec.with_capacity<u64>(sy * sz)
+    for z in 0u64..sz {
+        let base_z = z * st_z
+        for y in 0u64..sy {
+            let row = base_z + y * st_y
+            let row_live = false
+            for x in 0u64..sx {
+                let i = row + x
+                let c = cells_init[i]
+                cells_init[i].p = 0.0f32
+                p_cur_m[i] = 0.0f32
+                pres_m[i] = 0.0f32
+                solid_ok_m[i] = if c.solid == 0.0f32 { 1.0f32 } else { 0.0f32 }
+                let lv = flip_cell_live(c, liquid)
+                live_f_m[i] = if lv { row_live = true; 1.0f32 } else { 0.0f32 }
+            }
+            if row_live {
+                active_row_z.push(z)
+                active_row_y.push(y)
+                active_row_off.push(row)
+            }
+        }
     }
+    let n_active_rows = active_row_off.len()
+    if n_active_rows == 0u64 {
+        reg.stats.residual = 0.0f32
+        reg.stats.divergence = 0.0f32
+        return
+    }
+    let ar_z = active_row_z.view_of()
+    let ar_y = active_row_y.view_of()
+    let ar_off = active_row_off.view_of()
 
     let cells_ro = reg.cells.view_of()
-    let live_ro = live_f.view_of()
-    let solid_ok_ro = solid_ok.view_of()
+    let live_ro = w.live_f.view_of()
+    let solid_ok_ro = w.solid_ok.view_of()
     let div_max4 = z4
     let open0_lo = (a.open & 1u32) != 0u32
     let open0_hi = (a.open & 2u32) != 0u32
@@ -900,263 +1024,253 @@ priv fn FluidRegion.project_flip(mut reg: FluidRegion, mut w: Work) {
     let dx1_4 = std.simd.f32x4.splat(a.dx[1u64])
     let dx2_4 = std.simd.f32x4.splat(a.dx[2u64])
     let divergence = 0.0f32
-    for z in 0u64..sz {
+    for ri in 0u64..n_active_rows {
+        let z = ar_z[ri]
+        let y = ar_y[ri]
+        let row = ar_off[ri]
         let zlo_off = if z > 0u64 { st_z } else { 0u64 }
         let zhi_off = if z + 1u64 < sz { st_z } else { 0u64 }
-        let base_z = z * st_z
-        for y in 0u64..sy {
-            let ylo_off = if y > 0u64 { st_y } else { 0u64 }
-            let yhi_off = if y + 1u64 < sy { st_y } else { 0u64 }
-            let row = base_z + y * st_y
+        let ylo_off = if y > 0u64 { st_y } else { 0u64 }
+        let yhi_off = if y + 1u64 < sy { st_y } else { 0u64 }
+        let x: u64 = 0u64
+        while x + 4u64 <= sx {
+            let i0 = row + x; let i1 = i0 + 1u64; let i2 = i0 + 2u64; let i3 = i0 + 3u64
+            let lv = std.simd.f32x4.load_slice(live_ro, i0) > z4
+            if lv.any() {
+                let neg0 = std.simd.f32x4.from_array([
+                    if x == 0u64 && !open0_lo { 0.0f32 } else if x == 0u64 { cells_ro[i0].v[0u64] } else { cells_ro[i0 - 1u64].v[0u64] },
+                    cells_ro[i0].v[0u64], cells_ro[i1].v[0u64], cells_ro[i2].v[0u64],
+                ])
+                let pos0 = std.simd.f32x4.from_array([
+                    cells_ro[i1].v[0u64], cells_ro[i2].v[0u64], cells_ro[i3].v[0u64],
+                    if x + 4u64 == sx && !open0_hi { 0.0f32 } else if x + 4u64 == sx { cells_ro[i3].v[0u64] } else { cells_ro[i3 + 1u64].v[0u64] },
+                ])
+                let d4 = ((pos0 - neg0) * half4) / dx0_4
+                let neg1 = if y == 0u64 && !open1_lo { z4 } else {
+                    let yl = i0 - ylo_off
+                    std.simd.f32x4.from_array([cells_ro[yl].v[1u64], cells_ro[yl + 1u64].v[1u64], cells_ro[yl + 2u64].v[1u64], cells_ro[yl + 3u64].v[1u64]])
+                }
+                let pos1 = if y + 1u64 == sy && !open1_hi { z4 } else {
+                    let yh = i0 + yhi_off
+                    std.simd.f32x4.from_array([cells_ro[yh].v[1u64], cells_ro[yh + 1u64].v[1u64], cells_ro[yh + 2u64].v[1u64], cells_ro[yh + 3u64].v[1u64]])
+                }
+                d4 = d4 + ((pos1 - neg1) * half4) / dx1_4
+                if nd == 3u64 {
+                    let neg2 = if z == 0u64 && !open2_lo { z4 } else {
+                        let zl = i0 - zlo_off
+                        std.simd.f32x4.from_array([cells_ro[zl].v[2u64], cells_ro[zl + 1u64].v[2u64], cells_ro[zl + 2u64].v[2u64], cells_ro[zl + 3u64].v[2u64]])
+                    }
+                    let pos2 = if z + 1u64 == sz && !open2_hi { z4 } else {
+                        let zh = i0 + zhi_off
+                        std.simd.f32x4.from_array([cells_ro[zh].v[2u64], cells_ro[zh + 1u64].v[2u64], cells_ro[zh + 2u64].v[2u64], cells_ro[zh + 3u64].v[2u64]])
+                    }
+                    d4 = d4 + ((pos2 - neg2) * half4) / dx2_4
+                }
+                if liquid {
+                    let cd4 = std.simd.f32x4.from_array([cells_ro[i0].d, cells_ro[i1].d, cells_ro[i2].d, cells_ro[i3].d])
+                    d4 = d4 * sat_f32x4(two4 * cd4)
+                }
+                let old_d = std.simd.f32x4.load_slice(div_m, i0)
+                std.simd.f32x4.select(lv, d4, old_d).store_slice(mut div_m, i0)
+                div_max4 = div_max4.max(std.simd.f32x4.select(lv, d4.abs(), z4))
+            }
+            x += 4u64
+        }
+        while x < sx {
+            let i = row + x
+            if live_ro[i] > 0.0f32 {
+                let div = 0.0f32
+                for k in 0u64..nd {
+                    let (lo, hi) = a.links(i, k)
+                    let mask = a.open >> (2u32 * k.to_u32())
+                    let negative = if lo == i && (mask & 1u32) == 0u32 { 0.0f32 } else { cells_ro[lo].v[k] }
+                    let positive = if hi == i && (mask & 2u32) == 0u32 { 0.0f32 } else { cells_ro[hi].v[k] }
+                    div = div + (positive - negative) * 0.5f32 / a.dx[k]
+                }
+                if liquid { div = div * sat(2.0f32 * cells_ro[i].d) }
+                div_m[i] = div
+                let ad = std.f32.abs(div)
+                if ad > divergence { divergence = ad }
+            }
+            x += 1u64
+        }
+    }
+    let dm4 = div_max4.reduce_max()
+    if dm4 > divergence { divergence = dm4 }
+
+    // 4-wide damped-Jacobi pressure relaxation over active rows only (skips all empty air rows, 0-ULP bit-exact!)
+    let div_ro = w.div.view_of()
+    let p_in = p_cur_m
+    let p_out = pres_m
+    for _iter in 0u32..a.iterations {
+        let res_max4 = z4
+        let res_sc = 0.0f32
+        for ri in 0u64..n_active_rows {
+            let z = ar_z[ri]
+            let y = ar_y[ri]
+            let row = ar_off[ri]
+            let has_zlo = z > 0u64
+            let has_zhi = z + 1u64 < sz
+            let has_ylo = y > 0u64
+            let has_yhi = y + 1u64 < sy
             let x: u64 = 0u64
             while x + 4u64 <= sx {
-                let i0 = row + x; let i1 = i0 + 1u64; let i2 = i0 + 2u64; let i3 = i0 + 3u64
+                let i0 = row + x
                 let lv = std.simd.f32x4.load_slice(live_ro, i0) > z4
                 if lv.any() {
-                    let neg0 = std.simd.f32x4.from_array([
-                        if x == 0u64 && !open0_lo { 0.0f32 } else if x == 0u64 { cells_ro[i0].v[0u64] } else { cells_ro[i0 - 1u64].v[0u64] },
-                        cells_ro[i0].v[0u64], cells_ro[i1].v[0u64], cells_ro[i2].v[0u64],
-                    ])
-                    let pos0 = std.simd.f32x4.from_array([
-                        cells_ro[i1].v[0u64], cells_ro[i2].v[0u64], cells_ro[i3].v[0u64],
-                        if x + 4u64 == sx && !open0_hi { 0.0f32 } else if x + 4u64 == sx { cells_ro[i3].v[0u64] } else { cells_ro[i3 + 1u64].v[0u64] },
-                    ])
-                    let d4 = ((pos0 - neg0) * half4) / dx0_4
-                    let neg1 = if y == 0u64 && !open1_lo { z4 } else {
-                        let yl = i0 - ylo_off
-                        std.simd.f32x4.from_array([cells_ro[yl].v[1u64], cells_ro[yl + 1u64].v[1u64], cells_ro[yl + 2u64].v[1u64], cells_ro[yl + 3u64].v[1u64]])
+                    let sum = z4
+                    let denom = z4
+                    // k = 0 lo
+                    let m0l = if x > 0u64 {
+                        std.simd.f32x4.load_slice(solid_ok_ro, i0 - 1u64) > z4
+                    } else {
+                        std.simd.f32x4.from_array([0.0f32, solid_ok_ro[i0], solid_ok_ro[i0 + 1u64], solid_ok_ro[i0 + 2u64]]) > z4
                     }
-                    let pos1 = if y + 1u64 == sy && !open1_hi { z4 } else {
-                        let yh = i0 + yhi_off
-                        std.simd.f32x4.from_array([cells_ro[yh].v[1u64], cells_ro[yh + 1u64].v[1u64], cells_ro[yh + 2u64].v[1u64], cells_ro[yh + 3u64].v[1u64]])
+                    let p0l = if x > 0u64 {
+                        std.simd.f32x4.load_slice(p_in, i0 - 1u64)
+                    } else {
+                        std.simd.f32x4.from_array([0.0f32, p_in[i0], p_in[i0 + 1u64], p_in[i0 + 2u64]])
                     }
-                    d4 = d4 + ((pos1 - neg1) * half4) / dx1_4
+                    sum = std.simd.f32x4.select(m0l, sum + p0l * coeff0_4, sum)
+                    denom = std.simd.f32x4.select(m0l, denom + coeff0_4, denom)
+                    // k = 0 hi
+                    let m0h = if x + 4u64 < sx {
+                        std.simd.f32x4.load_slice(solid_ok_ro, i0 + 1u64) > z4
+                    } else {
+                        std.simd.f32x4.from_array([solid_ok_ro[i0 + 1u64], solid_ok_ro[i0 + 2u64], solid_ok_ro[i0 + 3u64], 0.0f32]) > z4
+                    }
+                    let p0h = if x + 4u64 < sx {
+                        std.simd.f32x4.load_slice(p_in, i0 + 1u64)
+                    } else {
+                        std.simd.f32x4.from_array([p_in[i0 + 1u64], p_in[i0 + 2u64], p_in[i0 + 3u64], 0.0f32])
+                    }
+                    sum = std.simd.f32x4.select(m0h, sum + p0h * coeff0_4, sum)
+                    denom = std.simd.f32x4.select(m0h, denom + coeff0_4, denom)
+                    // k = 1 lo & hi
+                    if has_ylo {
+                        let m1l = std.simd.f32x4.load_slice(solid_ok_ro, i0 - st_y) > z4
+                        let p1l = std.simd.f32x4.load_slice(p_in, i0 - st_y)
+                        sum = std.simd.f32x4.select(m1l, sum + p1l * coeff1_4, sum)
+                        denom = std.simd.f32x4.select(m1l, denom + coeff1_4, denom)
+                    }
+                    if has_yhi {
+                        let m1h = std.simd.f32x4.load_slice(solid_ok_ro, i0 + st_y) > z4
+                        let p1h = std.simd.f32x4.load_slice(p_in, i0 + st_y)
+                        sum = std.simd.f32x4.select(m1h, sum + p1h * coeff1_4, sum)
+                        denom = std.simd.f32x4.select(m1h, denom + coeff1_4, denom)
+                    }
+                    // k = 2 lo & hi
                     if nd == 3u64 {
-                        let neg2 = if z == 0u64 && !open2_lo { z4 } else {
-                            let zl = i0 - zlo_off
-                            std.simd.f32x4.from_array([cells_ro[zl].v[2u64], cells_ro[zl + 1u64].v[2u64], cells_ro[zl + 2u64].v[2u64], cells_ro[zl + 3u64].v[2u64]])
+                        if has_zlo {
+                            let m2l = std.simd.f32x4.load_slice(solid_ok_ro, i0 - st_z) > z4
+                            let p2l = std.simd.f32x4.load_slice(p_in, i0 - st_z)
+                            sum = std.simd.f32x4.select(m2l, sum + p2l * coeff2_4, sum)
+                            denom = std.simd.f32x4.select(m2l, denom + coeff2_4, denom)
                         }
-                        let pos2 = if z + 1u64 == sz && !open2_hi { z4 } else {
-                            let zh = i0 + zhi_off
-                            std.simd.f32x4.from_array([cells_ro[zh].v[2u64], cells_ro[zh + 1u64].v[2u64], cells_ro[zh + 2u64].v[2u64], cells_ro[zh + 3u64].v[2u64]])
+                        if has_zhi {
+                            let m2h = std.simd.f32x4.load_slice(solid_ok_ro, i0 + st_z) > z4
+                            let p2h = std.simd.f32x4.load_slice(p_in, i0 + st_z)
+                            sum = std.simd.f32x4.select(m2h, sum + p2h * coeff2_4, sum)
+                            denom = std.simd.f32x4.select(m2h, denom + coeff2_4, denom)
                         }
-                        d4 = d4 + ((pos2 - neg2) * half4) / dx2_4
                     }
-                    if liquid {
-                        let cd4 = std.simd.f32x4.from_array([cells_ro[i0].d, cells_ro[i1].d, cells_ro[i2].d, cells_ro[i3].d])
-                        d4 = d4 * sat_f32x4(two4 * cd4)
+                    let act = lv & (denom > z4)
+                    if act.any() {
+                        let p_old = std.simd.f32x4.load_slice(p_in, i0)
+                        let d_old = std.simd.f32x4.load_slice(div_ro, i0)
+                        let safe_den = std.simd.f32x4.select(act, denom, one4)
+                        let next = (sum - d_old) / safe_den
+                        let diff = next - p_old
+                        let rv = std.simd.f32x4.select(act, (diff * denom).abs(), z4)
+                        res_max4 = res_max4.max(rv)
+                        std.simd.f32x4.select(act, p_old + c82 * diff, z4).store_slice(mut p_out, i0)
                     }
-                    let old_d = std.simd.f32x4.load_slice(div_m, i0)
-                    std.simd.f32x4.select(lv, d4, old_d).store_slice(mut div_m, i0)
-                    div_max4 = div_max4.max(std.simd.f32x4.select(lv, d4.abs(), z4))
                 }
                 x += 4u64
             }
             while x < sx {
                 let i = row + x
                 if live_ro[i] > 0.0f32 {
-                    let div = 0.0f32
-                    for k in 0u64..nd {
-                        let (lo, hi) = a.links(i, k)
-                        let mask = a.open >> (2u32 * k.to_u32())
-                        let negative = if lo == i && (mask & 1u32) == 0u32 { 0.0f32 } else { cells_ro[lo].v[k] }
-                        let positive = if hi == i && (mask & 2u32) == 0u32 { 0.0f32 } else { cells_ro[hi].v[k] }
-                        div = div + (positive - negative) * 0.5f32 / a.dx[k]
+                    let sum = 0.0f32
+                    let denom = 0.0f32
+                    if x > 0u64 && solid_ok_ro[i - 1u64] > 0.0f32 { sum = sum + p_in[i - 1u64] * coeff0; denom = denom + coeff0 }
+                    if x + 1u64 < sx && solid_ok_ro[i + 1u64] > 0.0f32 { sum = sum + p_in[i + 1u64] * coeff0; denom = denom + coeff0 }
+                    if has_ylo && solid_ok_ro[i - st_y] > 0.0f32 { sum = sum + p_in[i - st_y] * coeff1; denom = denom + coeff1 }
+                    if has_yhi && solid_ok_ro[i + st_y] > 0.0f32 { sum = sum + p_in[i + st_y] * coeff1; denom = denom + coeff1 }
+                    if nd == 3u64 {
+                        if has_zlo && solid_ok_ro[i - st_z] > 0.0f32 { sum = sum + p_in[i - st_z] * coeff2; denom = denom + coeff2 }
+                        if has_zhi && solid_ok_ro[i + st_z] > 0.0f32 { sum = sum + p_in[i + st_z] * coeff2; denom = denom + coeff2 }
                     }
-                    if liquid { div = div * sat(2.0f32 * cells_ro[i].d) }
-                    div_m[i] = div
-                    let ad = std.f32.abs(div)
-                    if ad > divergence { divergence = ad }
+                    if denom > 0.0f32 {
+                        let next = (sum - div_ro[i]) / denom
+                        let r_val = std.f32.abs((next - p_in[i]) * denom)
+                        if r_val > res_sc { res_sc = r_val }
+                        p_out[i] = p_in[i] + 0.82f32 * (next - p_in[i])
+                    }
                 }
                 x += 1u64
             }
         }
-    }
-    let dm4 = div_max4.reduce_max()
-    if dm4 > divergence { divergence = dm4 }
-
-    // 4-wide damped-Jacobi pressure relaxation on contiguous f32 SoA `p_cur` (0-ULP bit-exact!)
-    let div_ro = w.div.view_of()
-    for _iter in 0u32..a.iterations {
-        let res_max4 = z4
-        let res_sc = 0.0f32
-        for z in 0u64..sz {
-            let has_zlo = z > 0u64
-            let has_zhi = z + 1u64 < sz
-            let base_z = z * st_z
-            for y in 0u64..sy {
-                let has_ylo = y > 0u64
-                let has_yhi = y + 1u64 < sy
-                let row = base_z + y * st_y
-                let x: u64 = 0u64
-                while x + 4u64 <= sx {
-                    let i0 = row + x
-                    let lv = std.simd.f32x4.load_slice(live_ro, i0) > z4
-                    if lv.any() {
-                        let sum = z4
-                        let denom = z4
-                        // k = 0 lo
-                        let m0l = if x > 0u64 {
-                            std.simd.f32x4.load_slice(solid_ok_ro, i0 - 1u64) > z4
-                        } else {
-                            std.simd.f32x4.from_array([0.0f32, solid_ok_ro[i0], solid_ok_ro[i0 + 1u64], solid_ok_ro[i0 + 2u64]]) > z4
-                        }
-                        let p0l = if x > 0u64 {
-                            std.simd.f32x4.load_slice(p_cur_m, i0 - 1u64)
-                        } else {
-                            std.simd.f32x4.from_array([0.0f32, p_cur_m[i0], p_cur_m[i0 + 1u64], p_cur_m[i0 + 2u64]])
-                        }
-                        sum = std.simd.f32x4.select(m0l, sum + p0l * coeff0_4, sum)
-                        denom = std.simd.f32x4.select(m0l, denom + coeff0_4, denom)
-                        // k = 0 hi
-                        let m0h = if x + 4u64 < sx {
-                            std.simd.f32x4.load_slice(solid_ok_ro, i0 + 1u64) > z4
-                        } else {
-                            std.simd.f32x4.from_array([solid_ok_ro[i0 + 1u64], solid_ok_ro[i0 + 2u64], solid_ok_ro[i0 + 3u64], 0.0f32]) > z4
-                        }
-                        let p0h = if x + 4u64 < sx {
-                            std.simd.f32x4.load_slice(p_cur_m, i0 + 1u64)
-                        } else {
-                            std.simd.f32x4.from_array([p_cur_m[i0 + 1u64], p_cur_m[i0 + 2u64], p_cur_m[i0 + 3u64], 0.0f32])
-                        }
-                        sum = std.simd.f32x4.select(m0h, sum + p0h * coeff0_4, sum)
-                        denom = std.simd.f32x4.select(m0h, denom + coeff0_4, denom)
-                        // k = 1 lo & hi
-                        if has_ylo {
-                            let m1l = std.simd.f32x4.load_slice(solid_ok_ro, i0 - st_y) > z4
-                            let p1l = std.simd.f32x4.load_slice(p_cur_m, i0 - st_y)
-                            sum = std.simd.f32x4.select(m1l, sum + p1l * coeff1_4, sum)
-                            denom = std.simd.f32x4.select(m1l, denom + coeff1_4, denom)
-                        }
-                        if has_yhi {
-                            let m1h = std.simd.f32x4.load_slice(solid_ok_ro, i0 + st_y) > z4
-                            let p1h = std.simd.f32x4.load_slice(p_cur_m, i0 + st_y)
-                            sum = std.simd.f32x4.select(m1h, sum + p1h * coeff1_4, sum)
-                            denom = std.simd.f32x4.select(m1h, denom + coeff1_4, denom)
-                        }
-                        // k = 2 lo & hi
-                        if nd == 3u64 {
-                            if has_zlo {
-                                let m2l = std.simd.f32x4.load_slice(solid_ok_ro, i0 - st_z) > z4
-                                let p2l = std.simd.f32x4.load_slice(p_cur_m, i0 - st_z)
-                                sum = std.simd.f32x4.select(m2l, sum + p2l * coeff2_4, sum)
-                                denom = std.simd.f32x4.select(m2l, denom + coeff2_4, denom)
-                            }
-                            if has_zhi {
-                                let m2h = std.simd.f32x4.load_slice(solid_ok_ro, i0 + st_z) > z4
-                                let p2h = std.simd.f32x4.load_slice(p_cur_m, i0 + st_z)
-                                sum = std.simd.f32x4.select(m2h, sum + p2h * coeff2_4, sum)
-                                denom = std.simd.f32x4.select(m2h, denom + coeff2_4, denom)
-                            }
-                        }
-                        let act = lv & (denom > z4)
-                        if act.any() {
-                            let p_old = std.simd.f32x4.load_slice(p_cur_m, i0)
-                            let d_old = std.simd.f32x4.load_slice(div_ro, i0)
-                            let safe_den = std.simd.f32x4.select(act, denom, one4)
-                            let next = (sum - d_old) / safe_den
-                            let diff = next - p_old
-                            let rv = std.simd.f32x4.select(act, (diff * denom).abs(), z4)
-                            res_max4 = res_max4.max(rv)
-                            let prev_out = std.simd.f32x4.load_slice(pres_m, i0)
-                            std.simd.f32x4.select(act, p_old + c82 * diff, prev_out).store_slice(mut pres_m, i0)
-                        }
-                    }
-                    x += 4u64
-                }
-                while x < sx {
-                    let i = row + x
-                    if live_ro[i] > 0.0f32 {
-                        let sum = 0.0f32
-                        let denom = 0.0f32
-                        if x > 0u64 && solid_ok_ro[i - 1u64] > 0.0f32 { sum = sum + p_cur_m[i - 1u64] * coeff0; denom = denom + coeff0 }
-                        if x + 1u64 < sx && solid_ok_ro[i + 1u64] > 0.0f32 { sum = sum + p_cur_m[i + 1u64] * coeff0; denom = denom + coeff0 }
-                        if has_ylo && solid_ok_ro[i - st_y] > 0.0f32 { sum = sum + p_cur_m[i - st_y] * coeff1; denom = denom + coeff1 }
-                        if has_yhi && solid_ok_ro[i + st_y] > 0.0f32 { sum = sum + p_cur_m[i + st_y] * coeff1; denom = denom + coeff1 }
-                        if nd == 3u64 {
-                            if has_zlo && solid_ok_ro[i - st_z] > 0.0f32 { sum = sum + p_cur_m[i - st_z] * coeff2; denom = denom + coeff2 }
-                            if has_zhi && solid_ok_ro[i + st_z] > 0.0f32 { sum = sum + p_cur_m[i + st_z] * coeff2; denom = denom + coeff2 }
-                        }
-                        if denom > 0.0f32 {
-                            let next = (sum - div_ro[i]) / denom
-                            let r_val = std.f32.abs((next - p_cur_m[i]) * denom)
-                            if r_val > res_sc { res_sc = r_val }
-                            pres_m[i] = p_cur_m[i] + 0.82f32 * (next - p_cur_m[i])
-                        }
-                    }
-                    x += 1u64
-                }
-            }
-        }
         let rm4 = res_max4.reduce_max()
         residual = if rm4 > res_sc { rm4 } else { res_sc }
-        let ic: u64 = 0u64
-        while ic + 4u64 <= n {
-            std.simd.f32x4.load_slice(pres_m, ic).store_slice(mut p_cur_m, ic)
-            ic += 4u64
-        }
-        while ic < n {
-            p_cur_m[ic] = pres_m[ic]
-            ic += 1u64
-        }
+        let tmp = p_in
+        p_in = p_out
+        p_out = tmp
     }
 
     let cells_m = reg.cells.items.slice_mut(0u64, n)
-    for i in 0u64..n {
-        cells_m[i].p = p_cur_m[i]
-    }
     let wall_ro = w.wall.view_of()
     let planar = a.planar()
-    for z in 0u64..sz {
+    for ri in 0u64..n_active_rows {
+        let z = ar_z[ri]
+        let y = ar_y[ri]
+        let row = ar_off[ri]
         let zlo_off = if z > 0u64 { st_z } else { 0u64 }
         let zhi_off = if z + 1u64 < sz { st_z } else { 0u64 }
-        let base_z = z * st_z
-        for y in 0u64..sy {
-            let ylo_off = if y > 0u64 { st_y } else { 0u64 }
-            let yhi_off = if y + 1u64 < sy { st_y } else { 0u64 }
-            let row = base_z + y * st_y
-            for x in 0u64..sx {
-                let i = row + x
-                if live_ro[i] == 0.0f32 { continue }
-                let v = cells_m[i].v
-                let pi_v = p_cur_m[i]
-                let clamp_bnd = !liquid || cells_m[i].d > 0.5f32
-                // k = 0
-                let lo0 = if x > 0u64 { i - 1u64 } else { i }
-                let hi0 = if x + 1u64 < sx { i + 1u64 } else { i }
-                let l0_sol = solid_ok_ro[lo0] == 0.0f32
-                let h0_sol = solid_ok_ro[hi0] == 0.0f32
-                let l0 = if l0_sol { pi_v } else { p_cur_m[lo0] }
-                let r0 = if h0_sol { pi_v } else { p_cur_m[hi0] }
-                v[0u64] = v[0u64] - (r0 - l0) * 0.5f32 / a.dx[0u64]
-                if clamp_bnd && ((lo0 == i && !open0_lo && v[0u64] < 0.0f32) || (hi0 == i && !open0_hi && v[0u64] > 0.0f32)) { v[0u64] = 0.0f32 }
-                if l0_sol { v[0u64] = wall_ro[lo0][0u64] }
-                if h0_sol { v[0u64] = wall_ro[hi0][0u64] }
-                // k = 1
-                let lo1 = i - ylo_off; let hi1 = i + yhi_off
-                let l1_sol = solid_ok_ro[lo1] == 0.0f32
-                let h1_sol = solid_ok_ro[hi1] == 0.0f32
-                let l1 = if l1_sol { pi_v } else { p_cur_m[lo1] }
-                let r1 = if h1_sol { pi_v } else { p_cur_m[hi1] }
-                v[1u64] = v[1u64] - (r1 - l1) * 0.5f32 / a.dx[1u64]
-                if clamp_bnd && ((lo1 == i && !open1_lo && v[1u64] < 0.0f32) || (hi1 == i && !open1_hi && v[1u64] > 0.0f32)) { v[1u64] = 0.0f32 }
-                if l1_sol { v[1u64] = wall_ro[lo1][1u64] }
-                if h1_sol { v[1u64] = wall_ro[hi1][1u64] }
-                // k = 2
-                if nd == 3u64 {
-                    let lo2 = i - zlo_off; let hi2 = i + zhi_off
-                    let l2_sol = solid_ok_ro[lo2] == 0.0f32
-                    let h2_sol = solid_ok_ro[hi2] == 0.0f32
-                    let l2 = if l2_sol { pi_v } else { p_cur_m[lo2] }
-                    let r2 = if h2_sol { pi_v } else { p_cur_m[hi2] }
-                    v[2u64] = v[2u64] - (r2 - l2) * 0.5f32 / a.dx[2u64]
-                    if clamp_bnd && ((lo2 == i && !open2_lo && v[2u64] < 0.0f32) || (hi2 == i && !open2_hi && v[2u64] > 0.0f32)) { v[2u64] = 0.0f32 }
-                    if l2_sol { v[2u64] = wall_ro[lo2][2u64] }
-                    if h2_sol { v[2u64] = wall_ro[hi2][2u64] }
-                }
-                if planar { v[2u64] = 0.0f32 }
-                cells_m[i].v = limit_vel(v, a, mut reg.stats)
+        let ylo_off = if y > 0u64 { st_y } else { 0u64 }
+        let yhi_off = if y + 1u64 < sy { st_y } else { 0u64 }
+        for x in 0u64..sx {
+            let i = row + x
+            let pi_v = p_in[i]
+            cells_m[i].p = pi_v
+            if live_ro[i] == 0.0f32 { continue }
+            let v = cells_m[i].v
+            let clamp_bnd = !liquid || cells_m[i].d > 0.5f32
+            // k = 0
+            let lo0 = if x > 0u64 { i - 1u64 } else { i }
+            let hi0 = if x + 1u64 < sx { i + 1u64 } else { i }
+            let l0_sol = solid_ok_ro[lo0] == 0.0f32
+            let h0_sol = solid_ok_ro[hi0] == 0.0f32
+            let l0 = if l0_sol { pi_v } else { p_in[lo0] }
+            let r0 = if h0_sol { pi_v } else { p_in[hi0] }
+            v[0u64] = v[0u64] - (r0 - l0) * 0.5f32 / a.dx[0u64]
+            if clamp_bnd && ((lo0 == i && !open0_lo && v[0u64] < 0.0f32) || (hi0 == i && !open0_hi && v[0u64] > 0.0f32)) { v[0u64] = 0.0f32 }
+            if l0_sol { v[0u64] = wall_ro[lo0][0u64] }
+            if h0_sol { v[0u64] = wall_ro[hi0][0u64] }
+            // k = 1
+            let lo1 = i - ylo_off; let hi1 = i + yhi_off
+            let l1_sol = solid_ok_ro[lo1] == 0.0f32
+            let h1_sol = solid_ok_ro[hi1] == 0.0f32
+            let l1 = if l1_sol { pi_v } else { p_in[lo1] }
+            let r1 = if h1_sol { pi_v } else { p_in[hi1] }
+            v[1u64] = v[1u64] - (r1 - l1) * 0.5f32 / a.dx[1u64]
+            if clamp_bnd && ((lo1 == i && !open1_lo && v[1u64] < 0.0f32) || (hi1 == i && !open1_hi && v[1u64] > 0.0f32)) { v[1u64] = 0.0f32 }
+            if l1_sol { v[1u64] = wall_ro[lo1][1u64] }
+            if h1_sol { v[1u64] = wall_ro[hi1][1u64] }
+            // k = 2
+            if nd == 3u64 {
+                let lo2 = i - zlo_off; let hi2 = i + zhi_off
+                let l2_sol = solid_ok_ro[lo2] == 0.0f32
+                let h2_sol = solid_ok_ro[hi2] == 0.0f32
+                let l2 = if l2_sol { pi_v } else { p_in[lo2] }
+                let r2 = if h2_sol { pi_v } else { p_in[hi2] }
+                v[2u64] = v[2u64] - (r2 - l2) * 0.5f32 / a.dx[2u64]
+                if clamp_bnd && ((lo2 == i && !open2_lo && v[2u64] < 0.0f32) || (hi2 == i && !open2_hi && v[2u64] > 0.0f32)) { v[2u64] = 0.0f32 }
+                if l2_sol { v[2u64] = wall_ro[lo2][2u64] }
+                if h2_sol { v[2u64] = wall_ro[hi2][2u64] }
             }
+            if planar { v[2u64] = 0.0f32 }
+            cells_m[i].v = limit_vel(v, a, mut reg.stats)
         }
     }
     reg.stats.residual = residual
@@ -1164,6 +1278,7 @@ priv fn FluidRegion.project_flip(mut reg: FluidRegion, mut w: Work) {
 }
 
 @deterministic
+@overflow(wrap)
 priv fn FluidRegion.deposit(mut reg: FluidRegion, w: Work) {
     let a = reg.domain
     let n = a.cells
@@ -1222,11 +1337,17 @@ priv fn FluidRegion.deposit(mut reg: FluidRegion, w: Work) {
 }
 
 @deterministic
+@overflow(wrap)
 priv fn FluidRegion.move_particles(mut reg: FluidRegion, w: Work, dt: f32) {
     let a = reg.domain
     let floor = reg.ledger.reservoir.to_f32() / max_f32(a.size[0u64] * a.size[2u64], 1.0e-6f32)
+    let parcels_m = reg.parcels.items.slice_mut(0u64, a.count)
+    let cells_ro = reg.cells.view_of()
+    let prior_ro = w.prior.view_of()
+    let wall_ro = w.wall.view_of()
+    let planar = a.planar()
     for slot in 0u64..a.count {
-        let p = reg.parcels[slot]
+        let p = parcels_m[slot]
         if p.m <= 0.0f32 { continue }
         let s = a.stencil(p.x)
         let delta = ZERO
@@ -1236,9 +1357,9 @@ priv fn FluidRegion.move_particles(mut reg: FluidRegion, w: Work, dt: f32) {
         for j in 0u64..s.n {
             let i = s.i[j]
             let weight = s.w[j]
-            let c = reg.cells[i]
+            let c = cells_ro[i]
             if c.solid != 0.0f32 { continue }
-            delta = v_add(delta, v_mul(v_sub(c.v, w.prior[i]), weight))
+            delta = v_add(delta, v_mul(v_sub(c.v, prior_ro[i]), weight))
             pic = v_add(pic, v_mul(c.v, weight))
             sum = sum + weight
             fill = fill + weight * c.d
@@ -1249,7 +1370,7 @@ priv fn FluidRegion.move_particles(mut reg: FluidRegion, w: Work, dt: f32) {
         let velocity = v_add(v_mul(flip, 1.0f32 - blend), v_mul(pic, blend * norm))
         p.v = limit_vel(velocity, a, mut reg.stats)
         let q = v_add(p.x, v_mul(p.v, dt))
-        if a.planar() {
+        if planar {
             q[2u64] = a.size[2u64] * 0.5f32
             p.v[2u64] = 0.0f32
         }
@@ -1269,28 +1390,28 @@ priv fn FluidRegion.move_particles(mut reg: FluidRegion, w: Work, dt: f32) {
             p.v[k] = p.v[k] * -0.12f32
         }
         if p.m <= 0.0f32 {
-            reg.parcels[slot] = p
+            parcels_m[slot] = p
             continue
         }
         let i = a.index(q)
-        if reg.cells[i].solid != 0.0f32 {
+        if cells_ro[i].solid != 0.0f32 {
             let candidate = p.x
             for k in 0u64..3u64 {
                 let prior = candidate[k]
                 candidate[k] = q[k]
-                if reg.cells[a.index(candidate)].solid != 0.0f32 {
-                    p.v[k] = w.wall[i][k]
+                if cells_ro[a.index(candidate)].solid != 0.0f32 {
+                    p.v[k] = wall_ro[i][k]
                     candidate[k] = prior
                 }
             }
-            if reg.cells[a.index(candidate)].solid != 0.0f32 {
+            if cells_ro[a.index(candidate)].solid != 0.0f32 {
                 let found = for k in 0u64..3u64 {
                     let (lo, hi) = a.links(i, k)
-                    if reg.cells[lo].solid == 0.0f32 {
+                    if cells_ro[lo].solid == 0.0f32 {
                         candidate = a.point(lo)
                         break true
                     }
-                    if reg.cells[hi].solid == 0.0f32 {
+                    if cells_ro[hi].solid == 0.0f32 {
                         candidate = a.point(hi)
                         break true
                     }
@@ -1302,7 +1423,7 @@ priv fn FluidRegion.move_particles(mut reg: FluidRegion, w: Work, dt: f32) {
             q = candidate
         }
         p.x = q
-        reg.parcels[slot] = p
+        parcels_m[slot] = p
     }
 }
 

@@ -416,8 +416,138 @@ priv struct ObjGroupBucket {
     corners: Vec<ObjCorner>
 }
 
-priv fn resolve_obj_index(tok: str, count: u64) -> u32 fails { ImportError } {
-    let i = parse_i64_strict(tok)?
+@inline
+priv fn obj_is_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 12u8
+}
+
+@inline @overflow(wrap)
+priv fn obj_corner_hash(c: ObjCorner) -> u64 {
+    let h: u64 = 14695981039346656037u64
+    h = (h ^ c.v.to_u64()) * 1099511628211u64
+    h = (h ^ c.t.to_u64()) * 1099511628211u64
+    h = (h ^ c.n.to_u64()) * 1099511628211u64
+    h = (h ^ c.tag.to_u64()) * 1099511628211u64
+    h ^ (h >> 33u64)
+}
+
+@inline @overflow(wrap)
+priv fn obj_u64_hash(k: u64) -> u64 {
+    let h = k ^ (k >> 30u64)
+    h = h * 0xbf58_476d_1ce4_e5b9u64
+    h = h ^ (h >> 27u64)
+    h = h * 0x94d0_49bb_1331_11ebu64
+    h ^ (h >> 31u64)
+}
+
+priv const OBJ_POW10_F64: [f64; 23] = [
+    1.0, 10.0, 100.0, 1000.0, 10000.0, 100000.0, 1000000.0, 10000000.0,
+    100000000.0, 1000000000.0, 10000000000.0, 100000000000.0, 1000000000000.0,
+    10000000000000.0, 100000000000000.0, 1000000000000000.0, 10000000000000000.0,
+    100000000000000000.0, 1000000000000000000.0, 10000000000000000000.0,
+    100000000000000000000.0, 1000000000000000000000.0, 10000000000000000000000.0,
+]
+
+/// Zero-alloc fast exact ASCII decimal -> f32 parser (0-ULP identical to `std.num.parse_f64().to_f32()`).
+/// Every integer < 10^15 and every 10^k (0 <= k <= 22) is exact in IEEE-754 f64, so `mant / 10^k`
+/// is correctly rounded to 53-bit f64, bit-identical to `std.num.parse_f64(tok).to_f32()`.
+@overflow(wrap)
+priv fn parse_f32_bytes(raw: [u8], s: u64, e: u64) -> f32 fails { ImportError } {
+    if s >= e { fail .InvalidData { reason: "empty float token" } }
+    let i = s
+    let neg = false
+    let c0 = raw[i]
+    if c0 == 45u8 { neg = true; i += 1u64 }
+    else if c0 == 43u8 { i += 1u64 }
+    if i >= e {
+        return parse_f32_finite(std.text.from_utf8_lossy(raw[s..e]))?
+    }
+    let mant: u64 = 0u64
+    let digits: u64 = 0u64
+    let sig_digits: u64 = 0u64
+    let frac_digits: i64 = 0i64
+    let seen_dot = false
+    let fallback = false
+    while i < e {
+        let ch = raw[i]
+        if ch >= 48u8 && ch <= 57u8 {
+            let d = (ch - 48u8).to_u64()
+            digits += 1u64
+            if seen_dot { frac_digits += 1i64 }
+            if sig_digits > 0u64 || d != 0u64 {
+                sig_digits += 1u64
+                if sig_digits > 15u64 { fallback = true; break }
+                mant = mant * 10u64 + d
+            }
+        } else if ch == 46u8 && !seen_dot {
+            seen_dot = true
+        } else if (ch == 101u8 || ch == 69u8) && digits > 0u64 {
+            i += 1u64
+            let eneg = false
+            if i < e {
+                if raw[i] == 45u8 { eneg = true; i += 1u64 }
+                else if raw[i] == 43u8 { i += 1u64 }
+            }
+            if i >= e { fallback = true; break }
+            let ev: i64 = 0i64
+            while i < e {
+                let ec = raw[i]
+                if ec < 48u8 || ec > 57u8 { fallback = true; break }
+                ev = ev * 10i64 + (ec - 48u8).to_i64()
+                if ev > 22i64 { fallback = true; break }
+                i += 1u64
+            }
+            if fallback { break }
+            let signed_e = if eneg { -ev } else { ev }
+            frac_digits -= signed_e
+            break
+        } else {
+            fallback = true
+            break
+        }
+        i += 1u64
+    }
+    if fallback || digits == 0u64 || frac_digits < -22i64 || frac_digits > 22i64 {
+        return parse_f32_finite(std.text.from_utf8_lossy(raw[s..e]))?
+    }
+    let v = if frac_digits >= 0i64 {
+        mant.to_f64() / OBJ_POW10_F64[frac_digits.to_u64()]
+    } else {
+        mant.to_f64() * OBJ_POW10_F64[(-frac_digits).to_u64()]
+    }
+    let f = if neg { (-v).to_f32() } else { v.to_f32() }
+    if !std.f32.is_finite(f) {
+        return parse_f32_finite(std.text.from_utf8_lossy(raw[s..e]))?
+    }
+    f
+}
+
+@overflow(wrap)
+priv fn parse_i64_bytes(raw: [u8], s: u64, e: u64) -> i64 fails { ImportError } {
+    if s >= e { fail .InvalidData { reason: "empty integer token" } }
+    let i = s
+    let neg = false
+    let c0 = raw[i]
+    if c0 == 45u8 { neg = true; i += 1u64 }
+    else if c0 == 43u8 { i += 1u64 }
+    if i >= e || e - i > 18u64 {
+        return parse_i64_strict(std.text.from_utf8_lossy(raw[s..e]))?
+    }
+    let acc: i64 = 0i64
+    while i < e {
+        let ch = raw[i]
+        if ch < 48u8 || ch > 57u8 {
+            return parse_i64_strict(std.text.from_utf8_lossy(raw[s..e]))?
+        }
+        acc = acc * 10i64 + (ch - 48u8).to_i64()
+        i += 1u64
+    }
+    if neg { -acc } else { acc }
+}
+
+@inline
+priv fn resolve_obj_index_bytes(raw: [u8], s: u64, e: u64, count: u64) -> u32 fails { ImportError } {
+    let i = parse_i64_bytes(raw, s, e)?
     let resolved = if i < 0i64 { count.to_i64() + i } else { i - 1i64 }
     if i == 0i64 || resolved < 0i64 || resolved >= count.to_i64() {
         fail .ValidationFailed { reason: "OBJ face index ${i} outside 1..=${count}" }
@@ -425,42 +555,111 @@ priv fn resolve_obj_index(tok: str, count: u64) -> u32 fails { ImportError } {
     resolved.to_u32()
 }
 
-priv fn parse_obj_corner(tok: str, v_count: u64, vt_count: u64, vn_count: u64) -> ObjCorner fails { ImportError } {
-    let raw: [u8] = tok
-    let slash1: Option<u64> = .None
-    let slash2: Option<u64> = .None
-    for k in 0u64..raw.len() {
+@inline
+priv fn parse_obj_corner_bytes(raw: [u8], s: u64, e: u64, v_count: u64, vt_count: u64, vn_count: u64) -> ObjCorner fails { ImportError } {
+    let slash1: u64 = e
+    let slash2: u64 = e
+    let k = s
+    while k < e {
         if raw[k] == 47u8 {
-            if slash1 is .None {
-                slash1 = .Some(k)
-            } else if slash2 is .None {
-                slash2 = .Some(k)
+            if slash1 == e {
+                slash1 = k
+            } else if slash2 == e {
+                slash2 = k
             } else {
                 fail .InvalidFormat { reason: "OBJ face corner has more than three indices" }
             }
         }
+        k += 1u64
     }
-    match slash1 {
-        .None => ObjCorner { v: resolve_obj_index(tok, v_count)?, t: OBJ_NONE, n: OBJ_NONE, tag: 0u32 }
-        .Some(s1) => {
-            let v_str = std.text.from_utf8_lossy(raw[0u64..s1])
-            let v = resolve_obj_index(v_str, v_count)?
-            match slash2 {
-                .None => {
-                    let t_str = std.text.from_utf8_lossy(raw[s1 + 1u64..raw.len()])
-                    let t = if t_str.is_empty() { OBJ_NONE } else { resolve_obj_index(t_str, vt_count)? }
-                    ObjCorner { v, t, n: OBJ_NONE, tag: 0u32 }
-                }
-                .Some(s2) => {
-                    let t_str = std.text.from_utf8_lossy(raw[s1 + 1u64..s2])
-                    let n_str = std.text.from_utf8_lossy(raw[s2 + 1u64..raw.len()])
-                    let t = if t_str.is_empty() { OBJ_NONE } else { resolve_obj_index(t_str, vt_count)? }
-                    let n = if n_str.is_empty() { OBJ_NONE } else { resolve_obj_index(n_str, vn_count)? }
-                    ObjCorner { v, t, n, tag: 0u32 }
-                }
-            }
+    if slash1 == e {
+        return ObjCorner { v: resolve_obj_index_bytes(raw, s, e, v_count)?, t: OBJ_NONE, n: OBJ_NONE, tag: 0u32 }
+    }
+    let v = resolve_obj_index_bytes(raw, s, slash1, v_count)?
+    if slash2 == e {
+        let t = if slash1 + 1u64 >= e { OBJ_NONE } else { resolve_obj_index_bytes(raw, slash1 + 1u64, e, vt_count)? }
+        return ObjCorner { v, t, n: OBJ_NONE, tag: 0u32 }
+    }
+    let t = if slash1 + 1u64 >= slash2 { OBJ_NONE } else { resolve_obj_index_bytes(raw, slash1 + 1u64, slash2, vt_count)? }
+    let n = if slash2 + 1u64 >= e { OBJ_NONE } else { resolve_obj_index_bytes(raw, slash2 + 1u64, e, vn_count)? }
+    ObjCorner { v, t, n, tag: 0u32 }
+}
+
+/// Open-addressed hash map for `(v << 32) | sg -> smooth normal sum` (O(1) insert/lookup).
+priv struct ObjSmoothMap {
+    slots: Vec<u32>
+    keys: Vec<u64>
+    vals: Vec<pe_math.Vec3>
+}
+
+priv fn ObjSmoothMap.new() -> ObjSmoothMap {
+    ObjSmoothMap {
+        slots: Vec.new<u32>()
+        keys: Vec.new<u64>()
+        vals: Vec.new<pe_math.Vec3>()
+    }
+}
+
+@overflow(wrap)
+priv fn ObjSmoothMap.grow(mut m: ObjSmoothMap) {
+    let new_cap = if m.slots.is_empty() { 256u64 } else { m.slots.len() * 2u64 }
+    let mask = new_cap - 1u64
+    let new_slots = Vec.filled<u32>(new_cap, 0xffff_ffffu32)
+    let ns_m = new_slots.items.slice_mut(0u64, new_cap)
+    let kv = m.keys.view_of()
+    for i in 0u64..kv.len() {
+        let sl = obj_u64_hash(kv[i]) & mask
+        while ns_m[sl] != 0xffff_ffffu32 { sl = (sl + 1u64) & mask }
+        ns_m[sl] = i.to_u32()
+    }
+    m.slots = move new_slots
+}
+
+@overflow(wrap)
+priv fn ObjSmoothMap.add(mut m: ObjSmoothMap, key: u64, delta: pe_math.Vec3) {
+    if m.slots.is_empty() || (m.keys.len() + 1u64) * 2u64 >= m.slots.len() {
+        m.grow()
+    }
+    let mask = m.slots.len() - 1u64
+    let sl = obj_u64_hash(key) & mask
+    loop {
+        let idx = m.slots[sl]
+        if idx == 0xffff_ffffu32 {
+            let nid = m.keys.len().to_u32()
+            m.keys.push(key)
+            m.vals.push(delta)
+            m.slots[sl] = nid
+            return
         }
+        if m.keys[idx.to_u64()] == key {
+            m.vals[idx.to_u64()] = m.vals[idx.to_u64()].add(delta)
+            return
+        }
+        sl = (sl + 1u64) & mask
     }
+}
+
+@overflow(wrap)
+priv fn ObjSmoothMap.get_or(m: ObjSmoothMap, key: u64, fallback: pe_math.Vec3) -> pe_math.Vec3 {
+    if m.slots.is_empty() { return fallback }
+    let mask = m.slots.len() - 1u64
+    let sl = obj_u64_hash(key) & mask
+    loop {
+        let idx = m.slots[sl]
+        if idx == 0xffff_ffffu32 { return fallback }
+        if m.keys[idx.to_u64()] == key { return m.vals[idx.to_u64()] }
+        sl = (sl + 1u64) & mask
+    }
+}
+
+@inline
+priv fn obj_bytes_eq_lit(raw: [u8], s: u64, e: u64, lit: str) -> bool {
+    let lb: [u8] = lit
+    if e - s != lb.len() { return false }
+    for k in 0u64..lb.len() {
+        if raw[s + k] != lb[k] { return false }
+    }
+    true
 }
 
 /// Parses a Wavefront OBJ file (plus optional companion MTL files via `archive`) into `ImportedScene`.
@@ -473,22 +672,24 @@ pub fn parse_obj_scene(
     if bytes.len() > limits.max_file_bytes {
         fail .LimitExceeded { reason: "OBJ file exceeds limit" }
     }
-    let lines = split_logical_lines(bytes)?
-    let positions = Vec.new<pe_math.Vec3>()
+    let n_bytes = bytes.len()
+    let est_verts = n_bytes / 120u64 + 16u64
+    let positions = Vec.with_capacity<pe_math.Vec3>(est_verts)
     let colors = Vec.new<[u8; 3]>()
-    let uvs = Vec.new<pe_math.Vec2>()
-    let normals = Vec.new<pe_math.Vec3>()
+    let uvs = Vec.with_capacity<pe_math.Vec2>(est_verts)
+    let normals = Vec.with_capacity<pe_math.Vec3>(256u64)
     let part_names = Vec.new<str>()
     let mat_names = Vec.new<str>()
     let mtl_libs = Vec.new<str>()
     let buckets = Vec.new<ObjGroupBucket>()
 
-    // Smooth normal accumulators keyed by (v, smoothing_group) stored in sorted search or flat list
-    let smooth_keys = Vec.new<u64>() // (v << 32) | sg
-    let smooth_vals = Vec.new<pe_math.Vec3>()
+    let smooth_map = ObjSmoothMap.new()
 
     let cur_part: Option<u32> = .None
     let cur_mat: Option<u32> = .None
+    let last_bucket_part: u32 = 0xffff_ffffu32
+    let last_bucket_mat: u32 = 0xffff_ffffu32
+    let last_bucket_idx: u64 = 0u64
     let smoothing: u32 = 0u32
     let tri_total: u64 = 0u64
     let skipped_lines: bool = false
@@ -496,186 +697,340 @@ pub fn parse_obj_scene(
     let skipped_freeform: bool = false
     let fanned: bool = false
 
-    let face_corners = Vec.new<ObjCorner>()
-    let face_pts = Vec.new<pe_math.Vec3>()
-    let tri_order = Vec.new<[u64; 3]>()
+    let face_corners = Vec.with_capacity<ObjCorner>(8u64)
+    let face_pts = Vec.with_capacity<pe_math.Vec3>(8u64)
+    let tri_order = Vec.with_capacity<[u64; 3]>(8u64)
+    let cont_buf = Vec.new<u8>()
+    let tok_s = Vec.with_capacity<u64>(16u64)
+    let tok_e = Vec.with_capacity<u64>(16u64)
 
-    for li in 0u64..lines.len() {
-        if (li & 127u64) == 0u64 { std.fuel.charge(1u64) }
-        let (key, rest) = split_key_rest(lines[li])
-        if key == "v" {
-            let toks = str_split_ws(rest)
-            if toks.len() < 3u64 { fail .InvalidData { reason: "OBJ vertex needs at least 3 coordinates" } }
-            let x = parse_f32_finite(toks[0u64])?
-            let y = parse_f32_finite(toks[1u64])?
-            let z = parse_f32_finite(toks[2u64])?
-            positions.push(pe_math.Vec3.new(x, y, z))
-            if toks.len() >= 6u64 {
-                while colors.len() + 1u64 < positions.len() { colors.push([255u8, 255u8, 255u8]) }
-                let cr = pe_math.f32_clamp(parse_f32_finite(toks[3u64])?, 0.0f32, 1.0f32)
-                let cg = pe_math.f32_clamp(parse_f32_finite(toks[4u64])?, 0.0f32, 1.0f32)
-                let cb = pe_math.f32_clamp(parse_f32_finite(toks[5u64])?, 0.0f32, 1.0f32)
-                colors.push([
-                    std.f32.round(cr * 255.0f32).to_u8(),
-                    std.f32.round(cg * 255.0f32).to_u8(),
-                    std.f32.round(cb * 255.0f32).to_u8(),
-                ])
-            } else if !colors.is_empty() {
-                colors.push([255u8, 255u8, 255u8])
+    let pos: u64 = 0u64
+    let line_num: u64 = 0u64
+    while pos <= n_bytes {
+        let lstart = pos
+        while pos < n_bytes && bytes[pos] != 10u8 { pos += 1u64 }
+        let lend = pos
+        if lend - lstart > OBJ_MAX_LINE {
+            fail .LimitExceeded { reason: "OBJ/MTL line exceeds 1 MiB" }
+        }
+        // Trim trailing CR/spaces/tabs to detect backslash line continuation
+        let tend = lend
+        while tend > lstart && (bytes[tend - 1u64] == 13u8 || bytes[tend - 1u64] == 32u8 || bytes[tend - 1u64] == 9u8) {
+            tend -= 1u64
+        }
+        if tend > lstart && bytes[tend - 1u64] == 92u8 {
+            push_bytes(mut cont_buf, bytes[lstart..tend - 1u64])
+            cont_buf.push(32u8)
+            if cont_buf.len() > OBJ_MAX_LINE {
+                fail .LimitExceeded { reason: "continued OBJ/MTL line exceeds 1 MiB" }
             }
-        } else if key == "vt" {
-            let toks = str_split_ws(rest)
-            if toks.is_empty() { fail .InvalidData { reason: "OBJ vt needs at least 1 coordinate" } }
-            let u = parse_f32_finite(toks[0u64])?
-            let v = if toks.len() >= 2u64 { parse_f32_finite(toks[1u64])? } else { 0.0f32 }
-            uvs.push(pe_math.Vec2.new(u, v))
-        } else if key == "vn" {
-            let toks = str_split_ws(rest)
-            if toks.len() < 3u64 { fail .InvalidData { reason: "OBJ vn needs 3 coordinates" } }
-            normals.push(pe_math.Vec3.new(
-                parse_f32_finite(toks[0u64])?,
-                parse_f32_finite(toks[1u64])?,
-                parse_f32_finite(toks[2u64])?,
-            ))
-        } else if key == "o" || key == "g" {
-            let pname = if rest.is_empty() { "default" } else { rest }
-            let found: Option<u32> = .None
-            for k in 0u64..part_names.len() {
-                if part_names[k] == pname { found = .Some(k.to_u32()); break }
-            }
-            cur_part = match found {
-                .Some(idx) => .Some(idx)
-                .None => {
-                    part_names.push(move pname)
-                    .Some((part_names.len() - 1u64).to_u32())
-                }
-            }
-        } else if key == "usemtl" {
-            let mname = if rest.is_empty() { "default" } else { rest }
-            let found: Option<u32> = .None
-            for k in 0u64..mat_names.len() {
-                if mat_names[k] == mname { found = .Some(k.to_u32()); break }
-            }
-            cur_mat = match found {
-                .Some(idx) => .Some(idx)
-                .None => {
-                    mat_names.push(move mname)
-                    .Some((mat_names.len() - 1u64).to_u32())
-                }
-            }
-        } else if key == "s" {
-            let low = ascii_lower(rest)
-            if low.is_empty() || low == "off" || low == "0" {
-                smoothing = 0u32
-            } else {
-                let sg = parse_u64_strict(rest)?
-                if sg >= OBJ_FLAT_BIT.to_u64() { fail .InvalidData { reason: "invalid OBJ smoothing group" } }
-                smoothing = sg.to_u32()
-            }
-        } else if key == "mtllib" {
-            if !rest.is_empty() { mtl_libs.push(rest.clone()) }
-        } else if key == "f" {
-            let toks = str_split_ws(rest)
-            if toks.len() < 3u64 { fail .InvalidData { reason: "OBJ face needs at least 3 corners" } }
-            if toks.len() > OBJ_MAX_CORNERS { fail .LimitExceeded { reason: "OBJ face exceeds corner limit" } }
-            face_corners.clear()
-            face_pts.clear()
-            for ti in 0u64..toks.len() {
-                let c = parse_obj_corner(toks[ti], positions.len(), uvs.len(), normals.len())?
-                face_pts.push(positions[c.v.to_u64()])
-                face_corners.push(c)
-            }
-            let new_tris = face_corners.len() - 2u64
-            if tri_total + new_tris > limits.max_triangles {
-                fail .LimitExceeded { reason: "OBJ exceeds triangle limit" }
-            }
-            if !triangulate_polygon(face_pts.view_of(), mut tri_order) { fanned = true }
+            if pos == n_bytes { break }
+            pos += 1u64
+            continue
+        }
 
-            // Smoothing group Newell normal contribution
-            if smoothing != 0u32 {
-                let has_unauthored = for ci in 0u64..face_corners.len() {
-                    if face_corners[ci].n == OBJ_NONE { break true }
-                } else { false }
-                if has_unauthored {
-                    let fnorm = pe_math.Vec3.zero()
-                    let fc = face_pts.len()
-                    for ci in 0u64..fc {
-                        let a = face_pts[ci]
-                        let b = face_pts[(ci + 1u64) % fc]
-                        fnorm = fnorm.add(pe_math.Vec3.new(
-                            (a.y - b.y) * (a.z + b.z),
-                            (a.z - b.z) * (a.x + b.x),
-                            (a.x - b.x) * (a.y + b.y),
-                        ))
+        // Zero-copy slice in the normal (non-continued) case!
+        let use_cont = !cont_buf.is_empty()
+        if use_cont {
+            push_bytes(mut cont_buf, bytes[lstart..tend])
+        }
+        let line_raw: [u8] = if use_cont { cont_buf.view_of() } else { bytes[lstart..tend] }
+        let ln = line_raw.len()
+        // Trim leading whitespace
+        let a: u64 = 0u64
+        while a < ln && obj_is_ws(line_raw[a]) { a += 1u64 }
+        // Strip `#` comment at start or after ASCII whitespace
+        let b = ln
+        let ck = a
+        while ck < ln {
+            if line_raw[ck] == 35u8 && (ck == a || obj_is_ws(line_raw[ck - 1u64])) {
+                b = ck
+                break
+            }
+            ck += 1u64
+        }
+        while b > a && obj_is_ws(line_raw[b - 1u64]) { b -= 1u64 }
+
+        if a < b {
+            line_num += 1u64
+            if (line_num & 255u64) == 0u64 { std.fuel.charge(1u64) }
+            // Split key [a..ke] and rest [rs..b]
+            let ke = a
+            while ke < b && !obj_is_ws(line_raw[ke]) { ke += 1u64 }
+            let rs = ke
+            while rs < b && obj_is_ws(line_raw[rs]) { rs += 1u64 }
+            let klen = ke - a
+            let k0 = line_raw[a]
+
+            if klen == 1u64 && k0 == 118u8 {
+                // "v" — register-direct fast path for standard 3-float vertex
+                let cur = rs
+                let s0 = cur; while cur < b && !obj_is_ws(line_raw[cur]) { cur += 1u64 }; let e0 = cur
+                while cur < b && obj_is_ws(line_raw[cur]) { cur += 1u64 }
+                let s1 = cur; while cur < b && !obj_is_ws(line_raw[cur]) { cur += 1u64 }; let e1 = cur
+                while cur < b && obj_is_ws(line_raw[cur]) { cur += 1u64 }
+                let s2 = cur; while cur < b && !obj_is_ws(line_raw[cur]) { cur += 1u64 }; let e2 = cur
+                if s2 >= e2 { fail .InvalidData { reason: "OBJ vertex needs at least 3 coordinates" } }
+                let x = parse_f32_bytes(line_raw, s0, e0)?
+                let y = parse_f32_bytes(line_raw, s1, e1)?
+                let z = parse_f32_bytes(line_raw, s2, e2)?
+                positions.push(pe_math.Vec3.new(x, y, z))
+                while cur < b && obj_is_ws(line_raw[cur]) { cur += 1u64 }
+                if cur < b {
+                    let s3 = cur; while cur < b && !obj_is_ws(line_raw[cur]) { cur += 1u64 }; let e3 = cur
+                    while cur < b && obj_is_ws(line_raw[cur]) { cur += 1u64 }
+                    let s4 = cur; while cur < b && !obj_is_ws(line_raw[cur]) { cur += 1u64 }; let e4 = cur
+                    while cur < b && obj_is_ws(line_raw[cur]) { cur += 1u64 }
+                    let s5 = cur; while cur < b && !obj_is_ws(line_raw[cur]) { cur += 1u64 }; let e5 = cur
+                    if s5 < e5 {
+                        while colors.len() + 1u64 < positions.len() { colors.push([255u8, 255u8, 255u8]) }
+                        let cr = pe_math.f32_clamp(parse_f32_bytes(line_raw, s3, e3)?, 0.0f32, 1.0f32)
+                        let cg = pe_math.f32_clamp(parse_f32_bytes(line_raw, s4, e4)?, 0.0f32, 1.0f32)
+                        let cb = pe_math.f32_clamp(parse_f32_bytes(line_raw, s5, e5)?, 0.0f32, 1.0f32)
+                        colors.push([
+                            std.f32.round(cr * 255.0f32).to_u8(),
+                            std.f32.round(cg * 255.0f32).to_u8(),
+                            std.f32.round(cb * 255.0f32).to_u8(),
+                        ])
+                    } else if !colors.is_empty() {
+                        colors.push([255u8, 255u8, 255u8])
                     }
-                    for ci in 0u64..face_corners.len() {
-                        if face_corners[ci].n == OBJ_NONE {
-                            let skey = (face_corners[ci].v.to_u64() << 32u64) | smoothing.to_u64()
-                            let sfound = for si in 0u64..smooth_keys.len() {
-                                if smooth_keys[si] == skey {
-                                    smooth_vals[si] = smooth_vals[si].add(fnorm)
-                                    break true
+                } else if !colors.is_empty() {
+                    colors.push([255u8, 255u8, 255u8])
+                }
+            } else if klen == 1u64 && k0 == 102u8 {
+                // "f"
+                let cur = rs
+                let v_cnt = positions.len()
+                let vt_cnt = uvs.len()
+                let vn_cnt = normals.len()
+                // Register-direct scan of first 3 corners
+                let fs0 = cur; while cur < b && !obj_is_ws(line_raw[cur]) { cur += 1u64 }; let fe0 = cur
+                while cur < b && obj_is_ws(line_raw[cur]) { cur += 1u64 }
+                let fs1 = cur; while cur < b && !obj_is_ws(line_raw[cur]) { cur += 1u64 }; let fe1 = cur
+                while cur < b && obj_is_ws(line_raw[cur]) { cur += 1u64 }
+                let fs2 = cur; while cur < b && !obj_is_ws(line_raw[cur]) { cur += 1u64 }; let fe2 = cur
+                while cur < b && obj_is_ws(line_raw[cur]) { cur += 1u64 }
+                if fs2 >= fe2 { fail .InvalidData { reason: "OBJ face needs at least 3 corners" } }
+                let c0 = parse_obj_corner_bytes(line_raw, fs0, fe0, v_cnt, vt_cnt, vn_cnt)?
+                let c1 = parse_obj_corner_bytes(line_raw, fs1, fe1, v_cnt, vt_cnt, vn_cnt)?
+                let c2 = parse_obj_corner_bytes(line_raw, fs2, fe2, v_cnt, vt_cnt, vn_cnt)?
+                let is_tri_only = cur >= b
+
+                // Resolve active (part, mat) bucket with O(1) fast cache
+                let pid = match cur_part {
+                    .Some(p) => p
+                    .None => {
+                        part_names.push("default")
+                        let p = (part_names.len() - 1u64).to_u32()
+                        cur_part = .Some(p)
+                        p
+                    }
+                }
+                let mid = match cur_mat {
+                    .Some(m) => m
+                    .None => {
+                        mat_names.push("default")
+                        let m = (mat_names.len() - 1u64).to_u32()
+                        cur_mat = .Some(m)
+                        m
+                    }
+                }
+                let target_bi = if pid == last_bucket_part && mid == last_bucket_mat {
+                    last_bucket_idx
+                } else {
+                    let found_bi: Option<u64> = .None
+                    for bi in 0u64..buckets.len() {
+                        if buckets[bi].part_idx == pid && buckets[bi].mat_idx == mid {
+                            found_bi = .Some(bi)
+                            break
+                        }
+                    }
+                    let tbi = match found_bi {
+                        .Some(bi) => bi
+                        .None => {
+                            buckets.push(ObjGroupBucket {
+                                part_idx: pid
+                                mat_idx: mid
+                                corners: Vec.with_capacity<ObjCorner>(est_verts * 6u64)
+                            })
+                            buckets.len() - 1u64
+                        }
+                    }
+                    last_bucket_part = pid
+                    last_bucket_mat = mid
+                    last_bucket_idx = tbi
+                    tbi
+                }
+
+                if is_tri_only {
+                    if tri_total + 1u64 > limits.max_triangles {
+                        fail .LimitExceeded { reason: "OBJ exceeds triangle limit" }
+                    }
+                    if smoothing != 0u32 && (c0.n == OBJ_NONE || c1.n == OBJ_NONE || c2.n == OBJ_NONE) {
+                        let p0 = positions[c0.v.to_u64()]
+                        let p1 = positions[c1.v.to_u64()]
+                        let p2 = positions[c2.v.to_u64()]
+                        let fnorm = pe_math.Vec3.new(
+                            (p0.y - p1.y) * (p0.z + p1.z) + (p1.y - p2.y) * (p1.z + p2.z) + (p2.y - p0.y) * (p2.z + p0.z),
+                            (p0.z - p1.z) * (p0.x + p1.x) + (p1.z - p2.z) * (p1.x + p2.x) + (p2.z - p0.z) * (p2.x + p0.x),
+                            (p0.x - p1.x) * (p0.y + p1.y) + (p1.x - p2.x) * (p1.y + p2.y) + (p2.x - p0.x) * (p2.y + p0.y),
+                        )
+                        if c0.n == OBJ_NONE { smooth_map.add((c0.v.to_u64() << 32u64) | smoothing.to_u64(), fnorm) }
+                        if c1.n == OBJ_NONE { smooth_map.add((c1.v.to_u64() << 32u64) | smoothing.to_u64(), fnorm) }
+                        if c2.n == OBJ_NONE { smooth_map.add((c2.v.to_u64() << 32u64) | smoothing.to_u64(), fnorm) }
+                    }
+                    let tag = if smoothing == 0u32 { OBJ_FLAT_BIT | tri_total.to_u32() } else { smoothing }
+                    if c0.n == OBJ_NONE { c0.tag = tag }
+                    if c1.n == OBJ_NONE { c1.tag = tag }
+                    if c2.n == OBJ_NONE { c2.tag = tag }
+                    buckets[target_bi].corners.push(c0)
+                    buckets[target_bi].corners.push(c1)
+                    buckets[target_bi].corners.push(c2)
+                    tri_total += 1u64
+                } else {
+                    face_corners.clear()
+                    face_corners.push(c0); face_corners.push(c1); face_corners.push(c2)
+                    while cur < b {
+                        let ts = cur
+                        while cur < b && !obj_is_ws(line_raw[cur]) { cur += 1u64 }
+                        face_corners.push(parse_obj_corner_bytes(line_raw, ts, cur, v_cnt, vt_cnt, vn_cnt)?)
+                        while cur < b && obj_is_ws(line_raw[cur]) { cur += 1u64 }
+                    }
+                    let nfc = face_corners.len()
+                    if nfc > OBJ_MAX_CORNERS { fail .LimitExceeded { reason: "OBJ face exceeds corner limit" } }
+                    let new_tris = nfc - 2u64
+                    if tri_total + new_tris > limits.max_triangles {
+                        fail .LimitExceeded { reason: "OBJ exceeds triangle limit" }
+                    }
+                    if smoothing != 0u32 {
+                        let has_unauthored = for ci in 0u64..nfc {
+                            if face_corners[ci].n == OBJ_NONE { break true }
+                        } else { false }
+                        if has_unauthored {
+                            let fnorm = pe_math.Vec3.zero()
+                            for ci in 0u64..nfc {
+                                let pa = positions[face_corners[ci].v.to_u64()]
+                                let pb = positions[face_corners[(ci + 1u64) % nfc].v.to_u64()]
+                                fnorm = fnorm.add(pe_math.Vec3.new(
+                                    (pa.y - pb.y) * (pa.z + pb.z),
+                                    (pa.z - pb.z) * (pa.x + pb.x),
+                                    (pa.x - pb.x) * (pa.y + pb.y),
+                                ))
+                            }
+                            for ci in 0u64..nfc {
+                                if face_corners[ci].n == OBJ_NONE {
+                                    let skey = (face_corners[ci].v.to_u64() << 32u64) | smoothing.to_u64()
+                                    smooth_map.add(skey, fnorm)
                                 }
-                            } else { false }
-                            if !sfound {
-                                smooth_keys.push(skey)
-                                smooth_vals.push(fnorm)
                             }
                         }
                     }
+                    face_pts.clear()
+                    for ci in 0u64..nfc { face_pts.push(positions[face_corners[ci].v.to_u64()]) }
+                    if !triangulate_polygon(face_pts.view_of(), mut tri_order) { fanned = true }
+                    for ti in 0u64..tri_order.len() {
+                        let tri = tri_order[ti]
+                        let tag = if smoothing == 0u32 { OBJ_FLAT_BIT | tri_total.to_u32() } else { smoothing }
+                        for k in 0u64..3u64 {
+                            let c = face_corners[tri[k]]
+                            if c.n == OBJ_NONE { c.tag = tag }
+                            buckets[target_bi].corners.push(c)
+                        }
+                        tri_total += 1u64
+                    }
                 }
-            }
-
-            let pid = match cur_part {
-                .Some(p) => p
-                .None => {
-                    part_names.push("default")
-                    let p = (part_names.len() - 1u64).to_u32()
-                    cur_part = .Some(p)
-                    p
+            } else if klen == 2u64 && k0 == 118u8 && line_raw[a + 1u64] == 116u8 {
+                // "vt"
+                let cur = rs
+                if cur >= b { fail .InvalidData { reason: "OBJ vt needs at least 1 coordinate" } }
+                let s0 = cur
+                while cur < b && !obj_is_ws(line_raw[cur]) { cur += 1u64 }
+                let u = parse_f32_bytes(line_raw, s0, cur)?
+                while cur < b && obj_is_ws(line_raw[cur]) { cur += 1u64 }
+                let v = if cur < b {
+                    let s1 = cur
+                    while cur < b && !obj_is_ws(line_raw[cur]) { cur += 1u64 }
+                    parse_f32_bytes(line_raw, s1, cur)?
+                } else { 0.0f32 }
+                uvs.push(pe_math.Vec2.new(u, v))
+            } else if klen == 2u64 && k0 == 118u8 && line_raw[a + 1u64] == 110u8 {
+                // "vn"
+                let cur = rs
+                tok_s.clear(); tok_e.clear()
+                while cur < b {
+                    let ts = cur
+                    while cur < b && !obj_is_ws(line_raw[cur]) { cur += 1u64 }
+                    tok_s.push(ts); tok_e.push(cur)
+                    while cur < b && obj_is_ws(line_raw[cur]) { cur += 1u64 }
                 }
-            }
-            let mid = match cur_mat {
-                .Some(m) => m
-                .None => {
-                    mat_names.push("default")
-                    let m = (mat_names.len() - 1u64).to_u32()
-                    cur_mat = .Some(m)
-                    m
+                if tok_s.len() < 3u64 { fail .InvalidData { reason: "OBJ vn needs 3 coordinates" } }
+                normals.push(pe_math.Vec3.new(
+                    parse_f32_bytes(line_raw, tok_s[0u64], tok_e[0u64])?,
+                    parse_f32_bytes(line_raw, tok_s[1u64], tok_e[1u64])?,
+                    parse_f32_bytes(line_raw, tok_s[2u64], tok_e[2u64])?,
+                ))
+            } else if klen == 1u64 && (k0 == 111u8 || k0 == 103u8) {
+                // "o" or "g"
+                let pname = if rs >= b { "default" } else { std.text.from_utf8_lossy(line_raw[rs..b]) }
+                let found: Option<u32> = .None
+                for k in 0u64..part_names.len() {
+                    if part_names[k] == pname { found = .Some(k.to_u32()); break }
                 }
-            }
-
-            let bidx: Option<u64> = .None
-            for bi in 0u64..buckets.len() {
-                if buckets[bi].part_idx == pid && buckets[bi].mat_idx == mid {
-                    bidx = .Some(bi)
-                    break
+                cur_part = match found {
+                    .Some(idx) => .Some(idx)
+                    .None => {
+                        part_names.push(move pname)
+                        .Some((part_names.len() - 1u64).to_u32())
+                    }
                 }
-            }
-            let target_bi = match bidx {
-                .Some(bi) => bi
-                .None => {
-                    buckets.push(ObjGroupBucket { part_idx: pid, mat_idx: mid, corners: Vec.new<ObjCorner>() })
-                    buckets.len() - 1u64
+            } else if klen == 6u64 && obj_bytes_eq_lit(line_raw, a, ke, "usemtl") {
+                let mname = if rs >= b { "default" } else { std.text.from_utf8_lossy(line_raw[rs..b]) }
+                let found: Option<u32> = .None
+                for k in 0u64..mat_names.len() {
+                    if mat_names[k] == mname { found = .Some(k.to_u32()); break }
                 }
-            }
-            for ti in 0u64..tri_order.len() {
-                let tri = tri_order[ti]
-                let tag = if smoothing == 0u32 { OBJ_FLAT_BIT | tri_total.to_u32() } else { smoothing }
-                for k in 0u64..3u64 {
-                    let c = face_corners[tri[k]]
-                    if c.n == OBJ_NONE { c.tag = tag }
-                    buckets[target_bi].corners.push(c)
+                cur_mat = match found {
+                    .Some(idx) => .Some(idx)
+                    .None => {
+                        mat_names.push(move mname)
+                        .Some((mat_names.len() - 1u64).to_u32())
+                    }
                 }
-                tri_total += 1u64
+            } else if klen == 1u64 && k0 == 115u8 {
+                // "s"
+                if rs >= b {
+                    smoothing = 0u32
+                } else {
+                    let rest_str = std.text.from_utf8_lossy(line_raw[rs..b])
+                    let low = ascii_lower(rest_str)
+                    if low == "off" || low == "0" {
+                        smoothing = 0u32
+                    } else {
+                        let sg = parse_u64_strict(rest_str)?
+                        if sg >= OBJ_FLAT_BIT.to_u64() { fail .InvalidData { reason: "invalid OBJ smoothing group" } }
+                        smoothing = sg.to_u32()
+                    }
+                }
+            } else if klen == 6u64 && obj_bytes_eq_lit(line_raw, a, ke, "mtllib") {
+                if rs < b { mtl_libs.push(std.text.from_utf8_lossy(line_raw[rs..b])) }
+            } else if klen == 1u64 && k0 == 108u8 {
+                skipped_lines = true
+            } else if klen == 1u64 && k0 == 112u8 {
+                skipped_points = true
+            } else if obj_bytes_eq_lit(line_raw, a, ke, "curv")
+                || obj_bytes_eq_lit(line_raw, a, ke, "curv2")
+                || obj_bytes_eq_lit(line_raw, a, ke, "surf")
+                || obj_bytes_eq_lit(line_raw, a, ke, "cstype")
+                || obj_bytes_eq_lit(line_raw, a, ke, "vp")
+            {
+                skipped_freeform = true
             }
-        } else if key == "l" {
-            skipped_lines = true
-        } else if key == "p" {
-            skipped_points = true
-        } else if key == "curv" || key == "curv2" || key == "surf" || key == "cstype" || key == "vp" {
-            skipped_freeform = true
         }
+
+        if use_cont { cont_buf.clear() }
+        if pos == n_bytes { break }
+        pos += 1u64
     }
 
     let scene = ImportedScene.new(.Obj, file)
@@ -721,69 +1076,132 @@ pub fn parse_obj_scene(
         scene.nodes.push(SceneNode.new(part_names[pi], .None))
     }
 
-    // Emit meshes per (part, material) bucket
+    // Emit meshes per (part, material) bucket using O(1) open-addressed corner dedup table!
+    let pos_v = positions.view_of()
+    let uv_v = uvs.view_of()
+    let nrm_v = normals.view_of()
+    let col_v = colors.view_of()
+    let has_colors = !col_v.is_empty()
+    let norm_unit_cache = Vec.with_capacity<[f32; 3]>(nrm_v.len())
+    for ni in 0u64..nrm_v.len() {
+        norm_unit_cache.push(art.vec3_normalize_or(nrm_v[ni], pe_math.Vec3.unit_y()).to_array())
+    }
+    let norm_unit_v = norm_unit_cache.view_of()
+
     for bi in 0u64..buckets.len() {
         let b = buckets[bi]
-        if b.corners.is_empty() { continue }
+        let bc_v = b.corners.view_of()
+        let n_corners = bc_v.len()
+        if n_corners == 0u64 { continue }
         let im = ImportMesh.new("${part_names[b.part_idx.to_u64()]}/${mat_names[b.mat_idx.to_u64()]}")
         im.node_index = .Some(b.part_idx)
         im.material_index = .Some(b.mat_idx)
         im.material_name = .Some(mat_names[b.mat_idx.to_u64()].clone())
-        let seen_corners = Vec.new<ObjCorner>()
-        let tris = b.corners.len() / 3u64
+
+        // Open-addressed hash table sizing: power of 2 >= 2 * min(n_corners, max(positions.len() * 2, 16))
+        let est_unique = if n_corners < pos_v.len() * 2u64 { n_corners } else { pos_v.len() * 2u64 }
+        let ht_cap: u64 = 16u64
+        while ht_cap < est_unique * 2u64 { ht_cap = ht_cap << 1u64 }
+        let ht_mask = ht_cap - 1u64
+        let ht_slots = Vec.filled<u32>(ht_cap, 0xffff_ffffu32)
+        let ht_slots_m = ht_slots.items.slice_mut(0u64, ht_cap)
+
+        let seen_corners = Vec.with_capacity<ObjCorner>(est_unique)
+        im.positions.reserve(est_unique)
+        im.normals.reserve(est_unique)
+        im.uv0.reserve(est_unique)
+        if has_colors { im.colors.reserve(est_unique) }
+        im.indices = Vec.filled<u32>(n_corners, 0u32)
+        let idx_m = im.indices.items.slice_mut(0u64, n_corners)
+
+        let tris = n_corners / 3u64
         for ti in 0u64..tris {
-            let c0 = b.corners[ti * 3u64]
-            let c1 = b.corners[ti * 3u64 + 1u64]
-            let c2 = b.corners[ti * 3u64 + 2u64]
-            let p0 = positions[c0.v.to_u64()]
-            let p1 = positions[c1.v.to_u64()]
-            let p2 = positions[c2.v.to_u64()]
-            let facet = p1.sub(p0).cross(p2.sub(p0))
+            let base_c = ti * 3u64
+            let c0 = bc_v[base_c]
+            let c1 = bc_v[base_c + 1u64]
+            let c2 = bc_v[base_c + 2u64]
+            let facet_computed = false
+            let facet = pe_math.Vec3.zero()
             let tri_c: [ObjCorner; 3] = [c0, c1, c2]
             for k in 0u64..3u64 {
                 let c = tri_c[k]
-                let found_v: Option<u32> = .None
-                if (c.tag & OBJ_FLAT_BIT) == 0u32 {
-                    for si in 0u64..seen_corners.len() {
-                        let sc = seen_corners[si]
-                        if sc.v == c.v && sc.t == c.t && sc.n == c.n && sc.tag == c.tag {
-                            found_v = .Some(si.to_u32())
+                let is_flat = (c.tag & OBJ_FLAT_BIT) != 0u32
+                let found_v: u32 = 0xffff_ffffu32
+                let insert_slot: u64 = 0u64
+                if !is_flat {
+                    // Grow hash table if load factor exceeds 50%
+                    if (seen_corners.len() + 1u64) * 2u64 >= ht_cap {
+                        ht_cap = ht_cap << 1u64
+                        ht_mask = ht_cap - 1u64
+                        let next_slots = Vec.filled<u32>(ht_cap, 0xffff_ffffu32)
+                        let ns_m = next_slots.items.slice_mut(0u64, ht_cap)
+                        let sc_v = seen_corners.view_of()
+                        for si in 0u64..sc_v.len() {
+                            let s_c = sc_v[si]
+                            if (s_c.tag & OBJ_FLAT_BIT) == 0u32 {
+                                let sl = obj_corner_hash(s_c) & ht_mask
+                                while ns_m[sl] != 0xffff_ffffu32 { sl = (sl + 1u64) & ht_mask }
+                                ns_m[sl] = si.to_u32()
+                            }
+                        }
+                        ht_slots = move next_slots
+                        ht_slots_m = ht_slots.items.slice_mut(0u64, ht_cap)
+                    }
+                    let sl = obj_corner_hash(c) & ht_mask
+                    loop {
+                        let existing = ht_slots_m[sl]
+                        if existing == 0xffff_ffffu32 {
+                            insert_slot = sl
                             break
                         }
+                        let sc = seen_corners[existing.to_u64()]
+                        if sc.v == c.v && sc.t == c.t && sc.n == c.n && sc.tag == c.tag {
+                            found_v = existing
+                            break
+                        }
+                        sl = (sl + 1u64) & ht_mask
                     }
                 }
-                match found_v {
-                    .Some(idx) => im.indices.push(idx)
-                    .None => {
-                        let vi = im.positions.len().to_u32()
-                        im.positions.push(positions[c.v.to_u64()].to_array())
-                        let nrm = if c.n != OBJ_NONE {
-                            art.vec3_normalize_or(normals[c.n.to_u64()], pe_math.Vec3.unit_y())
-                        } else if (c.tag & OBJ_FLAT_BIT) == 0u32 && c.tag != 0u32 {
+                if found_v != 0xffff_ffffu32 {
+                    idx_m[base_c + k] = found_v
+                } else {
+                    let vi = im.positions.len().to_u32()
+                    im.positions.push(pos_v[c.v.to_u64()].to_array())
+                    let nrm_arr = if c.n != OBJ_NONE {
+                        norm_unit_v[c.n.to_u64()]
+                    } else {
+                        if !facet_computed {
+                            let p0 = pos_v[c0.v.to_u64()]
+                            let p1 = pos_v[c1.v.to_u64()]
+                            let p2 = pos_v[c2.v.to_u64()]
+                            facet = p1.sub(p0).cross(p2.sub(p0))
+                            facet_computed = true
+                        }
+                        if !is_flat && c.tag != 0u32 {
                             let skey = (c.v.to_u64() << 32u64) | c.tag.to_u64()
-                            let sv = facet
-                            for si in 0u64..smooth_keys.len() {
-                                if smooth_keys[si] == skey { sv = smooth_vals[si]; break }
-                            }
-                            art.vec3_normalize_or(sv, pe_math.Vec3.unit_y())
+                            let sv = smooth_map.get_or(skey, facet)
+                            art.vec3_normalize_or(sv, pe_math.Vec3.unit_y()).to_array()
                         } else {
-                            art.vec3_normalize_or(facet, pe_math.Vec3.unit_y())
+                            art.vec3_normalize_or(facet, pe_math.Vec3.unit_y()).to_array()
                         }
-                        im.normals.push(nrm.to_array())
-                        if c.t != OBJ_NONE {
-                            let uv = uvs[c.t.to_u64()]
-                            // Match PsychoEngine / glTF V-down convention (`1.0 - v`)
-                            im.uv0.push([uv.x, 1.0f32 - uv.y])
-                        } else {
-                            im.uv0.push([0.0f32, 0.0f32])
-                        }
-                        if !colors.is_empty() {
-                            let col = colors[c.v.to_u64()]
-                            im.colors.push([col[0u64], col[1u64], col[2u64], 255u8])
-                        }
-                        seen_corners.push(c)
-                        im.indices.push(vi)
                     }
+                    im.normals.push(nrm_arr)
+                    if c.t != OBJ_NONE {
+                        let uv = uv_v[c.t.to_u64()]
+                        // Match PsychoEngine / glTF V-down convention (`1.0 - v`)
+                        im.uv0.push([uv.x, 1.0f32 - uv.y])
+                    } else {
+                        im.uv0.push([0.0f32, 0.0f32])
+                    }
+                    if has_colors {
+                        let col = col_v[c.v.to_u64()]
+                        im.colors.push([col[0u64], col[1u64], col[2u64], 255u8])
+                    }
+                    seen_corners.push(c)
+                    if !is_flat {
+                        ht_slots_m[insert_slot] = vi
+                    }
+                    idx_m[base_c + k] = vi
                 }
             }
         }

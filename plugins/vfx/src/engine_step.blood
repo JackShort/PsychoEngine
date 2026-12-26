@@ -1232,6 +1232,45 @@ priv fn finite_f32x4(v: simd<f32, 4>) -> simd<bool, 4> {
     std.simd.f32x4.abs(v) <= std.simd.f32x4.splat(std.f32.MAX)
 }
 
+/// Exact 4-wide `std.simd.f32x4` equivalents of `vfx_wrap`, `vfx_quadrant_sine`, `vfx_sincos` (0-ULP bit-exact!).
+@deterministic @inline
+priv fn vfx_wrap_4(x: simd<f32, 4>) -> simd<f32, 4> {
+    let xa = std.simd.f32x4.to_array(x)
+    let trunc = std.simd.f32x4.from_array([
+        xa[0u64].to_i32().to_f32(),
+        xa[1u64].to_i32().to_f32(),
+        xa[2u64].to_i32().to_f32(),
+        xa[3u64].to_i32().to_f32(),
+    ])
+    let f = x - trunc
+    std.simd.f32x4.select(f < std.simd.f32x4.splat(0.0f32), f + std.simd.f32x4.splat(1.0f32), f)
+}
+
+@deterministic @inline
+priv fn vfx_quadrant_sine_4(x_in: simd<f32, 4>) -> simd<f32, 4> {
+    let one = std.simd.f32x4.splat(1.0f32)
+    let half = std.simd.f32x4.splat(0.5f32)
+    let neg_half = std.simd.f32x4.splat(-0.5f32)
+    let qtr = std.simd.f32x4.splat(0.25f32)
+    let neg_qtr = std.simd.f32x4.splat(-0.25f32)
+    let x = std.simd.f32x4.select(x_in > half, x_in - one, x_in)
+    x = std.simd.f32x4.select(x > qtr, half - x, std.simd.f32x4.select(x < neg_qtr, neg_half - x, x))
+    x = x * std.simd.f32x4.splat(VFX_TAU)
+    let y = x * x
+    let c2 = std.simd.f32x4.splat(-1.0f32 / 6.0f32)
+    let c3 = std.simd.f32x4.splat(1.0f32 / 120.0f32)
+    let c4 = std.simd.f32x4.splat(-1.0f32 / 5040.0f32)
+    let c5 = std.simd.f32x4.splat(1.0f32 / 362880.0f32)
+    let c6 = std.simd.f32x4.splat(39916800.0f32)
+    x * (one + y * (c2 + y * (c3 + y * (c4 + y * (c5 - y / c6)))))
+}
+
+@deterministic @inline
+priv fn vfx_sincos_4(radians: simd<f32, 4>) -> (simd<f32, 4>, simd<f32, 4>) {
+    let t = vfx_wrap_4(radians / std.simd.f32x4.splat(VFX_TAU))
+    (vfx_quadrant_sine_4(t), vfx_quadrant_sine_4(vfx_wrap_4(t + std.simd.f32x4.splat(0.25f32))))
+}
+
 /// Returns true if all motion modules in `stages.motion` can be evaluated 4-wide in `f32x4`.
 @deterministic
 priv fn motion_simd4_eligible(p: Plan, e: PlanEmitter, stages: Stages) -> bool {
@@ -1244,7 +1283,7 @@ priv fn motion_simd4_eligible(p: Plan, e: PlanEmitter, stages: Stages) -> bool {
         mask = mask & (mask - 1u32)
         let m = e.modules[idx]
         if m.param != 0u32 { return false }
-        if m.op != OP_GRAVITY && m.op != OP_DRAG && m.op != OP_LIMIT && m.op != OP_ATTRACT && m.op != OP_VORTEX {
+        if m.op != OP_GRAVITY && m.op != OP_DRAG && m.op != OP_LIMIT && m.op != OP_ATTRACT && m.op != OP_VORTEX && m.op != OP_NOISE && m.op != OP_WIND {
             return false
         }
     }
@@ -1436,7 +1475,7 @@ priv fn EngineState.advance<E: VfxEnvironment>(mut s: EngineState, p: Plan, ei: 
         return
     }
 
-    // 4-particle-wide `std.simd.f32x4` batch fast path for gravity / drag / speedLimit / attract / vortex emitters
+    // 4-particle-wide `std.simd.f32x4` batch fast path for gravity / drag / speedLimit / attract / vortex / curlNoise / wind emitters
     if live >= 4u32 && motion_simd4_eligible(p, e, stages) {
         let kept: u32 = 0u32
         let dt4 = std.simd.f32x4.splat(VFX_DT)
@@ -1452,28 +1491,32 @@ priv fn EngineState.advance<E: VfxEnvironment>(mut s: EngineState, p: Plan, ei: 
             let s1 = ring_slot(e, head, j + 1u32)
             let s2 = ring_slot(e, head, j + 2u32)
             let s3 = ring_slot(e, head, j + 3u32)
-            let ix0 = handle_index(s.particles[s0].handle)
-            let ix1 = handle_index(s.particles[s1].handle)
-            let ix2 = handle_index(s.particles[s2].handle)
-            let ix3 = handle_index(s.particles[s3].handle)
+            let p0 = s.particles[s0]
+            let p1 = s.particles[s1]
+            let p2 = s.particles[s2]
+            let p3 = s.particles[s3]
+            let ix0 = handle_index(p0.handle)
+            let ix1 = handle_index(p1.handle)
+            let ix2 = handle_index(p2.handle)
+            let ix3 = handle_index(p3.handle)
             let special = (s.instances[ix0].paused | s.instances[ix1].paused | s.instances[ix2].paused | s.instances[ix3].paused) != 0u32
-                || ((s.particles[s0].flags | s.particles[s1].flags | s.particles[s2].flags | s.particles[s3].flags) & (PFLAG_STUCK | PFLAG_FOLLOWING)) != 0u32
+                || ((p0.flags | p1.flags | p2.flags | p3.flags) & (PFLAG_STUCK | PFLAG_FOLLOWING)) != 0u32
             if !special {
-                let tk0 = sat_add_u32(s.particles[s0].ticks, 1u32)
-                let tk1 = sat_add_u32(s.particles[s1].ticks, 1u32)
-                let tk2 = sat_add_u32(s.particles[s2].ticks, 1u32)
-                let tk3 = sat_add_u32(s.particles[s3].ticks, 1u32)
+                let tk0 = sat_add_u32(p0.ticks, 1u32)
+                let tk1 = sat_add_u32(p1.ticks, 1u32)
+                let tk2 = sat_add_u32(p2.ticks, 1u32)
+                let tk3 = sat_add_u32(p3.ticks, 1u32)
                 let age4 = std.simd.f32x4.from_array([tk0.to_f32(), tk1.to_f32(), tk2.to_f32(), tk3.to_f32()]) * dt4
                 let life4 = std.simd.f32x4.from_array([
-                    s.particles[s0].body.life, s.particles[s1].body.life,
-                    s.particles[s2].body.life, s.particles[s3].body.life,
+                    p0.body.life, p1.body.life, p2.body.life, p3.body.life,
                 ])
-                let px4 = std.simd.f32x4.from_array([s.particles[s0].body.position[0u64], s.particles[s1].body.position[0u64], s.particles[s2].body.position[0u64], s.particles[s3].body.position[0u64]])
-                let py4 = std.simd.f32x4.from_array([s.particles[s0].body.position[1u64], s.particles[s1].body.position[1u64], s.particles[s2].body.position[1u64], s.particles[s3].body.position[1u64]])
-                let pz4 = std.simd.f32x4.from_array([s.particles[s0].body.position[2u64], s.particles[s1].body.position[2u64], s.particles[s2].body.position[2u64], s.particles[s3].body.position[2u64]])
-                let vx4 = std.simd.f32x4.from_array([s.particles[s0].body.velocity[0u64], s.particles[s1].body.velocity[0u64], s.particles[s2].body.velocity[0u64], s.particles[s3].body.velocity[0u64]])
-                let vy4 = std.simd.f32x4.from_array([s.particles[s0].body.velocity[1u64], s.particles[s1].body.velocity[1u64], s.particles[s2].body.velocity[1u64], s.particles[s3].body.velocity[1u64]])
-                let vz4 = std.simd.f32x4.from_array([s.particles[s0].body.velocity[2u64], s.particles[s1].body.velocity[2u64], s.particles[s2].body.velocity[2u64], s.particles[s3].body.velocity[2u64]])
+                let px4 = std.simd.f32x4.from_array([p0.body.position[0u64], p1.body.position[0u64], p2.body.position[0u64], p3.body.position[0u64]])
+                let py4 = std.simd.f32x4.from_array([p0.body.position[1u64], p1.body.position[1u64], p2.body.position[1u64], p3.body.position[1u64]])
+                let pz4 = std.simd.f32x4.from_array([p0.body.position[2u64], p1.body.position[2u64], p2.body.position[2u64], p3.body.position[2u64]])
+                let vx4 = std.simd.f32x4.from_array([p0.body.velocity[0u64], p1.body.velocity[0u64], p2.body.velocity[0u64], p3.body.velocity[0u64]])
+                let vy4 = std.simd.f32x4.from_array([p0.body.velocity[1u64], p1.body.velocity[1u64], p2.body.velocity[1u64], p3.body.velocity[1u64]])
+                let vz4 = std.simd.f32x4.from_array([p0.body.velocity[2u64], p1.body.velocity[2u64], p2.body.velocity[2u64], p3.body.velocity[2u64]])
+                let wind_misses: u32 = 0u32
 
                 let mask = stages.motion
                 while mask != 0u32 {
@@ -1489,6 +1532,29 @@ priv fn EngineState.advance<E: VfxEnvironment>(mut s: EngineState, p: Plan, ei: 
                         vx4 = vx4 * inv_d
                         vy4 = vy4 * inv_d
                         vz4 = vz4 * inv_d
+                    } else if m.op == OP_NOISE {
+                        let freq4 = std.simd.f32x4.splat(m.a[1u64])
+                        let nt4 = age4 * std.simd.f32x4.splat(m.a[2u64])
+                        let (xs, xc) = vfx_sincos_4((px4 - fx4) * freq4 + nt4)
+                        let (ys, yc) = vfx_sincos_4((py4 - fy4) * freq4 - nt4)
+                        let (zs, zc) = vfx_sincos_4((pz4 - fz4) * freq4 + nt4 * std.simd.f32x4.splat(0.73f32))
+                        let k4 = std.simd.f32x4.splat(VFX_DT * m.a[0u64])
+                        vx4 = vx4 + (ys - zc) * k4
+                        vy4 = vy4 + (zs - xc) * k4
+                        vz4 = vz4 + (xs - yc) * k4
+                    } else if m.op == OP_WIND {
+                        let w_fb = v3_xyz(m.a)
+                        let w0 = match VfxEnvironment.wind(mut env, p0.body.position) { .Some(wv) => wv, .None => { wind_misses += 1u32; w_fb } }
+                        let w1 = match VfxEnvironment.wind(mut env, p1.body.position) { .Some(wv) => wv, .None => { wind_misses += 1u32; w_fb } }
+                        let w2 = match VfxEnvironment.wind(mut env, p2.body.position) { .Some(wv) => wv, .None => { wind_misses += 1u32; w_fb } }
+                        let w3 = match VfxEnvironment.wind(mut env, p3.body.position) { .Some(wv) => wv, .None => { wind_misses += 1u32; w_fb } }
+                        let wx4 = std.simd.f32x4.from_array([w0[0u64], w1[0u64], w2[0u64], w3[0u64]])
+                        let wy4 = std.simd.f32x4.from_array([w0[1u64], w1[1u64], w2[1u64], w3[1u64]])
+                        let wz4 = std.simd.f32x4.from_array([w0[2u64], w1[2u64], w2[2u64], w3[2u64]])
+                        let k4 = std.simd.f32x4.splat(pe_math.f32_clamp(VFX_DT * m.a[3u64], 0.0f32, 1.0f32))
+                        vx4 = vx4 + (wx4 - vx4) * k4
+                        vy4 = vy4 + (wy4 - vy4) * k4
+                        vz4 = vz4 + (wz4 - vz4) * k4
                     } else if m.op == OP_LIMIT {
                         let max_v = pe_math.f32_max(m.a[0u64], 0.0f32)
                         let q4 = (vx4 * vx4 + vy4 * vy4) + vz4 * vz4
@@ -1534,14 +1600,15 @@ priv fn EngineState.advance<E: VfxEnvironment>(mut s: EngineState, p: Plan, ei: 
                 let nz4 = pz4 + vz4 * dt4
 
                 // 4-wide appearance evaluation
-                let tr4 = std.simd.f32x4.from_array([s.particles[s0].body.tint[0u64], s.particles[s1].body.tint[0u64], s.particles[s2].body.tint[0u64], s.particles[s3].body.tint[0u64]])
-                let tg4 = std.simd.f32x4.from_array([s.particles[s0].body.tint[1u64], s.particles[s1].body.tint[1u64], s.particles[s2].body.tint[1u64], s.particles[s3].body.tint[1u64]])
-                let tb4 = std.simd.f32x4.from_array([s.particles[s0].body.tint[2u64], s.particles[s1].body.tint[2u64], s.particles[s2].body.tint[2u64], s.particles[s3].body.tint[2u64]])
-                let ta4 = std.simd.f32x4.from_array([s.particles[s0].body.tint[3u64], s.particles[s1].body.tint[3u64], s.particles[s2].body.tint[3u64], s.particles[s3].body.tint[3u64]])
-                let w4 = std.simd.f32x4.from_array([s.particles[s0].body.size, s.particles[s1].body.size, s.particles[s2].body.size, s.particles[s3].body.size])
+                let tr4 = std.simd.f32x4.from_array([p0.body.tint[0u64], p1.body.tint[0u64], p2.body.tint[0u64], p3.body.tint[0u64]])
+                let tg4 = std.simd.f32x4.from_array([p0.body.tint[1u64], p1.body.tint[1u64], p2.body.tint[1u64], p3.body.tint[1u64]])
+                let tb4 = std.simd.f32x4.from_array([p0.body.tint[2u64], p1.body.tint[2u64], p2.body.tint[2u64], p3.body.tint[2u64]])
+                let ta4 = std.simd.f32x4.from_array([p0.body.tint[3u64], p1.body.tint[3u64], p2.body.tint[3u64], p3.body.tint[3u64]])
+                let w4 = std.simd.f32x4.from_array([p0.body.size, p1.body.size, p2.body.size, p3.body.size])
                 let st4 = std.simd.f32x4.splat(e.stretch)
                 let t4 = std.simd.f32x4.clamp(age4 / life4, 0.0f32, 1.0f32)
                 let ta_arr = std.simd.f32x4.to_array(t4)
+                let same_t = ta_arr[0u64] == ta_arr[1u64] && ta_arr[0u64] == ta_arr[2u64] && ta_arr[0u64] == ta_arr[3u64]
                 let amask = stages.appearance
                 while amask != 0u32 {
                     let aidx = ctz_u32(amask).to_u64()
@@ -1549,19 +1616,31 @@ priv fn EngineState.advance<E: VfxEnvironment>(mut s: EngineState, p: Plan, ei: 
                     let m = e.modules[aidx]
                     if m.curve > 0u32 {
                         let crv = p.curves[m.curve.to_u64() - 1u64]
-                        let c0 = sample_curve(crv, ta_arr[0u64])
-                        let c1 = sample_curve(crv, ta_arr[1u64])
-                        let c2 = sample_curve(crv, ta_arr[2u64])
-                        let c3 = sample_curve(crv, ta_arr[3u64])
-                        let x0 = std.simd.f32x4.from_array([c0[0u64], c1[0u64], c2[0u64], c3[0u64]])
-                        if m.op == OP_OPACITY { ta4 = ta4 * x0 }
-                        else if m.op == OP_SIZE { w4 = w4 * x0 }
-                        else if m.op == OP_COLOR {
-                            tr4 = tr4 * x0
-                            tg4 = tg4 * std.simd.f32x4.from_array([c0[1u64], c1[1u64], c2[1u64], c3[1u64]])
-                            tb4 = tb4 * std.simd.f32x4.from_array([c0[2u64], c1[2u64], c2[2u64], c3[2u64]])
-                            ta4 = ta4 * std.simd.f32x4.from_array([c0[3u64], c1[3u64], c2[3u64], c3[3u64]])
-                        } else { st4 = st4 * x0 }
+                        if same_t {
+                            let c0 = sample_curve(crv, ta_arr[0u64])
+                            if m.op == OP_OPACITY { ta4 = ta4 * std.simd.f32x4.splat(c0[0u64]) }
+                            else if m.op == OP_SIZE { w4 = w4 * std.simd.f32x4.splat(c0[0u64]) }
+                            else if m.op == OP_COLOR {
+                                tr4 = tr4 * std.simd.f32x4.splat(c0[0u64])
+                                tg4 = tg4 * std.simd.f32x4.splat(c0[1u64])
+                                tb4 = tb4 * std.simd.f32x4.splat(c0[2u64])
+                                ta4 = ta4 * std.simd.f32x4.splat(c0[3u64])
+                            } else { st4 = st4 * std.simd.f32x4.splat(c0[0u64]) }
+                        } else {
+                            let c0 = sample_curve(crv, ta_arr[0u64])
+                            let c1 = sample_curve(crv, ta_arr[1u64])
+                            let c2 = sample_curve(crv, ta_arr[2u64])
+                            let c3 = sample_curve(crv, ta_arr[3u64])
+                            let x0 = std.simd.f32x4.from_array([c0[0u64], c1[0u64], c2[0u64], c3[0u64]])
+                            if m.op == OP_OPACITY { ta4 = ta4 * x0 }
+                            else if m.op == OP_SIZE { w4 = w4 * x0 }
+                            else if m.op == OP_COLOR {
+                                tr4 = tr4 * x0
+                                tg4 = tg4 * std.simd.f32x4.from_array([c0[1u64], c1[1u64], c2[1u64], c3[1u64]])
+                                tb4 = tb4 * std.simd.f32x4.from_array([c0[2u64], c1[2u64], c2[2u64], c3[2u64]])
+                                ta4 = ta4 * std.simd.f32x4.from_array([c0[3u64], c1[3u64], c2[3u64], c3[3u64]])
+                            } else { st4 = st4 * x0 }
+                        }
                     } else {
                         if m.op == OP_OPACITY { ta4 = ta4 * std.simd.f32x4.splat(m.a[0u64]) }
                         else if m.op == OP_SIZE { w4 = w4 * std.simd.f32x4.splat(m.a[0u64]) }
@@ -1583,6 +1662,9 @@ priv fn EngineState.advance<E: VfxEnvironment>(mut s: EngineState, p: Plan, ei: 
                     & finite_f32x4(vx4) & finite_f32x4(vy4) & finite_f32x4(vz4)
                     & (life4 > zero4) & finite_f32x4(life4) & (age4 < life4)
                 if std.simd.boolx4.all(fin_ok) {
+                    if wind_misses != 0u32 {
+                        s.emitters[ei].field_misses = sat_add_u32(s.emitters[ei].field_misses, wind_misses)
+                    }
                     ta4 = std.simd.f32x4.clamp(ta4 * fade4, 0.0f32, 1.0f32)
                     w4 = std.simd.f32x4.max(w4, zero4)
                     st4 = std.simd.f32x4.max(st4, zero4)
@@ -1593,22 +1675,26 @@ priv fn EngineState.advance<E: VfxEnvironment>(mut s: EngineState, p: Plan, ei: 
                     let tr_a = std.simd.f32x4.to_array(tr4); let tg_a = std.simd.f32x4.to_array(tg4)
                     let tb_a = std.simd.f32x4.to_array(tb4); let ta_o = std.simd.f32x4.to_array(ta4)
                     let w_a = std.simd.f32x4.to_array(w4); let st_a = std.simd.f32x4.to_array(st4)
-                    let slots: [u64; 4] = [s0, s1, s2, s3]
-                    let tks: [u32; 4] = [tk0, tk1, tk2, tk3]
-                    for lane in 0u64..4u64 {
-                        let sl = slots[lane]
-                        s.particles[sl].ticks = tks[lane]
-                        s.particles[sl].body.age = age_a[lane]
-                        s.particles[sl].body.previous = [px_a[lane], py_a[lane], pz_a[lane]]
-                        s.particles[sl].body.velocity = [vx_a[lane], vy_a[lane], vz_a[lane]]
-                        s.particles[sl].body.position = [nx_a[lane], ny_a[lane], nz_a[lane]]
-                        s.particles[sl].tint = [tr_a[lane], tg_a[lane], tb_a[lane], ta_o[lane]]
-                        s.particles[sl].width = w_a[lane]
-                        s.particles[sl].stretch = st_a[lane]
-                        if kept != j + lane.to_u32() {
-                            s.relocate(sl, ring_slot(e, head, kept))
-                        }
-                        kept += 1u32
+                    p0.ticks = tk0; p0.body.age = age_a[0u64]; p0.body.previous = [px_a[0u64], py_a[0u64], pz_a[0u64]]; p0.body.velocity = [vx_a[0u64], vy_a[0u64], vz_a[0u64]]; p0.body.position = [nx_a[0u64], ny_a[0u64], nz_a[0u64]]; p0.tint = [tr_a[0u64], tg_a[0u64], tb_a[0u64], ta_o[0u64]]; p0.width = w_a[0u64]; p0.stretch = st_a[0u64]
+                    p1.ticks = tk1; p1.body.age = age_a[1u64]; p1.body.previous = [px_a[1u64], py_a[1u64], pz_a[1u64]]; p1.body.velocity = [vx_a[1u64], vy_a[1u64], vz_a[1u64]]; p1.body.position = [nx_a[1u64], ny_a[1u64], nz_a[1u64]]; p1.tint = [tr_a[1u64], tg_a[1u64], tb_a[1u64], ta_o[1u64]]; p1.width = w_a[1u64]; p1.stretch = st_a[1u64]
+                    p2.ticks = tk2; p2.body.age = age_a[2u64]; p2.body.previous = [px_a[2u64], py_a[2u64], pz_a[2u64]]; p2.body.velocity = [vx_a[2u64], vy_a[2u64], vz_a[2u64]]; p2.body.position = [nx_a[2u64], ny_a[2u64], nz_a[2u64]]; p2.tint = [tr_a[2u64], tg_a[2u64], tb_a[2u64], ta_o[2u64]]; p2.width = w_a[2u64]; p2.stretch = st_a[2u64]
+                    p3.ticks = tk3; p3.body.age = age_a[3u64]; p3.body.previous = [px_a[3u64], py_a[3u64], pz_a[3u64]]; p3.body.velocity = [vx_a[3u64], vy_a[3u64], vz_a[3u64]]; p3.body.position = [nx_a[3u64], ny_a[3u64], nz_a[3u64]]; p3.tint = [tr_a[3u64], tg_a[3u64], tb_a[3u64], ta_o[3u64]]; p3.width = w_a[3u64]; p3.stretch = st_a[3u64]
+                    if kept == j {
+                        let plen = s.particles.len()
+                        let pm = s.particles.items.slice_mut(0u64, plen)
+                        pm[s0] = p0
+                        pm[s1] = p1
+                        pm[s2] = p2
+                        pm[s3] = p3
+                        kept += 4u32
+                    } else {
+                        let plen = s.particles.len()
+                        let pm = s.particles.items.slice_mut(0u64, plen)
+                        pm[s0] = p0; pm[s1] = p1; pm[s2] = p2; pm[s3] = p3
+                        s.relocate(s0, ring_slot(e, head, kept)); kept += 1u32
+                        s.relocate(s1, ring_slot(e, head, kept)); kept += 1u32
+                        s.relocate(s2, ring_slot(e, head, kept)); kept += 1u32
+                        s.relocate(s3, ring_slot(e, head, kept)); kept += 1u32
                     }
                     j += 4u32
                     continue

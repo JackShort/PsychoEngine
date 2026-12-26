@@ -280,21 +280,29 @@ pub fn OceanState.rebuild_sea_packet(mut s: OceanState) {
     let needed = shore_off + shores_count
     let total_words = if needed > SEA_MIN_WORDS { needed } else { SEA_MIN_WORDS }
 
-    s.sea_packet = Vec.filled<[f32; 4]>(total_words, [0.0f32, 0.0f32, 0.0f32, 0.0f32])
-    s.spectral.pack_header(s.tick, mut s.sea_packet.items.slice_mut(0u64, total_words))
-    s.sea_packet[5u64] = [
+    if s.sea_packet.len() != total_words {
+        s.sea_packet = Vec.filled<[f32; 4]>(total_words, [0.0f32, 0.0f32, 0.0f32, 0.0f32])
+    } else {
+        let spm = s.sea_packet.items.slice_mut(0u64, total_words)
+        for i in 8u64..total_words {
+            spm[i] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+        }
+    }
+    let spm = s.sea_packet.items.slice_mut(0u64, total_words)
+    s.spectral.pack_header(s.tick, mut spm)
+    spm[5u64] = [
         hull_count.to_f32(),
         imp_count.to_f32(),
         rock_count.to_f32(),
         pe_math.f32_clamp(s.spectral.rain, 0.0f32, 1.0f32),
     ]
-    s.sea_packet[6u64] = [
+    spm[6u64] = [
         hull_off.to_f32(),
         imp_off.to_f32(),
         rock_off.to_f32(),
         imp_tick_off.to_f32(),
     ]
-    s.sea_packet[7u64] = [
+    spm[7u64] = [
         s.coast[0u64],
         s.coast[1u64],
         if shores_count > 0u64 { shores_count.to_f32() } else { 0.0f32 },
@@ -302,26 +310,29 @@ pub fn OceanState.rebuild_sea_packet(mut s: OceanState) {
     ]
     for i in 0u64..SHORES {
         if s.shores[i] is .Some(sh) {
-            s.sea_packet[shore_off + i] = [sh.middle[0u64], sh.middle[1u64], sh.weight, 0.0f32]
+            spm[shore_off + i] = [sh.middle[0u64], sh.middle[1u64], sh.weight, 0.0f32]
         }
     }
+    let hp_v = s.hull_packet.view_of()
     for i in 0u64..(hull_count * 4u64) {
-        s.sea_packet[hull_off + i] = s.hull_packet[i]
+        spm[hull_off + i] = hp_v[i]
     }
+    let imp_v = s.impulses.view_of()
     for i in 0u64..imp_count {
-        let imp = s.impulses[i]
-        s.sea_packet[imp_off + i] = [imp.point[0u64], imp.point[1u64], imp.amplitude, imp.radius]
-        s.sea_packet[imp_tick_off + i] = [imp.born_tick.to_f32(), 0.0f32, 0.0f32, 0.0f32]
+        let imp = imp_v[i]
+        spm[imp_off + i] = [imp.point[0u64], imp.point[1u64], imp.amplitude, imp.radius]
+        spm[imp_tick_off + i] = [imp.born_tick.to_f32(), 0.0f32, 0.0f32, 0.0f32]
     }
-    let rock_keys = s.rocks.keys_cloned()
-    for i in 0u64..rock_keys.len() {
-        if s.rocks.get_view(rock_keys[i]) is .Some(rk) {
-            s.sea_packet[rock_off + i] = [
-                rk.position[0u64],
-                rk.position[2u64],
-                rk.config.radius,
-                rk.position[1u64] + rk.config.top,
-            ]
+    if rock_count > 0u64 {
+        for i in 0u64..rock_count {
+            if s.rocks.val_at_view(i) is .Some(rk) {
+                spm[rock_off + i] = [
+                    rk.position[0u64],
+                    rk.position[2u64],
+                    rk.config.radius,
+                    rk.position[1u64] + rk.config.top,
+                ]
+            }
         }
     }
 }
@@ -331,8 +342,8 @@ pub fn OceanState.rebuild_derived(mut s: OceanState, world: Option<HydroWorld>) 
     s.compile_hydrology(world)
     if s.spectral_active {
         s.rebuild_sea_packet()
-        s.basis = waves_prepare(s.sea_packet.view_of(), s.frame_xz())
-        s.modes_packet = waves_pack_modes(s.basis)
+        waves_prepare_into(s.sea_packet.view_of(), s.frame_xz(), mut s.basis)
+        waves_pack_modes_into(mut s.basis, mut s.modes_packet)
     } else {
         s.basis = WaveModes.empty()
         s.sea_packet = empty_sea()
@@ -445,6 +456,31 @@ pub fn OceanState.update_shores(mut s: OceanState, world: HydroWorld, focus_xz: 
         s.coast = keep_around(s.coast, f, frame_xz)
     }
     let coast = s.coast
+    let nh = s.hulls.len()
+
+    // Fast path: when no extra shores are active and no enabled hull is > 52 m from coast,
+    // no hull can be picked and no shore slots can change — zero allocations or string clones.
+    let any_shore = false
+    for si in 0u64..SHORES {
+        if s.shores[si] is .Some(_) { any_shore = true; break }
+    }
+    if !any_shore {
+        let any_far = false
+        for i in 0u64..nh {
+            let .Some(id_v) = s.hulls.key_at(i) else { continue }
+            let .Some(body) = world.bodies.get_view(id_v) else { continue }
+            if !body.enabled { continue }
+            let at: [f32; 2] = [body.translation[0u64], body.translation[2u64]]
+            if apart_by(coast, at) > 52.0f32 {
+                any_far = true
+                break
+            }
+        }
+        if !any_far {
+            s.sync_anchor()
+            return
+        }
+    }
 
     // Gather candidate hulls: (priority, distance_score, id, at_xz)
     let cand_prio = Vec.new<u32>()
@@ -452,11 +488,11 @@ pub fn OceanState.update_shores(mut s: OceanState, world: HydroWorld, focus_xz: 
     let cand_id = Vec.new<str>()
     let cand_at = Vec.new<[f32; 2]>()
 
-    let hull_ids = s.hulls.keys_cloned()
-    for i in 0u64..hull_ids.len() {
-        let id = hull_ids[i]
-        let .Some(hull) = s.hulls.get_view(id) else { continue }
-        let .Some(body) = world.get_cloned(id) else { continue }
+    for i in 0u64..nh {
+        let .Some(id_v) = s.hulls.key_at(i) else { continue }
+        let id = id_v.to_owned()
+        let .Some(hull) = s.hulls.val_at_view(i) else { continue }
+        let .Some(body) = world.bodies.get_view(id) else { continue }
         if !body.enabled { continue }
         let owns: bool = for si in 0u64..SHORES {
             if s.shores[si] is .Some(sh) {
@@ -474,7 +510,7 @@ pub fn OceanState.update_shores(mut s: OceanState, world: HydroWorld, focus_xz: 
             let away = std.f32.sqrt(dx * dx + dz * dz) * (if owns { 0.7f32 } else { 1.0f32 })
             cand_prio.push(if moves { 1u32 } else { 2u32 })
             cand_dist.push(away)
-            cand_id.push(id.clone())
+            cand_id.push(move id)
             cand_at.push(at)
         }
     }
@@ -685,6 +721,74 @@ pub fn OceanState.sample_for_body(
     .None
 }
 
+priv fn run_ocean_hydro_step(
+    step_frame: StepFrame,
+    mut world: HydroWorld,
+    mut hulls: pe_codec.SortedMap<HullEntry>,
+    mut pieces: pe_codec.SortedMap<PieceEntry>,
+    piece_parts: pe_codec.SortedMap<PiecePartsComponent>,
+    sea_v: [[f32; 4]],
+    basis: WaveModes,
+    trail: TrailState,
+    terrain: TerrainSurface,
+    hydro: CompiledHydrology,
+) -> (Vec<[f32; 4]>, Vec<str>) fails { OceanError } {
+    // Skip allocating & computing `trail.prepare()` when no active dipole can affect any hull/piece
+    // (e.g. single-hull ocean or zero active dipoles), preserving bit-identical behavior!
+    let need_pressure = false
+    let sole_hull_owner: Option<u64> = if hulls.len() == 1u64 && pieces.is_empty() {
+        match hulls.key_at(0u64) {
+            .Some(k) => .Some(owner_key(k.to_owned()))
+            .None => .None
+        }
+    } else {
+        .None
+    }
+    for pi in 0u64..trail.packets.len() {
+        let dp = trail.packets[pi]
+        if dp.impulse > 0.0f32 {
+            match sole_hull_owner {
+                .Some(so) => {
+                    if dp.owner != so { need_pressure = true; break }
+                }
+                .None => { need_pressure = true; break }
+            }
+        }
+    }
+    let pressure = if need_pressure { trail.prepare() } else { Vec.new<DipoleFactors>() }
+    let has_dry = !hydro.dry.is_empty()
+    hydro_step(
+        step_frame,
+        mut world,
+        mut hulls,
+        mut pieces,
+        piece_parts,
+        |owner, center, radii| {
+            if pressure.is_empty() {
+                DipoleSet.empty()
+            } else {
+                trail.incident(owner, center, radii, pressure.view_of())
+            }
+        },
+        |mask, p| {
+            let contact = shelf_contact_at(sea_v, basis, terrain, p)
+            let surf = contact.sample
+            if contact.wet && (!has_dry || !hydro.clipped(pe_math.Vec3.new(p[0u64], surf.height, p[2u64]), .None)) {
+                if !mask.is_empty() {
+                    trail.incoming(sea_v, mask, p[0u64], p[2u64], mut surf, contact.bottom, pressure.view_of())
+                }
+                surf
+            } else {
+                WaveSample {
+                    height: -100000.0f32
+                    normal: [0.0f32, 1.0f32, 0.0f32]
+                    velocity: [0.0f32, 0.0f32, 0.0f32]
+                }
+            }
+        },
+    )?
+}
+
 /// Full physics + ocean simulation tick (`pre_physics` -> `world.step_all` -> `post_physics`).
 pub fn OceanState.step_world(
     mut s: OceanState,
@@ -696,43 +800,59 @@ pub fn OceanState.step_world(
     s.tick = tick
     let seconds = tick.to_f32() / SIM_HZ
     s.compiled_hydrology.level = s.water_y
-    s.compiled_hydrology.update_decks(.Some(world.clone()))
-    s.compiled_hydrology.update_wakes(s.terrain_snapshot, .Some(world.clone()), seconds)
+    if !s.compiled_hydrology.dry_defs.is_empty() || !s.compiled_hydrology.dry.is_empty() {
+        s.compiled_hydrology.update_decks_ref(world)
+    }
+    if s.compiled_hydrology.configured || !s.compiled_hydrology.wakes.is_empty() {
+        s.compiled_hydrology.update_wakes_ref(s.terrain_snapshot, world, seconds)
+    }
 
     if s.spectral_active {
         s.update_shores(world, focus_xz)
 
         // Refresh rock world positions from physics if present
-        let rkeys = s.rocks.keys_cloned()
-        for i in 0u64..rkeys.len() {
-            let rk = rkeys[i]
-            if world.get_cloned(rk) is .Some(b) {
-                if s.rocks.get_cloned(rk) is .Some(entry) {
-                    let e2 = entry
-                    e2.position = b.translation
-                    let _ = s.rocks.insert(rk.clone(), e2)
+        if !s.rocks.is_empty() {
+            let rkeys = s.rocks.keys_cloned()
+            for i in 0u64..rkeys.len() {
+                let rk = rkeys[i]
+                if world.bodies.get_view(rk) is .Some(b) {
+                    if s.rocks.get_cloned(rk) is .Some(entry) {
+                        let e2 = entry
+                        e2.position = b.translation
+                        let _ = s.rocks.insert(rk.clone(), e2)
+                    }
                 }
             }
         }
 
-        // Prune expired impulses (> 20 ticks old) and inject scheduled ripples
-        let kept = Vec.new<RippleImpulse>()
-        for i in 0u64..s.impulses.len() {
-            let imp = s.impulses[i]
-            let age = if tick >= imp.born_tick { tick - imp.born_tick } else { 0u32 }
-            if age < 20u32 { kept.push(imp) }
+        // Prune expired impulses (> 20 ticks old) in-place and inject scheduled ripples
+        let n_imp = s.impulses.len()
+        if n_imp > 0u64 {
+            let w_idx: u64 = 0u64
+            let imp_m = s.impulses.items.slice_mut(0u64, n_imp)
+            for i in 0u64..n_imp {
+                let imp = imp_m[i]
+                let age = if tick >= imp.born_tick { tick - imp.born_tick } else { 0u32 }
+                if age < 20u32 {
+                    if w_idx != i { imp_m[w_idx] = imp }
+                    w_idx += 1u64
+                }
+            }
+            if w_idx != n_imp { s.impulses.truncate(w_idx) }
         }
-        s.impulses = move kept
-        let fxz = s.frame_xz()
-        for i in 0u64..s.config.ripples.len() {
-            let r = s.config.ripples[i]
-            if r.tick == tick {
-                s.impulses.push(RippleImpulse {
-                    point: [r.point[0u64] + fxz[0u64], r.point[1u64] + fxz[1u64]]
-                    amplitude: r.amplitude
-                    radius: r.radius
-                    born_tick: tick
-                })
+        let n_rip = s.config.ripples.len()
+        if n_rip > 0u64 {
+            let fxz = s.frame_xz()
+            for i in 0u64..n_rip {
+                let r = s.config.ripples[i]
+                if r.tick == tick {
+                    s.impulses.push(RippleImpulse {
+                        point: [r.point[0u64] + fxz[0u64], r.point[1u64] + fxz[1u64]]
+                        amplitude: r.amplitude
+                        radius: r.radius
+                        born_tick: tick
+                    })
+                }
             }
         }
         s.rebuild_sea_packet()
@@ -744,58 +864,51 @@ pub fn OceanState.step_world(
         s.spectral.wind_speed = s.sea_packet[0u64][2u64]
         s.spectral.rain = s.sea_packet[5u64][3u64]
 
-        // Rebuild spectral basis & modes packet
-        s.basis = waves_prepare(s.sea_packet.view_of(), s.frame_xz())
-        s.modes_packet = waves_pack_modes(s.basis)
+        // Rebuild spectral basis & modes packet (in-place, spectrum cached, zero 13 KB alloc or memset!)
+        waves_prepare_into(s.sea_packet.view_of(), s.frame_xz(), mut s.basis)
+        waves_pack_modes_into(mut s.basis, mut s.modes_packet)
 
-        // Pre-physics hydrodynamic forces on hulls & pieces
-        let pressure = s.trail.prepare()
+        // Pre-physics hydrodynamic forces on hulls & pieces (zero clones!)
         let step_frame = StepFrame { dt, gravity: [0.0f32, -GRAVITY, 0.0f32] }
-        let sea_copy = s.sea_packet.clone()
-        let basis_copy = s.basis
-        let trail_copy = s.trail.clone()
-        let terrain_copy = s.terrain_snapshot
-        let hydro_copy = s.compiled_hydrology.clone()
-
-        let (hulls_pkt, owners) = hydro_step(
+        let (hulls_pkt, owners) = run_ocean_hydro_step(
             step_frame,
             mut world,
             mut s.hulls,
             mut s.pieces,
             s.piece_parts,
-            |owner, center, radii| trail_copy.incident(owner, center, radii, pressure.view_of()),
-            |mask, p| {
-                let contact = shelf_contact_at(sea_copy.view_of(), basis_copy, terrain_copy, p)
-                let surf = contact.sample
-                if contact.wet && !hydro_copy.clipped(pe_math.Vec3.new(p[0u64], surf.height, p[2u64]), .None) {
-                    if !mask.is_empty() {
-                        trail_copy.incoming(sea_copy.view_of(), mask, p[0u64], p[2u64], mut surf, contact.bottom, pressure.view_of())
-                    }
-                    surf
-                } else {
-                    WaveSample {
-                        height: -100000.0f32
-                        normal: [0.0f32, 1.0f32, 0.0f32]
-                        velocity: [0.0f32, 0.0f32, 0.0f32]
-                    }
-                }
-            },
+            s.sea_packet.view_of(),
+            s.basis,
+            s.trail,
+            s.terrain_snapshot,
+            s.compiled_hydrology,
         )?
         s.hull_packet = move hulls_pkt
         s.hull_owners = move owners
-        s.rebuild_sea_packet()
     }
 
     // Integrate physics bodies
     world.step_all(dt)
 
     // Post-physics refresh & dipole trail emission
-    s.compiled_hydrology.update_decks(.Some(world.clone()))
-    s.compiled_hydrology.update_wakes(s.terrain_snapshot, .Some(world.clone()), seconds)
+    if !s.compiled_hydrology.dry_defs.is_empty() || !s.compiled_hydrology.dry.is_empty() {
+        s.compiled_hydrology.update_decks_ref(world)
+    }
+    if s.compiled_hydrology.configured || !s.compiled_hydrology.wakes.is_empty() {
+        s.compiled_hydrology.update_wakes_ref(s.terrain_snapshot, world, seconds)
+    }
     if s.spectral_active {
         let (owner_keys, owners) = hydro_refresh(mut s.hull_packet, world, s.hulls)
         s.hull_owners = move owners
-        s.rebuild_sea_packet()
+        let hull_count = s.hull_packet.len() / 4u64
+        if s.sea_packet.len() >= SEA_HEADER_WORDS + hull_count * 4u64 && s.sea_packet[5u64][0u64].to_u64() == hull_count {
+            let spm = s.sea_packet.items.slice_mut(0u64, s.sea_packet.len())
+            let hp_v = s.hull_packet.view_of()
+            for i in 0u64..(hull_count * 4u64) {
+                spm[SEA_HEADER_WORDS + i] = hp_v[i]
+            }
+        } else {
+            s.rebuild_sea_packet()
+        }
         s.trail.step(s.sea_packet.view_of(), s.tick, owner_keys.view_of())
     }
 }

@@ -255,21 +255,23 @@ priv fn pack_across(normal: [i8; 4]) -> (pe_math.Vec3, pe_math.Vec3) {
     )
 }
 
+@inline(always)
+@overflow(wrap)
 @deterministic
-priv fn pack_row(v: ModelVertex, position: f32, uv: f32) -> [i32; 21] {
-    let p0 = std.f32.round(v.pos[0u64] / position).to_i32()
-    let p1 = std.f32.round(v.pos[1u64] / position).to_i32()
-    let p2 = std.f32.round(v.pos[2u64] / position).to_i32()
-    let t0 = std.f32.round(v.uv[0u64] / uv).to_i32()
-    let t1 = std.f32.round(v.uv[1u64] / uv).to_i32()
-    let way = pe_math.Vec3.new(v.tangent[0u64].to_f32(), v.tangent[1u64].to_f32(), v.tangent[2u64].to_f32())
-    let turn: i32 = if (way.x == 0.0f32 && way.y == 0.0f32 && way.z == 0.0f32) || v.tangent[3u64] == 0i8 {
+priv fn pack_row(v: ModelVertex, inv_pos: f32, inv_uv: f32) -> [i32; 21] {
+    let p0 = art_round_f32(v.pos[0u64] * inv_pos).to_i32()
+    let p1 = art_round_f32(v.pos[1u64] * inv_pos).to_i32()
+    let p2 = art_round_f32(v.pos[2u64] * inv_pos).to_i32()
+    let t0 = art_round_f32(v.uv[0u64] * inv_uv).to_i32()
+    let t1 = art_round_f32(v.uv[1u64] * inv_uv).to_i32()
+    let turn: i32 = if v.tangent[3u64] == 0i8 || (v.tangent[0u64] == 0i8 && v.tangent[1u64] == 0i8 && v.tangent[2u64] == 0i8) {
         0i32
     } else {
+        let way = pe_math.Vec3.new(v.tangent[0u64].to_f32(), v.tangent[1u64].to_f32(), v.tangent[2u64].to_f32())
         let (a, b) = pack_across(v.normal)
         let angle = std.f32.atan2(way.dot(b), way.dot(a)) / pe_math.TAU_F32
         let wrapped = std.f32.rem_euclid(angle, 1.0f32)
-        let step_t = (std.f32.round(wrapped * PACK_TURNS.to_f32()).to_i32()) % PACK_TURNS
+        let step_t = (art_round_nonneg_f32(wrapped * PACK_TURNS.to_f32()).to_i32()) % PACK_TURNS
         let neg_bit: i32 = if v.tangent[3u64] < 0i8 { 1i32 } else { 0i32 }
         1i32 + step_t * 2i32 + neg_bit
     }
@@ -284,12 +286,13 @@ priv fn pack_row(v: ModelVertex, position: f32, uv: f32) -> [i32; 21] {
     ]
 }
 
-@inline @deterministic
+@inline(always) @deterministic
 priv fn pack_fields4(v: [u32; 4], size: u32) -> u32 {
     v[0u64] | (v[1u64] << size) | (v[2u64] << (size * 2u32)) | (v[3u64] << (size * 3u32))
 }
 
 /// Append one packed vertex group (`1..=VISUAL_PACK_GROUP` vertices) to `out`.
+@overflow(wrap)
 @deterministic
 priv fn pack_group(vertices: [ModelVertex], first: u32, mut rows: Vec<[i32; 21]>, mut out: Vec<u32>) {
     let n = vertices.len()
@@ -297,76 +300,94 @@ priv fn pack_group(vertices: [ModelVertex], first: u32, mut rows: Vec<[i32; 21]>
     let max_uv: f32 = 0.0f32
     for i in 0u64..n {
         let v = vertices[i]
-        max_pos = pe_math.f32_max(max_pos, std.f32.abs(v.pos[0u64]))
-        max_pos = pe_math.f32_max(max_pos, std.f32.abs(v.pos[1u64]))
-        max_pos = pe_math.f32_max(max_pos, std.f32.abs(v.pos[2u64]))
-        max_uv = pe_math.f32_max(max_uv, std.f32.abs(v.uv[0u64]))
-        max_uv = pe_math.f32_max(max_uv, std.f32.abs(v.uv[1u64]))
+        let p0 = std.f32.abs(v.pos[0u64]); if p0 > max_pos { max_pos = p0 }
+        let p1 = std.f32.abs(v.pos[1u64]); if p1 > max_pos { max_pos = p1 }
+        let p2 = std.f32.abs(v.pos[2u64]); if p2 > max_pos { max_pos = p2 }
+        let u0 = std.f32.abs(v.uv[0u64]); if u0 > max_uv { max_uv = u0 }
+        let u1 = std.f32.abs(v.uv[1u64]); if u1 > max_uv { max_uv = u1 }
     }
     let position: i32 = pack_above(max_pos) - PACK_MOST_BITS
     let uv_raw: i32 = pack_above(max_uv) - PACK_MOST_BITS
     let uv: i32 = if uv_raw < -PACK_UV_BITS { -PACK_UV_BITS } else { uv_raw }
-    let pos_step = pack_step(position)
-    let uv_step = pack_step(uv)
+    // Exact power-of-two reciprocal (`x / 2^e == x * 2^-e` bit-identical for normal floats!)
+    let inv_pos = pack_step(-position)
+    let inv_uv = pack_step(-uv)
 
-    rows.clear()
-    for i in 0u64..n {
-        rows.push(pack_row(vertices[i], pos_step, uv_step))
+    if rows.len() < n {
+        rows.reserve(n - rows.len())
+        let zr: [i32; 21] = [0i32; 21]
+        while rows.len() < n { rows.push(zr) }
     }
+    let rows_s = rows.items.slice_mut(0u64, n)
 
-    // Shift out common trailing zero bits for position (0..3) and uv (3..5)
+    // Fused row quantization + trailing-zero mask accumulation (zero COW checks!)
     let pos_or: u32 = 0u32
     let uv_or: u32 = 0u32
     for i in 0u64..n {
-        let r = rows[i]
+        let r = pack_row(vertices[i], inv_pos, inv_uv)
         pos_or = pos_or | r[0u64].to_u32() | r[1u64].to_u32() | r[2u64].to_u32()
         uv_or = uv_or | r[3u64].to_u32() | r[4u64].to_u32()
+        rows_s[i] = r
     }
+
     let pos_spare = std.u32.trailing_zeros(pos_or)
     if pos_spare > 0u32 && pos_spare < 32u32 {
         for i in 0u64..n {
-            let r = rows[i]
+            let r = rows_s[i]
             r[0u64] = pack_ashr_i32(r[0u64], pos_spare)
             r[1u64] = pack_ashr_i32(r[1u64], pos_spare)
             r[2u64] = pack_ashr_i32(r[2u64], pos_spare)
-            rows[i] = r
+            rows_s[i] = r
         }
         position += pos_spare.to_i32()
     }
     let uv_spare = std.u32.trailing_zeros(uv_or)
     if uv_spare > 0u32 && uv_spare < 32u32 {
         for i in 0u64..n {
-            let r = rows[i]
+            let r = rows_s[i]
             r[3u64] = pack_ashr_i32(r[3u64], uv_spare)
             r[4u64] = pack_ashr_i32(r[4u64], uv_spare)
-            rows[i] = r
+            rows_s[i] = r
         }
         uv += uv_spare.to_i32()
     }
 
-    let low: [i32; 21] = rows[0u64]
-    let hi: [i32; 21] = rows[0u64]
+    let low: [i32; 21] = rows_s[0u64]
+    let hi: [i32; 21] = rows_s[0u64]
     for i in 1u64..n {
-        let r = rows[i]
+        let r = rows_s[i]
         for k in 0u64..PACK_CHANNELS {
-            if r[k] < low[k] { low[k] = r[k] }
-            if r[k] > hi[k] { hi[k] = r[k] }
+            let rk = r[k]
+            if rk < low[k] { low[k] = rk }
+            if rk > hi[k] { hi[k] = rk }
         }
     }
     let wide: [u32; 21] = [0u32; 21]
+    let act_ch: [u64; 21] = [0u64; 21]
+    let act_w: [u32; 21] = [0u32; 21]
+    let act_low: [u32; 21] = [0u32; 21]
+    let act_n: u64 = 0u64
     let bits: u32 = 0u32
     for k in 0u64..PACK_CHANNELS {
         let span = std.u32.wrapping_sub(hi[k].to_u32(), low[k].to_u32())
         let w = 32u32 - std.u32.leading_zeros(span)
         wide[k] = w
         bits += w
+        if w > 0u32 {
+            act_ch[act_n] = k
+            act_w[act_n] = w
+            act_low[act_n] = low[k].to_u32()
+            act_n += 1u64
+        }
     }
 
     let start = out.len()
     let words = PACK_HEAD_WORDS + div_ceil_u64(n * bits.to_u64(), 32u64)
     let padded_words = next_multiple_of_u64(words, VISUAL_PACK_BLOCK)
     let blocks = padded_words / VISUAL_PACK_BLOCK
+    out.reserve(padded_words)
     for _ in 0u64..padded_words { out.push(0u32) }
+    let out_s = out.items.slice_mut(start, start + padded_words)
 
     let place0 = (low[0u64].to_u32() & 0x00ff_ffffu32) | (wide[0u64] << 24u32)
     let place1 = (low[1u64].to_u32() & 0x00ff_ffffu32) | (wide[1u64] << 24u32)
@@ -374,39 +395,46 @@ priv fn pack_group(vertices: [ModelVertex], first: u32, mut rows: Vec<[i32; 21]>
     let place3 = (low[3u64].to_u32() & 0x00ff_ffffu32) | (wide[3u64] << 24u32)
     let place4 = (low[4u64].to_u32() & 0x00ff_ffffu32) | (wide[4u64] << 24u32)
 
-    out[start + 0u64] = first
-    out[start + 1u64] = place0
-    out[start + 2u64] = place1
-    out[start + 3u64] = place2
-    out[start + 4u64] = (position + 128i32).to_u32() | (((uv + 128i32).to_u32()) << 8u32) | (bits << 16u32)
-    out[start + 5u64] = place3
-    out[start + 6u64] = place4
-    out[start + 7u64] = pack_fields4([low[5u64].to_u32(), low[6u64].to_u32(), low[7u64].to_u32(), low[8u64].to_u32()], 8u32)
-    out[start + 8u64] = pack_fields4([low[9u64].to_u32(), low[10u64].to_u32(), low[11u64].to_u32(), low[12u64].to_u32()], 8u32)
-    out[start + 9u64] = pack_fields4([wide[5u64], wide[6u64], wide[7u64], wide[8u64]], 4u32)
+    out_s[0u64] = first
+    out_s[1u64] = place0
+    out_s[2u64] = place1
+    out_s[3u64] = place2
+    out_s[4u64] = (position + 128i32).to_u32() | (((uv + 128i32).to_u32()) << 8u32) | (bits << 16u32)
+    out_s[5u64] = place3
+    out_s[6u64] = place4
+    out_s[7u64] = pack_fields4([low[5u64].to_u32(), low[6u64].to_u32(), low[7u64].to_u32(), low[8u64].to_u32()], 8u32)
+    out_s[8u64] = pack_fields4([low[9u64].to_u32(), low[10u64].to_u32(), low[11u64].to_u32(), low[12u64].to_u32()], 8u32)
+    out_s[9u64] = pack_fields4([wide[5u64], wide[6u64], wide[7u64], wide[8u64]], 4u32)
         | (pack_fields4([wide[9u64], wide[10u64], wide[11u64], wide[12u64]], 4u32) << 16u32)
-    out[start + 10u64] = low[PACK_TANGENT].to_u32() | (wide[PACK_TANGENT] << 16u32)
-    out[start + 11u64] = low[PACK_JOINT].to_u32() | (low[PACK_JOINT + 1u64].to_u32() << 16u32)
-    out[start + 12u64] = low[PACK_JOINT + 2u64].to_u32() | (low[PACK_JOINT + 3u64].to_u32() << 16u32)
-    out[start + 13u64] = pack_fields4([wide[14u64], wide[15u64], wide[16u64], wide[17u64]], 5u32)
+    out_s[10u64] = low[PACK_TANGENT].to_u32() | (wide[PACK_TANGENT] << 16u32)
+    out_s[11u64] = low[PACK_JOINT].to_u32() | (low[PACK_JOINT + 1u64].to_u32() << 16u32)
+    out_s[12u64] = low[PACK_JOINT + 2u64].to_u32() | (low[PACK_JOINT + 3u64].to_u32() << 16u32)
+    out_s[13u64] = pack_fields4([wide[14u64], wide[15u64], wide[16u64], wide[17u64]], 5u32)
         | (pack_fields4([wide[18u64], wide[19u64], wide[20u64], 0u32], 4u32) << 20u32)
-    out[start + 14u64] = pack_fields4([low[18u64].to_u32(), low[19u64].to_u32(), low[20u64].to_u32(), 0u32], 8u32)
-    out[start + 15u64] = n.to_u32() | (blocks.to_u32() << 16u32)
+    out_s[14u64] = pack_fields4([low[18u64].to_u32(), low[19u64].to_u32(), low[20u64].to_u32(), 0u32], 8u32)
+    out_s[15u64] = n.to_u32() | (blocks.to_u32() << 16u32)
 
-    let at: u64 = (start + PACK_HEAD_WORDS) * 32u64
-    for i in 0u64..n {
-        let r = rows[i]
-        for k in 0u64..PACK_CHANNELS {
-            let wk = wide[k]
-            if wk == 0u32 { continue }
-            let delta = std.u32.wrapping_sub(r[k].to_u32(), low[k].to_u32())
-            let v: u64 = delta.to_u64() << (at % 32u64)
-            out[at / 32u64] = out[at / 32u64] | (v & 0xffff_ffffu64).to_u32()
-            let hi_w = v >> 32u64
-            if hi_w != 0u64 {
-                out[at / 32u64 + 1u64] = out[at / 32u64 + 1u64] | hi_w.to_u32()
+    // Streaming 64-bit bit writer over compacted active channels only (zero RMW, zero COW!)
+    if act_n > 0u64 {
+        let acc: u64 = 0u64
+        let acc_bits: u32 = 0u32
+        let widx: u64 = PACK_HEAD_WORDS
+        for i in 0u64..n {
+            let r = rows_s[i]
+            for ai in 0u64..act_n {
+                let delta = std.u32.wrapping_sub(r[act_ch[ai]].to_u32(), act_low[ai])
+                acc = acc | (delta.to_u64() << acc_bits.to_u64())
+                acc_bits += act_w[ai]
+                if acc_bits >= 32u32 {
+                    out_s[widx] = (acc & 0xffff_ffffu64).to_u32()
+                    widx += 1u64
+                    acc = acc >> 32u64
+                    acc_bits -= 32u32
+                }
             }
-            at += wk.to_u64()
+        }
+        if acc_bits > 0u32 {
+            out_s[widx] = (acc & 0xffff_ffffu64).to_u32()
         }
     }
 }
@@ -496,6 +524,8 @@ pub fn PackHead.read(words: [u32]) -> Option<PackHead> {
     PackHead.read_at(words, 0u64)
 }
 
+@inline(always)
+@overflow(wrap)
 @deterministic
 priv fn pack_head_vertex(h: PackHead, r: [i32; 21]) -> ModelVertex {
     let normal: [i8; 4] = [
@@ -512,7 +542,7 @@ priv fn pack_head_vertex(h: PackHead, r: [i32; 21]) -> ModelVertex {
         let (sin_v, cos_v) = std.f32.sin_cos(idx.to_f32() / PACK_TURNS.to_f32() * pe_math.TAU_F32)
         let t = a.scale(cos_v).add(b.scale(sin_v)).scale(127.0f32)
         let sign: i8 = if ((r[PACK_TANGENT] - 1i32) & 1i32) != 0i32 { -127i8 } else { 127i8 }
-        [std.f32.round(t.x).to_i8(), std.f32.round(t.y).to_i8(), std.f32.round(t.z).to_i8(), sign]
+        [art_round_f32(t.x).to_i8(), art_round_f32(t.y).to_i8(), art_round_f32(t.z).to_i8(), sign]
     }
     let w0 = r[18u64]; let w1 = r[19u64]; let w2 = r[20u64]
     let w3 = 255i32 - w0 - w1 - w2
@@ -527,33 +557,67 @@ priv fn pack_head_vertex(h: PackHead, r: [i32; 21]) -> ModelVertex {
     }
 }
 
-/// Append this group's vertices to `out` (`PackHead::unpack`).
+/// Unpack a group directly into a pre-sized destination slice (`0..h.count`) using a zero-alloc
+/// 64-bit streaming bit reader over compacted active channels!
+@inline(always)
+@overflow(wrap)
 @deterministic
-pub fn PackHead.unpack(h: PackHead, words: [u32], mut out: Vec<ModelVertex>) {
-    let rows = Vec.filled<[i32; 21]>(h.count, h.low)
-    let data_end = h.word_offset + h.blocks * VISUAL_PACK_BLOCK
-    let start: u64 = PACK_HEAD_WORDS * 32u64
+priv fn pack_head_unpack_into(h: PackHead, words: [u32], mut dst: [ModelVertex], dst_off: u64) {
+    let count = h.count
+    let act_ch: [u64; 21] = [0u64; 21]
+    let act_w: [u32; 21] = [0u32; 21]
+    let act_mask: [u64; 21] = [0u64; 21]
+    let act_low: [u32; 21] = [0u32; 21]
+    let act_n: u64 = 0u64
     for c in 0u64..PACK_CHANNELS {
         let wc = h.wide[c]
-        if wc == 0u32 { continue }
-        let mask: u32 = ((1u64 << wc.to_u64()) - 1u64).to_u32()
-        let at = start
-        for i in 0u64..h.count {
-            let widx = h.word_offset + at / 32u64
-            let lo_w: u64 = words[widx].to_u64()
-            let hi_w: u64 = if widx + 1u64 < data_end { words[widx + 1u64].to_u64() } else { 0u64 }
-            let pair = lo_w | (hi_w << 32u64)
-            let delta = ((pair >> (at % 32u64)) & mask.to_u64()).to_u32()
-            let r = rows[i]
-            r[c] = std.u32.wrapping_add(h.low[c].to_u32(), delta).to_i32()
-            rows[i] = r
-            at += h.bits
+        if wc > 0u32 {
+            act_ch[act_n] = c
+            act_w[act_n] = wc
+            act_mask[act_n] = (1u64 << wc.to_u64()) - 1u64
+            act_low[act_n] = h.low[c].to_u32()
+            act_n += 1u64
         }
-        start += wc.to_u64()
     }
-    for i in 0u64..h.count {
-        out.push(pack_head_vertex(h, rows[i]))
+    if act_n == 0u64 {
+        let v0 = pack_head_vertex(h, h.low)
+        for i in 0u64..count { dst[dst_off + i] = v0 }
+        return
     }
+    let data_end = h.word_offset + h.blocks * VISUAL_PACK_BLOCK
+    let widx = h.word_offset + PACK_HEAD_WORDS
+    let buf: u64 = 0u64
+    let have: u32 = 0u32
+    for i in 0u64..count {
+        let r = h.low
+        for ai in 0u64..act_n {
+            let wc = act_w[ai]
+            if have < wc {
+                if widx < data_end {
+                    buf = buf | (words[widx].to_u64() << have.to_u64())
+                    widx += 1u64
+                }
+                have += 32u32
+            }
+            let delta = (buf & act_mask[ai]).to_u32()
+            buf = buf >> wc.to_u64()
+            have -= wc
+            r[act_ch[ai]] = std.u32.wrapping_add(act_low[ai], delta).to_i32()
+        }
+        dst[dst_off + i] = pack_head_vertex(h, r)
+    }
+}
+
+/// Append this group's vertices to `out` (`PackHead::unpack`).
+@overflow(wrap)
+@deterministic
+pub fn PackHead.unpack(h: PackHead, words: [u32], mut out: Vec<ModelVertex>) {
+    let base = out.len()
+    out.reserve(h.count)
+    let zv = ModelVertex.zeroed()
+    for _ in 0u64..h.count { out.push(zv) }
+    let dst = out.items.slice_mut(base, base + h.count)
+    pack_head_unpack_into(h, words, mut dst, 0u64)
 }
 
 /// Read all valid sequential group headers from `words` (`pack::heads`).
@@ -603,8 +667,8 @@ pub fn pack_most_blocks(vertices: u64) -> u64 {
 /// Pack vertices in order, `VISUAL_PACK_GROUP` at a time (`pack::vertices`).
 @deterministic
 pub fn pack_vertices(vertices: [ModelVertex]) -> Vec<u32> {
-    let out = Vec.new<u32>()
-    let rows = Vec.with_capacity<[i32; 21]>(VISUAL_PACK_GROUP)
+    let out = Vec.with_capacity<u32>(vertices.len() * 3u64 + 64u64)
+    let rows = Vec.filled<[i32; 21]>(min_u64(vertices.len(), VISUAL_PACK_GROUP), [0i32; 21])
     let start: u64 = 0u64
     while start < vertices.len() {
         let end = min_u64(start + VISUAL_PACK_GROUP, vertices.len())
@@ -792,14 +856,19 @@ pub fn VisualStream.blocks(s: VisualStream) -> u64 {
 }
 
 /// The vertices of all packed groups (`crates/art/src/visual/pack.rs::unpacked`, `4001eb497`).
+@overflow(wrap)
 @deterministic
 pub fn pack_unpacked(words: [u32]) -> Vec<ModelVertex> {
     let hs = pack_heads(words)
     let count: u64 = 0u64
     for i in 0u64..hs.len() { count += hs[i].count }
-    let out = Vec.with_capacity<ModelVertex>(count)
+    let out = Vec.filled<ModelVertex>(count, ModelVertex.zeroed())
+    let dst_all = out.items.slice_mut(0u64, count)
+    let at: u64 = 0u64
     for i in 0u64..hs.len() {
-        hs[i].unpack(words, mut out)
+        let h = hs[i]
+        pack_head_unpack_into(h, words, mut dst_all, at)
+        at += h.count
     }
     out
 }
@@ -859,28 +928,71 @@ priv fn write_traced_section(s: VisualStream, mut out: Vec<u8>) {
     }
 }
 
+@inline(always)
+@overflow(wrap)
+priv fn write_u32_slice_le(mut dst: [u8], off: u64, xs: [u32]) -> u64 {
+    let n = xs.len()
+    let p = off
+    for i in 0u64..n {
+        write_u32_le(mut dst, p, xs[i])
+        p += 4u64
+    }
+    p
+}
+
 /// Wire-compatible encoder matching `crates/art/src/visual.rs::Stream::write` to the bit.
+@overflow(wrap)
 pub fn VisualStream.write(s: VisualStream, mut out: Vec<u8>) {
     if s.vertices.is_empty() { return }
-    if !s.groups.is_empty() {
-        push_u32_le(mut out, VIZ6_MAGIC)
-        push_u32_le(mut out, s.vertices.len().to_u32())
-        push_u32_le(mut out, s.indices.len().to_u32())
-        push_u32_le(mut out, s.keys.len().to_u32())
-        push_u32_le(mut out, s.blocks().to_u32())
-        push_u32_le(mut out, s.triangles.len().to_u32())
-        for i in 0u64..s.groups.len() { push_u32_le(mut out, s.groups[i]) }
-        if s.triangles.is_empty() {
-            for i in 0u64..s.indices.len() { push_u32_le(mut out, s.indices[i]) }
-        } else {
-            for i in 0u64..s.triangles.len() { push_u32_le(mut out, s.triangles[i]) }
+    let add = s.byte_len()
+    let base = out.len()
+    let _ = out.write_zeroed_u8(add, |mut dst| -> u64 {
+        let off: u64 = 0u64
+        if !s.groups.is_empty() {
+            write_u32_le(mut dst, off, VIZ6_MAGIC); off += 4u64
+            write_u32_le(mut dst, off, s.vertices.len().to_u32()); off += 4u64
+            write_u32_le(mut dst, off, s.indices.len().to_u32()); off += 4u64
+            write_u32_le(mut dst, off, s.keys.len().to_u32()); off += 4u64
+            write_u32_le(mut dst, off, s.blocks().to_u32()); off += 4u64
+            write_u32_le(mut dst, off, s.triangles.len().to_u32()); off += 4u64
+            off = write_u32_slice_le(mut dst, off, s.groups.view_of())
+            if s.triangles.is_empty() {
+                off = write_u32_slice_le(mut dst, off, s.indices.view_of())
+            } else {
+                off = write_u32_slice_le(mut dst, off, s.triangles.view_of())
+            }
+            for i in 0u64..s.keys.len() {
+                let k = s.keys[i]
+                write_u32_le(mut dst, off, std.f32.to_bits(k.time)); off += 4u64
+                write_u32_le(mut dst, off, std.f32.to_bits(k.value[0u64])); off += 4u64
+                write_u32_le(mut dst, off, std.f32.to_bits(k.value[1u64])); off += 4u64
+                write_u32_le(mut dst, off, std.f32.to_bits(k.value[2u64])); off += 4u64
+                write_u32_le(mut dst, off, std.f32.to_bits(k.value[3u64])); off += 4u64
+            }
+            write_u32_le(mut dst, off, s.packed.len().to_u32()); off += 4u64
+            off = write_u32_slice_le(mut dst, off, s.packed.view_of())
+            write_u32_le(mut dst, off, s.deltas.len().to_u32()); off += 4u64
+            for i in 0u64..s.deltas.len() {
+                let d = s.deltas[i]
+                let p0 = d.position[0u64].to_u16(); dst[off] = (p0 & 255u16).to_u8(); dst[off + 1u64] = (p0 >> 8u16).to_u8()
+                let p1 = d.position[1u64].to_u16(); dst[off + 2u64] = (p1 & 255u16).to_u8(); dst[off + 3u64] = (p1 >> 8u16).to_u8()
+                let p2 = d.position[2u64].to_u16(); dst[off + 4u64] = (p2 & 255u16).to_u8(); dst[off + 5u64] = (p2 >> 8u16).to_u8()
+                let n0 = d.normal[0u64].to_u16(); dst[off + 6u64] = (n0 & 255u16).to_u8(); dst[off + 7u64] = (n0 >> 8u16).to_u8()
+                let n1 = d.normal[1u64].to_u16(); dst[off + 8u64] = (n1 & 255u16).to_u8(); dst[off + 9u64] = (n1 >> 8u16).to_u8()
+                let n2 = d.normal[2u64].to_u16(); dst[off + 10u64] = (n2 & 255u16).to_u8(); dst[off + 11u64] = (n2 >> 8u16).to_u8()
+                off += 12u64
+            }
+            if !s.traced.is_empty() {
+                write_u32_le(mut dst, off, RAY1_MAGIC); off += 4u64
+                write_u32_le(mut dst, off, s.traced.len().to_u32()); off += 4u64
+                off = write_u32_slice_le(mut dst, off, s.traced.view_of())
+            }
+            return off
         }
-        for i in 0u64..s.keys.len() { push_visual_key_le(mut out, s.keys[i]) }
-        push_u32_le(mut out, s.packed.len().to_u32())
-        for i in 0u64..s.packed.len() { push_u32_le(mut out, s.packed[i]) }
-        push_u32_le(mut out, s.deltas.len().to_u32())
-        for i in 0u64..s.deltas.len() { push_morph_delta_le(mut out, s.deltas[i]) }
-        write_traced_section(s, mut out)
+        0u64
+    })
+    if !s.groups.is_empty() {
+        let _ = base
         return
     }
     let magic = if !s.packed.is_empty() {
@@ -912,13 +1024,17 @@ priv fn addressable_geometry(vertices: u64, indices: u64) -> bool {
     vertices <= VISUAL_ADDRESS_LIMIT && indices <= VISUAL_ADDRESS_LIMIT
 }
 
+@overflow(wrap)
 priv fn take_u32_list(bytes: [u8], mut pos: u64, count: u64) -> Vec<u32> fails { ArtError } {
     if count > VISUAL_ADDRESS_LIMIT { fail .InvalidData("model data overflow") }
     let need = count * 4u64
     if pos + need > bytes.len() { fail .Truncated("truncated model stream") }
-    let out = Vec.with_capacity<u32>(count)
+    let out = Vec.filled<u32>(count, 0u32)
+    let dst = out.items.slice_mut(0u64, count)
+    let p = pos
     for i in 0u64..count {
-        out.push(read_u32_le(bytes, pos + i * 4u64))
+        dst[i] = read_u32_le(bytes, p)
+        p += 4u64
     }
     pos += need
     out

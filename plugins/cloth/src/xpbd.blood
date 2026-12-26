@@ -104,7 +104,7 @@ pub fn ClothCollider.back(c: ClothCollider, before: ClothCollider, share: f32) -
     }
 }
 
-@deterministic
+@deterministic @inline
 pub fn ClothCollider.closest_spine_point(c: ClothCollider, p: pe_math.Vec3) -> (pe_math.Vec3, f32) {
     match c {
         .Sphere { center, radius } => (center, pe_math.f32_max(radius, 1.0e-4f32))
@@ -128,7 +128,7 @@ pub struct ColliderPush {
     pub depth: f32
 }
 
-@deterministic
+@deterministic @inline
 pub fn ClothCollider.push_out(c: ClothCollider, pos: pe_math.Vec3, margin: f32) -> Option<ColliderPush> {
     let (spine, r) = c.closest_spine_point(pos)
     let target_r = r + pe_math.f32_max(margin, 0.0f32)
@@ -2205,6 +2205,9 @@ pub struct HairStrandGroomSim {
     pub params: HairSimParams
     pub time: f32
     pub lag: f32
+    priv cached_shape_share: f32
+    priv cached_shape_w: Vec<f32>
+    priv scratch_rest_world: Vec<pe_math.Vec3>
 }
 
 pub fn HairStrandGroomSim.new(
@@ -2264,6 +2267,9 @@ pub fn HairStrandGroomSim.new(
         params
         time: 0.0f32
         lag: 0.0f32
+        cached_shape_share: -1.0f32
+        cached_shape_w: Vec.filled<f32>(n, 0.0f32)
+        scratch_rest_world: Vec.filled<pe_math.Vec3>(n, pe_math.Vec3.zero())
     }
 }
 
@@ -2310,6 +2316,7 @@ priv fn mat4_inverse_affine(m: pe_math.Mat4) -> pe_math.Mat4 {
 }
 
 @deterministic
+@overflow(wrap)
 pub fn HairStrandGroomSim.step(mut sim: HairStrandGroomSim, head_transform: pe_math.Mat4, dt_in: f32) {
     let dt = pe_math.f32_clamp(dt_in, 0.0f32, XPBD_MAX_SIM_DT)
     if dt <= 0.0f32 || sim.strands.is_empty() { return }
@@ -2319,17 +2326,29 @@ pub fn HairStrandGroomSim.step(mut sim: HairStrandGroomSim, head_transform: pe_m
         sim.reset_to_pose(head_transform)
         return
     }
+    let n_verts = sim.positions.len()
+    let n_strands = sim.strands.len()
+    let strands_ro = sim.strands.view_of()
+    let rest_local_ro = sim.rest_local.view_of()
+    let rest_len_ro = sim.rest_segment_lengths.view_of()
+    let param_t_ro = sim.param_t.view_of()
+    let pos_m = sim.positions.items.slice_mut(0u64, n_verts)
+    let prev_m = sim.prev_positions.items.slice_mut(0u64, n_verts)
+    let vel_m = sim.velocities.items.slice_mut(0u64, n_verts)
+
     let carry = pe_math.f32_clamp(1.0f32 - pe_math.f32_clamp(sim.params.inertia, 0.0f32, 1.0f32), 0.0f32, 1.0f32)
     if carry > 1.0e-5f32 {
         let inv_prev = mat4_inverse_affine(sim.prev_head_transform)
         let delta_xform = head_transform.mul_mat4(inv_prev)
-        for si in 0u64..sim.strands.len() {
-            let s = sim.strands[si]
+        for si in 0u64..n_strands {
+            let s = strands_ro[si]
             for i in (s.first + 1u64)..(s.first + s.count) {
-                let carried = delta_xform.transform_point3(sim.positions[i])
-                sim.positions[i] = sim.positions[i].lerp(carried, carry)
-                let prev_carried = delta_xform.transform_point3(sim.prev_positions[i])
-                sim.prev_positions[i] = sim.prev_positions[i].lerp(prev_carried, carry)
+                let p_cur = pos_m[i]
+                let carried = delta_xform.transform_point3(p_cur)
+                pos_m[i] = p_cur.lerp(carried, carry)
+                let pp_cur = prev_m[i]
+                let prev_carried = delta_xform.transform_point3(pp_cur)
+                prev_m[i] = pp_cur.lerp(prev_carried, carry)
             }
         }
     }
@@ -2339,90 +2358,138 @@ pub fn HairStrandGroomSim.step(mut sim: HairStrandGroomSim, head_transform: pe_m
 
     let (substeps, share) = xpbd_hair_substeps(sim.params, dt)
     let sub_dt = dt / substeps.to_f32()
+    let inv_sub_dt = 1.0f32 / sub_dt
     let damp = std.f32.exp(-pe_math.f32_max(sim.params.damping, 0.0f32) * sub_dt)
     let ftl_damp = pe_math.f32_clamp(sim.params.ftl_damping, 0.0f32, 0.95f32)
     let thickness = pe_math.f32_max(sim.params.thickness, 0.0f32)
     let friction = pe_math.f32_clamp(sim.params.friction, 0.0f32, 1.0f32)
+    let gravity = sim.params.gravity
+    let wind = sim.params.wind
+    let drag_coeff = sim.params.drag_coeff
+    let lag_base = sim.lag
+
+    // Hoist loop-invariant `shape_w = 1 - pow(1 - sw0, share)` across substeps, iterations, AND ticks!
+    if sim.cached_shape_share != share || sim.cached_shape_w.len() != n_verts {
+        if sim.cached_shape_w.len() != n_verts {
+            sim.cached_shape_w = Vec.filled<f32>(n_verts, 0.0f32)
+        }
+        let sw_m = sim.cached_shape_w.items.slice_mut(0u64, n_verts)
+        for si in 0u64..n_strands {
+            let s = strands_ro[si]
+            sw_m[s.first] = 0.0f32
+            for k in 1u64..s.count {
+                let ib = s.first + k
+                let t = param_t_ro[ib]
+                let omt = 1.0f32 - t
+                let sw0 = pe_math.f32_clamp(s.stiffness * omt * omt, 0.0f32, 0.5f32)
+                sw_m[ib] = 1.0f32 - std.f32.pow(1.0f32 - sw0, share)
+            }
+        }
+        sim.cached_shape_share = share
+    }
+    let shape_w_ro = sim.cached_shape_w.view_of()
+
+    // Hoist `head_transform.transform_point3(rest_local[i])` once per tick (constant across all substeps & iters!)
+    if sim.scratch_rest_world.len() != n_verts {
+        sim.scratch_rest_world = Vec.filled<pe_math.Vec3>(n_verts, pe_math.Vec3.zero())
+    }
+    let rest_w_m = sim.scratch_rest_world.items.slice_mut(0u64, n_verts)
+    for i in 0u64..n_verts {
+        rest_w_m[i] = head_transform.transform_point3(rest_local_ro[i])
+    }
+    let rest_w_ro = sim.scratch_rest_world.view_of()
+
+    let n_local_cols = sim.local_colliders.len()
+    let local_cols_ro = sim.local_colliders.view_of()
 
     for step_idx in 0u32..substeps {
         let left = substeps - 1u32 - step_idx
         sim.time = sim.time + sub_dt
+        let time_phase = (sim.time - lag_base) * 4.7f32
         let hm = xpbd_head_moves(dt, left, substeps)
         let back = hm[0u64].to_f32() / hm[1u64].to_f32()
         sim.world_colliders.clear()
-        for ci in 0u64..sim.local_colliders.len() {
-            let now_c = sim.local_colliders[ci].transform(head_transform)
-            let prev_c = sim.local_colliders[ci].transform(before)
+        for ci in 0u64..n_local_cols {
+            let now_c = local_cols_ro[ci].transform(head_transform)
+            let prev_c = local_cols_ro[ci].transform(before)
             sim.world_colliders.push(now_c.back(prev_c, back))
         }
-        for si in 0u64..sim.strands.len() {
-            let s = sim.strands[si]
-            let root = sim.rest_local[s.first]
-            let root_target = head_transform.transform_point3(root)
+        let cols_ro = sim.world_colliders.view_of()
+        let n_cols = cols_ro.len()
+
+        for si in 0u64..n_strands {
+            let s = strands_ro[si]
+            let first = s.first
+            let count = s.count
+            let end = first + count
+            let root = rest_local_ro[first]
+            let root_target = rest_w_ro[first]
             let lag = before.transform_point3(root).sub(root_target).scale(back)
             let root_world = root_target.add(lag)
-            sim.positions[s.first] = root_world
-            sim.prev_positions[s.first] = root_world
-            sim.velocities[s.first] = pe_math.Vec3.zero()
+            pos_m[first] = root_world
+            prev_m[first] = root_world
+            vel_m[first] = pe_math.Vec3.zero()
 
-            for i in (s.first + 1u64)..(s.first + s.count) {
-                let pos = sim.positions[i]
-                let t = sim.param_t[i]
-                let flutter = 1.0f32 + 0.28f32 * std.f32.sin((sim.time - sim.lag) * 4.7f32 + pos.x * 2.3f32 + pos.z * 1.9f32 + t * XPBD_TAU)
-                let wind_local = sim.params.wind.scale(flutter)
-                let v_rel = wind_local.sub(sim.velocities[i])
-                let wind_acc = v_rel.scale(sim.params.drag_coeff * (0.45f32 + 0.15f32 * vec_len(v_rel)))
-                let vel = vec_limit(sim.velocities[i].add(sim.params.gravity.add(wind_acc).scale(sub_dt)).scale(damp), 40.0f32)
-                sim.prev_positions[i] = pos
-                sim.positions[i] = pos.add(vel.scale(sub_dt))
-                sim.velocities[i] = vel
+            for i in (first + 1u64)..end {
+                let pos = pos_m[i]
+                let t = param_t_ro[i]
+                let flutter = 1.0f32 + 0.28f32 * std.f32.sin(time_phase + pos.x * 2.3f32 + pos.z * 1.9f32 + t * XPBD_TAU)
+                let wind_local = wind.scale(flutter)
+                let v_old = vel_m[i]
+                let v_rel = wind_local.sub(v_old)
+                let wind_acc = v_rel.scale(drag_coeff * (0.45f32 + 0.15f32 * vec_len(v_rel)))
+                let vel = vec_limit(v_old.add(gravity.add(wind_acc).scale(sub_dt)).scale(damp), 40.0f32)
+                prev_m[i] = pos
+                pos_m[i] = pos.add(vel.scale(sub_dt))
+                vel_m[i] = vel
             }
 
             for _ in 0u32..2u32 {
-                for k in 1u64..s.count {
-                    let ia = s.first + k - 1u64
-                    let ib = s.first + k
-                    let t = sim.param_t[ib]
-                    let sw0 = pe_math.f32_clamp(s.stiffness * (1.0f32 - t) * (1.0f32 - t), 0.0f32, 0.5f32)
-                    let shape_w = 1.0f32 - std.f32.pow(1.0f32 - sw0, share)
+                for k in 1u64..count {
+                    let ia = first + k - 1u64
+                    let ib = first + k
+                    let pb = pos_m[ib]
+                    let shape_w = shape_w_ro[ib]
                     if shape_w > 1.0e-5f32 {
-                        let target = head_transform.transform_point3(sim.rest_local[ib]).add(lag)
-                        sim.positions[ib] = sim.positions[ib].lerp(target, shape_w)
+                        let target = rest_w_ro[ib].add(lag)
+                        pb = pb.lerp(target, shape_w)
                     }
-                    let rest_len = sim.rest_segment_lengths[ib]
-                    let seg = sim.positions[ib].sub(sim.positions[ia])
+                    let pa = pos_m[ia]
+                    let rest_len = rest_len_ro[ib]
+                    let seg = pb.sub(pa)
                     let len = vec_len(seg)
                     if len > 1.0e-6f32 {
                         let dir = seg.scale(1.0f32 / len)
                         let err = len - rest_len
                         if k == 1u64 {
-                            sim.positions[ib] = sim.positions[ia].add(dir.scale(rest_len))
+                            pb = pa.add(dir.scale(rest_len))
                         } else {
                             let pull_b = dir.scale(err * 0.88f32)
                             let pull_a = dir.scale(err * 0.12f32)
-                            sim.positions[ib] = sim.positions[ib].sub(pull_b)
-                            sim.positions[ia] = sim.positions[ia].add(pull_a)
-                            sim.prev_positions[ia] = sim.prev_positions[ia].add(pull_a.scale(ftl_damp))
+                            pb = pb.sub(pull_b)
+                            pos_m[ia] = pa.add(pull_a)
+                            prev_m[ia] = prev_m[ia].add(pull_a.scale(ftl_damp))
                         }
                     }
-                    for ci in 0u64..sim.world_colliders.len() {
-                        if sim.world_colliders[ci].push_out(sim.positions[ib], thickness) is .Some(hit) {
-                            sim.positions[ib] = hit.pos
-                            let disp = sim.positions[ib].sub(sim.prev_positions[ib])
+                    for ci in 0u64..n_cols {
+                        if cols_ro[ci].push_out(pb, thickness) is .Some(hit) {
+                            pb = hit.pos
+                            let disp = pb.sub(prev_m[ib])
                             let dn = hit.normal.scale(disp.dot(hit.normal))
                             let dt_v = disp.sub(dn)
                             let tl = vec_len(dt_v)
                             let df = if tl > 1.0e-6f32 {
                                 pe_math.f32_max(1.0f32 - pe_math.f32_min(friction * (0.5f32 + hit.depth / pe_math.f32_max(tl, 1.0e-4f32)), 1.0f32), 0.0f32)
                             } else { 0.0f32 }
-                            sim.prev_positions[ib] = sim.positions[ib].sub(dn.add(dt_v.scale(df)))
+                            prev_m[ib] = pb.sub(dn.add(dt_v.scale(df)))
                         }
                     }
+                    pos_m[ib] = pb
                 }
             }
 
-            for i in (s.first + 1u64)..(s.first + s.count) {
-                sim.velocities[i] = vec_limit(sim.positions[i].sub(sim.prev_positions[i]).scale(1.0f32 / sub_dt), 40.0f32)
+            for i in (first + 1u64)..end {
+                vel_m[i] = vec_limit(pos_m[i].sub(prev_m[i]).scale(inv_sub_dt), 40.0f32)
             }
         }
     }

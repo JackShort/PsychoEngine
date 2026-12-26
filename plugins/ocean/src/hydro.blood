@@ -226,7 +226,7 @@ pub fn SolvedHull.from_component(b: HydroBodyView, cfg: HullComponent) -> Solved
     }
 }
 
-@deterministic
+@deterministic @inline
 priv fn compliance(force: [f32; 3], r: [f32; 3], mass: f32, inertia: [f32; 3]) -> f32 {
     let t = h_cross(r, force)
     h_dot(force, force) / mass
@@ -235,7 +235,7 @@ priv fn compliance(force: [f32; 3], r: [f32; 3], mass: f32, inertia: [f32; 3]) -
         + t[2u64] * t[2u64] / inertia[2u64]
 }
 
-@deterministic
+@deterministic @inline @overflow(wrap)
 pub fn hydro_resistance(
     h: SolvedHull,
     b: HydroBodyView,
@@ -575,13 +575,15 @@ pub fn hydro_step(
     let active_owners = Vec.with_capacity<str>(hulls.len())
     let wrenches = Vec.new<NamedWrench>()
 
-    let hull_ids = hulls.keys_cloned()
-    for hi in 0u64..hull_ids.len() {
-        let id = hull_ids[hi]
-        let .Some(entry) = hulls.get_cloned(id) else { continue }
-        let .Some(body) = world.get_cloned(id) else { continue }
+    let nh = hulls.len()
+    for hi in 0u64..nh {
+        let .Some(id_v) = hulls.key_at(hi) else { continue }
+        let id = id_v.to_owned()
+        let .Some(entry_v) = hulls.val_at_view(hi) else { continue }
+        let entry = HullEntry { config: entry_v.config, diag: entry_v.diag }
+        let .Some(body) = world.bodies.get_view(id) else { continue }
+        if !body.enabled || (body.kind is .Static) { continue }
         let b = HydroBodyView.from_body(id, body)
-        if !b.enabled || (b.kind is .Static) { continue }
         let minus_z = vessel_frame(mut b, entry.config.bow_minus_z)
         let h = SolvedHull.from_component(b, entry.config)
         let bounds: [[f32; 3]; 3] = [[0.0f32, 0.0f32, 0.0f32]; 3]
@@ -606,10 +608,12 @@ pub fn hydro_step(
         packet.push([b.velocity[0u64], b.velocity[1u64], b.velocity[2u64], beam])
         packet.push([front[0u64], front[1u64], front[2u64], height])
         packet.push([up[0u64], up[1u64], up[2u64], out.gain])
-        active_owners.push(id.clone())
+        active_owners.push(move id)
     }
 
-    solve_pieces(frame, world, hulls, mut pieces, piece_parts, mut wrenches, receiving, sample)?
+    if !pieces.is_empty() {
+        solve_pieces(frame, world, hulls, mut pieces, piece_parts, mut wrenches, receiving, sample)?
+    }
 
     for wi in 0u64..wrenches.len() {
         let nw = wrenches[wi]
@@ -632,13 +636,15 @@ pub fn hydro_refresh(
     packet.clear()
     let keys = Vec.with_capacity<u64>(hulls.len())
     let owners = Vec.with_capacity<str>(hulls.len())
-    let hull_ids = hulls.keys_cloned()
-    for hi in 0u64..hull_ids.len() {
-        let id = hull_ids[hi]
-        let .Some(entry) = hulls.get_cloned(id) else { continue }
-        let .Some(body) = world.get_cloned(id) else { continue }
+    let nh = hulls.len()
+    for hi in 0u64..nh {
+        let .Some(id_v) = hulls.key_at(hi) else { continue }
+        let id = id_v.to_owned()
+        let .Some(entry_v) = hulls.val_at_view(hi) else { continue }
+        let entry = HullEntry { config: entry_v.config, diag: entry_v.diag }
+        let .Some(body) = world.bodies.get_view(id) else { continue }
+        if !body.enabled || (body.kind is .Static) { continue }
         let b = HydroBodyView.from_body(id, body)
-        if !b.enabled || (b.kind is .Static) { continue }
         let _ = vessel_frame(mut b, entry.config.bow_minus_z)
         let bounds: [[f32; 3]; 3] = [[0.0f32, 0.0f32, 0.0f32]; 3]
         if geom_is_poly(b.shape) {
@@ -662,7 +668,7 @@ pub fn hydro_refresh(
         packet.push([front[0u64], front[1u64], front[2u64], height])
         packet.push([up[0u64], up[1u64], up[2u64], gain])
         keys.push(b.owner)
-        owners.push(id.clone())
+        owners.push(move id)
     }
     (move keys, move owners)
 }

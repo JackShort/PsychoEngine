@@ -349,11 +349,27 @@ pub fn synth_validate(frames: u64, voices: [SynthVoice]) -> u64 fails { AudioErr
 }
 
 @deterministic @inline
+priv fn cursor_step(mut c: ControlCursor, frames: [u64], values: [f32], i: u64) -> f32 {
+    if c.idx < frames.len() && frames[c.idx] == i {
+        c.base = values[c.idx]
+        c.from_frame = i
+        c.idx += 1u64
+        c.slope = if c.idx < frames.len() {
+            (values[c.idx] - c.base) / (frames[c.idx] - c.from_frame).to_f32()
+        } else {
+            0.0f32
+        }
+    }
+    c.base + c.slope * (i - c.from_frame).to_f32()
+}
+
+@deterministic @inline
 priv fn synth_sine_lut(lut: [f32], phase: f64) -> f32 {
     let pos = phase * SYNTH_TABLE.to_f64()
     let raw_i = pos.to_u64()
     let i = if raw_i < SYNTH_TABLE { raw_i } else { SYNTH_TABLE - 1u64 }
-    lut[i] + (pos - i.to_f64()).to_f32() * (lut[i + 1u64] - lut[i])
+    let a = lut[i]
+    a + (pos - i.to_f64()).to_f32() * (lut[i + 1u64] - a)
 }
 
 @deterministic @inline
@@ -391,7 +407,7 @@ priv struct SynthNoise {
     brown: f32
 }
 
-@deterministic @overflow(wrap)
+@deterministic @overflow(wrap) @inline
 priv fn SynthNoise.white(mut p: SynthNoise) -> f32 {
     p.state = p.state + 0x9e37_79b9u32
     let x = p.state
@@ -410,13 +426,12 @@ priv fn SynthNoise.new(seed: u32) -> SynthNoise {
     p
 }
 
-@deterministic
+@deterministic @overflow(wrap) @inline
 priv fn SynthNoise.pink(mut p: SynthNoise, i: u64) -> f32 {
     let tz = std.u64.trailing_zeros(i + 1u64)
     let slot = if tz < 10u64 { tz } else { 10u64 }
     p.bands[slot] = p.white()
-    let sum: f32 = 0.0f32
-    for b in 0u64..11u64 { sum = sum + p.bands[b] }
+    let sum = (((((((((p.bands[0u64] + p.bands[1u64]) + p.bands[2u64]) + p.bands[3u64]) + p.bands[4u64]) + p.bands[5u64]) + p.bands[6u64]) + p.bands[7u64]) + p.bands[8u64]) + p.bands[9u64]) + p.bands[10u64]
     (p.white() + sum) * 0.18f32
 }
 
@@ -445,9 +460,10 @@ priv fn voice_noise_seed(v: SynthVoice, seed: u32, index: u64) -> u32 {
     }
 }
 
-/// Renders one voice into `buf` (length `n`, starting at voice-local sample 0).
-@deterministic
-priv fn render_single_voice(
+/// Accumulates one voice into `buf` (length `n`, starting at voice-local sample 0).
+/// Caller passes zeroed `buf` for replace semantics or existing mix buffer for additive mix.
+@deterministic @overflow(wrap)
+priv fn mix_single_voice(
     v: SynthVoice,
     n: u64,
     seed: u32,
@@ -455,31 +471,388 @@ priv fn render_single_voice(
     lut: [f32],
     mut buf: [[f32; 2]],
 ) {
+    let gain_lin = false
+    let gain_fix = 0.0f32
+    match v.gain {
+        .Fixed { value } => { gain_fix = value }
+        .Linear { frames: _, values: _ } => { gain_lin = true }
+    }
+
+    let pan_lin = false
+    let pan_fix = 0.0f32
+    match v.pan {
+        .Fixed { value } => { pan_fix = value }
+        .Linear { frames: _, values: _ } => { pan_lin = true }
+    }
+
+    let has_hz = false
+    let hz_lin = false
+    let hz_fix = 0.0f32
+    if v.hz is .Some(hp) {
+        has_hz = true
+        match hp {
+            .Fixed { value } => { hz_fix = value }
+            .Linear { frames: _, values: _ } => { hz_lin = true }
+        }
+    }
+
+    let has_fm = false
+    let fm_hz_lin = false
+    let fm_hz_fix = 0.0f32
+    let fm_dp_lin = false
+    let fm_dp_fix = 0.0f32
+    if v.fm is .Some(fm) {
+        has_fm = true
+        match fm.hz {
+            .Fixed { value } => { fm_hz_fix = value }
+            .Linear { frames: _, values: _ } => { fm_hz_lin = true }
+        }
+        match fm.depth {
+            .Fixed { value } => { fm_dp_fix = value }
+            .Linear { frames: _, values: _ } => { fm_dp_lin = true }
+        }
+    }
+
+    let pan_clamped = pe_math.f32_clamp(pan_fix, -1.0f32, 1.0f32)
+    let pan_l_fix = std.f32.sqrt(1.0f32 - pan_clamped)
+    let pan_r_fix = std.f32.sqrt(1.0f32 + pan_clamped)
+    let phase: f64 = v.phase
+    let fm_t: f64 = 0.0
+    let fade_in = v.fade_in
+    let fade_out = v.fade_out
+    let mid_start = if fade_in < n { fade_in } else { n }
+    let mid_end = if fade_out < n { n - fade_out } else { 0u64 }
+
+    // Fast path 1: fixed gain, fixed pan, fixed hz (or noise), no FM
+    if !gain_lin && !pan_lin && !hz_lin && !has_fm {
+        let amp = gain_fix
+        let pl = pan_l_fix
+        let pr = pan_r_fix
+        if has_hz {
+            let d = pe_math.f64_clamp(hz_fix.to_f64(), 0.0001, 21600.0) / RATE_F64
+            let one_m_d = 1.0 - d
+            let wave = v.wave
+            if mid_start <= mid_end {
+                for i in 0u64..mid_start {
+                    let h = synth_step_phase(phase, 0.5)
+                    let sample: f32 = match wave {
+                        .Sawtooth => (2.0 * phase - 1.0 - synth_blep(phase, d)).to_f32()
+                        .Square => {
+                            let sq: f64 = if phase < 0.5 { 1.0 } else { -1.0 }
+                            (sq + synth_blep(phase, d) - synth_blep(h, d)).to_f32()
+                        }
+                        .Triangle => (1.0 - 4.0 * std.f64.abs(phase - 0.5) + synth_blamp(phase, d) - synth_blamp(h, d)).to_f32()
+                        _ => synth_sine_lut(lut, phase)
+                    }
+                    phase = synth_step_phase(phase, d)
+                    let y = sample * amp * synth_fade(i, fade_in) * synth_fade(n - 1u64 - i, fade_out)
+                    let dst = buf[i]
+                    buf[i] = [dst[0u64] + y * pl, dst[1u64] + y * pr]
+                }
+                match wave {
+                    .Sine => {
+                        for i in mid_start..mid_end {
+                            let sample = synth_sine_lut(lut, phase)
+                            phase = synth_step_phase(phase, d)
+                            let y = sample * amp
+                            let dst = buf[i]
+                            buf[i] = [dst[0u64] + y * pl, dst[1u64] + y * pr]
+                        }
+                    }
+                    .Sawtooth => {
+                        for i in mid_start..mid_end {
+                            let blep: f64 = if phase < d {
+                                let r = 1.0 - phase / d
+                                -r * r
+                            } else if phase > one_m_d {
+                                let r = 1.0 - (1.0 - phase) / d
+                                r * r
+                            } else {
+                                0.0
+                            }
+                            let sample = (2.0 * phase - 1.0 - blep).to_f32()
+                            phase = synth_step_phase(phase, d)
+                            let y = sample * amp
+                            let dst = buf[i]
+                            buf[i] = [dst[0u64] + y * pl, dst[1u64] + y * pr]
+                        }
+                    }
+                    .Square => {
+                        for i in mid_start..mid_end {
+                            let h = phase + 0.5
+                            if h >= 1.0 { h = h - 1.0 }
+                            let sq: f64 = if phase < 0.5 { 1.0 } else { -1.0 }
+                            let b1: f64 = if phase < d {
+                                let r = 1.0 - phase / d
+                                -r * r
+                            } else if phase > one_m_d {
+                                let r = 1.0 - (1.0 - phase) / d
+                                r * r
+                            } else {
+                                0.0
+                            }
+                            let b2: f64 = if h < d {
+                                let r = 1.0 - h / d
+                                -r * r
+                            } else if h > one_m_d {
+                                let r = 1.0 - (1.0 - h) / d
+                                r * r
+                            } else {
+                                0.0
+                            }
+                            let sample = (sq + b1 - b2).to_f32()
+                            phase = synth_step_phase(phase, d)
+                            let y = sample * amp
+                            let dst = buf[i]
+                            buf[i] = [dst[0u64] + y * pl, dst[1u64] + y * pr]
+                        }
+                    }
+                    .Triangle => {
+                        for i in mid_start..mid_end {
+                            let h = phase + 0.5
+                            if h >= 1.0 { h = h - 1.0 }
+                            let sample = (1.0 - 4.0 * std.f64.abs(phase - 0.5) + synth_blamp(phase, d) - synth_blamp(h, d)).to_f32()
+                            phase = synth_step_phase(phase, d)
+                            let y = sample * amp
+                            let dst = buf[i]
+                            buf[i] = [dst[0u64] + y * pl, dst[1u64] + y * pr]
+                        }
+                    }
+                    _ => {
+                        for i in mid_start..mid_end {
+                            let sample = synth_sine_lut(lut, phase)
+                            phase = synth_step_phase(phase, d)
+                            let y = sample * amp
+                            let dst = buf[i]
+                            buf[i] = [dst[0u64] + y * pl, dst[1u64] + y * pr]
+                        }
+                    }
+                }
+                for i in mid_end..n {
+                    let h = synth_step_phase(phase, 0.5)
+                    let sample: f32 = match wave {
+                        .Sawtooth => (2.0 * phase - 1.0 - synth_blep(phase, d)).to_f32()
+                        .Square => {
+                            let sq: f64 = if phase < 0.5 { 1.0 } else { -1.0 }
+                            (sq + synth_blep(phase, d) - synth_blep(h, d)).to_f32()
+                        }
+                        .Triangle => (1.0 - 4.0 * std.f64.abs(phase - 0.5) + synth_blamp(phase, d) - synth_blamp(h, d)).to_f32()
+                        _ => synth_sine_lut(lut, phase)
+                    }
+                    phase = synth_step_phase(phase, d)
+                    let y = sample * amp * synth_fade(i, fade_in) * synth_fade(n - 1u64 - i, fade_out)
+                    let dst = buf[i]
+                    buf[i] = [dst[0u64] + y * pl, dst[1u64] + y * pr]
+                }
+                return
+            }
+        } else {
+            let noise = SynthNoise.new(voice_noise_seed(v, seed, index))
+            let wave = v.wave
+            if mid_start <= mid_end {
+                for i in 0u64..mid_start {
+                    let sample: f32 = match wave {
+                        .Pink => noise.pink(i)
+                        .Brown => { noise.brown = 0.995f32 * noise.brown + 0.065f32 * noise.white(); noise.brown }
+                        _ => noise.white()
+                    }
+                    let y = sample * amp * synth_fade(i, fade_in) * synth_fade(n - 1u64 - i, fade_out)
+                    let dst = buf[i]
+                    buf[i] = [dst[0u64] + y * pl, dst[1u64] + y * pr]
+                }
+                match wave {
+                    .Pink => {
+                        for i in mid_start..mid_end {
+                            let y = noise.pink(i) * amp
+                            let dst = buf[i]
+                            buf[i] = [dst[0u64] + y * pl, dst[1u64] + y * pr]
+                        }
+                    }
+                    .Brown => {
+                        for i in mid_start..mid_end {
+                            noise.brown = 0.995f32 * noise.brown + 0.065f32 * noise.white()
+                            let y = noise.brown * amp
+                            let dst = buf[i]
+                            buf[i] = [dst[0u64] + y * pl, dst[1u64] + y * pr]
+                        }
+                    }
+                    _ => {
+                        for i in mid_start..mid_end {
+                            let y = noise.white() * amp
+                            let dst = buf[i]
+                            buf[i] = [dst[0u64] + y * pl, dst[1u64] + y * pr]
+                        }
+                    }
+                }
+                for i in mid_end..n {
+                    let sample: f32 = match wave {
+                        .Pink => noise.pink(i)
+                        .Brown => { noise.brown = 0.995f32 * noise.brown + 0.065f32 * noise.white(); noise.brown }
+                        _ => noise.white()
+                    }
+                    let y = sample * amp * synth_fade(i, fade_in) * synth_fade(n - 1u64 - i, fade_out)
+                    let dst = buf[i]
+                    buf[i] = [dst[0u64] + y * pl, dst[1u64] + y * pr]
+                }
+                return
+            }
+        }
+    }
+
+    // Fast path 2: fixed gain, fixed pan, fixed hz, fixed FM (zero RC, hoisted wave, split fade)
+    if has_hz && has_fm && !gain_lin && !pan_lin && !hz_lin && !fm_hz_lin && !fm_dp_lin && mid_start <= mid_end {
+        let amp = gain_fix
+        let pl = pan_l_fix
+        let pr = pan_r_fix
+        let base_hz = hz_fix.to_f64()
+        let fm_d = fm_hz_fix.to_f64() / RATE_F64
+        let fm_dp = fm_dp_fix
+        let wave = v.wave
+        for i in 0u64..mid_start {
+            let f = base_hz + (fm_dp * synth_sine_lut(lut, fm_t)).to_f64()
+            fm_t = synth_step_phase(fm_t, fm_d)
+            let d = pe_math.f64_clamp(f, 0.0001, 21600.0) / RATE_F64
+            let h = synth_step_phase(phase, 0.5)
+            let sample: f32 = match wave {
+                .Sawtooth => (2.0 * phase - 1.0 - synth_blep(phase, d)).to_f32()
+                .Square => {
+                    let sq: f64 = if phase < 0.5 { 1.0 } else { -1.0 }
+                    (sq + synth_blep(phase, d) - synth_blep(h, d)).to_f32()
+                }
+                .Triangle => (1.0 - 4.0 * std.f64.abs(phase - 0.5) + synth_blamp(phase, d) - synth_blamp(h, d)).to_f32()
+                _ => synth_sine_lut(lut, phase)
+            }
+            phase = synth_step_phase(phase, d)
+            let y = sample * amp * synth_fade(i, fade_in) * synth_fade(n - 1u64 - i, fade_out)
+            let dst = buf[i]
+            buf[i] = [dst[0u64] + y * pl, dst[1u64] + y * pr]
+        }
+        match wave {
+            .Sine => {
+                for i in mid_start..mid_end {
+                    let f = base_hz + (fm_dp * synth_sine_lut(lut, fm_t)).to_f64()
+                    fm_t = synth_step_phase(fm_t, fm_d)
+                    let d = pe_math.f64_clamp(f, 0.0001, 21600.0) / RATE_F64
+                    let sample = synth_sine_lut(lut, phase)
+                    phase = synth_step_phase(phase, d)
+                    let y = sample * amp
+                    let dst = buf[i]
+                    buf[i] = [dst[0u64] + y * pl, dst[1u64] + y * pr]
+                }
+            }
+            .Sawtooth => {
+                for i in mid_start..mid_end {
+                    let f = base_hz + (fm_dp * synth_sine_lut(lut, fm_t)).to_f64()
+                    fm_t = synth_step_phase(fm_t, fm_d)
+                    let d = pe_math.f64_clamp(f, 0.0001, 21600.0) / RATE_F64
+                    let sample = (2.0 * phase - 1.0 - synth_blep(phase, d)).to_f32()
+                    phase = synth_step_phase(phase, d)
+                    let y = sample * amp
+                    let dst = buf[i]
+                    buf[i] = [dst[0u64] + y * pl, dst[1u64] + y * pr]
+                }
+            }
+            .Square => {
+                for i in mid_start..mid_end {
+                    let f = base_hz + (fm_dp * synth_sine_lut(lut, fm_t)).to_f64()
+                    fm_t = synth_step_phase(fm_t, fm_d)
+                    let d = pe_math.f64_clamp(f, 0.0001, 21600.0) / RATE_F64
+                    let h = synth_step_phase(phase, 0.5)
+                    let sq: f64 = if phase < 0.5 { 1.0 } else { -1.0 }
+                    let sample = (sq + synth_blep(phase, d) - synth_blep(h, d)).to_f32()
+                    phase = synth_step_phase(phase, d)
+                    let y = sample * amp
+                    let dst = buf[i]
+                    buf[i] = [dst[0u64] + y * pl, dst[1u64] + y * pr]
+                }
+            }
+            .Triangle => {
+                for i in mid_start..mid_end {
+                    let f = base_hz + (fm_dp * synth_sine_lut(lut, fm_t)).to_f64()
+                    fm_t = synth_step_phase(fm_t, fm_d)
+                    let d = pe_math.f64_clamp(f, 0.0001, 21600.0) / RATE_F64
+                    let h = synth_step_phase(phase, 0.5)
+                    let sample = (1.0 - 4.0 * std.f64.abs(phase - 0.5) + synth_blamp(phase, d) - synth_blamp(h, d)).to_f32()
+                    phase = synth_step_phase(phase, d)
+                    let y = sample * amp
+                    let dst = buf[i]
+                    buf[i] = [dst[0u64] + y * pl, dst[1u64] + y * pr]
+                }
+            }
+            _ => {
+                for i in mid_start..mid_end {
+                    let f = base_hz + (fm_dp * synth_sine_lut(lut, fm_t)).to_f64()
+                    fm_t = synth_step_phase(fm_t, fm_d)
+                    let d = pe_math.f64_clamp(f, 0.0001, 21600.0) / RATE_F64
+                    let sample = synth_sine_lut(lut, phase)
+                    phase = synth_step_phase(phase, d)
+                    let y = sample * amp
+                    let dst = buf[i]
+                    buf[i] = [dst[0u64] + y * pl, dst[1u64] + y * pr]
+                }
+            }
+        }
+        for i in mid_end..n {
+            let f = base_hz + (fm_dp * synth_sine_lut(lut, fm_t)).to_f64()
+            fm_t = synth_step_phase(fm_t, fm_d)
+            let d = pe_math.f64_clamp(f, 0.0001, 21600.0) / RATE_F64
+            let h = synth_step_phase(phase, 0.5)
+            let sample: f32 = match wave {
+                .Sawtooth => (2.0 * phase - 1.0 - synth_blep(phase, d)).to_f32()
+                .Square => {
+                    let sq: f64 = if phase < 0.5 { 1.0 } else { -1.0 }
+                    (sq + synth_blep(phase, d) - synth_blep(h, d)).to_f32()
+                }
+                .Triangle => (1.0 - 4.0 * std.f64.abs(phase - 0.5) + synth_blamp(phase, d) - synth_blamp(h, d)).to_f32()
+                _ => synth_sine_lut(lut, phase)
+            }
+            phase = synth_step_phase(phase, d)
+            let y = sample * amp * synth_fade(i, fade_in) * synth_fade(n - 1u64 - i, fade_out)
+            let dst = buf[i]
+            buf[i] = [dst[0u64] + y * pl, dst[1u64] + y * pr]
+        }
+        return
+    }
+
+    // General path (supports Linear envelopes & arbitrary FM with zero per-sample SynthParam RC ops)
     let level_c = ControlCursor.from_param(v.gain)
     let pan_c = ControlCursor.from_param(v.pan)
-    let has_hz = v.hz is .Some(_)
-    let hz_p = match v.hz { .Some(p) => p, .None => SynthParam.fixed(0.0f32) }
-    let hz_c = ControlCursor.from_param(hz_p)
-    let has_fm = v.fm is .Some(_)
-    let fm_hz_p = match v.fm { .Some(f) => f.hz, .None => SynthParam.fixed(0.0f32) }
-    let fm_dp_p = match v.fm { .Some(f) => f.depth, .None => SynthParam.fixed(0.0f32) }
-    let fm_hz_c = ControlCursor.from_param(fm_hz_p)
-    let fm_dp_c = ControlCursor.from_param(fm_dp_p)
-    let fm_t: f64 = 0.0
-    let phase: f64 = v.phase
-    let noise = SynthNoise.new(voice_noise_seed(v, seed, index))
+    let hz_c = match v.hz { .Some(hp) => ControlCursor.from_param(hp), .None => ControlCursor { base: 0.0f32, from_frame: 0u64, slope: 0.0f32, idx: 0u64 } }
+    let fm_hz_c = match v.fm { .Some(fm) => ControlCursor.from_param(fm.hz), .None => ControlCursor { base: 0.0f32, from_frame: 0u64, slope: 0.0f32, idx: 0u64 } }
+    let fm_dp_c = match v.fm { .Some(fm) => ControlCursor.from_param(fm.depth), .None => ControlCursor { base: 0.0f32, from_frame: 0u64, slope: 0.0f32, idx: 0u64 } }
+
+    let gain_fv = match v.gain { .Linear { frames, values: _ } => frames.clone(), _ => Vec.new<u64>() }
+    let gain_vv = match v.gain { .Linear { frames: _, values } => values.clone(), _ => Vec.new<f32>() }
+    let pan_fv = match v.pan { .Linear { frames, values: _ } => frames.clone(), _ => Vec.new<u64>() }
+    let pan_vv = match v.pan { .Linear { frames: _, values } => values.clone(), _ => Vec.new<f32>() }
+    let hz_fv = match v.hz { .Some(.Linear { frames, values: _ }) => frames.clone(), _ => Vec.new<u64>() }
+    let hz_vv = match v.hz { .Some(.Linear { frames: _, values }) => values.clone(), _ => Vec.new<f32>() }
+    let fm_hz_fv = match v.fm { .Some(fm) => match fm.hz { .Linear { frames, values: _ } => frames.clone(), _ => Vec.new<u64>() }, .None => Vec.new<u64>() }
+    let fm_hz_vv = match v.fm { .Some(fm) => match fm.hz { .Linear { frames: _, values } => values.clone(), _ => Vec.new<f32>() }, .None => Vec.new<f32>() }
+    let fm_dp_fv = match v.fm { .Some(fm) => match fm.depth { .Linear { frames, values: _ } => frames.clone(), _ => Vec.new<u64>() }, .None => Vec.new<u64>() }
+    let fm_dp_vv = match v.fm { .Some(fm) => match fm.depth { .Linear { frames: _, values } => values.clone(), _ => Vec.new<f32>() }, .None => Vec.new<f32>() }
+
+    let gain_fr = gain_fv.view_of(); let gain_va = gain_vv.view_of()
+    let pan_fr = pan_fv.view_of(); let pan_va = pan_vv.view_of()
+    let hz_fr = hz_fv.view_of(); let hz_va = hz_vv.view_of()
+    let fm_hz_fr = fm_hz_fv.view_of(); let fm_hz_va = fm_hz_vv.view_of()
+    let fm_dp_fr = fm_dp_fv.view_of(); let fm_dp_va = fm_dp_vv.view_of()
+    let noise = if !has_hz { SynthNoise.new(voice_noise_seed(v, seed, index)) } else { SynthNoise { state: 0u32, bands: [0.0f32; 11], brown: 0.0f32 } }
+    let wave = v.wave
+    let fm_d_fix = fm_hz_fix.to_f64() / RATE_F64
 
     for i in 0u64..n {
         let sample: f32 = if has_hz {
-            let f = hz_c.at(hz_p, i).to_f64()
+            let f = if hz_lin { cursor_step(mut hz_c, hz_fr, hz_va, i).to_f64() } else { hz_fix.to_f64() }
             if has_fm {
-                let d_fm = fm_dp_c.at(fm_dp_p, i)
+                let d_fm = if fm_dp_lin { cursor_step(mut fm_dp_c, fm_dp_fr, fm_dp_va, i) } else { fm_dp_fix }
                 f = f + (d_fm * synth_sine_lut(lut, fm_t)).to_f64()
-                fm_t = synth_step_phase(fm_t, fm_hz_c.at(fm_hz_p, i).to_f64() / RATE_F64)
+                let fm_step = if fm_hz_lin { cursor_step(mut fm_hz_c, fm_hz_fr, fm_hz_va, i).to_f64() / RATE_F64 } else { fm_d_fix }
+                fm_t = synth_step_phase(fm_t, fm_step)
             }
             let d = pe_math.f64_clamp(f, 0.0001, 21600.0) / RATE_F64
             let h = synth_step_phase(phase, 0.5)
-            let x: f32 = match v.wave {
+            let x: f32 = match wave {
                 .Sawtooth => (2.0 * phase - 1.0 - synth_blep(phase, d)).to_f32()
                 .Square => {
                     let sq: f64 = if phase < 0.5 { 1.0 } else { -1.0 }
@@ -491,7 +864,7 @@ priv fn render_single_voice(
             phase = synth_step_phase(phase, d)
             x
         } else {
-            match v.wave {
+            match wave {
                 .Pink => noise.pink(i)
                 .Brown => {
                     noise.brown = 0.995f32 * noise.brown + 0.065f32 * noise.white()
@@ -500,10 +873,19 @@ priv fn render_single_voice(
                 _ => noise.white()
             }
         }
-        let amp = level_c.at(v.gain, i)
-        let at_pan = pe_math.f32_clamp(pan_c.at(v.pan, i), -1.0f32, 1.0f32)
-        let y = sample * amp * synth_fade(i, v.fade_in) * synth_fade(n - 1u64 - i, v.fade_out)
-        buf[i] = [y * std.f32.sqrt(1.0f32 - at_pan), y * std.f32.sqrt(1.0f32 + at_pan)]
+        let amp = if gain_lin { cursor_step(mut level_c, gain_fr, gain_va, i) } else { gain_fix }
+        let y = if i >= fade_in && (n - 1u64 - i) >= fade_out {
+            sample * amp
+        } else {
+            sample * amp * synth_fade(i, fade_in) * synth_fade(n - 1u64 - i, fade_out)
+        }
+        let dst = buf[i]
+        if !pan_lin {
+            buf[i] = [dst[0u64] + y * pan_l_fix, dst[1u64] + y * pan_r_fix]
+        } else {
+            let at_pan = pe_math.f32_clamp(cursor_step(mut pan_c, pan_fr, pan_va, i), -1.0f32, 1.0f32)
+            buf[i] = [dst[0u64] + y * std.f32.sqrt(1.0f32 - at_pan), dst[1u64] + y * std.f32.sqrt(1.0f32 + at_pan)]
+        }
     }
 }
 
@@ -512,19 +894,11 @@ priv fn render_single_voice(
 pub fn synth_render(frames: u64, seed: u32, voices: [SynthVoice]) -> Clip {
     let lut = build_sine_lut()
     let out = Vec.filled<[f32; 2]>(frames, [0.0f32, 0.0f32])
-    let scratch = Vec.new<[f32; 2]>()
+    let lut_v = lut.view_of()
     for vi in 0u64..voices.len() {
         let v = voices[vi]
         let n = match v.frames { .Some(fv) => fv, .None => frames - v.at }
-        if scratch.len() < n {
-            scratch = Vec.filled<[f32; 2]>(n, [0.0f32, 0.0f32])
-        }
-        render_single_voice(v, n, seed, vi, lut.view_of(), mut scratch.items.slice_mut(0u64, n))
-        for i in 0u64..n {
-            let dst = out[v.at + i]
-            let src = scratch[i]
-            out[v.at + i] = [dst[0u64] + src[0u64], dst[1u64] + src[1u64]]
-        }
+        mix_single_voice(v, n, seed, vi, lut_v, mut out.items.slice_mut(v.at, v.at + n))
     }
     Clip.new(move out, Marks.empty())
 }
@@ -557,17 +931,19 @@ pub fn synth_render_parallel(frames: u64, seed: u32, voices: [SynthVoice]) -> Cl
         |chunk_idx, mut chunk| {
             let v = voices[chunk_idx]
             let n = chunk[0u64].samples.len()
-            render_single_voice(v, n, seed, chunk_idx, lut.view_of(), mut chunk[0u64].samples.items.slice_mut(0u64, n))
+            mix_single_voice(v, n, seed, chunk_idx, lut.view_of(), mut chunk[0u64].samples.items.slice_mut(0u64, n))
         },
     )
     let out = Vec.filled<[f32; 2]>(frames, [0.0f32, 0.0f32])
+    let out_m = out.items.slice_mut(0u64, frames)
     for vi in 0u64..n_voices {
         let at = buckets[vi].at
         let n = buckets[vi].samples.len()
+        let src_v = buckets[vi].samples.view_of()
         for i in 0u64..n {
-            let dst = out[at + i]
-            let src = buckets[vi].samples[i]
-            out[at + i] = [dst[0u64] + src[0u64], dst[1u64] + src[1u64]]
+            let dst = out_m[at + i]
+            let src = src_v[i]
+            out_m[at + i] = [dst[0u64] + src[0u64], dst[1u64] + src[1u64]]
         }
     }
     Clip.new(move out, Marks.empty())

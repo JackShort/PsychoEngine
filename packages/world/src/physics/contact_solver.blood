@@ -18,7 +18,7 @@ pub struct Softness {
 }
 
 @deterministic
-@inline
+@inline(always)
 pub fn Softness.rigid() -> Softness {
     Softness { bias_rate: 0.0, mass_scale: 1.0, impulse_scale: 0.0 }
 }
@@ -76,14 +76,69 @@ pub struct SolverBody {
     pub woken: bool
 }
 
+/// Compact register-resident velocity view of `SolverBody` (eliminates 296 B ×4 copies in
+/// contact and joint inner loops).
+@derive(Copy)
+pub struct SolverVel {
+    pub v: pe_math.DVec3
+    pub w: pe_math.DVec3
+    pub mass_inv: f64
+    pub dynamic: bool
+    pub woken: bool
+}
+
 @deterministic
-@inline
+@inline(always)
+pub fn solver_vel_load(bodies: [SolverBody], idx: u64) -> SolverVel {
+    SolverVel {
+        v: bodies[idx].v
+        w: bodies[idx].w
+        mass_inv: bodies[idx].mass_inv
+        dynamic: bodies[idx].dynamic
+        woken: bodies[idx].woken
+    }
+}
+
+@deterministic
+@inline(always)
+pub fn solver_vel_store(mut bodies: [SolverBody], idx: u64, sv: SolverVel) {
+    if sv.dynamic {
+        bodies[idx].v = sv.v
+        bodies[idx].w = sv.w
+        bodies[idx].woken = sv.woken
+    }
+}
+
+@deterministic
+@inline(always)
+pub fn solver_body_is_still_at(bodies: [SolverBody], idx: u64) -> bool {
+    if bodies[idx].dynamic {
+        bodies[idx].sleeping && !bodies[idx].woken
+    } else {
+        dvec3_is_zero(bodies[idx].v) && dvec3_is_zero(bodies[idx].w)
+    }
+}
+
+@deterministic
+@inline(always)
+pub fn SolverVel.apply_axis_impulse(mut sv: SolverVel, n: pe_math.DVec3, ia: pe_math.DVec3, j: f64, sign: f64) {
+    if !sv.dynamic || std.f64.abs(j) < 1.0e-14 {
+        return
+    }
+    let s = j * sign
+    sv.v = sv.v.add(n.scale(s * sv.mass_inv))
+    sv.w = sv.w.add(ia.scale(s))
+    sv.woken = true
+}
+
+@deterministic
+@inline(always)
 pub fn SolverBody.com_pos(sb: SolverBody) -> pe_math.DVec3 {
     sb.p0.add(sb.dp)
 }
 
 @deterministic
-@inline
+@inline(always)
 pub fn SolverBody.origin(sb: SolverBody) -> pe_math.DVec3 {
     if dvec3_is_zero(sb.com) {
         sb.com_pos()
@@ -93,7 +148,7 @@ pub fn SolverBody.origin(sb: SolverBody) -> pe_math.DVec3 {
 }
 
 @deterministic
-@inline
+@inline(always)
 pub fn SolverBody.is_still(sb: SolverBody) -> bool {
     if sb.dynamic {
         sb.sleeping && !sb.woken
@@ -103,7 +158,7 @@ pub fn SolverBody.is_still(sb: SolverBody) -> bool {
 }
 
 @deterministic
-@inline
+@inline(always)
 pub fn SolverBody.apply_axis_impulse(mut sb: SolverBody, n: pe_math.DVec3, ia: pe_math.DVec3, j: f64, sign: f64) {
     if !sb.dynamic || std.f64.abs(j) < 1.0e-14 {
         return
@@ -183,38 +238,46 @@ pub fn ContactPoint.default() -> ContactPoint {
 }
 
 @deterministic
-pub fn ContactPoint.compute_jacobians(
+@inline(always)
+priv fn compute_jacobians_raw(
     mut cp: ContactPoint,
-    a: SolverBody,
-    b: SolverBody,
+    m_sum: f64,
+    ia: pe_math.DMat3,
+    ib: pe_math.DMat3,
     ra: pe_math.DVec3,
     rb: pe_math.DVec3,
 ) {
-    let ma = if a.dynamic { a.mass_inv } else { 0.0 }
-    let mb = if b.dynamic { b.mass_inv } else { 0.0 }
-    let ia = if a.dynamic { a.inv_inertia } else { pe_math.DMat3.zero() }
-    let ib = if b.dynamic { b.inv_inertia } else { pe_math.DMat3.zero() }
-    let m_sum = ma + mb
-
-    cp.ra_n = ra.cross(cp.n)
-    cp.rb_n = rb.cross(cp.n)
-    cp.ia_n = ia.mul_vec3(cp.ra_n)
-    cp.ib_n = ib.mul_vec3(cp.rb_n)
-    let k_n = m_sum * cp.n.length_squared() + cp.ra_n.dot(cp.ia_n) + cp.rb_n.dot(cp.ib_n)
+    let ra_n = ra.cross(cp.n)
+    let rb_n = rb.cross(cp.n)
+    let ia_n = ia.mul_vec3(ra_n)
+    let ib_n = ib.mul_vec3(rb_n)
+    cp.ra_n = ra_n
+    cp.rb_n = rb_n
+    cp.ia_n = ia_n
+    cp.ib_n = ib_n
+    let k_n = m_sum * cp.n.length_squared() + ra_n.dot(ia_n) + rb_n.dot(ib_n)
     cp.normal_mass = if k_n > 1.0e-14 { 1.0 / k_n } else { 0.0 }
 
-    cp.ra_t = ra.cross(cp.t)
-    cp.rb_t = rb.cross(cp.t)
-    cp.ia_t = ia.mul_vec3(cp.ra_t)
-    cp.ib_t = ib.mul_vec3(cp.rb_t)
-    let k_tt = m_sum * cp.t.length_squared() + cp.ra_t.dot(cp.ia_t) + cp.rb_t.dot(cp.ib_t)
+    let ra_t = ra.cross(cp.t)
+    let rb_t = rb.cross(cp.t)
+    let ia_t = ia.mul_vec3(ra_t)
+    let ib_t = ib.mul_vec3(rb_t)
+    cp.ra_t = ra_t
+    cp.rb_t = rb_t
+    cp.ia_t = ia_t
+    cp.ib_t = ib_t
+    let k_tt = m_sum * cp.t.length_squared() + ra_t.dot(ia_t) + rb_t.dot(ib_t)
 
-    cp.ra_u = ra.cross(cp.u)
-    cp.rb_u = rb.cross(cp.u)
-    cp.ia_u = ia.mul_vec3(cp.ra_u)
-    cp.ib_u = ib.mul_vec3(cp.rb_u)
-    let k_uu = m_sum * cp.u.length_squared() + cp.ra_u.dot(cp.ia_u) + cp.rb_u.dot(cp.ib_u)
-    let k_tu = cp.ra_t.dot(cp.ia_u) + cp.rb_t.dot(cp.ib_u)
+    let ra_u = ra.cross(cp.u)
+    let rb_u = rb.cross(cp.u)
+    let ia_u = ia.mul_vec3(ra_u)
+    let ib_u = ib.mul_vec3(rb_u)
+    cp.ra_u = ra_u
+    cp.rb_u = rb_u
+    cp.ia_u = ia_u
+    cp.ib_u = ib_u
+    let k_uu = m_sum * cp.u.length_squared() + ra_u.dot(ia_u) + rb_u.dot(ib_u)
+    let k_tu = ra_t.dot(ia_u) + rb_t.dot(ib_u)
     let det = k_tt * k_uu - k_tu * k_tu
     cp.tangent_inv = if det > 1.0e-24 {
         [k_uu / det, -k_tu / det, k_tt / det]
@@ -228,7 +291,22 @@ pub fn ContactPoint.compute_jacobians(
 }
 
 @deterministic
-@inline
+pub fn ContactPoint.compute_jacobians(
+    mut cp: ContactPoint,
+    a: SolverBody,
+    b: SolverBody,
+    ra: pe_math.DVec3,
+    rb: pe_math.DVec3,
+) {
+    let ma = if a.dynamic { a.mass_inv } else { 0.0 }
+    let mb = if b.dynamic { b.mass_inv } else { 0.0 }
+    let ia = if a.dynamic { a.inv_inertia } else { pe_math.DMat3.zero() }
+    let ib = if b.dynamic { b.inv_inertia } else { pe_math.DMat3.zero() }
+    compute_jacobians_raw(mut cp, ma + mb, ia, ib, ra, rb)
+}
+
+@deterministic
+@inline(always)
 pub fn ContactPoint.normal_speed(cp: ContactPoint, a: SolverBody, b: SolverBody) -> f64 {
     cp.n.dot(a.v.sub(b.v)) + cp.ra_n.dot(a.w) - cp.rb_n.dot(b.w)
 }
@@ -267,6 +345,7 @@ pub fn ContactConstraint.dummy() -> ContactConstraint {
 }
 
 @deterministic
+@inline(always)
 priv fn seed_cached_point(mut cp: ContactPoint, cpt: CachedPoint, friction: f64) {
     let jn: f64 = cpt.normal_impulse.to_f64()
     if !std.f64.is_finite(jn) || jn <= 0.0 { return }
@@ -286,6 +365,72 @@ priv fn seed_cached_point(mut cp: ContactPoint, cpt: CachedPoint, friction: f64)
             cp.tangent_impulse = [jt0, jt1]
         }
     }
+}
+
+@deterministic
+@inline(always)
+priv fn init_prepared_point(
+    mut cp: ContactPoint,
+    c: Contact,
+    feat: Feature,
+    slot: u64,
+    a_com: pe_math.DVec3,
+    b_com: pe_math.DVec3,
+    a_orig: pe_math.DVec3,
+    b_orig: pe_math.DVec3,
+    qa_inv: pe_math.DQuat,
+    qb_inv: pe_math.DQuat,
+    dp_delta: pe_math.DVec3,
+    dp_zero: bool,
+    m_sum: f64,
+    ia: pe_math.DMat3,
+    ib: pe_math.DMat3,
+    av: pe_math.DVec3,
+    aw: pe_math.DVec3,
+    bv: pe_math.DVec3,
+    bw: pe_math.DVec3,
+) {
+    let len2 = c.n.length_squared()
+    let n = if std.f64.abs(len2 - 1.0) <= 1.0e-12 {
+        c.n
+    } else if len2 > 1.0e-24 {
+        let inv = 1.0 / std.f64.sqrt(len2)
+        pe_math.DVec3 { x: c.n.x * inv, y: c.n.y * inv, z: c.n.z * inv }
+    } else {
+        pe_math.DVec3.unit_y()
+    }
+    let t = any_orthonormal_vector(n)
+    let u = n.cross(t)
+
+    let pa = c.p.add(n.scale(0.5 * c.gap))
+    let pb = c.p.sub(n.scale(0.5 * c.gap))
+    let ra0 = pa.sub(a_com)
+    let rb0 = pb.sub(b_com)
+    let local_ra = qa_inv.mul_vec3(ra0)
+    let local_rb = qb_inv.mul_vec3(rb0)
+    let local_a = qa_inv.mul_vec3(pa.sub(a_orig))
+    let local_b = qb_inv.mul_vec3(pb.sub(b_orig))
+    let base_sep = if dp_zero { c.gap } else { c.gap - n.dot(dp_delta) }
+
+    cp.n = n
+    cp.t = t
+    cp.u = u
+    cp.local_a = local_a
+    cp.local_b = local_b
+    cp.local_ra = local_ra
+    cp.local_rb = local_rb
+    cp.ra0 = ra0
+    cp.rb0 = rb0
+    cp.feature = feat.key(slot.to_u8())
+    cp.feature_info = feat
+    cp.base_sep = base_sep
+    cp.touched = c.gap <= PHYS_MARGIN
+    compute_jacobians_raw(mut cp, m_sum, ia, ib, ra0, rb0)
+    let dv = av.sub(bv)
+    cp.initial_vn = cp.n.dot(dv) + cp.ra_n.dot(aw) - cp.rb_n.dot(bw)
+    let vt0 = cp.t.dot(dv) + cp.ra_t.dot(aw) - cp.rb_t.dot(bw)
+    let vt1 = cp.u.dot(dv) + cp.ra_u.dot(aw) - cp.rb_u.dot(bw)
+    cp.initial_vt = std.f64.sqrt(vt0 * vt0 + vt1 * vt1)
 }
 
 @deterministic
@@ -316,56 +461,20 @@ pub fn ContactConstraint.prepare(
     let qb_inv = b.q.conjugate()
     let dp_delta = a.dp.sub(b.dp)
     let dp_zero = dvec3_is_zero(dp_delta)
+    let m_sum = (if a.dynamic { a.mass_inv } else { 0.0 }) + (if b.dynamic { b.mass_inv } else { 0.0 })
+    let ia = if a.dynamic { a.inv_inertia } else { pe_math.DMat3.zero() }
+    let ib = if b.dynamic { b.inv_inertia } else { pe_math.DMat3.zero() }
 
     let def_cp = ContactPoint.default()
     let points: [ContactPoint; 4] = [def_cp, def_cp, def_cp, def_cp]
     let count: u64 = if patch.count > 4u64 { 4u64 } else { patch.count }
 
     for slot in 0u64..count {
-        let c = patch.data[slot]
-        let feat = patch.features[slot]
-        let len2 = c.n.length_squared()
-        let n = if std.f64.abs(len2 - 1.0) <= 1.0e-12 {
-            c.n
-        } else if len2 > 1.0e-24 {
-            let inv = 1.0 / std.f64.sqrt(len2)
-            pe_math.DVec3 { x: c.n.x * inv, y: c.n.y * inv, z: c.n.z * inv }
-        } else {
-            pe_math.DVec3.unit_y()
-        }
-        let t = any_orthonormal_vector(n)
-        let u = n.cross(t)
-
-        let pa = c.p.add(n.scale(0.5 * c.gap))
-        let pb = c.p.sub(n.scale(0.5 * c.gap))
-        let ra0 = pa.sub(a_com)
-        let rb0 = pb.sub(b_com)
-        let local_ra = qa_inv.mul_vec3(ra0)
-        let local_rb = qb_inv.mul_vec3(rb0)
-        let local_a = qa_inv.mul_vec3(pa.sub(a_orig))
-        let local_b = qb_inv.mul_vec3(pb.sub(b_orig))
-        let base_sep = if dp_zero { c.gap } else { c.gap - n.dot(dp_delta) }
-
-        let cp = ContactPoint.default()
-        cp.n = n
-        cp.t = t
-        cp.u = u
-        cp.local_a = local_a
-        cp.local_b = local_b
-        cp.local_ra = local_ra
-        cp.local_rb = local_rb
-        cp.ra0 = ra0
-        cp.rb0 = rb0
-        cp.feature = feat.key(slot.to_u8())
-        cp.feature_info = feat
-        cp.base_sep = base_sep
-        cp.touched = c.gap <= PHYS_MARGIN
-        cp.compute_jacobians(a, b, ra0, rb0)
-        cp.initial_vn = cp.normal_speed(a, b)
-        let vt0 = cp.t.dot(a.v.sub(b.v)) + cp.ra_t.dot(a.w) - cp.rb_t.dot(b.w)
-        let vt1 = cp.u.dot(a.v.sub(b.v)) + cp.ra_u.dot(a.w) - cp.rb_u.dot(b.w)
-        cp.initial_vt = std.f64.sqrt(vt0 * vt0 + vt1 * vt1)
-        points[slot] = cp
+        init_prepared_point(
+            mut points[slot], patch.data[slot], patch.features[slot], slot,
+            a_com, b_com, a_orig, b_orig, qa_inv, qb_inv, dp_delta, dp_zero,
+            m_sum, ia, ib, a.v, a.w, b.v, b.w,
+        )
     }
 
     if cached_normal_opt is .Some(cn_arr) && !cached_pts.is_empty() {
@@ -378,18 +487,20 @@ pub fn ContactConstraint.prepare(
             let used_cached: u64 = 0u64
             let matched_new: [bool; 4] = [false, false, false, false]
             for i in 0u64..count {
-                let cp = points[i]
-                if cp.base_sep > PHYS_MARGIN || cp.n.dot(cached_normal) <= FEATURE_MATCH_NORMAL_DOT {
+                if points[i].base_sep > PHYS_MARGIN || points[i].n.dot(cached_normal) <= FEATURE_MATCH_NORMAL_DOT {
                     continue
                 }
+                let feat_i = points[i].feature
+                let la_i = points[i].local_a
+                let lb_i = points[i].local_b
                 let best_j: i64 = -1i64
                 let best_sc: f64 = 1.0e308
                 for j in 0u64..n_cached {
-                    if (used_cached & (1u64 << j)) != 0u64 || cached_pts[j].feature != cp.feature {
+                    if (used_cached & (1u64 << j)) != 0u64 || cached_pts[j].feature != feat_i {
                         continue
                     }
-                    let da2 = dvec3_dist_sq(cp.local_a, vec3_d(cached_pts[j].local_a))
-                    let db2 = dvec3_dist_sq(cp.local_b, vec3_d(cached_pts[j].local_b))
+                    let da2 = dvec3_dist_sq(la_i, vec3_d(cached_pts[j].local_a))
+                    let db2 = dvec3_dist_sq(lb_i, vec3_d(cached_pts[j].local_b))
                     if da2 < FEATURE_MATCH_DIST_SQ && db2 < FEATURE_MATCH_DIST_SQ {
                         let sc = da2 + db2
                         if best_j < 0i64 || sc < best_sc {
@@ -402,22 +513,22 @@ pub fn ContactConstraint.prepare(
                     let ju = best_j.to_u64()
                     used_cached = used_cached | (1u64 << ju)
                     matched_new[i] = true
-                    seed_cached_point(mut cp, cached_pts[ju], friction)
-                    points[i] = cp
+                    seed_cached_point(mut points[i], cached_pts[ju], friction)
                 }
             }
             for i in 0u64..count {
                 if matched_new[i] { continue }
-                let cp = points[i]
-                if cp.base_sep > PHYS_MARGIN || cp.n.dot(cached_normal) <= FALLBACK_MATCH_NORMAL_DOT {
+                if points[i].base_sep > PHYS_MARGIN || points[i].n.dot(cached_normal) <= FALLBACK_MATCH_NORMAL_DOT {
                     continue
                 }
+                let la_i = points[i].local_a
+                let lb_i = points[i].local_b
                 let best_j: i64 = -1i64
                 let best_sc: f64 = 1.0e308
                 for j in 0u64..n_cached {
                     if (used_cached & (1u64 << j)) != 0u64 { continue }
-                    let da2 = dvec3_dist_sq(cp.local_a, vec3_d(cached_pts[j].local_a))
-                    let db2 = dvec3_dist_sq(cp.local_b, vec3_d(cached_pts[j].local_b))
+                    let da2 = dvec3_dist_sq(la_i, vec3_d(cached_pts[j].local_a))
+                    let db2 = dvec3_dist_sq(lb_i, vec3_d(cached_pts[j].local_b))
                     if da2 < FALLBACK_MATCH_DIST_SQ && db2 < FALLBACK_MATCH_DIST_SQ {
                         let sc = da2 + db2
                         if best_j < 0i64 || sc < best_sc {
@@ -429,8 +540,7 @@ pub fn ContactConstraint.prepare(
                 if best_j >= 0i64 {
                     let ju = best_j.to_u64()
                     used_cached = used_cached | (1u64 << ju)
-                    seed_cached_point(mut cp, cached_pts[ju], friction)
-                    points[i] = cp
+                    seed_cached_point(mut points[i], cached_pts[ju], friction)
                 }
             }
         }
@@ -443,14 +553,85 @@ pub fn ContactConstraint.prepare(
 }
 
 @deterministic
-pub fn ContactConstraint.refresh_jacobians(mut cc: ContactConstraint, a: SolverBody, b: SolverBody) {
+@inline(always)
+priv fn refresh_point_jacobians(
+    mut cp: ContactPoint,
+    aq: pe_math.DQuat,
+    bq: pe_math.DQuat,
+    m_sum: f64,
+    ia: pe_math.DMat3,
+    ib: pe_math.DMat3,
+) {
+    let ra = aq.mul_vec3(cp.local_ra)
+    let rb = bq.mul_vec3(cp.local_rb)
+    compute_jacobians_raw(mut cp, m_sum, ia, ib, ra, rb)
+}
+
+@deterministic
+pub fn ContactConstraint.refresh_jacobians_at(mut cc: ContactConstraint, bodies: [SolverBody], ai: u64, bi: u64) {
+    let a_dyn = bodies[ai].dynamic
+    let b_dyn = bodies[bi].dynamic
+    let m_sum = (if a_dyn { bodies[ai].mass_inv } else { 0.0 }) + (if b_dyn { bodies[bi].mass_inv } else { 0.0 })
+    let ia = if a_dyn { bodies[ai].inv_inertia } else { pe_math.DMat3.zero() }
+    let ib = if b_dyn { bodies[bi].inv_inertia } else { pe_math.DMat3.zero() }
+    let aq = bodies[ai].q
+    let bq = bodies[bi].q
     for i in 0u64..cc.count {
-        let cp = cc.points[i]
-        let ra = a.q.mul_vec3(cp.local_ra)
-        let rb = b.q.mul_vec3(cp.local_rb)
-        cp.compute_jacobians(a, b, ra, rb)
-        cc.points[i] = cp
+        refresh_point_jacobians(mut cc.points[i], aq, bq, m_sum, ia, ib)
     }
+}
+
+@deterministic
+pub fn ContactConstraint.refresh_jacobians(mut cc: ContactConstraint, a: SolverBody, b: SolverBody) {
+    let m_sum = (if a.dynamic { a.mass_inv } else { 0.0 }) + (if b.dynamic { b.mass_inv } else { 0.0 })
+    let ia = if a.dynamic { a.inv_inertia } else { pe_math.DMat3.zero() }
+    let ib = if b.dynamic { b.inv_inertia } else { pe_math.DMat3.zero() }
+    for i in 0u64..cc.count {
+        refresh_point_jacobians(mut cc.points[i], a.q, b.q, m_sum, ia, ib)
+    }
+}
+
+@deterministic
+@inline(always)
+priv fn warm_start_point(mut cp: ContactPoint, mut va: SolverVel, mut vb: SolverVel, scale: f64, pair_dormant: bool) {
+    cp.twist_impulse = 0.0
+    cp.roll_impulse = [0.0, 0.0]
+    if scale == 0.0 || pair_dormant || cp.bounced {
+        cp.normal_impulse = 0.0
+        cp.tangent_impulse = [0.0, 0.0]
+        return
+    }
+    let jn = cp.normal_impulse * scale
+    let jt0 = cp.tangent_impulse[0u64] * scale
+    let jt1 = cp.tangent_impulse[1u64] * scale
+    cp.normal_impulse = jn
+    cp.tangent_impulse = [jt0, jt1]
+    if jn != 0.0 {
+        va.apply_axis_impulse(cp.n, cp.ia_n, jn, 1.0)
+        vb.apply_axis_impulse(cp.n, cp.ib_n, jn, -1.0)
+    }
+    if jt0 != 0.0 {
+        va.apply_axis_impulse(cp.t, cp.ia_t, jt0, 1.0)
+        vb.apply_axis_impulse(cp.t, cp.ib_t, jt0, -1.0)
+    }
+    if jt1 != 0.0 {
+        va.apply_axis_impulse(cp.u, cp.ia_u, jt1, 1.0)
+        vb.apply_axis_impulse(cp.u, cp.ib_u, jt1, -1.0)
+    }
+}
+
+@deterministic
+pub fn ContactConstraint.warm_start_at(mut cc: ContactConstraint, mut bodies: [SolverBody], ai: u64, bi: u64, warm_scale: f64) {
+    if !bodies[ai].dynamic && !bodies[bi].dynamic { return }
+    let scale = pe_math.f64_max(warm_scale, 0.0)
+    let pair_dormant = solver_body_is_still_at(bodies, ai) && solver_body_is_still_at(bodies, bi)
+    let va = solver_vel_load(bodies, ai)
+    let vb = solver_vel_load(bodies, bi)
+    for i in 0u64..cc.count {
+        warm_start_point(mut cc.points[i], mut va, mut vb, scale, pair_dormant)
+    }
+    solver_vel_store(mut bodies, ai, va)
+    solver_vel_store(mut bodies, bi, vb)
 }
 
 @deterministic
@@ -458,54 +639,37 @@ pub fn ContactConstraint.warm_start_pair(mut cc: ContactConstraint, mut a: Solve
     if !a.dynamic && !b.dynamic { return }
     let scale = pe_math.f64_max(warm_scale, 0.0)
     let pair_dormant = a.is_still() && b.is_still()
+    let va = SolverVel { v: a.v, w: a.w, mass_inv: a.mass_inv, dynamic: a.dynamic, woken: a.woken }
+    let vb = SolverVel { v: b.v, w: b.w, mass_inv: b.mass_inv, dynamic: b.dynamic, woken: b.woken }
     for i in 0u64..cc.count {
-        let cp = cc.points[i]
-        cp.twist_impulse = 0.0
-        cp.roll_impulse = [0.0, 0.0]
-        if scale == 0.0 || pair_dormant || cp.bounced {
-            cp.normal_impulse = 0.0
-            cp.tangent_impulse = [0.0, 0.0]
-            cc.points[i] = cp
-            continue
-        }
-        let jn = cp.normal_impulse * scale
-        let jt0 = cp.tangent_impulse[0u64] * scale
-        let jt1 = cp.tangent_impulse[1u64] * scale
-        cp.normal_impulse = jn
-        cp.tangent_impulse = [jt0, jt1]
-        if jn != 0.0 {
-            a.apply_axis_impulse(cp.n, cp.ia_n, jn, 1.0)
-            b.apply_axis_impulse(cp.n, cp.ib_n, jn, -1.0)
-        }
-        if jt0 != 0.0 {
-            a.apply_axis_impulse(cp.t, cp.ia_t, jt0, 1.0)
-            b.apply_axis_impulse(cp.t, cp.ib_t, jt0, -1.0)
-        }
-        if jt1 != 0.0 {
-            a.apply_axis_impulse(cp.u, cp.ia_u, jt1, 1.0)
-            b.apply_axis_impulse(cp.u, cp.ib_u, jt1, -1.0)
-        }
-        cc.points[i] = cp
+        warm_start_point(mut cc.points[i], mut va, mut vb, scale, pair_dormant)
     }
+    if va.dynamic { a.v = va.v; a.w = va.w; a.woken = va.woken }
+    if vb.dynamic { b.v = vb.v; b.w = vb.w; b.woken = vb.woken }
 }
 
 @deterministic
+@inline(always)
 priv fn solve_single_normal_point(
     mut cp: ContactPoint,
     softness: Softness,
     contact_speed: f64,
     slop: f64,
-    mut a: SolverBody,
-    mut b: SolverBody,
+    aq: pe_math.DQuat,
+    adp: pe_math.DVec3,
+    bq: pe_math.DQuat,
+    bdp: pe_math.DVec3,
+    mut va: SolverVel,
+    mut vb: SolverVel,
     inv_h: f64,
     use_bias: bool,
 ) {
     if cp.normal_mass <= 0.0 { return }
-    let ra = a.q.mul_vec3(cp.local_ra)
-    let rb = b.q.mul_vec3(cp.local_rb)
-    let sep = cp.base_sep + cp.n.dot(a.dp.add(ra).sub(cp.ra0).sub(b.dp.add(rb).sub(cp.rb0)))
+    let ra = aq.mul_vec3(cp.local_ra)
+    let rb = bq.mul_vec3(cp.local_rb)
+    let sep = cp.base_sep + cp.n.dot(adp.add(ra).sub(cp.ra0).sub(bdp.add(rb).sub(cp.rb0)))
     let eff_sep = if sep < 0.0 { pe_math.f64_min(sep + slop, 0.0) } else { sep }
-    let vn = cp.normal_speed(a, b)
+    let vn = cp.n.dot(va.v.sub(vb.v)) + cp.ra_n.dot(va.w) - cp.rb_n.dot(vb.w)
     let delta: f64 = if eff_sep > 0.0 {
         if use_bias {
             -cp.normal_mass * (vn + eff_sep * inv_h)
@@ -524,8 +688,8 @@ priv fn solve_single_normal_point(
     let applied = next - cp.normal_impulse
     cp.normal_impulse = next
     if applied != 0.0 {
-        a.apply_axis_impulse(cp.n, cp.ia_n, applied, 1.0)
-        b.apply_axis_impulse(cp.n, cp.ib_n, applied, -1.0)
+        va.apply_axis_impulse(cp.n, cp.ia_n, applied, 1.0)
+        vb.apply_axis_impulse(cp.n, cp.ib_n, applied, -1.0)
     }
     if next > 0.0 || sep <= PHYS_MARGIN {
         cp.touched = true
@@ -533,11 +697,207 @@ priv fn solve_single_normal_point(
 }
 
 @deterministic
-pub fn ContactConstraint.solve_pair(mut cc: ContactConstraint, mut a: SolverBody, mut b: SolverBody, inv_h: f64, use_bias: bool) {
-    if !a.dynamic && !b.dynamic { return }
-    if a.is_still() && b.is_still() { return }
+@inline(always)
+priv fn solve_friction_point(
+    mut cp: ContactPoint,
+    friction: f64,
+    mut va: SolverVel,
+    mut vb: SolverVel,
+) {
+    if cp.normal_mass <= 0.0 { return }
+    if cp.normal_impulse > 0.0 {
+        let aa = cp.tangent_inv[0u64]
+        let ab = cp.tangent_inv[1u64]
+        let bb = cp.tangent_inv[2u64]
+        let dv = va.v.sub(vb.v)
+        let vt = cp.t.dot(dv) + cp.ra_t.dot(va.w) - cp.rb_t.dot(vb.w)
+        let has_u = bb != 0.0 || ab != 0.0
+        let vu = if has_u { cp.u.dot(dv) + cp.ra_u.dot(va.w) - cp.rb_u.dot(vb.w) } else { 0.0 }
+        let next_t = cp.tangent_impulse[0u64] - aa * vt - ab * vu
+        let next_u = if has_u { cp.tangent_impulse[1u64] - ab * vt - bb * vu } else { 0.0 }
+        let limit = cp.normal_impulse * friction
+        let norm_sq = next_t * next_t + next_u * next_u
+        if norm_sq > limit * limit {
+            let sc = limit / std.f64.sqrt(norm_sq)
+            next_t *= sc
+            next_u *= sc
+        }
+        let dt_j = next_t - cp.tangent_impulse[0u64]
+        let du_j = next_u - cp.tangent_impulse[1u64]
+        cp.tangent_impulse = [next_t, next_u]
+        if dt_j != 0.0 {
+            va.apply_axis_impulse(cp.t, cp.ia_t, dt_j, 1.0)
+            vb.apply_axis_impulse(cp.t, cp.ib_t, dt_j, -1.0)
+        }
+        if du_j != 0.0 {
+            va.apply_axis_impulse(cp.u, cp.ia_u, du_j, 1.0)
+            vb.apply_axis_impulse(cp.u, cp.ib_u, du_j, -1.0)
+        }
+    } else if cp.tangent_impulse[0u64] != 0.0 || cp.tangent_impulse[1u64] != 0.0 {
+        let dt_j = -cp.tangent_impulse[0u64]
+        let du_j = -cp.tangent_impulse[1u64]
+        cp.tangent_impulse = [0.0, 0.0]
+        if dt_j != 0.0 {
+            va.apply_axis_impulse(cp.t, cp.ia_t, dt_j, 1.0)
+            vb.apply_axis_impulse(cp.t, cp.ib_t, dt_j, -1.0)
+        }
+        if du_j != 0.0 {
+            va.apply_axis_impulse(cp.u, cp.ia_u, du_j, 1.0)
+            vb.apply_axis_impulse(cp.u, cp.ib_u, du_j, -1.0)
+        }
+    }
+}
 
-    let flat_locked = cc.count > 1u64 && dmat3_is_zero(a.inv_inertia) && dmat3_is_zero(b.inv_inertia)
+@deterministic
+@inline(always)
+priv fn solve_twist_roll_point(
+    mut cp: ContactPoint,
+    friction: f64,
+    aq: pe_math.DQuat,
+    a_inv_inertia: pe_math.DMat3,
+    bq: pe_math.DQuat,
+    b_inv_inertia: pe_math.DMat3,
+    mut va: SolverVel,
+    mut vb: SolverVel,
+) {
+    if cp.normal_impulse <= 0.0 || (dmat3_is_zero(a_inv_inertia) && dmat3_is_zero(b_inv_inertia)) {
+        return
+    }
+    let ra_len = aq.mul_vec3(cp.local_ra).length()
+    let rb_len = bq.mul_vec3(cp.local_rb).length()
+    let arm = pe_math.f64_min(
+        if va.dynamic && vb.dynamic { pe_math.f64_min(ra_len, rb_len) }
+        else if va.dynamic { ra_len }
+        else { rb_len },
+        1.0,
+    )
+    if arm <= 1.0e-6 { return }
+    let ia = if va.dynamic { a_inv_inertia } else { pe_math.DMat3.zero() }
+    let ib = if vb.dynamic { b_inv_inertia } else { pe_math.DMat3.zero() }
+    let i_sum = dmat3_add(ia, ib)
+    let base_torque = friction * cp.normal_impulse * arm
+
+    let k_n = cp.n.dot(i_sum.mul_vec3(cp.n))
+    if k_n > 1.0e-14 {
+        let wn = cp.n.dot(va.w.sub(vb.w))
+        let lim_tw = TWIST_FRICTION_RATIO * base_torque
+        let next = pe_math.f64_clamp(cp.twist_impulse - wn / k_n, -lim_tw, lim_tw)
+        let dj = next - cp.twist_impulse
+        cp.twist_impulse = next
+        if std.f64.abs(dj) >= 1.0e-14 {
+            if va.dynamic { va.w = va.w.add(ia.mul_vec3(cp.n).scale(dj)); va.woken = true }
+            if vb.dynamic { vb.w = vb.w.sub(ib.mul_vec3(cp.n).scale(dj)); vb.woken = true }
+        }
+    }
+
+    let it = i_sum.mul_vec3(cp.t)
+    let iu = i_sum.mul_vec3(cp.u)
+    let k_tt = cp.t.dot(it)
+    let k_uu = cp.u.dot(iu)
+    let k_tu = cp.t.dot(iu)
+    let det = k_tt * k_uu - k_tu * k_tu
+    let (aa, ab, bb) = if det > 1.0e-24 {
+        (k_uu / det, -k_tu / det, k_tt / det)
+    } else {
+        (if k_tt > 1.0e-14 { 1.0 / k_tt } else { 0.0f64 }, 0.0f64, if k_uu > 1.0e-14 { 1.0 / k_uu } else { 0.0f64 })
+    }
+    let dw = va.w.sub(vb.w)
+    let wt = cp.t.dot(dw)
+    let wu = cp.u.dot(dw)
+    let next_rt = cp.roll_impulse[0u64] - (aa * wt + ab * wu)
+    let next_ru = cp.roll_impulse[1u64] - (ab * wt + bb * wu)
+    let lim_roll = ROLL_FRICTION_RATIO * base_torque
+    let norm_sq = next_rt * next_rt + next_ru * next_ru
+    if norm_sq > lim_roll * lim_roll {
+        let sc = lim_roll / std.f64.sqrt(norm_sq)
+        next_rt *= sc
+        next_ru *= sc
+    }
+    let dt_r = next_rt - cp.roll_impulse[0u64]
+    let du_r = next_ru - cp.roll_impulse[1u64]
+    cp.roll_impulse = [next_rt, next_ru]
+    let ang = cp.t.scale(dt_r).add(cp.u.scale(du_r))
+    if ang.length_squared() >= 1.0e-28 {
+        if va.dynamic { va.w = va.w.add(ia.mul_vec3(ang)); va.woken = true }
+        if vb.dynamic { vb.w = vb.w.sub(ib.mul_vec3(ang)); vb.woken = true }
+    }
+}
+
+@deterministic
+@inline(always)
+priv fn flat_locked_eval_point(
+    mut cp: ContactPoint,
+    softness: Softness,
+    contact_speed: f64,
+    slop: f64,
+    aq: pe_math.DQuat,
+    adp: pe_math.DVec3,
+    bq: pe_math.DQuat,
+    bdp: pe_math.DVec3,
+    va: SolverVel,
+    vb: SolverVel,
+    inv_h: f64,
+    use_bias: bool,
+) -> (bool, f64) {
+    if cp.normal_mass <= 0.0 { return (false, 0.0) }
+    let ra = aq.mul_vec3(cp.local_ra)
+    let rb = bq.mul_vec3(cp.local_rb)
+    let sep = cp.base_sep + cp.n.dot(adp.add(ra).sub(cp.ra0).sub(bdp.add(rb).sub(cp.rb0)))
+    let eff_sep = if sep < 0.0 { pe_math.f64_min(sep + slop, 0.0) } else { sep }
+    let vn = cp.n.dot(va.v.sub(vb.v)) + cp.ra_n.dot(va.w) - cp.rb_n.dot(vb.w)
+    let delta: f64 = if eff_sep > 0.0 {
+        if use_bias {
+            -cp.normal_mass * (vn + eff_sep * inv_h)
+        } else if cp.normal_impulse > 0.0 {
+            -cp.normal_mass * vn
+        } else {
+            return (false, 0.0)
+        }
+    } else if use_bias {
+        let bias = pe_math.f64_min(-softness.bias_rate * eff_sep, contact_speed)
+        softness.mass_scale * cp.normal_mass * (bias - vn) - softness.impulse_scale * cp.normal_impulse
+    } else {
+        cp.normal_mass * (-vn)
+    }
+    if sep <= PHYS_MARGIN { cp.touched = true }
+    if cp.normal_impulse + delta > 0.0 || cp.normal_impulse > 0.0 {
+        (true, delta)
+    } else {
+        (false, 0.0)
+    }
+}
+
+@deterministic
+@inline(always)
+priv fn flat_locked_apply_point(mut cp: ContactPoint, scaled_delta: f64, mut va: SolverVel, mut vb: SolverVel) {
+    let next = pe_math.f64_max(cp.normal_impulse + scaled_delta, 0.0)
+    let applied = next - cp.normal_impulse
+    cp.normal_impulse = next
+    if applied != 0.0 {
+        va.apply_axis_impulse(cp.n, cp.ia_n, applied, 1.0)
+        vb.apply_axis_impulse(cp.n, cp.ib_n, applied, -1.0)
+    }
+    if next > 0.0 { cp.touched = true }
+}
+
+@deterministic
+@inline(always)
+priv fn solve_contact_core(
+    mut cc: ContactConstraint,
+    aq: pe_math.DQuat,
+    adp: pe_math.DVec3,
+    a_inv_zero: bool,
+    a_inv_inertia: pe_math.DMat3,
+    bq: pe_math.DQuat,
+    bdp: pe_math.DVec3,
+    b_inv_zero: bool,
+    b_inv_inertia: pe_math.DMat3,
+    mut va: SolverVel,
+    mut vb: SolverVel,
+    inv_h: f64,
+    use_bias: bool,
+) {
+    let flat_locked = cc.count > 1u64 && a_inv_zero && b_inv_zero
     if flat_locked {
         let n0 = cc.points[0u64].n
         for i in 1u64..cc.count {
@@ -547,28 +907,33 @@ pub fn ContactConstraint.solve_pair(mut cc: ContactConstraint, mut a: SolverBody
 
     let solved_block2 = false
     if !flat_locked && cc.count == 2u64 {
-        let cp0 = cc.points[0u64]
-        let cp1 = cc.points[1u64]
-        if cp0.normal_mass > 0.0 && cp1.normal_mass > 0.0 {
-            let ra0 = a.q.mul_vec3(cp0.local_ra)
-            let rb0 = b.q.mul_vec3(cp0.local_rb)
-            let sep0 = cp0.base_sep + cp0.n.dot(a.dp.add(ra0).sub(cp0.ra0).sub(b.dp.add(rb0).sub(cp0.rb0)))
+        let nm0 = cc.points[0u64].normal_mass
+        let nm1 = cc.points[1u64].normal_mass
+        if nm0 > 0.0 && nm1 > 0.0 {
+            let n0 = cc.points[0u64].n
+            let ra0 = aq.mul_vec3(cc.points[0u64].local_ra)
+            let rb0 = bq.mul_vec3(cc.points[0u64].local_rb)
+            let sep0 = cc.points[0u64].base_sep + n0.dot(adp.add(ra0).sub(cc.points[0u64].ra0).sub(bdp.add(rb0).sub(cc.points[0u64].rb0)))
             let eff0 = if sep0 < 0.0 { pe_math.f64_min(sep0 + cc.slop, 0.0) } else { sep0 }
-            let ra1 = a.q.mul_vec3(cp1.local_ra)
-            let rb1 = b.q.mul_vec3(cp1.local_rb)
-            let sep1 = cp1.base_sep + cp1.n.dot(a.dp.add(ra1).sub(cp1.ra0).sub(b.dp.add(rb1).sub(cp1.rb0)))
+            let n1 = cc.points[1u64].n
+            let ra1 = aq.mul_vec3(cc.points[1u64].local_ra)
+            let rb1 = bq.mul_vec3(cc.points[1u64].local_rb)
+            let sep1 = cc.points[1u64].base_sep + n1.dot(adp.add(ra1).sub(cc.points[1u64].ra0).sub(bdp.add(rb1).sub(cc.points[1u64].rb0)))
             let eff1 = if sep1 < 0.0 { pe_math.f64_min(sep1 + cc.slop, 0.0) } else { sep1 }
             if eff0 <= 0.0 && eff1 <= 0.0 {
-                let m_sum = (if a.dynamic { a.mass_inv } else { 0.0 }) + (if b.dynamic { b.mass_inv } else { 0.0 })
-                let k00 = 1.0 / cp0.normal_mass
-                let k11 = 1.0 / cp1.normal_mass
-                let k01 = m_sum * cp0.n.dot(cp1.n) + cp0.ra_n.dot(cp1.ia_n) + cp0.rb_n.dot(cp1.ib_n)
+                let m_sum = (if va.dynamic { va.mass_inv } else { 0.0 }) + (if vb.dynamic { vb.mass_inv } else { 0.0 })
+                let k00 = 1.0 / nm0
+                let k11 = 1.0 / nm1
+                let k01 = m_sum * n0.dot(n1) + cc.points[0u64].ra_n.dot(cc.points[1u64].ia_n) + cc.points[0u64].rb_n.dot(cc.points[1u64].ib_n)
                 let det = k00 * k11 - k01 * k01
                 if det > 1.0e-24 && det > 1.0e-12 * k00 * k11 {
-                    let j0 = cp0.normal_impulse
-                    let j1 = cp1.normal_impulse
-                    let vn0_bare = cp0.normal_speed(a, b) - k00 * j0 - k01 * j1
-                    let vn1_bare = cp1.normal_speed(a, b) - k01 * j0 - k11 * j1
+                    let j0 = cc.points[0u64].normal_impulse
+                    let j1 = cc.points[1u64].normal_impulse
+                    let dv = va.v.sub(vb.v)
+                    let vn0 = n0.dot(dv) + cc.points[0u64].ra_n.dot(va.w) - cc.points[0u64].rb_n.dot(vb.w)
+                    let vn1 = n1.dot(dv) + cc.points[1u64].ra_n.dot(va.w) - cc.points[1u64].rb_n.dot(vb.w)
+                    let vn0_bare = vn0 - k00 * j0 - k01 * j1
+                    let vn1_bare = vn1 - k01 * j0 - k11 * j1
                     let (rhs0, rhs1) = if use_bias {
                         let b0 = pe_math.f64_min(-cc.softness.bias_rate * eff0, cc.contact_speed)
                         let b1 = pe_math.f64_min(-cc.softness.bias_rate * eff1, cc.contact_speed)
@@ -596,20 +961,18 @@ pub fn ContactConstraint.solve_pair(mut cc: ContactConstraint, mut a: SolverBody
                     }
                     let d0 = x0 - j0
                     let d1 = x1 - j1
-                    cp0.normal_impulse = x0
-                    cp1.normal_impulse = x1
+                    cc.points[0u64].normal_impulse = x0
+                    cc.points[1u64].normal_impulse = x1
                     if d0 != 0.0 {
-                        a.apply_axis_impulse(cp0.n, cp0.ia_n, d0, 1.0)
-                        b.apply_axis_impulse(cp0.n, cp0.ib_n, d0, -1.0)
+                        va.apply_axis_impulse(n0, cc.points[0u64].ia_n, d0, 1.0)
+                        vb.apply_axis_impulse(n0, cc.points[0u64].ib_n, d0, -1.0)
                     }
                     if d1 != 0.0 {
-                        a.apply_axis_impulse(cp1.n, cp1.ia_n, d1, 1.0)
-                        b.apply_axis_impulse(cp1.n, cp1.ib_n, d1, -1.0)
+                        va.apply_axis_impulse(n1, cc.points[1u64].ia_n, d1, 1.0)
+                        vb.apply_axis_impulse(n1, cc.points[1u64].ib_n, d1, -1.0)
                     }
-                    cp0.touched = true
-                    cp1.touched = true
-                    cc.points[0u64] = cp0
-                    cc.points[1u64] = cp1
+                    cc.points[0u64].touched = true
+                    cc.points[1u64].touched = true
                     solved_block2 = true
                 }
             }
@@ -622,61 +985,30 @@ pub fn ContactConstraint.solve_pair(mut cc: ContactConstraint, mut a: SolverBody
         let deltas: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
         let active: u64 = 0u64
         for i in 0u64..cc.count {
-            let cp = cc.points[i]
-            if cp.normal_mass <= 0.0 { continue }
-            let ra = a.q.mul_vec3(cp.local_ra)
-            let rb = b.q.mul_vec3(cp.local_rb)
-            let sep = cp.base_sep + cp.n.dot(a.dp.add(ra).sub(cp.ra0).sub(b.dp.add(rb).sub(cp.rb0)))
-            let eff_sep = if sep < 0.0 { pe_math.f64_min(sep + cc.slop, 0.0) } else { sep }
-            let vn = cp.normal_speed(a, b)
-            let delta: f64 = if eff_sep > 0.0 {
-                if use_bias {
-                    -cp.normal_mass * (vn + eff_sep * inv_h)
-                } else if cp.normal_impulse > 0.0 {
-                    -cp.normal_mass * vn
-                } else {
-                    continue
-                }
-            } else if use_bias {
-                let bias = pe_math.f64_min(-cc.softness.bias_rate * eff_sep, cc.contact_speed)
-                cc.softness.mass_scale * cp.normal_mass * (bias - vn) - cc.softness.impulse_scale * cp.normal_impulse
-            } else {
-                cp.normal_mass * (-vn)
-            }
-            if cp.normal_impulse + delta > 0.0 || cp.normal_impulse > 0.0 {
-                deltas[i] = delta
+            let (is_act, d) = flat_locked_eval_point(
+                mut cc.points[i], cc.softness, cc.contact_speed, cc.slop,
+                aq, adp, bq, bdp, va, vb, inv_h, use_bias,
+            )
+            if is_act {
+                deltas[i] = d
                 active += 1u64
             }
-            if sep <= PHYS_MARGIN { cp.touched = true; cc.points[i] = cp }
         }
         if active > 0u64 {
             let inv_active = 1.0 / active.to_f64()
             for i in 0u64..cc.count {
-                let cp = cc.points[i]
-                let next = pe_math.f64_max(cp.normal_impulse + deltas[i] * inv_active, 0.0)
-                let applied = next - cp.normal_impulse
-                cp.normal_impulse = next
-                if applied != 0.0 {
-                    a.apply_axis_impulse(cp.n, cp.ia_n, applied, 1.0)
-                    b.apply_axis_impulse(cp.n, cp.ib_n, applied, -1.0)
-                }
-                if next > 0.0 { cp.touched = true }
-                cc.points[i] = cp
+                flat_locked_apply_point(mut cc.points[i], deltas[i] * inv_active, mut va, mut vb)
             }
         }
     } else {
         for i in 0u64..cc.count {
-            let cp = cc.points[i]
-            solve_single_normal_point(mut cp, cc.softness, cc.contact_speed, cc.slop, mut a, mut b, inv_h, use_bias)
-            cc.points[i] = cp
+            solve_single_normal_point(mut cc.points[i], cc.softness, cc.contact_speed, cc.slop, aq, adp, bq, bdp, mut va, mut vb, inv_h, use_bias)
         }
         if cc.count > 1u64 {
             let idx = cc.count - 1u64
             while idx > 0u64 {
                 idx -= 1u64
-                let cp = cc.points[idx]
-                solve_single_normal_point(mut cp, cc.softness, cc.contact_speed, cc.slop, mut a, mut b, inv_h, use_bias)
-                cc.points[idx] = cp
+                solve_single_normal_point(mut cc.points[idx], cc.softness, cc.contact_speed, cc.slop, aq, adp, bq, bdp, mut va, mut vb, inv_h, use_bias)
             }
         }
     }
@@ -693,24 +1025,24 @@ pub fn ContactConstraint.solve_pair(mut cc: ContactConstraint, mut a: SolverBody
         let jt_sum: f64 = 0.0
         let ju_sum: f64 = 0.0
         for i in 0u64..cc.count {
-            let cp = cc.points[i]
-            let tw = cp.t.scale(cp.tangent_impulse[0u64]).add(cp.u.scale(cp.tangent_impulse[1u64]))
+            let tw = cc.points[i].t.scale(cc.points[i].tangent_impulse[0u64]).add(cc.points[i].u.scale(cc.points[i].tangent_impulse[1u64]))
             jt_sum += tw.dot(t0)
             if has_u { ju_sum += tw.dot(u0) }
-            if cp.normal_mass > 0.0 && cp.normal_impulse > 0.0 {
-                total_jn += cp.normal_impulse
-                ra_sum = ra_sum.add(a.q.mul_vec3(cp.local_ra).scale(cp.normal_impulse))
-                rb_sum = rb_sum.add(b.q.mul_vec3(cp.local_rb).scale(cp.normal_impulse))
+            if cc.points[i].normal_mass > 0.0 && cc.points[i].normal_impulse > 0.0 {
+                let ni = cc.points[i].normal_impulse
+                total_jn += ni
+                ra_sum = ra_sum.add(aq.mul_vec3(cc.points[i].local_ra).scale(ni))
+                rb_sum = rb_sum.add(bq.mul_vec3(cc.points[i].local_rb).scale(ni))
             }
         }
         if total_jn > 0.0 {
             let inv_jn = 1.0 / total_jn
             let ra_c = ra_sum.scale(inv_jn)
             let rb_c = rb_sum.scale(inv_jn)
-            let v_rel = a.v.add(a.w.cross(ra_c)).sub(b.v.add(b.w.cross(rb_c)))
+            let v_rel = va.v.add(va.w.cross(ra_c)).sub(vb.v.add(vb.w.cross(rb_c)))
             let vt = t0.dot(v_rel)
             let vu = if has_u { u0.dot(v_rel) } else { 0.0 }
-            let m_sum = (if a.dynamic { a.mass_inv } else { 0.0 }) + (if b.dynamic { b.mass_inv } else { 0.0 })
+            let m_sum = (if va.dynamic { va.mass_inv } else { 0.0 }) + (if vb.dynamic { vb.mass_inv } else { 0.0 })
             let m_eff = if m_sum > 1.0e-14 { 1.0 / m_sum } else { 0.0 }
             let next_t = jt_sum - m_eff * vt
             let next_u = if has_u { ju_sum - m_eff * vu } else { 0.0 }
@@ -724,32 +1056,30 @@ pub fn ContactConstraint.solve_pair(mut cc: ContactConstraint, mut a: SolverBody
             let dt_j = next_t - jt_sum
             let du_j = next_u - ju_sum
             if dt_j != 0.0 {
-                a.apply_axis_impulse(t0, pe_math.DVec3.zero(), dt_j, 1.0)
-                b.apply_axis_impulse(t0, pe_math.DVec3.zero(), dt_j, -1.0)
+                va.apply_axis_impulse(t0, pe_math.DVec3.zero(), dt_j, 1.0)
+                vb.apply_axis_impulse(t0, pe_math.DVec3.zero(), dt_j, -1.0)
             }
             if du_j != 0.0 {
-                a.apply_axis_impulse(u0, pe_math.DVec3.zero(), du_j, 1.0)
-                b.apply_axis_impulse(u0, pe_math.DVec3.zero(), du_j, -1.0)
+                va.apply_axis_impulse(u0, pe_math.DVec3.zero(), du_j, 1.0)
+                vb.apply_axis_impulse(u0, pe_math.DVec3.zero(), du_j, -1.0)
             }
             let total_tw = t0.scale(next_t).add(u0.scale(next_u))
             for i in 0u64..cc.count {
-                let cp = cc.points[i]
-                if cp.normal_mass > 0.0 && cp.normal_impulse > 0.0 {
-                    let pt_tw = total_tw.scale(cp.normal_impulse * inv_jn)
-                    cp.tangent_impulse = [pt_tw.dot(cp.t), if has_u { pt_tw.dot(cp.u) } else { 0.0 }]
+                if cc.points[i].normal_mass > 0.0 && cc.points[i].normal_impulse > 0.0 {
+                    let pt_tw = total_tw.scale(cc.points[i].normal_impulse * inv_jn)
+                    cc.points[i].tangent_impulse = [pt_tw.dot(cc.points[i].t), if has_u { pt_tw.dot(cc.points[i].u) } else { 0.0 }]
                 } else {
-                    cp.tangent_impulse = [0.0, 0.0]
+                    cc.points[i].tangent_impulse = [0.0, 0.0]
                 }
-                cc.points[i] = cp
             }
         } else if jt_sum != 0.0 || ju_sum != 0.0 {
             if jt_sum != 0.0 {
-                a.apply_axis_impulse(t0, pe_math.DVec3.zero(), -jt_sum, 1.0)
-                b.apply_axis_impulse(t0, pe_math.DVec3.zero(), -jt_sum, -1.0)
+                va.apply_axis_impulse(t0, pe_math.DVec3.zero(), -jt_sum, 1.0)
+                vb.apply_axis_impulse(t0, pe_math.DVec3.zero(), -jt_sum, -1.0)
             }
             if ju_sum != 0.0 {
-                a.apply_axis_impulse(u0, pe_math.DVec3.zero(), -ju_sum, 1.0)
-                b.apply_axis_impulse(u0, pe_math.DVec3.zero(), -ju_sum, -1.0)
+                va.apply_axis_impulse(u0, pe_math.DVec3.zero(), -ju_sum, 1.0)
+                vb.apply_axis_impulse(u0, pe_math.DVec3.zero(), -ju_sum, -1.0)
             }
             for i in 0u64..cc.count {
                 cc.points[i].tangent_impulse = [0.0, 0.0]
@@ -759,153 +1089,121 @@ pub fn ContactConstraint.solve_pair(mut cc: ContactConstraint, mut a: SolverBody
     }
 
     for i in 0u64..cc.count {
-        let cp = cc.points[i]
-        if cp.normal_mass <= 0.0 { continue }
-        if cp.normal_impulse > 0.0 {
-            let aa = cp.tangent_inv[0u64]
-            let ab = cp.tangent_inv[1u64]
-            let bb = cp.tangent_inv[2u64]
-            let dv = a.v.sub(b.v)
-            let vt = cp.t.dot(dv) + cp.ra_t.dot(a.w) - cp.rb_t.dot(b.w)
-            let has_u = bb != 0.0 || ab != 0.0
-            let vu = if has_u { cp.u.dot(dv) + cp.ra_u.dot(a.w) - cp.rb_u.dot(b.w) } else { 0.0 }
-            let next_t = cp.tangent_impulse[0u64] - aa * vt - ab * vu
-            let next_u = if has_u { cp.tangent_impulse[1u64] - ab * vt - bb * vu } else { 0.0 }
-            let limit = cp.normal_impulse * cc.friction
-            let norm_sq = next_t * next_t + next_u * next_u
-            if norm_sq > limit * limit {
-                let sc = limit / std.f64.sqrt(norm_sq)
-                next_t *= sc
-                next_u *= sc
-            }
-            let dt_j = next_t - cp.tangent_impulse[0u64]
-            let du_j = next_u - cp.tangent_impulse[1u64]
-            cp.tangent_impulse = [next_t, next_u]
-            if dt_j != 0.0 {
-                a.apply_axis_impulse(cp.t, cp.ia_t, dt_j, 1.0)
-                b.apply_axis_impulse(cp.t, cp.ib_t, dt_j, -1.0)
-            }
-            if du_j != 0.0 {
-                a.apply_axis_impulse(cp.u, cp.ia_u, du_j, 1.0)
-                b.apply_axis_impulse(cp.u, cp.ib_u, du_j, -1.0)
-            }
-            cc.points[i] = cp
-        } else if cp.tangent_impulse[0u64] != 0.0 || cp.tangent_impulse[1u64] != 0.0 {
-            let dt_j = -cp.tangent_impulse[0u64]
-            let du_j = -cp.tangent_impulse[1u64]
-            cp.tangent_impulse = [0.0, 0.0]
-            if dt_j != 0.0 {
-                a.apply_axis_impulse(cp.t, cp.ia_t, dt_j, 1.0)
-                b.apply_axis_impulse(cp.t, cp.ib_t, dt_j, -1.0)
-            }
-            if du_j != 0.0 {
-                a.apply_axis_impulse(cp.u, cp.ia_u, du_j, 1.0)
-                b.apply_axis_impulse(cp.u, cp.ib_u, du_j, -1.0)
-            }
-            cc.points[i] = cp
-        }
+        solve_friction_point(mut cc.points[i], cc.friction, mut va, mut vb)
     }
 
     // Pass 3: twist & rolling resistance for single-point 3D contacts
     if cc.count == 1u64 {
-        let cp = cc.points[0u64]
-        if cp.normal_impulse > 0.0 && (!dmat3_is_zero(a.inv_inertia) || !dmat3_is_zero(b.inv_inertia)) {
-            let ra_len = a.q.mul_vec3(cp.local_ra).length()
-            let rb_len = b.q.mul_vec3(cp.local_rb).length()
-            let arm = pe_math.f64_min(
-                if a.dynamic && b.dynamic { pe_math.f64_min(ra_len, rb_len) }
-                else if a.dynamic { ra_len }
-                else { rb_len },
-                1.0,
-            )
-            if arm > 1.0e-6 {
-                let ia = if a.dynamic { a.inv_inertia } else { pe_math.DMat3.zero() }
-                let ib = if b.dynamic { b.inv_inertia } else { pe_math.DMat3.zero() }
-                let i_sum = dmat3_add(ia, ib)
-                let base_torque = cc.friction * cp.normal_impulse * arm
+        solve_twist_roll_point(mut cc.points[0u64], cc.friction, aq, a_inv_inertia, bq, b_inv_inertia, mut va, mut vb)
+    }
+}
 
-                let k_n = cp.n.dot(i_sum.mul_vec3(cp.n))
-                if k_n > 1.0e-14 {
-                    let wn = cp.n.dot(a.w.sub(b.w))
-                    let lim_tw = TWIST_FRICTION_RATIO * base_torque
-                    let next = pe_math.f64_clamp(cp.twist_impulse - wn / k_n, -lim_tw, lim_tw)
-                    let dj = next - cp.twist_impulse
-                    cp.twist_impulse = next
-                    if std.f64.abs(dj) >= 1.0e-14 {
-                        if a.dynamic { a.w = a.w.add(ia.mul_vec3(cp.n).scale(dj)); a.woken = true }
-                        if b.dynamic { b.w = b.w.sub(ib.mul_vec3(cp.n).scale(dj)); b.woken = true }
-                    }
-                }
+@deterministic
+pub fn ContactConstraint.solve_at(mut cc: ContactConstraint, mut bodies: [SolverBody], ai: u64, bi: u64, inv_h: f64, use_bias: bool) {
+    if !bodies[ai].dynamic && !bodies[bi].dynamic { return }
+    if solver_body_is_still_at(bodies, ai) && solver_body_is_still_at(bodies, bi) { return }
+    let va = solver_vel_load(bodies, ai)
+    let vb = solver_vel_load(bodies, bi)
+    let aq = bodies[ai].q
+    let adp = bodies[ai].dp
+    let bq = bodies[bi].q
+    let bdp = bodies[bi].dp
+    let a_inv_zero = dmat3_is_zero(bodies[ai].inv_inertia)
+    let b_inv_zero = dmat3_is_zero(bodies[bi].inv_inertia)
+    let a_inv_i = if cc.count == 1u64 { bodies[ai].inv_inertia } else { pe_math.DMat3.zero() }
+    let b_inv_i = if cc.count == 1u64 { bodies[bi].inv_inertia } else { pe_math.DMat3.zero() }
+    solve_contact_core(mut cc, aq, adp, a_inv_zero, a_inv_i, bq, bdp, b_inv_zero, b_inv_i, mut va, mut vb, inv_h, use_bias)
+    solver_vel_store(mut bodies, ai, va)
+    solver_vel_store(mut bodies, bi, vb)
+}
 
-                let it = i_sum.mul_vec3(cp.t)
-                let iu = i_sum.mul_vec3(cp.u)
-                let k_tt = cp.t.dot(it)
-                let k_uu = cp.u.dot(iu)
-                let k_tu = cp.t.dot(iu)
-                let det = k_tt * k_uu - k_tu * k_tu
-                let (aa, ab, bb) = if det > 1.0e-24 {
-                    (k_uu / det, -k_tu / det, k_tt / det)
-                } else {
-                    (if k_tt > 1.0e-14 { 1.0 / k_tt } else { 0.0f64 }, 0.0f64, if k_uu > 1.0e-14 { 1.0 / k_uu } else { 0.0f64 })
-                }
-                let dw = a.w.sub(b.w)
-                let wt = cp.t.dot(dw)
-                let wu = cp.u.dot(dw)
-                let next_rt = cp.roll_impulse[0u64] - (aa * wt + ab * wu)
-                let next_ru = cp.roll_impulse[1u64] - (ab * wt + bb * wu)
-                let lim_roll = ROLL_FRICTION_RATIO * base_torque
-                let norm_sq = next_rt * next_rt + next_ru * next_ru
-                if norm_sq > lim_roll * lim_roll {
-                    let sc = lim_roll / std.f64.sqrt(norm_sq)
-                    next_rt *= sc
-                    next_ru *= sc
-                }
-                let dt_r = next_rt - cp.roll_impulse[0u64]
-                let du_r = next_ru - cp.roll_impulse[1u64]
-                cp.roll_impulse = [next_rt, next_ru]
-                let ang = cp.t.scale(dt_r).add(cp.u.scale(du_r))
-                if ang.length_squared() >= 1.0e-28 {
-                    if a.dynamic { a.w = a.w.add(ia.mul_vec3(ang)); a.woken = true }
-                    if b.dynamic { b.w = b.w.sub(ib.mul_vec3(ang)); b.woken = true }
-                }
-                cc.points[0u64] = cp
-            }
+@deterministic
+pub fn ContactConstraint.solve_readonly(
+    mut cc: ContactConstraint,
+    bodies: [SolverBody],
+    ai: u64,
+    bi: u64,
+    inv_h: f64,
+    use_bias: bool,
+    mut va: SolverVel,
+    mut vb: SolverVel,
+) {
+    let aq = bodies[ai].q
+    let adp = bodies[ai].dp
+    let bq = bodies[bi].q
+    let bdp = bodies[bi].dp
+    let a_inv_zero = dmat3_is_zero(bodies[ai].inv_inertia)
+    let b_inv_zero = dmat3_is_zero(bodies[bi].inv_inertia)
+    let a_inv_i = if cc.count == 1u64 { bodies[ai].inv_inertia } else { pe_math.DMat3.zero() }
+    let b_inv_i = if cc.count == 1u64 { bodies[bi].inv_inertia } else { pe_math.DMat3.zero() }
+    solve_contact_core(mut cc, aq, adp, a_inv_zero, a_inv_i, bq, bdp, b_inv_zero, b_inv_i, mut va, mut vb, inv_h, use_bias)
+}
+
+@deterministic
+pub fn ContactConstraint.solve_pair(mut cc: ContactConstraint, mut a: SolverBody, mut b: SolverBody, inv_h: f64, use_bias: bool) {
+    if !a.dynamic && !b.dynamic { return }
+    if a.is_still() && b.is_still() { return }
+    let va = SolverVel { v: a.v, w: a.w, mass_inv: a.mass_inv, dynamic: a.dynamic, woken: a.woken }
+    let vb = SolverVel { v: b.v, w: b.w, mass_inv: b.mass_inv, dynamic: b.dynamic, woken: b.woken }
+    solve_contact_core(
+        mut cc, a.q, a.dp, dmat3_is_zero(a.inv_inertia), a.inv_inertia,
+        b.q, b.dp, dmat3_is_zero(b.inv_inertia), b.inv_inertia,
+        mut va, mut vb, inv_h, use_bias,
+    )
+    if va.dynamic { a.v = va.v; a.w = va.w; a.woken = va.woken }
+    if vb.dynamic { b.v = vb.v; b.w = vb.w; b.woken = vb.woken }
+}
+
+@deterministic
+@inline(always)
+priv fn apply_restitution_point(mut cp: ContactPoint, restitution: f64, mut va: SolverVel, mut vb: SolverVel) {
+    if cp.bounced || cp.initial_vn >= -BOUNCE_SPEED || cp.normal_impulse <= 0.0 || cp.normal_mass <= 0.0 {
+        return
+    }
+    let vn = cp.n.dot(va.v.sub(vb.v)) + cp.ra_n.dot(va.w) - cp.rb_n.dot(vb.w)
+    let target = -restitution * cp.initial_vn
+    if vn < target {
+        let delta = cp.normal_mass * (target - vn)
+        if delta > 0.0 {
+            va.apply_axis_impulse(cp.n, cp.ia_n, delta, 1.0)
+            vb.apply_axis_impulse(cp.n, cp.ib_n, delta, -1.0)
+            cp.normal_impulse += delta
         }
     }
+    cp.bounced = true
+}
+
+@deterministic
+pub fn ContactConstraint.apply_restitution_at(mut cc: ContactConstraint, mut bodies: [SolverBody], ai: u64, bi: u64) {
+    if cc.restitution <= 0.0 || (!bodies[ai].dynamic && !bodies[bi].dynamic) { return }
+    let va = solver_vel_load(bodies, ai)
+    let vb = solver_vel_load(bodies, bi)
+    for i in 0u64..cc.count {
+        apply_restitution_point(mut cc.points[i], cc.restitution, mut va, mut vb)
+    }
+    solver_vel_store(mut bodies, ai, va)
+    solver_vel_store(mut bodies, bi, vb)
 }
 
 @deterministic
 pub fn ContactConstraint.apply_restitution_pair(mut cc: ContactConstraint, mut a: SolverBody, mut b: SolverBody) {
     if cc.restitution <= 0.0 || (!a.dynamic && !b.dynamic) { return }
+    let va = SolverVel { v: a.v, w: a.w, mass_inv: a.mass_inv, dynamic: a.dynamic, woken: a.woken }
+    let vb = SolverVel { v: b.v, w: b.w, mass_inv: b.mass_inv, dynamic: b.dynamic, woken: b.woken }
     for i in 0u64..cc.count {
-        let cp = cc.points[i]
-        if cp.bounced || cp.initial_vn >= -BOUNCE_SPEED || cp.normal_impulse <= 0.0 || cp.normal_mass <= 0.0 {
-            continue
-        }
-        let vn = cp.normal_speed(a, b)
-        let target = -cc.restitution * cp.initial_vn
-        if vn < target {
-            let delta = cp.normal_mass * (target - vn)
-            if delta > 0.0 {
-                a.apply_axis_impulse(cp.n, cp.ia_n, delta, 1.0)
-                b.apply_axis_impulse(cp.n, cp.ib_n, delta, -1.0)
-                cp.normal_impulse += delta
-            }
-        }
-        cp.bounced = true
-        cc.points[i] = cp
+        apply_restitution_point(mut cc.points[i], cc.restitution, mut va, mut vb)
     }
+    if va.dynamic { a.v = va.v; a.w = va.w; a.woken = va.woken }
+    if vb.dynamic { b.v = vb.v; b.w = vb.w; b.woken = vb.woken }
 }
 
 @deterministic
 pub fn ContactConstraint.record_substep_impulse(mut cc: ContactConstraint) {
     for i in 0u64..cc.count {
-        let cp = cc.points[i]
-        cp.accumulated_event_impulse += cp.normal_impulse
-        let t0 = cp.tangent_impulse[0u64]
-        let t1 = cp.tangent_impulse[1u64]
-        cp.accumulated_tangent_impulse += std.f64.sqrt(t0 * t0 + t1 * t1)
-        cc.points[i] = cp
+        cc.points[i].accumulated_event_impulse += cc.points[i].normal_impulse
+        let t0 = cc.points[i].tangent_impulse[0u64]
+        let t1 = cc.points[i].tangent_impulse[1u64]
+        cc.points[i].accumulated_tangent_impulse += std.f64.sqrt(t0 * t0 + t1 * t1)
     }
 }
 
@@ -937,36 +1235,41 @@ pub fn ContactConstraint.export_manifold(cc: ContactConstraint, a_id: str, b_id:
     let best_normal = pe_math.DVec3.zero()
     let best_sep: f64 = 1.0e308
     for i in 0u64..cc.count {
-        let cp = cc.points[i]
-        if !cp.touched
-            || (cp.normal_impulse <= 0.0 && cp.base_sep > PHYS_MARGIN)
-            || !std.f64.is_finite(cp.normal_impulse)
-            || cp.normal_impulse < 0.0
-            || !std.f64.is_finite(cp.tangent_impulse[0u64])
-            || !std.f64.is_finite(cp.tangent_impulse[1u64])
-            || !cp.local_a.is_finite()
-            || !cp.local_b.is_finite()
+        let ni_d = cc.points[i].normal_impulse
+        let ti0 = cc.points[i].tangent_impulse[0u64]
+        let ti1 = cc.points[i].tangent_impulse[1u64]
+        let la = cc.points[i].local_a
+        let lb = cc.points[i].local_b
+        let bsep = cc.points[i].base_sep
+        if !cc.points[i].touched
+            || (ni_d <= 0.0 && bsep > PHYS_MARGIN)
+            || !std.f64.is_finite(ni_d)
+            || ni_d < 0.0
+            || !std.f64.is_finite(ti0)
+            || !std.f64.is_finite(ti1)
+            || !la.is_finite()
+            || !lb.is_finite()
         {
             continue
         }
-        let local_a = arr_f32(cp.local_a)
-        let local_b = arr_f32(cp.local_b)
+        let local_a = arr_f32(la)
+        let local_b = arr_f32(lb)
         if !bounded3(local_a, 2.0f32 * MAX_POSITION) || !bounded3(local_b, 2.0f32 * MAX_POSITION) {
             continue
         }
-        let ni = zero_f32(cp.normal_impulse.to_f32())
+        let ni = zero_f32(ni_d.to_f32())
         if !std.f32.is_finite(ni) || ni < 0.0f32 { continue }
-        let tw = cp.t.scale(cp.tangent_impulse[0u64]).add(cp.u.scale(cp.tangent_impulse[1u64]))
+        let tw = cc.points[i].t.scale(ti0).add(cc.points[i].u.scale(ti1))
         let ti = arr_f32(tw)
         if !std.f32.is_finite(ti[0u64]) || !std.f32.is_finite(ti[1u64]) || !std.f32.is_finite(ti[2u64]) {
             continue
         }
-        if cp.base_sep < best_sep {
-            best_sep = cp.base_sep
-            best_normal = cp.n
+        if bsep < best_sep {
+            best_sep = bsep
+            best_normal = cc.points[i].n
         }
         exported.push(CachedPoint {
-            local_a, local_b, feature: cp.feature, normal_impulse: ni, tangent_impulse: ti,
+            local_a, local_b, feature: cc.points[i].feature, normal_impulse: ni, tangent_impulse: ti,
         })
     }
     if exported.is_empty() { return .None }
@@ -987,20 +1290,21 @@ pub fn ContactConstraint.deepest_touched_detail(cc: ContactConstraint, a: Solver
     let best_vn: f64 = 0.0
     let best_vt: f64 = 0.0
     for i in 0u64..cc.count {
-        let cp = cc.points[i]
-        if !cp.touched { continue }
-        let ra = a.q.mul_vec3(cp.local_ra)
-        let rb = b.q.mul_vec3(cp.local_rb)
-        let sep_end = cp.base_sep + cp.n.dot(a.dp.add(ra).sub(cp.ra0).sub(b.dp.add(rb).sub(cp.rb0)))
-        let gap = pe_math.f64_min(cp.base_sep, sep_end)
+        if !cc.points[i].touched { continue }
+        let n = cc.points[i].n
+        let ra = a.q.mul_vec3(cc.points[i].local_ra)
+        let rb = b.q.mul_vec3(cc.points[i].local_rb)
+        let bsep = cc.points[i].base_sep
+        let sep_end = bsep + n.dot(a.dp.add(ra).sub(cc.points[i].ra0).sub(b.dp.add(rb).sub(cc.points[i].rb0)))
+        let gap = pe_math.f64_min(bsep, sep_end)
         if !has_best || gap < best_c.gap {
-            let pa = a_orig.add(a.q.mul_vec3(cp.local_a))
-            let pb = b_orig.add(b.q.mul_vec3(cp.local_b))
+            let pa = a_orig.add(a.q.mul_vec3(cc.points[i].local_a))
+            let pb = b_orig.add(b.q.mul_vec3(cc.points[i].local_b))
             has_best = true
-            best_c = Contact { p: pa.add(pb).scale(0.5), n: cp.n, gap }
-            best_f = cp.feature_info
-            best_vn = pe_math.f64_max(-cp.initial_vn, 0.0)
-            best_vt = pe_math.f64_max(cp.initial_vt, 0.0)
+            best_c = Contact { p: pa.add(pb).scale(0.5), n, gap }
+            best_f = cc.points[i].feature_info
+            best_vn = pe_math.f64_max(-cc.points[i].initial_vn, 0.0)
+            best_vt = pe_math.f64_max(cc.points[i].initial_vt, 0.0)
         }
     }
     if has_best { .Some((best_c, best_f, best_vn, best_vt)) } else { .None }

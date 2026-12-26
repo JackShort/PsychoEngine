@@ -745,7 +745,15 @@ pub fn cook_static_scene_to_art_mesh(scene: ImportedScene) -> art.Mesh fails { I
     if !scene.animations.is_empty() || !scene.skins.is_empty() {
         fail .ValidationFailed { reason: "static scenery cannot carry animations or skeletons" }
     }
+    let total_v: u64 = 0u64
+    let total_i: u64 = 0u64
+    for mi in 0u64..scene.meshes.len() {
+        total_v += scene.meshes[mi].positions.len()
+        total_i += scene.meshes[mi].indices.len()
+    }
     let out = art.Mesh.new()
+    out.verts.reserve(total_v)
+    out.indices.reserve(total_i)
     let world = scene.compute_world_matrices()
     for mi in 0u64..scene.meshes.len() {
         let m = scene.meshes[mi]
@@ -762,23 +770,50 @@ pub fn cook_static_scene_to_art_mesh(scene: ImportedScene) -> art.Mesh fails { I
             } else { (pe_math.Vec3.one(), 0.65f32, 0.0f32) }
             .None => (pe_math.Vec3.one(), 0.65f32, 0.0f32)
         }
+        let surf = art.surface_mat(linear_rgb_to_u32(base_rgb), art.MAT_IMPORTED).with_finish(rough, metal)
         let start = out.verts.len().to_u32()
-        for vi in 0u64..m.positions.len() {
-            let p = pe_math.Vec3.from_array(m.positions[vi])
-            let n = if vi < m.normals.len() { pe_math.Vec3.from_array(m.normals[vi]) } else { pe_math.Vec3.unit_y() }
-            let uv = if vi < m.uv0.len() { pe_math.Vec2.from_array(m.uv0[vi]) } else { pe_math.Vec2.zero() }
-            let surf = art.surface_mat(linear_rgb_to_u32(base_rgb), art.MAT_IMPORTED).with_finish(rough, metal)
-            let _ = out.vert(p, n, surf, uv)
+        let pos_v = m.positions.view_of()
+        let nrm_v = m.normals.view_of()
+        let uv_v = m.uv0.view_of()
+        let n_pos = pos_v.len()
+        let n_nrm = nrm_v.len()
+        let n_uv = uv_v.len()
+        let has_all = n_nrm >= n_pos && n_uv >= n_pos
+        if has_all {
+            for vi in 0u64..n_pos {
+                let _ = out.vert(
+                    pe_math.Vec3.from_array(pos_v[vi]),
+                    pe_math.Vec3.from_array(nrm_v[vi]),
+                    surf,
+                    pe_math.Vec2.from_array(uv_v[vi]),
+                )
+            }
+        } else {
+            for vi in 0u64..n_pos {
+                let p = pe_math.Vec3.from_array(pos_v[vi])
+                let n = if vi < n_nrm { pe_math.Vec3.from_array(nrm_v[vi]) } else { pe_math.Vec3.unit_y() }
+                let uv = if vi < n_uv { pe_math.Vec2.from_array(uv_v[vi]) } else { pe_math.Vec2.zero() }
+                let _ = out.vert(p, n, surf, uv)
+            }
         }
-        let tris = m.indices.len() / 3u64
-        for ti in 0u64..tris {
-            let a = start + m.indices[ti * 3u64]
-            let b = start + m.indices[ti * 3u64 + 1u64]
-            let c = start + m.indices[ti * 3u64 + 2u64]
-            if reverse {
-                out.indices.push(a); out.indices.push(c); out.indices.push(b)
-            } else {
-                out.indices.push(a); out.indices.push(b); out.indices.push(c)
+        let idx_v = m.indices.view_of()
+        let tris = idx_v.len() / 3u64
+        if !reverse && start == 0u32 {
+            let n_idx = tris * 3u64
+            let old_len = out.indices.len()
+            for ii in 0u64..n_idx { out.indices.push(idx_v[ii]) }
+            let _ = old_len
+        } else {
+            for ti in 0u64..tris {
+                let base_t = ti * 3u64
+                let a = start + idx_v[base_t]
+                let b = start + idx_v[base_t + 1u64]
+                let c = start + idx_v[base_t + 2u64]
+                if reverse {
+                    out.indices.push(a); out.indices.push(c); out.indices.push(b)
+                } else {
+                    out.indices.push(a); out.indices.push(b); out.indices.push(c)
+                }
             }
         }
     }

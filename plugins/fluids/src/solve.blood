@@ -75,6 +75,13 @@ pub struct Work {
     pub mass: Vec<f32>
     pub prior: Vec<[f32; 3]>
     pub stencil: Vec<GasStencil>
+    pub p_cur: Vec<f32>
+    pub solid_ok: Vec<f32>
+    pub live_f: Vec<f32>
+    pub prev_vx: Vec<f32>
+    pub prev_vy: Vec<f32>
+    pub prev_vz: Vec<f32>
+    pub prev_sol: Vec<f32>
 }
 
 pub fn Work.default() -> Work {
@@ -88,6 +95,13 @@ pub fn Work.default() -> Work {
         mass: Vec.new<f32>()
         prior: Vec.new<[f32; 3]>()
         stencil: Vec.new<GasStencil>()
+        p_cur: Vec.new<f32>()
+        solid_ok: Vec.new<f32>()
+        live_f: Vec.new<f32>()
+        prev_vx: Vec.new<f32>()
+        prev_vy: Vec.new<f32>()
+        prev_vz: Vec.new<f32>()
+        prev_sol: Vec.new<f32>()
     }
 }
 
@@ -101,6 +115,13 @@ pub fn Work.ensure_len(mut w: Work, n: u64) {
     if w.mass.len() < n { w.mass.reserve(n - w.mass.len()); while w.mass.len() < n { w.mass.push(0.0f32) } }
     if w.prior.len() < n { w.prior.reserve(n - w.prior.len()); while w.prior.len() < n { w.prior.push(ZERO) } }
     if w.stencil.len() < n { w.stencil.reserve(n - w.stencil.len()); while w.stencil.len() < n { w.stencil.push(GasStencil.default()) } }
+    if w.p_cur.len() < n { w.p_cur.reserve(n - w.p_cur.len()); while w.p_cur.len() < n { w.p_cur.push(0.0f32) } }
+    if w.solid_ok.len() < n { w.solid_ok.reserve(n - w.solid_ok.len()); while w.solid_ok.len() < n { w.solid_ok.push(0.0f32) } }
+    if w.live_f.len() < n { w.live_f.reserve(n - w.live_f.len()); while w.live_f.len() < n { w.live_f.push(0.0f32) } }
+    if w.prev_vx.len() < n { w.prev_vx.reserve(n - w.prev_vx.len()); while w.prev_vx.len() < n { w.prev_vx.push(0.0f32) } }
+    if w.prev_vy.len() < n { w.prev_vy.reserve(n - w.prev_vy.len()); while w.prev_vy.len() < n { w.prev_vy.push(0.0f32) } }
+    if w.prev_vz.len() < n { w.prev_vz.reserve(n - w.prev_vz.len()); while w.prev_vz.len() < n { w.prev_vz.push(0.0f32) } }
+    if w.prev_sol.len() < n { w.prev_sol.reserve(n - w.prev_sol.len()); while w.prev_sol.len() < n { w.prev_sol.push(0.0f32) } }
 }
 
 @derive(Copy, Eq, Show)
@@ -748,7 +769,7 @@ pub fn FluidRegion.isolated(reg: FluidRegion, local: [f32; 3], velocity: [f32; 3
     eval_fields_isolated(reg.domain, reg.fields.view_of(), local, velocity, t, id)
 }
 
-@deterministic
+@deterministic @overflow(wrap)
 pub fn FluidRegion.prepare(mut reg: FluidRegion, mut w: Work, t: u32, dt: f32, world: Option<WorldAccess>) {
     let n = reg.domain.cells
     w.ensure_len(n)
@@ -757,50 +778,61 @@ pub fn FluidRegion.prepare(mut reg: FluidRegion, mut w: Work, t: u32, dt: f32, w
     reg.ledger.displaced = 0.0
     let a = reg.domain
     let eff_dt = if t == a.start { 0.0f32 } else { dt }
-    for i in 0u64..reg.colliders.len() {
+    let n_col = reg.colliders.len()
+    for i in 0u64..n_col {
         reg.colliders[i].geo.update(true, eff_dt, world)
         if reg.colliders[i].geo.missing {
             reg.stats.missing = reg.stats.missing + 1u32
         }
     }
-    let displaced = 0.0f32
-    let inv_aq = inv_quat(a.q)
-    for i in 0u64..n {
-        reg.cells[i].solid = 0.0f32
-        w.wall[i] = ZERO
-        if reg.colliders.is_empty() {
-            continue
+    let cells_m = reg.cells.items.slice_mut(0u64, n)
+    let wall_m = w.wall.items.slice_mut(0u64, n)
+    if n_col == 0u64 {
+        for i in 0u64..n {
+            cells_m[i].solid = 0.0f32
+            wall_m[i] = ZERO
         }
+        return
+    }
+    let displaced = 0.0f32
+    let solids_cnt: u32 = 0u32
+    let inv_aq = inv_quat(a.q)
+    let cols_v = reg.colliders.view_of()
+    for i in 0u64..n {
+        cells_m[i].solid = 0.0f32
+        wall_m[i] = ZERO
         let p = a.world(a.point(i))
-        for j in 0u64..reg.colliders.len() {
-            let b = reg.colliders[j]
+        for j in 0u64..n_col {
+            let b = cols_v[j]
             if b.geo.missing { continue }
             if a.solver == SOLVER_SHALLOW {
-                p[1u64] = max_f32(min_f32(b.geo.center[1u64], a.base() + a.size[1u64]), a.base() + reg.cells[i].bed)
+                p[1u64] = max_f32(min_f32(b.geo.center[1u64], a.base() + a.size[1u64]), a.base() + cells_m[i].bed)
             }
             if !b.geo.hit(p, b.geo.shape == 2u32) {
                 continue
             }
-            reg.cells[i].solid = (j + 1u64).to_f32()
-            reg.stats.solids = reg.stats.solids + 1u32
-            w.wall[i] = rot(inv_aq, b.geo.velocity)
+            cells_m[i].solid = (j + 1u64).to_f32()
+            solids_cnt = solids_cnt + 1u32
+            let wv = rot(inv_aq, b.geo.velocity)
+            wall_m[i] = wv
             if a.solver == SOLVER_SHALLOW {
-                displaced = displaced + reg.cells[i].d
+                displaced = displaced + cells_m[i].d
             }
-            reg.cells[i].d = 0.0f32
-            reg.cells[i].h = 0.0f32
-            reg.cells[i].v = w.wall[i]
+            cells_m[i].d = 0.0f32
+            cells_m[i].h = 0.0f32
+            cells_m[i].v = wv
             break
         }
     }
+    reg.stats.solids = solids_cnt
     if displaced > 0.0f32 {
         reg.ledger.displaced = displaced.to_f64() * a.area().to_f64()
-        let open = sat_sub_u64(n, reg.stats.solids.to_u64())
+        let open = sat_sub_u64(n, solids_cnt.to_u64())
         if open > 0u64 {
             let share = displaced / open.to_f32()
             for i in 0u64..n {
-                if reg.cells[i].solid == 0.0f32 {
-                    reg.cells[i].d = reg.cells[i].d + share
+                if cells_m[i].solid == 0.0f32 {
+                    cells_m[i].d = cells_m[i].d + share
                 }
             }
         } else {
@@ -809,20 +841,28 @@ pub fn FluidRegion.prepare(mut reg: FluidRegion, mut w: Work, t: u32, dt: f32, w
     }
 }
 
-@deterministic
+@deterministic @overflow(wrap)
 pub fn FluidRegion.inject(mut reg: FluidRegion, t: u32, dt: f32, world: Option<WorldAccess>) {
     let a = reg.domain
     let inv_aq = inv_quat(a.q)
     if a.solver >= SOLVER_FLIP2D {
+        let pm = reg.parcels.items.slice_mut(0u64, a.count)
+        let interval_f = a.interval.to_f32()
+        let delay = a.delay
+        let delay_f = delay.to_f32()
+        let ret_add: f64 = 0.0
         for i in 0u64..a.count {
-            if reg.parcels[i].m <= 0.0f32 { continue }
-            reg.parcels[i].age = reg.parcels[i].age + a.interval.to_f32()
-            if a.delay > 0u32 && reg.parcels[i].age >= a.delay.to_f32() {
-                let pm = reg.parcels[i].m.to_f64()
-                reg.ledger.returned = reg.ledger.returned + pm
-                reg.ledger.reservoir = reg.ledger.reservoir + pm
-                reg.parcels[i].m = 0.0f32
+            if pm[i].m <= 0.0f32 { continue }
+            let next_age = pm[i].age + interval_f
+            pm[i].age = next_age
+            if delay > 0u32 && next_age >= delay_f {
+                ret_add = ret_add + pm[i].m.to_f64()
+                pm[i].m = 0.0f32
             }
+        }
+        if ret_add > 0.0 {
+            reg.ledger.returned = reg.ledger.returned + ret_add
+            reg.ledger.reservoir = reg.ledger.reservoir + ret_add
         }
     }
     let indices = Vec.with_capacity<u64>(min_u64(a.cells, 64u64))
@@ -986,31 +1026,37 @@ pub fn FluidRegion.inject(mut reg: FluidRegion, t: u32, dt: f32, world: Option<W
     }
 }
 
-@deterministic
+@deterministic @overflow(wrap)
 pub fn FluidRegion.finish(mut reg: FluidRegion, t: u32, mut seq: u32, world: Option<WorldAccess>) {
     let a = reg.domain
-    reg.stats.active = 0u32
-    reg.stats.particles = 0u32
-    reg.stats.peak = 0.0f32
+    let active_cnt: u32 = 0u32
+    let part_cnt: u32 = 0u32
+    let peak_sq: f32 = 0.0f32
     let volume = reg.ledger.reservoir
+    let cells_ro = reg.cells.view_of()
+    let is_shallow = a.solver == SOLVER_SHALLOW
+    let area_f64 = a.area().to_f64()
     for i in 0u64..a.cells {
-        let c = reg.cells[i]
+        let c = cells_ro[i]
         if c.solid != 0.0f32 { continue }
-        if c.d > 1.0e-6f32 { reg.stats.active = reg.stats.active + 1u32 }
-        if a.solver == SOLVER_SHALLOW {
-            volume = volume + c.d.to_f64() * a.area().to_f64()
+        if c.d > 1.0e-6f32 { active_cnt = active_cnt + 1u32 }
+        if is_shallow {
+            volume = volume + c.d.to_f64() * area_f64
         }
         let v2 = v_dot(c.v, c.v)
-        if v2 > reg.stats.peak { reg.stats.peak = v2 }
+        if v2 > peak_sq { peak_sq = v2 }
     }
-    reg.stats.peak = sqrt_f32(reg.stats.peak)
+    let parcels_ro = reg.parcels.view_of()
     for i in 0u64..a.count {
-        let p = reg.parcels[i]
-        if p.m > 0.0f32 {
-            reg.stats.particles = reg.stats.particles + 1u32
-            volume = volume + p.m.to_f64()
+        let pm = parcels_ro[i].m
+        if pm > 0.0f32 {
+            part_cnt = part_cnt + 1u32
+            volume = volume + pm.to_f64()
         }
     }
+    reg.stats.active = active_cnt
+    reg.stats.particles = part_cnt
+    reg.stats.peak = sqrt_f32(peak_sq)
     reg.ledger.contained = volume
     if a.solver >= SOLVER_SHALLOW {
         reg.ledger.loss = reg.ledger.initial + reg.ledger.admitted + reg.ledger.transfer_in

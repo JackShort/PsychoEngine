@@ -603,6 +603,17 @@ pub struct Physics {
     pub callbacks_consumed: bool
     pub body_limit: Option<u64>
     pub pair_limit: Option<u64>
+    pub fixed_bvh: QueryBvh
+    pub fixed_bvh_valid: bool
+    pub resting_bvh: QueryBvh
+    pub resting_bvh_valid: bool
+    pub static_broad_bvh: QueryBvh
+    pub static_broad_valid: bool
+    pub joint_body_cache: Vec<(u32, u32)>
+    pub joint_body_cache_valid: bool
+    pub has_sleep_groups: bool
+    pub sleep_groups: SleepGroups
+    pub sleep_watch: SleepWatch
 }
 
 pub fn Physics.new(move config: PhysicsConfig) -> Result<Physics, str> {
@@ -618,6 +629,17 @@ pub fn Physics.new(move config: PhysicsConfig) -> Result<Physics, str> {
         callbacks_consumed: false
         body_limit: .None
         pair_limit: .None
+        fixed_bvh: QueryBvh.empty()
+        fixed_bvh_valid: false
+        resting_bvh: QueryBvh.empty()
+        resting_bvh_valid: false
+        static_broad_bvh: QueryBvh.empty()
+        static_broad_valid: false
+        joint_body_cache: Vec.new<(u32, u32)>()
+        joint_body_cache_valid: false
+        has_sleep_groups: false
+        sleep_groups: SleepGroups.empty()
+        sleep_watch: SleepWatch.default()
     })
 }
 
@@ -633,6 +655,24 @@ pub fn Physics.default() -> Physics {
         callbacks_consumed: false
         body_limit: .None
         pair_limit: .None
+        fixed_bvh: QueryBvh.empty()
+        fixed_bvh_valid: false
+        resting_bvh: QueryBvh.empty()
+        resting_bvh_valid: false
+        static_broad_bvh: QueryBvh.empty()
+        static_broad_valid: false
+        joint_body_cache: Vec.new<(u32, u32)>()
+        joint_body_cache_valid: false
+        has_sleep_groups: false
+        sleep_groups: SleepGroups.empty()
+        sleep_watch: SleepWatch.default()
+    }
+}
+
+pub fn Physics.forget_sleep_groups(mut w: Physics) {
+    if w.has_sleep_groups {
+        w.sleep_watch.ended(w.sleep_groups.age)
+        w.has_sleep_groups = false
     }
 }
 
@@ -690,6 +730,12 @@ pub fn Physics.inherit_motion(
     w.entries[idx].pose.translation = zero3(translation)
     w.entries[idx].pose.rotation = unit_quat(rotation)
     w.entries[idx].pose.enabled = old.enabled
+    if w.entries[idx].body.kind is .Static {
+        w.fixed_bvh_valid = false
+        w.static_broad_valid = false
+    }
+    if w.entries[idx].body.kind is .Dynamic { w.resting_bvh_valid = false }
+    w.forget_sleep_groups()
     if stop {
         w.entries[idx].pose.velocity = [0.0f32, 0.0f32, 0.0f32]
         w.entries[idx].pose.angular_velocity = [0.0f32, 0.0f32, 0.0f32]
@@ -811,10 +857,17 @@ pub fn Physics.insert(
         w.entries.swap(j - 1u64, j)
         j -= 1u64
     }
+    w.fixed_bvh_valid = false
+    w.resting_bvh_valid = false
+    w.static_broad_valid = false
+    w.joint_body_cache_valid = false
+    w.forget_sleep_groups()
     .Ok(())
 }
 
 pub fn Physics.add_joint(mut w: Physics, move joint: Joint) -> Result<u64, str> {
+    w.forget_sleep_groups()
+    w.joint_body_cache_valid = false
     joint.canonicalize()
     let a_id = joint.a.clone()
     let b_id = joint.b.clone()
@@ -824,12 +877,14 @@ pub fn Physics.add_joint(mut w: Physics, move joint: Joint) -> Result<u64, str> 
     }
     let (fa, ia) = w.find_body(a_id)
     if fa {
+        if w.entries[ia].pose.sleeping { w.resting_bvh_valid = false }
         w.entries[ia].quiet = 0u16
         w.entries[ia].lift = .None
         w.entries[ia].pose.sleeping = false
     }
     let (fb, ib) = w.find_body(b_id)
     if fb {
+        if w.entries[ib].pose.sleeping { w.resting_bvh_valid = false }
         w.entries[ib].quiet = 0u16
         w.entries[ib].lift = .None
         w.entries[ib].pose.sleeping = false
@@ -841,18 +896,21 @@ pub fn Physics.set_joint_break(mut w: Physics, index: u64, break_force: Option<f
     if index >= w.config.joints.len() {
         return .Err("unknown joint index")
     }
+    w.forget_sleep_groups()
     w.config.joints[index].break_force = match break_force { .Some(v) => .Some(zero_f32(v)), .None => .None }
     w.config.joints[index].break_torque = match break_torque { .Some(v) => .Some(zero_f32(v)), .None => .None }
     let a_id = w.config.joints[index].a.clone()
     let b_id = w.config.joints[index].b.clone()
     let (fa, ia) = w.find_body(a_id)
     if fa {
+        if w.entries[ia].pose.sleeping { w.resting_bvh_valid = false }
         w.entries[ia].quiet = 0u16
         w.entries[ia].lift = .None
         w.entries[ia].pose.sleeping = false
     }
     let (fb, ib) = w.find_body(b_id)
     if fb {
+        if w.entries[ib].pose.sleeping { w.resting_bvh_valid = false }
         w.entries[ib].quiet = 0u16
         w.entries[ib].lift = .None
         w.entries[ib].pose.sleeping = false
@@ -983,9 +1041,24 @@ pub fn Physics.apply(mut w: Physics, id: str, action: BodyAction) -> Result<(), 
         }
         .Wake => {}
     }
+    let forget_groups = (w.entries[idx].body.kind is .Static)
+        || (action is .Enabled { .. })
+        || (action is .Frame { frame: .Some(_) })
+    if w.entries[idx].body.kind is .Static {
+        w.fixed_bvh_valid = false
+        w.static_broad_valid = false
+    }
+    if w.entries[idx].pose.sleeping { w.resting_bvh_valid = false }
     w.entries[idx].pose.sleeping = false
     w.entries[idx].quiet = 0u16
     w.entries[idx].lift = .None
+    if forget_groups {
+        w.forget_sleep_groups()
+    } else if w.has_sleep_groups {
+        if !w.sleep_groups.touch_body(idx) {
+            w.forget_sleep_groups()
+        }
+    }
     .Ok(())
 }
 
@@ -1663,6 +1736,17 @@ pub fn Physics.clone_physics(w: Physics) -> Physics {
         callbacks_consumed: w.callbacks_consumed
         body_limit: w.body_limit
         pair_limit: w.pair_limit
+        fixed_bvh: QueryBvh.empty()
+        fixed_bvh_valid: false
+        resting_bvh: QueryBvh.empty()
+        resting_bvh_valid: false
+        static_broad_bvh: QueryBvh.empty()
+        static_broad_valid: false
+        joint_body_cache: Vec.new<(u32, u32)>()
+        joint_body_cache_valid: false
+        has_sleep_groups: false
+        sleep_groups: SleepGroups.empty()
+        sleep_watch: SleepWatch.default()
     }
 }
 

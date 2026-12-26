@@ -130,42 +130,55 @@ pub struct RefinementHierarchy {
 }
 
 /// Content-addressed refinement draft key (`refinement/drafts.rs`).
+@overflow(wrap)
 @deterministic
 pub fn refinement_draft_key(vertices: [ModelVertex], indices: [u32], settings: RefinementSettings) -> str {
-    let buf = Vec.with_capacity<u8>(64u64 + indices.len() * 4u64)
-    push_u32_le(mut buf, 0x52454631u32) // "REF1"
-    push_u32_le(mut buf, settings.leaf_triangles.to_u32())
-    push_f32_le(mut buf, settings.pixel_error)
-    push_u32_le(mut buf, settings.page_kib.to_u32())
-    push_u32_le(mut buf, vertices.len().to_u32())
-    push_u32_le(mut buf, indices.len().to_u32())
-    for i in 0u64..vertices.len() {
-        push_f32_le(mut buf, vertices[i].pos[0u64])
-        push_f32_le(mut buf, vertices[i].pos[1u64])
-        push_f32_le(mut buf, vertices[i].pos[2u64])
+    let vn = vertices.len()
+    let in_n = indices.len()
+    let total = 24u64 + vn * 12u64 + in_n * 4u64
+    let buf = Vec.filled<u8>(total, 0u8)
+    let dst = buf.items.slice_mut(0u64, total)
+    write_u32_le(mut dst, 0u64, 0x52454631u32) // "REF1"
+    write_u32_le(mut dst, 4u64, settings.leaf_triangles.to_u32())
+    write_u32_le(mut dst, 8u64, std.f32.to_bits(settings.pixel_error))
+    write_u32_le(mut dst, 12u64, settings.page_kib.to_u32())
+    write_u32_le(mut dst, 16u64, vn.to_u32())
+    write_u32_le(mut dst, 20u64, in_n.to_u32())
+    let off: u64 = 24u64
+    for i in 0u64..vn {
+        let p = vertices[i].pos
+        write_u32_le(mut dst, off, std.f32.to_bits(p[0u64]))
+        write_u32_le(mut dst, off + 4u64, std.f32.to_bits(p[1u64]))
+        write_u32_le(mut dst, off + 8u64, std.f32.to_bits(p[2u64]))
+        off += 12u64
     }
-    for i in 0u64..indices.len() {
-        push_u32_le(mut buf, indices[i])
+    for i in 0u64..in_n {
+        write_u32_le(mut dst, off, indices[i])
+        off += 4u64
     }
-    pe_codec.digest(buf.view_of())
+    pe_codec.digest(dst)
 }
 
 /// Converts a `ModelVertex` triangle mesh into an `unwrap.Shape` and computes deterministic
 /// UV charts & skyline atlas packing via our pure-Blood `unwrap` package.
+@overflow(wrap)
 @deterministic
 pub fn unwrap_model_mesh(vertices: [ModelVertex], indices: [u32], atlas_size: Option<u64>) -> str {
-    let pts = Vec.with_capacity<std.math.DVec3>(vertices.len())
-    for i in 0u64..vertices.len() {
+    let vn = vertices.len()
+    let pts = Vec.filled<std.math.DVec3>(vn, std.math.DVec3.new(0.0, 0.0, 0.0))
+    let pts_s = pts.items.slice_mut(0u64, vn)
+    for i in 0u64..vn {
         let p = vertices[i].pos
-        pts.push(std.math.DVec3.new(p[0u64].to_f64(), p[1u64].to_f64(), p[2u64].to_f64()))
+        pts_s[i] = std.math.DVec3.new(p[0u64].to_f64(), p[1u64].to_f64(), p[2u64].to_f64())
     }
     let tri_count = indices.len() / 3u64
-    let tris = Vec.with_capacity<[u32; 3]>(tri_count)
-    let owners = Vec.with_capacity<u32>(tri_count)
+    let tris = Vec.filled<[u32; 3]>(tri_count, [0u32; 3])
+    let tris_s = tris.items.slice_mut(0u64, tri_count)
     for t in 0u64..tri_count {
-        tris.push([indices[t * 3u64], indices[t * 3u64 + 1u64], indices[t * 3u64 + 2u64]])
-        owners.push(0u32)
+        let base = t * 3u64
+        tris_s[t] = [indices[base], indices[base + 1u64], indices[base + 2u64]]
     }
+    let owners = Vec.filled<u32>(tri_count, 0u32)
     let kinds = Vec.new<unwrap.SurfaceKind>()
     kinds.push(.Free)
     let shape = unwrap.Shape.new(move pts, move tris, move owners, move kinds)
@@ -205,9 +218,23 @@ priv fn cluster_sphere(vertices: [ModelVertex], indices: [u32], first: u64, coun
     [c.x, c.y, c.z, std.f32.sqrt(max_d2)]
 }
 
+@overflow(wrap)
+priv fn digest_u32_slice(xs: [u32]) -> str {
+    let n = xs.len()
+    let pbuf = Vec.filled<u8>(n * 4u64, 0u8)
+    let dst = pbuf.items.slice_mut(0u64, n * 4u64)
+    let off: u64 = 0u64
+    for k in 0u64..n {
+        write_u32_le(mut dst, off, xs[k])
+        off += 4u64
+    }
+    pe_codec.digest(dst)
+}
+
 /// Builds a multi-level LOD/refinement cluster hierarchy & packed pages wired cleanly
 /// through `MeshoptSeam` (`optimize_vertex_cache` + `simplify_with_attributes` + `build_meshlets_bound`)
 /// and `unwrap` (`unwrap_model_mesh`).
+@overflow(wrap)
 @deterministic
 pub fn build_refinement_hierarchy<O: MeshoptSeam>(
     opt: O,
@@ -228,7 +255,8 @@ pub fn build_refinement_hierarchy<O: MeshoptSeam>(
 
     // 1. Vertex-cache optimize via MeshoptSeam
     let opt_indices = MeshoptSeam.optimize_vertex_cache(opt, indices, vertices.len())
-    let tri_total = opt_indices.len() / 3u64
+    let opt_v = opt_indices.view_of()
+    let tri_total = opt_v.len() / 3u64
     let page_byte_cap = settings.page_kib * 1024u64
 
     // 2. Build spatial-ordered leaf clusters (<= settings.leaf_triangles) + coarse parent LOD via MeshoptSeam
@@ -245,9 +273,7 @@ pub fn build_refinement_hierarchy<O: MeshoptSeam>(
         let take_idx = take_tris * 3u64
         let byte_est = (cur_indices.len() + take_idx) * 4u64 + (cur_nodes.len() + 1u64) * 48u64
         if cur_nodes.len() > 0u64 && byte_est > page_byte_cap {
-            let pbuf = Vec.with_capacity<u8>(cur_indices.len() * 4u64)
-            for k in 0u64..cur_indices.len() { push_u32_le(mut pbuf, cur_indices[k]) }
-            let dig = pe_codec.digest(pbuf.view_of())
+            let dig = digest_u32_slice(cur_indices.view_of())
             pages.push(RefinementPage {
                 page_id: cur_page_id
                 nodes: move cur_nodes
@@ -260,9 +286,9 @@ pub fn build_refinement_hierarchy<O: MeshoptSeam>(
             cur_indices = Vec.new<u32>()
         }
         let local_first = cur_indices.len().to_u32()
-        for k in 0u64..take_idx {
-            cur_indices.push(opt_indices[tri_i * 3u64 + k])
-        }
+        let src_base = tri_i * 3u64
+        cur_indices.reserve(take_idx)
+        for k in 0u64..take_idx { cur_indices.push(opt_v[src_base + k]) }
         let sp = cluster_sphere(vertices, cur_indices.view_of(), local_first.to_u64(), take_idx)
         cur_nodes.push(RefinementNode {
             id: node_id
@@ -281,23 +307,27 @@ pub fn build_refinement_hierarchy<O: MeshoptSeam>(
     // Level 1 coarse simplification pass via MeshoptSeam.simplify_with_attributes
     let max_depth: u32 = 0u32
     if tri_total > settings.leaf_triangles {
-        let pos_flat = Vec.with_capacity<f32>(vertices.len() * 3u64)
-        for vi in 0u64..vertices.len() {
-            pos_flat.push(vertices[vi].pos[0u64])
-            pos_flat.push(vertices[vi].pos[1u64])
-            pos_flat.push(vertices[vi].pos[2u64])
+        let vn = vertices.len()
+        let pos_flat = Vec.filled<f32>(vn * 3u64, 0.0f32)
+        let pf_s = pos_flat.items.slice_mut(0u64, vn * 3u64)
+        for vi in 0u64..vn {
+            let p = vertices[vi].pos
+            let o = vi * 3u64
+            pf_s[o] = p[0u64]
+            pf_s[o + 1u64] = p[1u64]
+            pf_s[o + 2u64] = p[2u64]
         }
         let spec = MeshoptSimplifySpec {
-            target_index_count: (opt_indices.len() / 2u64).to_u32()
+            target_index_count: (opt_v.len() / 2u64).to_u32()
             target_error: settings.pixel_error * 0.01f32
             options: MESHOPT_OPT_LOCK_BORDER
             vertex_stride: 12u32
-            vertex_count: vertices.len().to_u32()
+            vertex_count: vn.to_u32()
             attribute_count: 0u32
         }
         let (simp_idx, simp_res) = MeshoptSeam.simplify_with_attributes(
             opt,
-            opt_indices.view_of(),
+            opt_v,
             pos_flat.view_of(),
             Vec.new<f32>().view_of(),
             Vec.new<f32>().view_of(),
@@ -306,7 +336,7 @@ pub fn build_refinement_hierarchy<O: MeshoptSeam>(
         )
         if simp_idx.len() >= 3u64 {
             let local_first = cur_indices.len().to_u32()
-            for k in 0u64..simp_idx.len() { cur_indices.push(simp_idx[k]) }
+            cur_indices.append_copy(simp_idx)
             let sp = cluster_sphere(vertices, cur_indices.view_of(), local_first.to_u64(), simp_idx.len())
             cur_nodes.push(RefinementNode {
                 id: node_id
@@ -323,10 +353,8 @@ pub fn build_refinement_hierarchy<O: MeshoptSeam>(
     }
 
     if cur_nodes.len() > 0u64 || pages.len() == 0u64 {
-        let pbuf = Vec.with_capacity<u8>(cur_indices.len() * 4u64)
-        for k in 0u64..cur_indices.len() { push_u32_le(mut pbuf, cur_indices[k]) }
         let bsz = cur_indices.len() * 4u64 + cur_nodes.len() * 48u64
-        let dig = pe_codec.digest(pbuf.view_of())
+        let dig = digest_u32_slice(cur_indices.view_of())
         pages.push(RefinementPage {
             page_id: cur_page_id
             nodes: move cur_nodes
@@ -580,39 +608,43 @@ pub fn analyze_aperture_sections(vertices: [ModelVertex], indices: [u32], slice_
     out
 }
 
+@derive(Copy)
+priv struct NearSupportEntry {
+    score: f32
+    tri: u64
+}
+
 /// Selects high-contribution near-support triangles for close-range fallback within `max_tris` (`support/near.rs`).
+@overflow(wrap)
 @deterministic
 pub fn select_near_support_triangles(vertices: [ModelVertex], indices: [u32], max_tris: u64) -> Vec<u32> {
     let tris = indices.len() / 3u64
-    let scores = Vec.with_capacity<f32>(tris)
-    let order = Vec.with_capacity<u64>(tris)
+    let entries = Vec.filled<NearSupportEntry>(tris, NearSupportEntry { score: 0.0f32, tri: 0u64 })
+    let es = entries.items.slice_mut(0u64, tris)
     for t in 0u64..tris {
-        let a = pe_math.Vec3.from_array(vertices[indices[t * 3u64].to_u64()].pos)
-        let b = pe_math.Vec3.from_array(vertices[indices[t * 3u64 + 1u64].to_u64()].pos)
-        let c = pe_math.Vec3.from_array(vertices[indices[t * 3u64 + 2u64].to_u64()].pos)
-        scores.push(b.sub(a).cross(c.sub(a)).length() * 0.5f32)
-        order.push(t)
+        let base = t * 3u64
+        let a = pe_math.Vec3.from_array(vertices[indices[base].to_u64()].pos)
+        let b = pe_math.Vec3.from_array(vertices[indices[base + 1u64].to_u64()].pos)
+        let c = pe_math.Vec3.from_array(vertices[indices[base + 2u64].to_u64()].pos)
+        es[t] = NearSupportEntry { score: b.sub(a).cross(c.sub(a)).length() * 0.5f32, tri: t }
     }
     // Sort descending by triangle area (deterministic tie-break by index)
-    for i in 1u64..tris {
-        let kt = order[i]; let ks = scores[kt]
-        let j = i
-        while j > 0u64 {
-            let prev = order[j - 1u64]
-            if ks > scores[prev] || (ks == scores[prev] && kt < prev) {
-                order[j] = prev
-                j -= 1u64
-            } else { break }
-        }
-        order[j] = kt
-    }
+    std.slice.sort_unstable_by(mut es, |a, b| -> std.Ordering {
+        if a.score > b.score { .Less }
+        else if a.score < b.score { .Greater }
+        else if a.tri < b.tri { .Less }
+        else if a.tri > b.tri { .Greater }
+        else { .Equal }
+    })
     let take = min_u64(tris, max_tris)
-    let out = Vec.with_capacity<u32>(take * 3u64)
+    let out = Vec.filled<u32>(take * 3u64, 0u32)
+    let os = out.items.slice_mut(0u64, take * 3u64)
     for k in 0u64..take {
-        let t = order[k]
-        out.push(indices[t * 3u64])
-        out.push(indices[t * 3u64 + 1u64])
-        out.push(indices[t * 3u64 + 2u64])
+        let src = es[k].tri * 3u64
+        let dst = k * 3u64
+        os[dst] = indices[src]
+        os[dst + 1u64] = indices[src + 1u64]
+        os[dst + 2u64] = indices[src + 2u64]
     }
     out
 }

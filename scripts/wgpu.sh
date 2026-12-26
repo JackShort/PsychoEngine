@@ -9,7 +9,8 @@ if ! command -v cargo >/dev/null 2>&1; then
   exit 1
 fi
 CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$root/target/wgpu}"
-export CARGO_TARGET_DIR
+RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }--remap-path-prefix=$HOME=/user --remap-path-prefix=$root=/psychoengine"
+export CARGO_TARGET_DIR RUSTFLAGS
 cargo build --release --locked --quiet --manifest-path ffi/wgpu/native/Cargo.toml
 mkdir -p ffi/wgpu/lib
 for made in libpe_wgpu.a pe_wgpu.lib; do

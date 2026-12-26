@@ -10,36 +10,36 @@ pub struct Bounds {
 }
 
 @deterministic
-@inline
+@inline(always)
 pub fn Bounds.point(p: pe_math.DVec3) -> Bounds { Bounds { min: p, max: p } }
 
 @deterministic
-@inline
+@inline(always)
 pub fn Bounds.with_pt(b: Bounds, p: pe_math.DVec3) -> Bounds {
     Bounds { min: b.min.min(p), max: b.max.max(p) }
 }
 
 @deterministic
-@inline
+@inline(always)
 pub fn Bounds.translated(b: Bounds, d: pe_math.DVec3) -> Bounds {
     Bounds { min: b.min.add(d), max: b.max.add(d) }
 }
 
 @deterministic
-@inline
+@inline(always)
 pub fn Bounds.union_b(a: Bounds, b: Bounds) -> Bounds {
     a.with_pt(b.min).with_pt(b.max)
 }
 
 @deterministic
-@inline
+@inline(always)
 pub fn Bounds.grow(b: Bounds, pad: f64) -> Bounds {
     let v = pe_math.DVec3.splat(pad)
     Bounds { min: b.min.sub(v), max: b.max.add(v) }
 }
 
 @deterministic
-@inline
+@inline(always)
 pub fn Bounds.intersects(a: Bounds, b: Bounds) -> bool {
     a.min.x <= b.max.x && a.min.y <= b.max.y && a.min.z <= b.max.z
         && a.max.x >= b.min.x && a.max.y >= b.min.y && a.max.z >= b.min.z
@@ -1283,11 +1283,12 @@ priv fn gather_mesh_contacts(
     let filter_world = shape_bounds(other_shape, .None, other_p, other_q).grow(margin)
     let inv_q = mq.conjugate()
     let local_filter = filter_world.transform(inv_q, inv_q.mul_vec3(mp).neg()).grow(CAST_EPS)
-    let tris = Vec.with_capacity<u64>(16u64)
-    tree.collect_overlapping(local_filter, mut tris)
+    let tri_buf: [u64; 64] = [0u64; 64]
+    let tri_extra = Vec.new<u64>()
+    let n_tris = tree.collect_overlapping_buf(local_filter, mut tri_buf, mut tri_extra)
     let other_prim = shape_primitive(other_shape, other_p, other_q)
-    for ti in 0u64..tris.len() {
-        let index = tris[ti]
+    for ti in 0u64..n_tris {
+        let index = if ti < 64u64 { tri_buf[ti] } else { tri_extra[ti - 64u64] }
         let tv = mesh_tris[index]
         let tl0 = vec3_d(mesh_verts[tv[0u64].to_u64()])
         let tl1 = vec3_d(mesh_verts[tv[1u64].to_u64()])
@@ -1589,11 +1590,12 @@ pub fn cast_fixed_mesh(
     let filter_world = shape_swept_bounds(shape_a, .None, pa, qa, travel_a, pe_math.DVec3.zero(), pe_math.DVec3.zero()).grow(CAST_EPS)
     let inv_q = mq.conjugate()
     let local_filter = filter_world.transform(inv_q, inv_q.mul_vec3(mp).neg()).grow(CAST_EPS)
-    let tris = Vec.with_capacity<u64>(16u64)
-    tree.collect_overlapping(local_filter, mut tris)
+    let tri_buf: [u64; 64] = [0u64; 64]
+    let tri_extra = Vec.new<u64>()
+    let n_tris = tree.collect_overlapping_buf(local_filter, mut tri_buf, mut tri_extra)
     let best: Option<CastHit> = .None
-    for ti in 0u64..tris.len() {
-        let index = tris[ti]
+    for ti in 0u64..n_tris {
+        let index = if ti < 64u64 { tri_buf[ti] } else { tri_extra[ti - 64u64] }
         let tv = mesh_tris[index]
         let tw0 = mp.add(mq.mul_vec3(vec3_d(mesh_verts[tv[0u64].to_u64()])))
         let tw1 = mp.add(mq.mul_vec3(vec3_d(mesh_verts[tv[1u64].to_u64()])))

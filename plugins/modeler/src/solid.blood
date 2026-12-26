@@ -292,30 +292,97 @@ pub struct SortedHalfEdge {
     pub half_edge: u32
 }
 
-/// Every half edge as `(min(a, b), max(a, b), 3*t + k)` sorted canonically.
-@deterministic
-pub fn solid_edges(triangles: [[u32; 3]]) -> Vec<SortedHalfEdge> {
-    let n = triangles.len()
-    let out = Vec.with_capacity<SortedHalfEdge>(n * 3u64)
-    for t in 0u64..n {
-        let tri = triangles[t]
-        for k in 0u64..3u64 {
-            let a = tri[k]
-            let b = tri[(k + 1u64) % 3u64]
-            let lo = if a < b { a } else { b }
-            let hi = if a < b { b } else { a }
-            out.push(SortedHalfEdge { lo, hi, half_edge: (t * 3u64 + k).to_u32() })
+@deterministic @overflow(wrap) @inline
+priv fn edge_less(a: SortedHalfEdge, b: SortedHalfEdge) -> bool {
+    if a.lo != b.lo { return a.lo < b.lo }
+    if a.hi != b.hi { return a.hi < b.hi }
+    a.half_edge < b.half_edge
+}
+
+/// Iterative in-place quicksort + insertion sort for `SortedHalfEdge` (zero closures, zero aux alloc).
+@deterministic @overflow(wrap)
+priv fn sort_half_edges(mut arr: [SortedHalfEdge]) {
+    let n = arr.len()
+    if n <= 1u64 { return }
+    // Small arrays: straight insertion sort
+    if n <= 32u64 {
+        for i in 1u64..n {
+            let key = arr[i]
+            let j = i
+            while j > 0u64 && edge_less(key, arr[j - 1u64]) {
+                arr[j] = arr[j - 1u64]
+                j -= 1u64
+            }
+            arr[j] = key
+        }
+        return
+    }
+    let stack_lo: [u64; 64] = [0u64; 64]
+    let stack_hi: [u64; 64] = [0u64; 64]
+    let top: u64 = 1u64
+    stack_lo[0u64] = 0u64
+    stack_hi[0u64] = n - 1u64
+    while top > 0u64 {
+        top -= 1u64
+        let lo = stack_lo[top]
+        let hi = stack_hi[top]
+        if hi <= lo { continue }
+        if hi - lo <= 20u64 {
+            for i in (lo + 1u64)..(hi + 1u64) {
+                let key = arr[i]
+                let j = i
+                while j > lo && edge_less(key, arr[j - 1u64]) {
+                    arr[j] = arr[j - 1u64]
+                    j -= 1u64
+                }
+                arr[j] = key
+            }
+            continue
+        }
+        // Median-of-three pivot placed at arr[hi] (strictly distinct elements since half_edge is unique)
+        let mid = lo + ((hi - lo) >> 1u64)
+        if edge_less(arr[mid], arr[lo]) { let tmp = arr[lo]; arr[lo] = arr[mid]; arr[mid] = tmp }
+        if edge_less(arr[hi], arr[lo]) { let tmp = arr[lo]; arr[lo] = arr[hi]; arr[hi] = tmp }
+        if edge_less(arr[hi], arr[mid]) { let tmp = arr[mid]; arr[mid] = arr[hi]; arr[hi] = tmp }
+        // Now arr[lo] <= arr[mid] <= arr[hi]; move median arr[mid] to arr[hi]
+        let tmp_m = arr[mid]; arr[mid] = arr[hi]; arr[hi] = tmp_m
+        let pivot = arr[hi]
+        let p = lo
+        for k in lo..hi {
+            if edge_less(arr[k], pivot) {
+                let tmp = arr[p]; arr[p] = arr[k]; arr[k] = tmp
+                p += 1u64
+            }
+        }
+        let tmp_p = arr[p]; arr[p] = arr[hi]; arr[hi] = tmp_p
+        // Push larger partition first so stack depth <= log2(n)
+        let left_len = p - lo
+        let right_len = hi - p
+        if left_len > right_len {
+            if left_len > 1u64 { stack_lo[top] = lo; stack_hi[top] = p - 1u64; top += 1u64 }
+            if right_len > 1u64 { stack_lo[top] = p + 1u64; stack_hi[top] = hi; top += 1u64 }
+        } else {
+            if right_len > 1u64 { stack_lo[top] = p + 1u64; stack_hi[top] = hi; top += 1u64 }
+            if left_len > 1u64 { stack_lo[top] = lo; stack_hi[top] = p - 1u64; top += 1u64 }
         }
     }
-    out.sort_by(|x: SortedHalfEdge, y: SortedHalfEdge| -> Ordering {
-        match unwrap.u32_cmp(x.lo, y.lo) {
-            .Equal => match unwrap.u32_cmp(x.hi, y.hi) {
-                .Equal => unwrap.u32_cmp(x.half_edge, y.half_edge)
-                ord => ord
-            }
-            ord => ord
-        }
-    })
+}
+
+/// Every half edge as `(min(a, b), max(a, b), 3*t + k)` sorted canonically.
+@deterministic @overflow(wrap)
+pub fn solid_edges(triangles: [[u32; 3]]) -> Vec<SortedHalfEdge> {
+    let n = triangles.len()
+    let total = n * 3u64
+    let out = Vec.with_capacity<SortedHalfEdge>(total)
+    for t in 0u64..n {
+        let tri = triangles[t]
+        let a0 = tri[0u64]; let a1 = tri[1u64]; let a2 = tri[2u64]
+        let base = (t * 3u64).to_u32()
+        out.push(if a0 < a1 { SortedHalfEdge { lo: a0, hi: a1, half_edge: base } } else { SortedHalfEdge { lo: a1, hi: a0, half_edge: base } })
+        out.push(if a1 < a2 { SortedHalfEdge { lo: a1, hi: a2, half_edge: base + 1u32 } } else { SortedHalfEdge { lo: a2, hi: a1, half_edge: base + 1u32 } })
+        out.push(if a2 < a0 { SortedHalfEdge { lo: a2, hi: a0, half_edge: base + 2u32 } } else { SortedHalfEdge { lo: a0, hi: a2, half_edge: base + 2u32 } })
+    }
+    sort_half_edges(mut out.items.slice_mut(0u64, total))
     out
 }
 
@@ -483,46 +550,70 @@ pub fn Solid.append(mut s: Solid, other: Solid) {
 }
 
 /// Compact unused points and unused surfaces while preserving stable order.
-@deterministic
+@deterministic @overflow(wrap)
 pub fn Solid.compact(mut s: Solid) {
     let np = s.points.len()
+    let nt = s.triangles.len()
     let used_p = Vec.filled<u32>(np, unwrap.NONE_U32)
+    let used_pm = used_p.items.slice_mut(0u64, np)
+    let pts_v = s.points.view_of()
+    let tris_m = s.triangles.items.slice_mut(0u64, nt)
     let new_pts = Vec.with_capacity<DVec3>(np)
-    for t in 0u64..s.triangles.len() {
-        let tri = s.triangles[t]
-        for k in 0u64..3u64 {
-            let idx = tri[k].to_u64()
-            let mapped = used_p[idx]
-            if mapped == unwrap.NONE_U32 {
-                let nid = new_pts.len().to_u32()
-                used_p[idx] = nid
-                new_pts.push(s.points[idx])
-                tri[k] = nid
-            } else {
-                tri[k] = mapped
-            }
+    for t in 0u64..nt {
+        let tri = tris_m[t]
+        let i0 = tri[0u64].to_u64()
+        let m0 = used_pm[i0]
+        if m0 == unwrap.NONE_U32 {
+            m0 = new_pts.len().to_u32()
+            used_pm[i0] = m0
+            new_pts.push(pts_v[i0])
         }
-        s.triangles[t] = tri
+        let i1 = tri[1u64].to_u64()
+        let m1 = used_pm[i1]
+        if m1 == unwrap.NONE_U32 {
+            m1 = new_pts.len().to_u32()
+            used_pm[i1] = m1
+            new_pts.push(pts_v[i1])
+        }
+        let i2 = tri[2u64].to_u64()
+        let m2 = used_pm[i2]
+        if m2 == unwrap.NONE_U32 {
+            m2 = new_pts.len().to_u32()
+            used_pm[i2] = m2
+            new_pts.push(pts_v[i2])
+        }
+        tris_m[t] = [m0, m1, m2]
     }
     s.points = move new_pts
 
     let ns = s.surfaces.len()
-    let used_s = Vec.filled<bool>(ns, false)
-    for t in 0u64..s.owner.len() {
-        used_s[s.owner[t].to_u64()] = true
-    }
-    let map_s = Vec.filled<u32>(ns, 0u32)
-    let new_surfs = Vec.with_capacity<Surface>(ns)
-    for i in 0u64..ns {
-        if used_s[i] {
-            map_s[i] = new_surfs.len().to_u32()
-            new_surfs.push(s.surfaces[i].clone_surface())
+    let used_s = Vec.filled<u8>(ns, 0u8)
+    let used_sm = used_s.items.slice_mut(0u64, ns)
+    let own_v = s.owner.view_of()
+    let used_cnt: u64 = 0u64
+    for t in 0u64..own_v.len() {
+        let idx = own_v[t].to_u64()
+        if used_sm[idx] == 0u8 {
+            used_sm[idx] = 1u8
+            used_cnt += 1u64
         }
     }
-    for t in 0u64..s.owner.len() {
-        s.owner[t] = map_s[s.owner[t].to_u64()]
+    if used_cnt < ns {
+        let map_s = Vec.filled<u32>(ns, 0u32)
+        let map_sm = map_s.items.slice_mut(0u64, ns)
+        let new_surfs = Vec.with_capacity<Surface>(used_cnt)
+        for i in 0u64..ns {
+            if used_sm[i] != 0u8 {
+                map_sm[i] = new_surfs.len().to_u32()
+                new_surfs.push(s.surfaces[i].clone_surface())
+            }
+        }
+        let own_m = s.owner.items.slice_mut(0u64, s.owner.len())
+        for t in 0u64..own_m.len() {
+            own_m[t] = map_sm[own_m[t].to_u64()]
+        }
+        s.surfaces = move new_surfs
     }
-    s.surfaces = move new_surfs
 }
 
 /// Keep triangles satisfying `keep(tri_index, corners)`, then compact.
@@ -541,124 +632,201 @@ pub fn Solid.retain_tris(mut s: Solid, keep: |u64, [u32; 3]| -> bool from { keep
     s.compact()
 }
 
-@derive(Copy, Eq)
-priv struct Cell3 {
-    pub x: i64
-    pub y: i64
-    pub z: i64
-}
-
-impl Ord for Cell3 {
-    fn cmp(a: Cell3, b: Cell3) -> Ordering {
-        if a.x < b.x { .Less }
-        else if a.x > b.x { .Greater }
-        else if a.y < b.y { .Less }
-        else if a.y > b.y { .Greater }
-        else if a.z < b.z { .Less }
-        else if a.z > b.z { .Greater }
-        else { .Equal }
-    }
-    fn unordered(_v: Cell3) -> bool { false }
+@deterministic @overflow(wrap) @inline
+priv fn weld_cell_hash(cx: i64, cy: i64, cz: i64, mask: u64) -> u64 {
+    let hx = cx.to_u64() * 0x9e37_79b9_7f4a_7c15u64
+    let hy = cy.to_u64() * 0xbf58_476d_1ce4_e5b9u64
+    let hz = cz.to_u64() * 0x94d0_49bb_1331_11ebu64
+    let h = hx ^ hy ^ hz
+    (h ^ (h >> 32u64) ^ (h >> 17u64)) & mask
 }
 
 /// Merge positions within `tolerance`, then drop collapsed triangles, unused points, and unused surfaces.
-@deterministic
+/// Uses a flat intrusive spatial hash table (zero per-cell `Vec` allocations, zero `BTreeMap` lookups,
+/// squared-distance test, center-cell-first probe).
+@deterministic @overflow(wrap)
 pub fn Solid.weld(mut s: Solid, tolerance: f64) {
+    let np = s.points.len()
+    if np == 0u64 { return }
     let tol = unwrap.f64_max(tolerance, 1.0e-12)
-    let seen = std.BTreeMap.new<Cell3, Vec<u32>>()
-    let remap = Vec.with_capacity<u32>(s.points.len())
-    let kept = Vec.with_capacity<DVec3>(s.points.len())
+    let inv_tol = 1.0 / tol
+    let tol_sq = if tolerance >= 0.0 { tolerance * tolerance } else { -1.0 }
 
-    for pi in 0u64..s.points.len() {
-        let p = s.points[pi]
-        let cx = std.f64.round(p.x / tol).to_i64()
-        let cy = std.f64.round(p.y / tol).to_i64()
-        let cz = std.f64.round(p.z / tol).to_i64()
+    let cap: u64 = 64u64
+    let target = np * 4u64
+    while cap < target { cap = cap << 1u64 }
+    let mask = cap - 1u64
+
+    let heads = Vec.filled<u32>(cap, unwrap.NONE_U32)
+    let heads_m = heads.items.slice_mut(0u64, cap)
+    let next = Vec.with_capacity<u32>(np)
+    let remap = Vec.with_capacity<u32>(np)
+    let kept = Vec.with_capacity<DVec3>(np)
+    let pts_v = s.points.view_of()
+
+    for pi in 0u64..np {
+        let p = pts_v[pi]
+        let cx = std.f64.round(p.x * inv_tol).to_i64()
+        let cy = std.f64.round(p.y * inv_tol).to_i64()
+        let cz = std.f64.round(p.z * inv_tol).to_i64()
         let found = false
         let found_id: u32 = 0u32
-        let dx: i64 = -1i64
-        while dx <= 1i64 && !found {
-            let dy: i64 = -1i64
-            while dy <= 1i64 && !found {
-                let dz: i64 = -1i64
-                while dz <= 1i64 && !found {
-                    let ck = Cell3 { x: cx + dx, y: cy + dy, z: cz + dz }
-                    if seen.get_view(ck) is .Some(bucket) {
-                        for bi in 0u64..bucket.len() {
-                            let id = bucket[bi]
-                            if unwrap.dvec3_distance(kept[id.to_u64()], p) <= tolerance {
-                                found = true
-                                found_id = id
-                                break
+
+        // Probe exact center cell (cx, cy, cz) first (hits on first lookup for duplicate vertices!)
+        let h0 = weld_cell_hash(cx, cy, cz, mask)
+        let cur0 = heads_m[h0]
+        while cur0 != unwrap.NONE_U32 {
+            let kp = kept[cur0.to_u64()]
+            let dx0 = kp.x - p.x; let dy0 = kp.y - p.y; let dz0 = kp.z - p.z
+            if dx0 * dx0 + dy0 * dy0 + dz0 * dz0 <= tol_sq {
+                found = true
+                found_id = cur0
+                break
+            }
+            cur0 = next[cur0.to_u64()]
+        }
+
+        // Only check the 26 neighboring cells if not found in the center cell
+        if !found {
+            let dx: i64 = -1i64
+            while dx <= 1i64 && !found {
+                let dy: i64 = -1i64
+                while dy <= 1i64 && !found {
+                    let dz: i64 = -1i64
+                    while dz <= 1i64 && !found {
+                        if dx != 0i64 || dy != 0i64 || dz != 0i64 {
+                            let h = weld_cell_hash(cx + dx, cy + dy, cz + dz, mask)
+                            let cur = heads_m[h]
+                            while cur != unwrap.NONE_U32 {
+                                let kp = kept[cur.to_u64()]
+                                let ex = kp.x - p.x; let ey = kp.y - p.y; let ez = kp.z - p.z
+                                if ex * ex + ey * ey + ez * ez <= tol_sq {
+                                    found = true
+                                    found_id = cur
+                                    break
+                                }
+                                cur = next[cur.to_u64()]
                             }
                         }
+                        dz += 1i64
                     }
-                    dz += 1i64
+                    dy += 1i64
                 }
-                dy += 1i64
+                dx += 1i64
             }
-            dx += 1i64
         }
+
         if found {
             remap.push(found_id)
         } else {
             let nid = kept.len().to_u32()
             kept.push(p)
-            let ck = Cell3 { x: cx, y: cy, z: cz }
-            let bucket = match seen.remove(ck) {
-                .Some(v) => move v
-                .None => Vec.new<u32>()
-            }
-            bucket.push(nid)
-            seen.insert(ck, move bucket)
+            next.push(heads_m[h0])
+            heads_m[h0] = nid
             remap.push(nid)
         }
     }
 
     s.points = move kept
-    for t in 0u64..s.triangles.len() {
-        let tri = s.triangles[t]
-        s.triangles[t] = [remap[tri[0u64].to_u64()], remap[tri[1u64].to_u64()], remap[tri[2u64].to_u64()]]
+    let remap_v = remap.view_of()
+    let nt = s.triangles.len()
+    let tris_m = s.triangles.items.slice_mut(0u64, nt)
+    let own_m = s.owner.items.slice_mut(0u64, nt)
+    let out_n: u64 = 0u64
+    for t in 0u64..nt {
+        let tri = tris_m[t]
+        let a = remap_v[tri[0u64].to_u64()]
+        let b = remap_v[tri[1u64].to_u64()]
+        let c = remap_v[tri[2u64].to_u64()]
+        if a != b && b != c && a != c {
+            tris_m[out_n] = [a, b, c]
+            own_m[out_n] = own_m[t]
+            out_n += 1u64
+        }
     }
-    s.retain_tris(|_idx: u64, tri: [u32; 3]| -> bool {
-        tri[0u64] != tri[1u64] && tri[1u64] != tri[2u64] && tri[0u64] != tri[2u64]
-    })
+    s.triangles.truncate(out_n)
+    s.owner.truncate(out_n)
+    s.compact()
 }
 
 /// Check manifold closure: open boundary edges, non-manifold shared edges, and degenerate triangles.
-@deterministic
+/// O(N) flat open-addressed hash table (zero sorting!).
+@deterministic @overflow(wrap)
 pub fn Solid.closure(s: Solid) -> Closure {
+    let nt = s.triangles.len()
+    let pts_v = s.points.view_of()
+    let tris_v = s.triangles.view_of()
     let degen: u64 = 0u64
-    for t in 0u64..s.triangles.len() {
-        if DVec3.length_sq(s.cross(t)) < 1.0e-24 {
+    for t in 0u64..nt {
+        let tri = tris_v[t]
+        let p0 = pts_v[tri[0u64].to_u64()]
+        let p1 = pts_v[tri[1u64].to_u64()]
+        let p2 = pts_v[tri[2u64].to_u64()]
+        if DVec3.length_sq(DVec3.cross(p1 - p0, p2 - p0)) < 1.0e-24 {
             degen += 1u64
         }
     }
-    let es = solid_edges(s.triangles.view_of())
+    if nt == 0u64 {
+        return Closure { open: 0u64, shared: 0u64, degenerate: 0u64 }
+    }
+    let cap: u64 = 64u64
+    let target = nt * 3u64
+    while cap < target { cap = cap << 1u64 }
+    let mask = cap - 1u64
+    let empty_k: u64 = 0xffff_ffff_ffff_ffffu64
+    let keys = Vec.filled<u64>(cap, empty_k)
+    let counts = Vec.filled<u32>(cap, 0u32) // low 16 bits = up, high 16 bits = down
+    let keys_m = keys.items.slice_mut(0u64, cap)
+    let cnt_m = counts.items.slice_mut(0u64, cap)
+    let used_slots = Vec.with_capacity<u64>(nt * 2u64)
+
+    for t in 0u64..nt {
+        let tri = tris_v[t]
+        let a0 = tri[0u64]; let a1 = tri[1u64]; let a2 = tri[2u64]
+        let pairs: [[u32; 2]; 3] = [[a0, a1], [a1, a2], [a2, a0]]
+        for k in 0u64..3u64 {
+            let a = pairs[k][0u64]
+            let b = pairs[k][1u64]
+            let is_up = a <= b
+            let lo = if is_up { a } else { b }
+            let hi = if is_up { b } else { a }
+            let ek = (lo.to_u64() << 32u64) | hi.to_u64()
+            let h = (ek ^ (ek >> 30u64)) * 0xbf58_476d_1ce4_e5b9u64
+            let slot = (h ^ (h >> 27u64) ^ (h >> 31u64)) & mask
+            let add_v: u32 = if is_up { 1u32 } else { 0x0001_0000u32 }
+            loop {
+                let k_cur = keys_m[slot]
+                if k_cur == ek {
+                    cnt_m[slot] += add_v
+                    break
+                }
+                if k_cur == empty_k {
+                    keys_m[slot] = ek
+                    cnt_m[slot] = add_v
+                    used_slots.push(slot)
+                    break
+                }
+                slot = (slot + 1u64) & mask
+            }
+        }
+    }
+
     let open: u64 = 0u64
     let shared: u64 = 0u64
-    let i: u64 = 0u64
-    let m = es.len()
-    while i < m {
-        let lo = es[i].lo
-        let hi = es[i].hi
-        let j = i
-        let up: u64 = 0u64
-        while j < m && es[j].lo == lo && es[j].hi == hi {
-            let h = es[j].half_edge
-            if s.triangles[(h / 3u32).to_u64()][(h % 3u32).to_u64()] == lo {
-                up += 1u64
-            }
-            j += 1u64
-        }
-        let run_len = j - i
-        let down = run_len - up
+    let us_v = used_slots.view_of()
+    for i in 0u64..us_v.len() {
+        let sl = us_v[i]
+        let ek = keys_m[sl]
+        let lo = ek >> 32u64
+        let hi = ek & 0xffff_ffffu64
+        let cv = cnt_m[sl]
+        let up = (cv & 0xffffu32).to_u64()
+        let down = (cv >> 16u32).to_u64()
         if up > 1u64 { shared += up - 1u64 }
         if down > 1u64 { shared += down - 1u64 }
         if (up == 0u64 || down == 0u64) && lo != hi {
             open += 1u64
         }
-        i = j
     }
     Closure { open, shared, degenerate: degen }
 }

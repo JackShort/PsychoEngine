@@ -27,23 +27,24 @@ pub struct Bits128 {
     pub hi: u64
 }
 
-@inline
+@inline(always)
 pub fn Bits128.zero() -> Bits128 {
     Bits128 { lo: 0u64, hi: 0u64 }
 }
 
-@inline
+@inline(always)
 pub fn Bits128.from_u64(v: u64) -> Bits128 {
     Bits128 { lo: v, hi: 0u64 }
 }
 
-@inline
+@inline(always)
 pub fn Bits128.or(a: Bits128, b: Bits128) -> Bits128 {
     Bits128 { lo: a.lo | b.lo, hi: a.hi | b.hi }
 }
 
 /// Shift left by `shift` in `0..128`.
-@inline
+@inline(always)
+@overflow(wrap)
 pub fn Bits128.shl(a: Bits128, shift: u32) -> Bits128 {
     if shift == 0u32 {
         a
@@ -66,7 +67,8 @@ pub fn Bits128.shl(a: Bits128, shift: u32) -> Bits128 {
 }
 
 /// Shift right logical by `shift` in `0..128`.
-@inline
+@inline(always)
+@overflow(wrap)
 pub fn Bits128.shr(a: Bits128, shift: u32) -> Bits128 {
     if shift == 0u32 {
         a
@@ -89,13 +91,15 @@ pub fn Bits128.shr(a: Bits128, shift: u32) -> Bits128 {
 }
 
 /// OR a `u64` value shifted left by `shift` (`0..128`).
-@inline
+@inline(always)
+@overflow(wrap)
 pub fn Bits128.or_shl_u64(a: Bits128, val: u64, shift: u32) -> Bits128 {
     a.or(Bits128.from_u64(val).shl(shift))
 }
 
 /// Extract `width` bits (`1..=32`) starting at bit `at` (`0..128`).
-@inline
+@inline(always)
+@overflow(wrap)
 pub fn Bits128.extract_u32(a: Bits128, at: u32, width: u32) -> u32 {
     let shifted = a.shr(at)
     let mask: u64 = if width >= 64u32 { std.u64.MAX } else { (1u64 << width.to_u64()) - 1u64 }
@@ -103,7 +107,7 @@ pub fn Bits128.extract_u32(a: Bits128, at: u32, width: u32) -> u32 {
 }
 
 /// Reverse all 128 bits (bit `k` becomes bit `127 - k`).
-@inline
+@inline(always)
 pub fn Bits128.reverse_bits(a: Bits128) -> Bits128 {
     Bits128 {
         lo: std.u64.reverse_bits(a.hi)
@@ -112,7 +116,7 @@ pub fn Bits128.reverse_bits(a: Bits128) -> Bits128 {
 }
 
 /// Trailing zeros across all 128 bits.
-@inline
+@inline(always)
 pub fn Bits128.trailing_zeros(a: Bits128) -> u32 {
     if a.lo != 0u64 {
         std.u64.trailing_zeros(a.lo).to_u32()
@@ -121,7 +125,7 @@ pub fn Bits128.trailing_zeros(a: Bits128) -> u32 {
     }
 }
 
-@inline
+@inline(always)
 pub fn Bits128.to_le_bytes(a: Bits128) -> [u8; 16] {
     [
         (a.lo & 0xffu64).to_u8(),
@@ -213,26 +217,52 @@ pub fn isqrt_u64(n: u64) -> u64 {
     x
 }
 
-@inline pub fn min_u8(a: u8, b: u8) -> u8 { if a < b { a } else { b } }
-@inline pub fn max_u8(a: u8, b: u8) -> u8 { if a > b { a } else { b } }
-@inline pub fn min_i32(a: i32, b: i32) -> i32 { if a < b { a } else { b } }
-@inline pub fn max_i32(a: i32, b: i32) -> i32 { if a > b { a } else { b } }
-@inline pub fn clamp_i32(v: i32, lo: i32, hi: i32) -> i32 { min_i32(max_i32(v, lo), hi) }
-@inline pub fn abs_i32(v: i32) -> i32 { if v < 0i32 { -v } else { v } }
-@inline pub fn abs_diff_u8(a: u8, b: u8) -> u8 { if a >= b { a - b } else { b - a } }
-@inline pub fn abs_diff_u64(a: u64, b: u64) -> u64 { if a >= b { a - b } else { b - a } }
-@inline pub fn min_u32(a: u32, b: u32) -> u32 { if a < b { a } else { b } }
-@inline pub fn max_u32(a: u32, b: u32) -> u32 { if a > b { a } else { b } }
-@inline pub fn min_u64(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
-@inline pub fn max_u64(a: u64, b: u64) -> u64 { if a > b { a } else { b } }
-@inline pub fn clamp_u64(v: u64, lo: u64, hi: u64) -> u64 { min_u64(max_u64(v, lo), hi) }
+/// Bit-exact inline `round(x)` for finite `f32` (`round-half-away-from-zero`),
+/// lowering straight to 1-cycle `std.f32.trunc` (`frintz`) without cross-shard `bl`.
+@inline(always)
+@deterministic
+priv fn art_round_f32(x: f32) -> f32 {
+    let t = std.f32.trunc(x)
+    let d = x - t
+    if d >= 0.5f32 { t + 1.0f32 } else if d <= -0.5f32 { t - 1.0f32 } else { t }
+}
 
-@inline
+/// Bit-exact inline `round(x)` for non-negative finite `f32` (or values clamped at 0).
+@inline(always)
+@deterministic
+priv fn art_round_nonneg_f32(x: f32) -> f32 {
+    let t = std.f32.trunc(x)
+    if x - t >= 0.5f32 { t + 1.0f32 } else { t }
+}
+
+@inline(always)
+@deterministic
+priv fn art_clamp_f32(v: f32, lo: f32, hi: f32) -> f32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+@inline(always) pub fn min_u8(a: u8, b: u8) -> u8 { if a < b { a } else { b } }
+@inline(always) pub fn max_u8(a: u8, b: u8) -> u8 { if a > b { a } else { b } }
+@inline(always) pub fn min_i32(a: i32, b: i32) -> i32 { if a < b { a } else { b } }
+@inline(always) pub fn max_i32(a: i32, b: i32) -> i32 { if a > b { a } else { b } }
+@inline(always) pub fn clamp_i32(v: i32, lo: i32, hi: i32) -> i32 { min_i32(max_i32(v, lo), hi) }
+@inline(always) pub fn abs_i32(v: i32) -> i32 { if v < 0i32 { -v } else { v } }
+@inline(always) pub fn abs_diff_u8(a: u8, b: u8) -> u8 { if a >= b { a - b } else { b - a } }
+@inline(always) pub fn abs_diff_u64(a: u64, b: u64) -> u64 { if a >= b { a - b } else { b - a } }
+@inline(always) pub fn min_u32(a: u32, b: u32) -> u32 { if a < b { a } else { b } }
+@inline(always) pub fn max_u32(a: u32, b: u32) -> u32 { if a > b { a } else { b } }
+@inline(always) pub fn min_u64(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+@inline(always) pub fn max_u64(a: u64, b: u64) -> u64 { if a > b { a } else { b } }
+@inline(always) pub fn clamp_u64(v: u64, lo: u64, hi: u64) -> u64 { min_u64(max_u64(v, lo), hi) }
+
+@inline(always)
+@overflow(wrap)
 pub fn read_u16_be(b: [u8], at: u64) -> u16 {
     ((b[at].to_u16() << 8u16) | b[at + 1u64].to_u16())
 }
 
-@inline
+@inline(always)
+@overflow(wrap)
 pub fn read_u32_le(b: [u8], at: u64) -> u32 {
     b[at].to_u32()
         | (b[at + 1u64].to_u32() << 8u32)
@@ -240,7 +270,8 @@ pub fn read_u32_le(b: [u8], at: u64) -> u32 {
         | (b[at + 3u64].to_u32() << 24u32)
 }
 
-@inline
+@inline(always)
+@overflow(wrap)
 pub fn read_u32_be(b: [u8], at: u64) -> u32 {
     (b[at].to_u32() << 24u32)
         | (b[at + 1u64].to_u32() << 16u32)
@@ -248,7 +279,8 @@ pub fn read_u32_be(b: [u8], at: u64) -> u32 {
         | b[at + 3u64].to_u32()
 }
 
-@inline
+@inline(always)
+@overflow(wrap)
 pub fn read_u64_be(b: [u8], at: u64) -> u64 {
     (b[at].to_u64() << 56u64)
         | (b[at + 1u64].to_u64() << 48u64)
@@ -260,12 +292,13 @@ pub fn read_u64_be(b: [u8], at: u64) -> u64 {
         | b[at + 7u64].to_u64()
 }
 
-@inline
+@inline(always)
 pub fn read_f32_le(b: [u8], at: u64) -> f32 {
     std.f32.from_bits(read_u32_le(b, at))
 }
 
-@inline
+@inline(always)
+@overflow(wrap)
 pub fn write_u32_le(mut out: [u8], at: u64, v: u32) {
     out[at] = (v & 0xffu32).to_u8()
     out[at + 1u64] = ((v >> 8u32) & 0xffu32).to_u8()
@@ -273,7 +306,8 @@ pub fn write_u32_le(mut out: [u8], at: u64, v: u32) {
     out[at + 3u64] = ((v >> 24u32) & 0xffu32).to_u8()
 }
 
-@inline
+@inline(always)
+@overflow(wrap)
 pub fn write_u64_be(mut out: [u8], at: u64, v: u64) {
     out[at] = ((v >> 56u64) & 0xffu64).to_u8()
     out[at + 1u64] = ((v >> 48u64) & 0xffu64).to_u8()
@@ -283,6 +317,29 @@ pub fn write_u64_be(mut out: [u8], at: u64, v: u64) {
     out[at + 5u64] = ((v >> 16u64) & 0xffu64).to_u8()
     out[at + 6u64] = ((v >> 8u64) & 0xffu64).to_u8()
     out[at + 7u64] = (v & 0xffu64).to_u8()
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn write_block_16(mut dst: [u8], off: u64, b: [u8; 16]) {
+    if off + 16u64 <= dst.len() {
+        dst[off] = b[0u64]
+        dst[off + 1u64] = b[1u64]
+        dst[off + 2u64] = b[2u64]
+        dst[off + 3u64] = b[3u64]
+        dst[off + 4u64] = b[4u64]
+        dst[off + 5u64] = b[5u64]
+        dst[off + 6u64] = b[6u64]
+        dst[off + 7u64] = b[7u64]
+        dst[off + 8u64] = b[8u64]
+        dst[off + 9u64] = b[9u64]
+        dst[off + 10u64] = b[10u64]
+        dst[off + 11u64] = b[11u64]
+        dst[off + 12u64] = b[12u64]
+        dst[off + 13u64] = b[13u64]
+        dst[off + 14u64] = b[14u64]
+        dst[off + 15u64] = b[15u64]
+    }
 }
 
 @inline

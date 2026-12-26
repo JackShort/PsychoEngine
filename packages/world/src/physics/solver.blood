@@ -66,6 +66,7 @@ priv fn check_body_state(
 
 pub struct Rigid {
     pub id: str
+    pub entry_idx: u32
     pub kind: BodyKind
     pub shape: Shape
     pub mesh_tree: Option<MeshTree>
@@ -488,37 +489,174 @@ priv fn estimated_accel(r: Rigid, gravity: pe_math.DVec3) -> pe_math.DVec3 {
 }
 
 @deterministic
-priv fn patch_at_pair(bodies: [Rigid], terrain: Terrain, i: u64, j: u64, margin: f64) -> Patch {
-    let end = bodies.len() - 1u64
-    let a = bodies[i]
-    if j == end {
-        surface_contacts(a.shape, a.origin(), a.q, terrain, margin)
+@inline(always)
+priv fn rigid_bounds(entries: [BodyEntry], r: Rigid) -> Bounds {
+    if r.entry_idx == NONE_U32 {
+        shape_bounds(r.shape, r.mesh_tree, r.origin(), r.q)
     } else {
-        let b = bodies[j]
-        pair_contacts(a.shape, a.mesh_tree, a.origin(), a.q, b.shape, b.mesh_tree, b.origin(), b.q, margin)
+        let e = entries[r.entry_idx.to_u64()]
+        shape_bounds(e.body.shape, e.mesh_tree, r.origin(), r.q)
     }
 }
 
 @deterministic
-priv fn patch_tick_pair(bodies: [Rigid], terrain: Terrain, gravity: pe_math.DVec3, spec_cfg: f64, tick_dt: f64, i: u64, j: u64) -> Patch {
+@inline(always)
+priv fn rigid_swept_bounds(entries: [BodyEntry], r: Rigid, d: pe_math.DVec3, wdt: pe_math.DVec3) -> Bounds {
+    if r.entry_idx == NONE_U32 {
+        shape_swept_bounds(r.shape, r.mesh_tree, r.origin(), r.q, d, wdt, r.com)
+    } else {
+        let e = entries[r.entry_idx.to_u64()]
+        shape_swept_bounds(e.body.shape, e.mesh_tree, r.origin(), r.q, d, wdt, r.com)
+    }
+}
+
+@deterministic
+@inline(always)
+priv fn rigid_surface_immersion(entries: [BodyEntry], r: Rigid, orig: pe_math.DVec3, q: pe_math.DQuat, terrain: Terrain, water_y: f64) -> f64 {
+    if r.entry_idx == NONE_U32 {
+        surface_immersion(r.shape, r.mesh_tree, orig, q, terrain, water_y)
+    } else {
+        let e = entries[r.entry_idx.to_u64()]
+        surface_immersion(e.body.shape, e.mesh_tree, orig, q, terrain, water_y)
+    }
+}
+
+@deterministic
+@inline(always)
+priv fn rigid_reach(entries: [BodyEntry], r: Rigid) -> f64 {
+    if r.entry_idx == NONE_U32 {
+        r.reach()
+    } else {
+        let s = entries[r.entry_idx.to_u64()].body.shape
+        match s {
+            .Sphere { radius } => radius.to_f64()
+            .Capsule { radius, half_height } => (half_height + radius).to_f64()
+            .Box { .. } => r.reach()
+            .Mesh { .. } => shape_angular_radius(s)
+        }
+    }
+}
+
+@deterministic
+pub fn Rigid.check_solver_body_in(r: Rigid, entries: [BodyEntry], mut sb: SolverBody) -> Result<(), str> {
+    let v = sb.v
+    let w = sb.w
+    let orig = sb.origin()
+    r.stop_at_edge(orig, mut v, mut w)
+    if r.entry_idx == NONE_U32 {
+        check_body_state(GROUND_ID, orig, sb.q, mut v, mut w)?;
+    } else {
+        check_body_state(entries[r.entry_idx.to_u64()].id, orig, sb.q, mut v, mut w)?;
+    }
+    sb.v = v
+    sb.w = w
+    .Ok(())
+}
+
+@deterministic
+pub fn Rigid.kick_solver_body_in(r: Rigid, entries: [BodyEntry], mut sb: SolverBody, gravity: pe_math.DVec3, terrain: Terrain, water_y: f64, dt: f64) -> Result<(), str> {
+    if !r.enabled || !sb.dynamic || (sb.sleeping && !sb.woken) { return .Ok(()) }
+    let frac = if r.buoyancy > 0.0f32 {
+        rigid_surface_immersion(entries, r, sb.origin(), sb.q, terrain, water_y)
+    } else {
+        0.0
+    }
+    let lift = frac * r.buoyancy.to_f64()
+    let accel = gravity.scale(r.gravity_scale.to_f64() * (1.0 - lift)).add(r.force.scale(sb.mass_inv))
+    let lin_d = 1.0 + dt * (r.linear_damping.to_f64() + frac * 2.5)
+    let ang_d = 1.0 + dt * (r.angular_damping.to_f64() + frac * 1.5)
+    let nv = sb.v.add(accel.scale(dt))
+    sb.v = pe_math.DVec3 { x: nv.x / lin_d, y: nv.y / lin_d, z: nv.z / lin_d }
+    let nw = sb.w.add(sb.inv_inertia.mul_vec3(r.torque).scale(dt))
+    sb.w = pe_math.DVec3 { x: nw.x / ang_d, y: nw.y / ang_d, z: nw.z / ang_d }
+    r.check_solver_body_in(entries, mut sb)
+}
+
+@deterministic
+pub fn Rigid.kick_free_in(mut r: Rigid, entries: [BodyEntry], gravity: pe_math.DVec3, terrain: Terrain, water_y: f64, dt: f64) -> Result<(), str> {
+    let floats = r.buoyancy > 0.0f32
+    if !r.enabled || !r.is_dynamic() || (r.sleeping && !floats) { return .Ok(()) }
+    let frac = if floats { rigid_surface_immersion(entries, r, r.origin(), r.q, terrain, water_y) } else { 0.0 }
+    let lift = frac * r.buoyancy.to_f64()
+    let accel = gravity.scale(r.gravity_scale.to_f64() * (1.0 - lift)).add(r.force.scale(r.mass_inv))
+    let lin_d = 1.0 + dt * (r.linear_damping.to_f64() + frac * 2.5)
+    let ang_d = 1.0 + dt * (r.angular_damping.to_f64() + frac * 1.5)
+    let nv = r.v.add(accel.scale(dt))
+    r.v = pe_math.DVec3 { x: nv.x / lin_d, y: nv.y / lin_d, z: nv.z / lin_d }
+    let nw = r.w.add(r.inverse.mul_vec3(r.torque).scale(dt))
+    r.w = pe_math.DVec3 { x: nw.x / ang_d, y: nw.y / ang_d, z: nw.z / ang_d }
+    r.stop_edge()
+    let v = r.v
+    let w = r.w
+    if r.entry_idx == NONE_U32 {
+        check_body_state(GROUND_ID, r.origin(), r.q, mut v, mut w)?;
+    } else {
+        check_body_state(entries[r.entry_idx.to_u64()].id, r.origin(), r.q, mut v, mut w)?;
+    }
+    r.v = v
+    r.w = w
+    .Ok(())
+}
+
+@deterministic
+pub fn Rigid.quiet_ticks_in(r: Rigid, entries: [BodyEntry], bodies: [Rigid], gravity: pe_math.DVec3, held: bool) -> u16 {
+    let under_gravity = !dvec3_is_zero(gravity) && r.gravity_scale != 0.0f32
+    let (v_check, w_check) = match r.frame {
+        .Some(fi) => {
+            let f = bodies[fi]
+            (r.v.sub(f.v.add(f.w.cross(r.p.sub(f.p)))), r.w.sub(f.w))
+        }
+        .None => (r.v, r.w)
+    }
+    let spin = w_check.length_squared()
+    let reach = rigid_reach(entries, r)
+    let turning = spin < 0.0016 || spin * reach * reach < 0.000625
+    let low_motion = v_check.length_squared() < 0.000625 && turning
+    if r.enabled && r.can_sleep && r.is_dynamic() && low_motion
+        && (!under_gravity || r.has_support || r.supported_up || held || r.pulled_out(gravity))
+        && dvec3_is_zero(r.force) && dvec3_is_zero(r.torque)
+    {
+        let next = r.quiet.to_u32() + 1u32
+        if next > SLEEP_TICKS.to_u32() { SLEEP_TICKS } else { next.to_u16() }
+    } else {
+        0u16
+    }
+}
+
+@deterministic
+priv fn patch_at_pair(entries: [BodyEntry], bodies: [Rigid], terrain: Terrain, i: u64, j: u64, margin: f64) -> Patch {
+    let end = bodies.len() - 1u64
+    let a = bodies[i]
+    let ae = entries[a.entry_idx.to_u64()]
+    if j == end {
+        surface_contacts(ae.body.shape, a.origin(), a.q, terrain, margin)
+    } else {
+        let b = bodies[j]
+        let be = entries[b.entry_idx.to_u64()]
+        pair_contacts(ae.body.shape, ae.mesh_tree, a.origin(), a.q, be.body.shape, be.mesh_tree, b.origin(), b.q, margin)
+    }
+}
+
+@deterministic
+priv fn patch_tick_pair(entries: [BodyEntry], bodies: [Rigid], terrain: Terrain, gravity: pe_math.DVec3, spec_cfg: f64, tick_dt: f64, i: u64, j: u64) -> Patch {
     let a = bodies[i]
     let b = bodies[j]
     if a.sensor || b.sensor {
-        return patch_at_pair(bodies, terrain, i, j, PHYS_MARGIN)
+        return patch_at_pair(entries, bodies, terrain, i, j, PHYS_MARGIN)
     }
     let spec = if spec_cfg > 0.0 { pe_math.f64_max(spec_cfg, PHYS_MARGIN) } else { PHYS_MARGIN }
-    let patch = patch_at_pair(bodies, terrain, i, j, spec)
+    let patch = patch_at_pair(entries, bodies, terrain, i, j, spec)
     if patch.count > 0u64 || spec_cfg <= 0.0 { return patch }
     let end = bodies.len() - 1u64
     let is_terrain = j == end
     let va = a.v.add(estimated_accel(a, gravity).scale(tick_dt))
     let vb = b.v.add(estimated_accel(b, gravity).scale(tick_dt))
     let dv = pe_math.f64_max(va.sub(vb).length(), a.v.sub(b.v).length())
-    let spin = a.w.length() * a.reach() + if is_terrain { 0.0 } else { b.w.length() * b.reach() }
+    let spin = a.w.length() * rigid_reach(entries, a) + if is_terrain { 0.0 } else { b.w.length() * rigid_reach(entries, b) }
     let close = (dv + spin) * tick_dt
     if close <= spec { return patch }
     let ext = pe_math.f64_min(spec + close, MAX_EXTENDED_SPECULATIVE)
-    patch_at_pair(bodies, terrain, i, j, ext)
+    patch_at_pair(entries, bodies, terrain, i, j, ext)
 }
 
 // ---------------------------------------------------------------------------
@@ -630,53 +768,90 @@ priv fn assembly_push_bodies(a: JointAssembly, mut moving: [SolverBody]) {
 }
 
 // ---------------------------------------------------------------------------
-// Small-Island Self-Contained Work Unit (for zero-`unsafe` `SimPool.par_chunks_mut`!)
+// Zero-Alloc Reusable Small-Island Scratch & Batched Parallel Output
 // ---------------------------------------------------------------------------
 
-priv struct SmallIslandJob {
-    pub dynamic_count: u64
+priv struct SmallIslandScratch {
     pub moving: Vec<SolverBody>
-    pub rigids: Vec<Rigid>
     pub frame_local: Vec<u32>
     pub contacts: Vec<ContactConstraint>
-    pub touch_indices: Vec<u32>
-    pub touch_cached_idx: Vec<u32>
     pub joint_states: Vec<JointState>
-    pub joints_copy: Vec<Joint>
-    pub substeps: u64
-    pub bias_iters: u64
-    pub joint_passes: JointPasses
-    pub h: f64
-    pub tick_dt: f64
-    pub gravity: pe_math.DVec3
-    pub water_y: f64
+}
+
+priv fn SmallIslandScratch.new() -> SmallIslandScratch {
+    SmallIslandScratch {
+        moving: Vec.with_capacity<SolverBody>(16u64)
+        frame_local: Vec.new<u32>()
+        contacts: Vec.with_capacity<ContactConstraint>(16u64)
+        joint_states: Vec.new<JointState>()
+    }
+}
+
+@derive(Copy)
+priv struct SmallBodyOut {
+    pub global: u32
+    pub p: pe_math.DVec3
+    pub q: pe_math.DQuat
+    pub v: pe_math.DVec3
+    pub w: pe_math.DVec3
+    pub inv_inertia: pe_math.DMat3
+    pub up: pe_math.DVec3
+    pub woken: bool
+    pub has_lift: bool
+    pub lift: Option<f32>
+}
+
+@derive(Copy)
+priv struct SmallJointOut {
+    pub l_idx: u32
+    pub push: pe_math.DVec3
+    pub twist: pe_math.DVec3
+    pub peak_push: f64
+    pub peak_twist: f64
+}
+
+@derive(Copy)
+priv struct SmallDynSupport {
+    pub body_g: u32
+    pub sup_g: u32
+    pub y: f64
+}
+
+priv struct SmallBatchOut {
+    pub body_outs: Vec<SmallBodyOut>
+    pub joint_outs: Vec<SmallJointOut>
+    pub obs_outs: Vec<(u32, ObsRec)>
+    pub mf_outs: Vec<(u32, CachedManifold)>
+    pub dyn_supports: Vec<SmallDynSupport>
+    pub shared_supports: Vec<SupportMark>
     pub err: Option<str>
-    // Outputs filled deterministically by `run_small_island`:
-    pub out_touch_obs: Vec<(u32, ObsRec)>
-    pub out_supports: Vec<SupportMark>
-    pub out_manifolds: Vec<(u32, Option<CachedManifold>)>
+}
+
+priv fn SmallBatchOut.new() -> SmallBatchOut {
+    SmallBatchOut {
+        body_outs: Vec.new<SmallBodyOut>()
+        joint_outs: Vec.new<SmallJointOut>()
+        obs_outs: Vec.new<(u32, ObsRec)>()
+        mf_outs: Vec.new<(u32, CachedManifold)>()
+        dyn_supports: Vec.new<SmallDynSupport>()
+        shared_supports: Vec.new<SupportMark>()
+        err: .None
+    }
 }
 
 @deterministic
 priv fn solve_contacts_symm_bias(mut contacts: [ContactConstraint], mut moving: [SolverBody], inv_h: f64) {
-    for c in 0u64..contacts.len() {
+    let nc = contacts.len()
+    for c in 0u64..nc {
         let p = contacts[c].pair
-        let ba = moving[p.a.to_u64()]
-        let bb = moving[p.b.to_u64()]
-        contacts[c].solve_pair(mut ba, mut bb, inv_h, true)
-        if ba.dynamic { moving[p.a.to_u64()] = ba }
-        if bb.dynamic { moving[p.b.to_u64()] = bb }
+        contacts[c].solve_at(mut moving, p.a.to_u64(), p.b.to_u64(), inv_h, true)
     }
-    if contacts.len() > 1u64 {
-        let c = contacts.len()
+    if nc > 1u64 {
+        let c = nc
         while c > 0u64 {
             c -= 1u64
             let p = contacts[c].pair
-            let ba = moving[p.a.to_u64()]
-            let bb = moving[p.b.to_u64()]
-            contacts[c].solve_pair(mut ba, mut bb, inv_h, true)
-            if ba.dynamic { moving[p.a.to_u64()] = ba }
-            if bb.dynamic { moving[p.b.to_u64()] = bb }
+            contacts[c].solve_at(mut moving, p.a.to_u64(), p.b.to_u64(), inv_h, true)
         }
     }
 }
@@ -700,7 +875,7 @@ priv fn large_resolve_local(bodies: [Rigid], slot: [u32], bi: u64, mut moving_v:
 }
 
 @deterministic
-priv fn pair_is_excluded(excluded: [BodyPair], lo: u64, hi: u64) -> bool {
+pub fn pair_is_excluded(excluded: [BodyPair], lo: u64, hi: u64) -> bool {
     let l: u64 = 0u64
     let h_i: u64 = excluded.len()
     while l < h_i {
@@ -728,11 +903,7 @@ priv fn solve_wide_batches_bias(
     for oi in ov_lo..ov_hi {
         let idx = ov_order[oi].to_u64()
         let p = cts[idx].pair
-        let ba = mov[p.a.to_u64()]
-        let bb = mov[p.b.to_u64()]
-        cts[idx].solve_pair(mut ba, mut bb, inv_h, true)
-        if ba.dynamic { mov[p.a.to_u64()] = ba }
-        if bb.dynamic { mov[p.b.to_u64()] = bb }
+        cts[idx].solve_at(mut mov, p.a.to_u64(), p.b.to_u64(), inv_h, true)
     }
 }
 
@@ -759,95 +930,182 @@ priv fn small_local_of(bodies: [Rigid], slot: [u32], dc: u64, bi: u64, mut mov: 
 }
 
 @deterministic
-priv fn solve_small_island_job(mut job: SmallIslandJob, terrain: Terrain) {
-    let substeps = job.substeps
-    let h = job.h
+priv fn prepare_and_solve_small_island(
+    mut sc: SmallIslandScratch,
+    isl: IslandRange,
+    entries: [BodyEntry],
+    bodies: [Rigid],
+    joints: [Joint],
+    links: [LinkItem],
+    patches: [WitnessedPatch],
+    touches: [TouchItem],
+    cached_manifolds: [CachedManifold],
+    slot: [u32],
+    island_bodies: [u32],
+    island_touches: [u32],
+    island_links: [u32],
+    impulses_push: [pe_math.DVec3],
+    impulses_twist: [pe_math.DVec3],
+    any_framed: bool,
+    hertz: f64,
+    damping_ratio: f64,
+    contact_speed: f64,
+    substeps: u64,
+    bias_iters: u64,
+    joint_passes: JointPasses,
+    h: f64,
+    tick_dt: f64,
+    gravity: pe_math.DVec3,
+    water_y: f64,
+    terrain: Terrain,
+) -> Result<(), str> {
+    sc.moving.clear()
+    sc.frame_local.clear()
+    sc.contacts.clear()
+    sc.joint_states.clear()
+
+    let dc = isl.b_hi - isl.b_lo
+    for bi_k in isl.b_lo..isl.b_hi {
+        let bi = island_bodies[bi_k].to_u64()
+        sc.moving.push(bodies[bi].to_solver_body(bi))
+    }
+    if any_framed {
+        let isl_framed = false
+        for i in 0u64..dc {
+            if bodies[sc.moving[i].global.to_u64()].frame is .Some(_) { isl_framed = true; break }
+        }
+        if isl_framed {
+            for i in 0u64..dc {
+                let g = sc.moving[i].global.to_u64()
+                let fl = match bodies[g].frame {
+                    .Some(fi) => small_local_of(bodies, slot, dc, fi, mut sc.moving)
+                    .None => NONE_U32
+                }
+                sc.frame_local.push(fl)
+            }
+        }
+    }
+    let empty_pts: [CachedPoint; 0] = []
+    for ti_k in isl.t_lo..isl.t_hi {
+        let t_idx = island_touches[ti_k]
+        let touch = touches[t_idx.to_u64()]
+        let wp = patches[touch.patch_idx.to_u64()]
+        let la = small_local_of(bodies, slot, dc, wp.pair.a, mut sc.moving)
+        let lb = small_local_of(bodies, slot, dc, wp.pair.b, mut sc.moving)
+        let lp = LocalPair { a: la, b: lb }
+        let fric = std.f64.sqrt(bodies[wp.pair.a].friction.to_f64() * bodies[wp.pair.b].friction.to_f64())
+        let rest = pe_math.f32_max(bodies[wp.pair.a].restitution, bodies[wp.pair.b].restitution).to_f64()
+        let c = if touch.cached_idx != NONE_U32 {
+            let cm = cached_manifolds[touch.cached_idx.to_u64()]
+            ContactConstraint.prepare(
+                lp, wp.pair.a, wp.pair.b, t_idx, sc.moving[la.to_u64()], sc.moving[lb.to_u64()],
+                wp.patch, fric, rest, hertz, damping_ratio, contact_speed, PHYS_SLOP, h,
+                .Some(cm.normal), cm.points.view_of(),
+            )
+        } else {
+            ContactConstraint.prepare(
+                lp, wp.pair.a, wp.pair.b, t_idx, sc.moving[la.to_u64()], sc.moving[lb.to_u64()],
+                wp.patch, fric, rest, hertz, damping_ratio, contact_speed, PHYS_SLOP, h,
+                .None, empty_pts,
+            )
+        }
+        sc.contacts.push(c)
+    }
+    for li_k in isl.l_lo..isl.l_hi {
+        let l_idx = island_links[li_k]
+        let lk = links[l_idx.to_u64()]
+        let la = small_local_of(bodies, slot, dc, lk.a, mut sc.moving)
+        let lb = small_local_of(bodies, slot, dc, lk.b, mut sc.moving)
+        sc.joint_states.push(JointState.from_impulses(LocalPair { a: la, b: lb }, l_idx, impulses_push[l_idx.to_u64()], impulses_twist[l_idx.to_u64()]))
+    }
+
     let inv_h = 1.0 / h
-    let dc = job.dynamic_count
-    let nc = job.contacts.len()
-    let nm = job.moving.len()
+    let nc = sc.contacts.len()
+    let nm = sc.moving.len()
     let free = nc == 0u64
 
-    let assemblies = match divide_assemblies(job.joint_states.view_of(), job.moving.view_of(), 1000000000u64) {
-        .Some(a) => move a
-        .None => Vec.new<JointAssembly>()
+    let assemblies = if sc.joint_states.is_empty() {
+        Vec.new<JointAssembly>()
+    } else {
+        match divide_assemblies(sc.joint_states.view_of(), sc.moving.view_of(), 1000000000u64) {
+            .Some(a) => move a
+            .None => Vec.new<JointAssembly>()
+        }
     }
     let na = assemblies.len()
+    let has_frames = !sc.frame_local.is_empty()
 
     for s in 0u64..substeps {
         // 1. Velocity kick
         for i in 0u64..dc {
-            if job.moving[i].sleeping && !job.moving[i].woken { continue }
-            if job.rigids[i].kick_solver_body(mut job.moving[i], job.gravity, terrain, job.water_y, h) is .Err(e) {
-                job.err = .Some(e)
-                return
-            }
+            if sc.moving[i].sleeping && !sc.moving[i].woken { continue }
+            let g = sc.moving[i].global.to_u64()
+            bodies[g].kick_solver_body_in(entries, mut sc.moving[i], gravity, terrain, water_y, h)?
         }
         // 2. Refresh contact Jacobians after prior substep rotations
-        if s > 0u64 {
+        if s > 0u64 && nc > 0u64 {
+            let mov_v = sc.moving.view_of()
             for c in 0u64..nc {
-                let p = job.contacts[c].pair
-                job.contacts[c].refresh_jacobians(job.moving[p.a.to_u64()], job.moving[p.b.to_u64()])
+                let p = sc.contacts[c].pair
+                sc.contacts[c].refresh_jacobians_at(mov_v, p.a.to_u64(), p.b.to_u64())
             }
         }
         // 3. Build joint rows & warm-start
         if na == 1u64 {
-            assemblies[0u64].ws.begin(job.moving.view_of())
+            assemblies[0u64].ws.begin(sc.moving.view_of())
             for si in 0u64..assemblies[0u64].states.len() {
                 let st = assemblies[0u64].states[si]
-                let a = job.moving[st.pair.a.to_u64()]
-                let b = job.moving[st.pair.b.to_u64()]
-                build_substep_rows(job.joints_copy[st.joint_index.to_u64()], mut st, a, b, h, job.tick_dt, s == 0u64, mut assemblies[0u64].ws.rows)
+                let a = sc.moving[st.pair.a.to_u64()]
+                let b = sc.moving[st.pair.b.to_u64()]
+                let j_idx = links[st.joint_index.to_u64()].joint_idx
+                build_substep_rows(joints[j_idx], mut st, a, b, h, tick_dt, s == 0u64, mut assemblies[0u64].ws.rows)
                 assemblies[0u64].states[si] = st
             }
-            warm_start_joint_rows(assemblies[0u64].ws.rows.view_of(), mut job.moving.slice_mut(0u64, nm))
+            warm_start_joint_rows(assemblies[0u64].ws.rows.view_of(), mut sc.moving.slice_mut(0u64, nm))
         } else if na > 1u64 {
             for ai in 0u64..na {
-                assembly_pull_bodies(mut assemblies[ai], job.moving.view_of(), true)
+                assembly_pull_bodies(mut assemblies[ai], sc.moving.view_of(), true)
                 let nb_a = assemblies[ai].bodies.len()
                 assemblies[ai].ws.begin(assemblies[ai].bodies.view_of())
                 for si in 0u64..assemblies[ai].states.len() {
                     let st = assemblies[ai].states[si]
                     let a = assemblies[ai].bodies[st.pair.a.to_u64()]
                     let b = assemblies[ai].bodies[st.pair.b.to_u64()]
-                    build_substep_rows(job.joints_copy[st.joint_index.to_u64()], mut st, a, b, h, job.tick_dt, s == 0u64, mut assemblies[ai].ws.rows)
+                    let j_idx = links[st.joint_index.to_u64()].joint_idx
+                    build_substep_rows(joints[j_idx], mut st, a, b, h, tick_dt, s == 0u64, mut assemblies[ai].ws.rows)
                     assemblies[ai].states[si] = st
                 }
                 warm_start_joint_rows(assemblies[ai].ws.rows.view_of(), mut assemblies[ai].bodies.slice_mut(0u64, nb_a))
-                assembly_push_bodies(assemblies[ai], mut job.moving.slice_mut(0u64, nm))
+                assembly_push_bodies(assemblies[ai], mut sc.moving.slice_mut(0u64, nm))
             }
         }
         for c in 0u64..nc {
-            let p = job.contacts[c].pair
-            let ba = job.moving[p.a.to_u64()]
-            let bb = job.moving[p.b.to_u64()]
-            job.contacts[c].warm_start_pair(mut ba, mut bb, 1.0)
-            if ba.dynamic { job.moving[p.a.to_u64()] = ba }
-            if bb.dynamic { job.moving[p.b.to_u64()] = bb }
+            let p = sc.contacts[c].pair
+            sc.contacts[c].warm_start_at(mut sc.moving.slice_mut(0u64, nm), p.a.to_u64(), p.b.to_u64(), 1.0)
         }
 
         // 4. Bias solve passes
-        for pass in 0u64..job.bias_iters {
+        for pass in 0u64..bias_iters {
             if na == 1u64 {
-                assemblies[0u64].ws.solve_there(mut job.moving.slice_mut(0u64, nm), inv_h, free)
+                assemblies[0u64].ws.solve_there(mut sc.moving.slice_mut(0u64, nm), inv_h, free)
             } else if na > 1u64 {
                 for ai in 0u64..na {
-                    assembly_pull_bodies(mut assemblies[ai], job.moving.view_of(), false)
+                    assembly_pull_bodies(mut assemblies[ai], sc.moving.view_of(), false)
                     let nb_a = assemblies[ai].bodies.len()
                     assemblies[ai].ws.solve_there(mut assemblies[ai].bodies.slice_mut(0u64, nb_a), inv_h, free)
-                    assembly_push_bodies(assemblies[ai], mut job.moving.slice_mut(0u64, nm))
+                    assembly_push_bodies(assemblies[ai], mut sc.moving.slice_mut(0u64, nm))
                 }
             }
             if nc > 0u64 {
-                solve_contacts_symm_bias(mut job.contacts.slice_mut(0u64, nc), mut job.moving.slice_mut(0u64, nm), inv_h)
+                solve_contacts_symm_bias(mut sc.contacts.slice_mut(0u64, nc), mut sc.moving.slice_mut(0u64, nm), inv_h)
             }
             if na == 1u64 {
-                let ch = assemblies[0u64].ws.solve_back(mut job.moving.slice_mut(0u64, nm), inv_h, pass, job.joint_passes, free)
-                let settled = job.joint_passes.is_settled(ch)
-                assemblies[0u64].busy = !settled && job.joint_passes.bias > job.bias_iters
-                if assemblies[0u64].busy && pass + 1u64 == job.bias_iters {
-                    if !assemblies[0u64].ws.settle(mut job.moving.slice_mut(0u64, nm), inv_h, job.bias_iters, job.joint_passes) {
-                        assemblies[0u64].ws.solve_there(mut job.moving.slice_mut(0u64, nm), inv_h, free)
+                let ch = assemblies[0u64].ws.solve_back(mut sc.moving.slice_mut(0u64, nm), inv_h, pass, joint_passes, free)
+                let settled = joint_passes.is_settled(ch)
+                assemblies[0u64].busy = !settled && joint_passes.bias > bias_iters
+                if assemblies[0u64].busy && pass + 1u64 == bias_iters {
+                    if !assemblies[0u64].ws.settle(mut sc.moving.slice_mut(0u64, nm), inv_h, bias_iters, joint_passes) {
+                        assemblies[0u64].ws.solve_there(mut sc.moving.slice_mut(0u64, nm), inv_h, free)
                     } else if free {
                         assemblies[0u64].busy = false
                     } else {
@@ -857,13 +1115,13 @@ priv fn solve_small_island_job(mut job: SmallIslandJob, terrain: Terrain) {
                 }
             } else if na > 1u64 {
                 for ai in 0u64..na {
-                    assembly_pull_bodies(mut assemblies[ai], job.moving.view_of(), false)
+                    assembly_pull_bodies(mut assemblies[ai], sc.moving.view_of(), false)
                     let nb_a = assemblies[ai].bodies.len()
-                    let ch = assemblies[ai].ws.solve_back(mut assemblies[ai].bodies.slice_mut(0u64, nb_a), inv_h, pass, job.joint_passes, free)
-                    let settled = job.joint_passes.is_settled(ch)
-                    assemblies[ai].busy = !settled && job.joint_passes.bias > job.bias_iters
-                    if assemblies[ai].busy && pass + 1u64 == job.bias_iters {
-                        if !assemblies[ai].ws.settle(mut assemblies[ai].bodies.slice_mut(0u64, nb_a), inv_h, job.bias_iters, job.joint_passes) {
+                    let ch = assemblies[ai].ws.solve_back(mut assemblies[ai].bodies.slice_mut(0u64, nb_a), inv_h, pass, joint_passes, free)
+                    let settled = joint_passes.is_settled(ch)
+                    assemblies[ai].busy = !settled && joint_passes.bias > bias_iters
+                    if assemblies[ai].busy && pass + 1u64 == bias_iters {
+                        if !assemblies[ai].ws.settle(mut assemblies[ai].bodies.slice_mut(0u64, nb_a), inv_h, bias_iters, joint_passes) {
                             assemblies[ai].ws.solve_there(mut assemblies[ai].bodies.slice_mut(0u64, nb_a), inv_h, free)
                         } else if free {
                             assemblies[ai].busy = false
@@ -872,7 +1130,7 @@ priv fn solve_small_island_job(mut job: SmallIslandJob, terrain: Terrain) {
                             assemblies[ai].ws.gradient.interrupt()
                         }
                     }
-                    assembly_push_bodies(assemblies[ai], mut job.moving.slice_mut(0u64, nm))
+                    assembly_push_bodies(assemblies[ai], mut sc.moving.slice_mut(0u64, nm))
                 }
             }
         }
@@ -880,124 +1138,126 @@ priv fn solve_small_island_job(mut job: SmallIslandJob, terrain: Terrain) {
         for ai in 0u64..na { if assemblies[ai].busy { any_busy = true; break } }
         if any_busy {
             if nc > 0u64 {
-                solve_contacts_symm_bias(mut job.contacts.slice_mut(0u64, nc), mut job.moving.slice_mut(0u64, nm), inv_h)
+                solve_contacts_symm_bias(mut sc.contacts.slice_mut(0u64, nc), mut sc.moving.slice_mut(0u64, nm), inv_h)
             }
             if na == 1u64 {
                 if assemblies[0u64].busy {
-                    let _ = assemblies[0u64].ws.solve_back(mut job.moving.slice_mut(0u64, nm), inv_h, job.joint_passes.bias - 1u64, job.joint_passes, free)
+                    let _ = assemblies[0u64].ws.solve_back(mut sc.moving.slice_mut(0u64, nm), inv_h, joint_passes.bias - 1u64, joint_passes, free)
                 } else {
                     let nr = assemblies[0u64].ws.rows.len()
-                    let _ = solve_rows_dir(mut assemblies[0u64].ws.rows.slice_mut(0u64, nr), mut job.moving.slice_mut(0u64, nm), inv_h, true, false, false)
+                    let _ = solve_rows_dir(mut assemblies[0u64].ws.rows.slice_mut(0u64, nr), mut sc.moving.slice_mut(0u64, nm), inv_h, true, false, false)
                 }
             } else {
                 for ai in 0u64..na {
-                    assembly_pull_bodies(mut assemblies[ai], job.moving.view_of(), false)
+                    assembly_pull_bodies(mut assemblies[ai], sc.moving.view_of(), false)
                     let nb_a = assemblies[ai].bodies.len()
                     if assemblies[ai].busy {
-                        let _ = assemblies[ai].ws.solve_back(mut assemblies[ai].bodies.slice_mut(0u64, nb_a), inv_h, job.joint_passes.bias - 1u64, job.joint_passes, free)
+                        let _ = assemblies[ai].ws.solve_back(mut assemblies[ai].bodies.slice_mut(0u64, nb_a), inv_h, joint_passes.bias - 1u64, joint_passes, free)
                     } else {
                         let nr = assemblies[ai].ws.rows.len()
                         let _ = solve_rows_dir(mut assemblies[ai].ws.rows.slice_mut(0u64, nr), mut assemblies[ai].bodies.slice_mut(0u64, nb_a), inv_h, true, false, false)
                     }
-                    assembly_push_bodies(assemblies[ai], mut job.moving.slice_mut(0u64, nm))
+                    assembly_push_bodies(assemblies[ai], mut sc.moving.slice_mut(0u64, nm))
                 }
             }
         }
 
-        // 5. Integrate positions & orientations (capturing pre/post poses of any reference frames)
-        let has_frames = false
-        for i in 0u64..dc {
-            if job.frame_local[i] != NONE_U32 { has_frames = true; break }
-        }
-        let pre_p = Vec.new<pe_math.DVec3>()
-        let pre_q = Vec.new<pe_math.DQuat>()
-        let pre_v = Vec.new<pe_math.DVec3>()
-        let pre_w = Vec.new<pe_math.DVec3>()
+        // 5. Integrate positions & orientations
         if has_frames {
+            let pre_p = Vec.with_capacity<pe_math.DVec3>(nm)
+            let pre_q = Vec.with_capacity<pe_math.DQuat>(nm)
+            let pre_v = Vec.with_capacity<pe_math.DVec3>(nm)
+            let pre_w = Vec.with_capacity<pe_math.DVec3>(nm)
             for i in 0u64..nm {
-                pre_p.push(job.moving[i].com_pos())
-                pre_q.push(job.moving[i].q)
-                pre_v.push(job.moving[i].v)
-                pre_w.push(job.moving[i].w)
+                pre_p.push(sc.moving[i].com_pos())
+                pre_q.push(sc.moving[i].q)
+                pre_v.push(sc.moving[i].v)
+                pre_w.push(sc.moving[i].w)
             }
-        }
-        for i in dc..nm {
-            if !dvec3_is_zero(job.moving[i].v) || !dvec3_is_zero(job.moving[i].w) {
-                job.moving[i].dp = job.moving[i].dp.add(job.moving[i].v.scale(h))
-                if !dvec3_is_zero(job.moving[i].w) {
-                    job.moving[i].q = dquat_from_scaled_axis(job.moving[i].w.scale(h)).mul_quat(job.moving[i].q).normalize()
+            for i in dc..nm {
+                if !dvec3_is_zero(sc.moving[i].v) || !dvec3_is_zero(sc.moving[i].w) {
+                    sc.moving[i].dp = sc.moving[i].dp.add(sc.moving[i].v.scale(h))
+                    if !dvec3_is_zero(sc.moving[i].w) {
+                        sc.moving[i].q = dquat_from_scaled_axis(sc.moving[i].w.scale(h)).mul_quat(sc.moving[i].q).normalize()
+                    }
                 }
             }
-        }
-        for i in 0u64..dc {
-            let fl = job.frame_local[i]
-            let fm: Option<FrameMotionStep> = if fl != NONE_U32 && fl.to_u64() >= dc && fl.to_u64() < nm {
-                let fi = fl.to_u64()
-                .Some(FrameMotionStep {
-                    p0: pre_p[fi], q0: pre_q[fi], v0: pre_v[fi], w0: pre_w[fi],
-                    p1: job.moving[fi].com_pos(), q1: job.moving[fi].q, v1: job.moving[fi].v, w1: job.moving[fi].w,
-                })
-            } else {
-                .None
+            for i in 0u64..dc {
+                let fl = sc.frame_local[i]
+                let fm: Option<FrameMotionStep> = if fl != NONE_U32 && fl.to_u64() >= dc && fl.to_u64() < nm {
+                    let fi = fl.to_u64()
+                    .Some(FrameMotionStep {
+                        p0: pre_p[fi], q0: pre_q[fi], v0: pre_v[fi], w0: pre_w[fi],
+                        p1: sc.moving[fi].com_pos(), q1: sc.moving[fi].q, v1: sc.moving[fi].v, w1: sc.moving[fi].w,
+                    })
+                } else {
+                    .None
+                }
+                let g = sc.moving[i].global.to_u64()
+                bodies[g].drift_solver_body(mut sc.moving[i], fm, h)?
             }
-            if job.rigids[i].drift_solver_body(mut job.moving[i], fm, h) is .Err(e) {
-                job.err = .Some(e)
-                return
+        } else {
+            for i in dc..nm {
+                if !dvec3_is_zero(sc.moving[i].v) || !dvec3_is_zero(sc.moving[i].w) {
+                    sc.moving[i].dp = sc.moving[i].dp.add(sc.moving[i].v.scale(h))
+                    if !dvec3_is_zero(sc.moving[i].w) {
+                        sc.moving[i].q = dquat_from_scaled_axis(sc.moving[i].w.scale(h)).mul_quat(sc.moving[i].q).normalize()
+                    }
+                }
+            }
+            for i in 0u64..dc {
+                let g = sc.moving[i].global.to_u64()
+                bodies[g].drift_solver_body(mut sc.moving[i], .None, h)?
             }
         }
 
         // 6. Refresh rotating contact Jacobians
-        for c in 0u64..nc {
-            let p = job.contacts[c].pair
-            let ba = job.moving[p.a.to_u64()]
-            let bb = job.moving[p.b.to_u64()]
-            if !dvec3_is_zero(ba.w) || !dvec3_is_zero(bb.w) {
-                job.contacts[c].refresh_jacobians(ba, bb)
+        if nc > 0u64 {
+            let mov_v = sc.moving.view_of()
+            for c in 0u64..nc {
+                let p = sc.contacts[c].pair
+                let ai = p.a.to_u64()
+                let bi = p.b.to_u64()
+                if !dvec3_is_zero(mov_v[ai].w) || !dvec3_is_zero(mov_v[bi].w) {
+                    sc.contacts[c].refresh_jacobians_at(mov_v, ai, bi)
+                }
             }
         }
 
         // 7. Bias-free velocity relaxation
         if na == 1u64 {
-            assemblies[0u64].ws.relax(mut job.moving.slice_mut(0u64, nm), inv_h, job.joint_passes, true)
+            assemblies[0u64].ws.relax(mut sc.moving.slice_mut(0u64, nm), inv_h, joint_passes, true)
         } else if na > 1u64 {
             for ai in 0u64..na {
-                assembly_pull_bodies(mut assemblies[ai], job.moving.view_of(), true)
+                assembly_pull_bodies(mut assemblies[ai], sc.moving.view_of(), true)
                 let nb_a = assemblies[ai].bodies.len()
-                assemblies[ai].ws.relax(mut assemblies[ai].bodies.slice_mut(0u64, nb_a), inv_h, job.joint_passes, true)
-                assembly_push_bodies(assemblies[ai], mut job.moving.slice_mut(0u64, nm))
+                assemblies[ai].ws.relax(mut assemblies[ai].bodies.slice_mut(0u64, nb_a), inv_h, joint_passes, true)
+                assembly_push_bodies(assemblies[ai], mut sc.moving.slice_mut(0u64, nm))
             }
         }
         if nc > 0u64 {
+            let mov_sl = sc.moving.slice_mut(0u64, nm)
             let c = nc
             while c > 0u64 {
                 c -= 1u64
-                let p = job.contacts[c].pair
-                let ba = job.moving[p.a.to_u64()]
-                let bb = job.moving[p.b.to_u64()]
-                job.contacts[c].solve_pair(mut ba, mut bb, inv_h, false)
-                if ba.dynamic { job.moving[p.a.to_u64()] = ba }
-                if bb.dynamic { job.moving[p.b.to_u64()] = bb }
+                let p = sc.contacts[c].pair
+                sc.contacts[c].solve_at(mut mov_sl, p.a.to_u64(), p.b.to_u64(), inv_h, false)
             }
             if nc > 1u64 {
                 for c2 in 0u64..nc {
-                    let p = job.contacts[c2].pair
-                    let ba = job.moving[p.a.to_u64()]
-                    let bb = job.moving[p.b.to_u64()]
-                    job.contacts[c2].solve_pair(mut ba, mut bb, inv_h, false)
-                    if ba.dynamic { job.moving[p.a.to_u64()] = ba }
-                    if bb.dynamic { job.moving[p.b.to_u64()] = bb }
+                    let p = sc.contacts[c2].pair
+                    sc.contacts[c2].solve_at(mut mov_sl, p.a.to_u64(), p.b.to_u64(), inv_h, false)
                 }
             }
         }
 
         // 8. Post-relaxation restitution
-        for c in 0u64..nc {
-            let p = job.contacts[c].pair
-            let ba = job.moving[p.a.to_u64()]
-            let bb = job.moving[p.b.to_u64()]
-            job.contacts[c].apply_restitution_pair(mut ba, mut bb)
-            if ba.dynamic { job.moving[p.a.to_u64()] = ba }
-            if bb.dynamic { job.moving[p.b.to_u64()] = bb }
+        if nc > 0u64 {
+            let mov_sl = sc.moving.slice_mut(0u64, nm)
+            for c in 0u64..nc {
+                let p = sc.contacts[c].pair
+                sc.contacts[c].apply_restitution_at(mut mov_sl, p.a.to_u64(), p.b.to_u64())
+            }
         }
 
         // 9. Commit substep impulses
@@ -1006,15 +1266,105 @@ priv fn solve_small_island_job(mut job: SmallIslandJob, terrain: Terrain) {
             commit_all_substep_impulses(assemblies[ai].ws.rows.view_of(), mut assemblies[ai].states.slice_mut(0u64, ns))
         }
         for c in 0u64..nc {
-            job.contacts[c].record_substep_impulse()
+            sc.contacts[c].record_substep_impulse()
         }
     }
 
-    // Collect updated joint states back into `job.joint_states`
-    job.joint_states.clear()
-    for ai in 0u64..na {
-        for si in 0u64..assemblies[ai].states.len() {
-            job.joint_states.push(assemblies[ai].states[si])
+    if na > 0u64 {
+        sc.joint_states.clear()
+        for ai in 0u64..na {
+            for si in 0u64..assemblies[ai].states.len() {
+                sc.joint_states.push(assemblies[ai].states[si])
+            }
+        }
+    }
+    .Ok(())
+}
+
+@deterministic
+priv fn export_small_island_batch(
+    sc: SmallIslandScratch,
+    isl: IslandRange,
+    entries: [BodyEntry],
+    bodies: [Rigid],
+    touches: [TouchItem],
+    cached_manifolds: [CachedManifold],
+    island_touches: [u32],
+    terrain: Terrain,
+    water_y: f64,
+    mut out: SmallBatchOut,
+) {
+    let dc = isl.b_hi - isl.b_lo
+    for i in 0u64..dc {
+        let sb = sc.moving[i]
+        let g = sb.global.to_u64()
+        let has_lift = bodies[g].buoyancy > 0.0f32
+        let lift_v: Option<f32> = if has_lift {
+            let orig = sb.origin()
+            let frac = rigid_surface_immersion(entries, bodies[g], orig, sb.q, terrain, water_y)
+            .Some(zero_f32((frac * bodies[g].buoyancy.to_f64()).to_f32()))
+        } else {
+            .None
+        }
+        out.body_outs.push(SmallBodyOut {
+            global: sb.global, p: sb.com_pos(), q: sb.q, v: sb.v, w: sb.w,
+            inv_inertia: sb.inv_inertia, up: sb.up, woken: sb.woken, has_lift, lift: lift_v,
+        })
+    }
+    for si in 0u64..sc.joint_states.len() {
+        let st = sc.joint_states[si]
+        out.joint_outs.push(SmallJointOut {
+            l_idx: st.joint_index, push: st.push, twist: st.twist,
+            peak_push: st.peak_push, peak_twist: st.peak_twist,
+        })
+    }
+    for ci in 0u64..sc.contacts.len() {
+        let c = sc.contacts[ci]
+        if !c.any_touched() { continue }
+        let t_idx = island_touches[isl.t_lo + ci]
+        let c_idx = touches[t_idx.to_u64()].cached_idx
+        let ba = sc.moving[c.pair.a.to_u64()]
+        let bb = sc.moving[c.pair.b.to_u64()]
+        if c.deepest_touched_detail(ba, bb) is .Some((contact, feat, cs, ts)) {
+            out.obs_outs.push((t_idx, ObsRec {
+                pair: BodyPair { a: c.global_a, b: c.global_b }
+                contact, feature: feat, sensor: false,
+                impulse: c.total_event_impulse(), tangent_impulse: c.total_tangent_impulse(),
+                closing_speed: cs, tangent_speed: ts,
+            }))
+        }
+        for pi in 0u64..c.count {
+            let cp = c.points[pi]
+            if !cp.touched { continue }
+            if cp.normal_speed(ba, bb) <= SUPPORT_MAX_VN {
+                let ga = c.global_a; let gb = c.global_b
+                if bodies[ga].is_dynamic() && !bodies[ga].sleeping {
+                    out.dyn_supports.push(SmallDynSupport { body_g: ga.to_u32(), sup_g: gb.to_u32(), y: cp.n.dot(bodies[ga].up) })
+                } else if bodies[ga].is_dynamic() || bodies[ga].kind is .Kinematic {
+                    out.shared_supports.push(SupportMark { touch_idx: t_idx, body_g: ga.to_u32(), sup_g: gb.to_u32(), n: cp.n })
+                }
+                if bodies[gb].is_dynamic() && !bodies[gb].sleeping {
+                    out.dyn_supports.push(SmallDynSupport { body_g: gb.to_u32(), sup_g: ga.to_u32(), y: cp.n.neg().dot(bodies[gb].up) })
+                } else if bodies[gb].is_dynamic() || bodies[gb].kind is .Kinematic {
+                    out.shared_supports.push(SupportMark { touch_idx: t_idx, body_g: gb.to_u32(), sup_g: ga.to_u32(), n: cp.n.neg() })
+                }
+            }
+        }
+        if ba.is_still() && bb.is_still() {
+            if c_idx != NONE_U32 && (ba.dynamic || bb.dynamic) {
+                out.mf_outs.push((t_idx, cached_manifolds[c_idx.to_u64()].clone_manifold()))
+            }
+        } else {
+            let ea = bodies[c.global_a].entry_idx
+            let eb = bodies[c.global_b].entry_idx
+            let mf_opt = if eb == NONE_U32 {
+                c.export_manifold(entries[ea.to_u64()].id, GROUND_ID, ba, bb)
+            } else {
+                c.export_manifold(entries[ea.to_u64()].id, entries[eb.to_u64()].id, ba, bb)
+            }
+            if mf_opt is .Some(mf) {
+                out.mf_outs.push((t_idx, move mf))
+            }
         }
     }
 }
@@ -1074,14 +1424,12 @@ priv fn JointColorBatch.build(
 
 @deterministic
 priv fn JointColorBatch.warm_start(b: JointColorBatch, mut moving: [SolverBody]) {
+    let rows_v = b.rows.view_of()
     for g in 0u64..b.grp_lo.len() {
         let lo = b.grp_lo[g]
         let hi = b.grp_hi[g]
         let p = b.grp_pair[g]
-        let pb: [SolverBody; 2] = [moving[p.a.to_u64()], moving[p.b.to_u64()]]
-        warm_start_joint_rows(b.rows.view_of()[lo..hi], mut pb)
-        if pb[0u64].dynamic { moving[p.a.to_u64()] = pb[0u64] }
-        if pb[1u64].dynamic { moving[p.b.to_u64()] = pb[1u64] }
+        warm_start_joint_rows_pair(rows_v[lo..hi], mut moving, p.a.to_u64(), p.b.to_u64())
     }
 }
 
@@ -1095,11 +1443,7 @@ priv fn JointColorBatch.sweep(mut b: JointColorBatch, mut moving: [SolverBody], 
             let lo = b.grp_lo[g]
             let hi = b.grp_hi[g]
             let p = b.grp_pair[g]
-            let ba = moving[p.a.to_u64()]
-            let bb = moving[p.b.to_u64()]
-            let c = solve_joint_measured(mut b.rows.slice_mut(lo, hi), mut ba, mut bb, inv_h, use_bias, measure)
-            if ba.dynamic { moving[p.a.to_u64()] = ba }
-            if bb.dynamic { moving[p.b.to_u64()] = bb }
+            let c = solve_joint_measured_at(mut b.rows.slice_mut(lo, hi), mut moving, p.a.to_u64(), p.b.to_u64(), inv_h, use_bias, measure)
             if c > change { change = c }
         }
     } else {
@@ -1109,11 +1453,7 @@ priv fn JointColorBatch.sweep(mut b: JointColorBatch, mut moving: [SolverBody], 
             let lo = b.grp_lo[g]
             let hi = b.grp_hi[g]
             let p = b.grp_pair[g]
-            let ba = moving[p.a.to_u64()]
-            let bb = moving[p.b.to_u64()]
-            let c = solve_joint_measured(mut b.rows.slice_mut(lo, hi), mut ba, mut bb, inv_h, use_bias, measure)
-            if ba.dynamic { moving[p.a.to_u64()] = ba }
-            if bb.dynamic { moving[p.b.to_u64()] = bb }
+            let c = solve_joint_measured_at(mut b.rows.slice_mut(lo, hi), mut moving, p.a.to_u64(), p.b.to_u64(), inv_h, use_bias, measure)
             if c > change { change = c }
         }
     }
@@ -1132,6 +1472,7 @@ priv fn JointColorBatch.commit(b: JointColorBatch, mut states: [JointState]) {
 
 priv fn solve_large_island(
     w_config: PhysicsConfig,
+    entries: [BodyEntry],
     terrain: Terrain,
     gravity: pe_math.DVec3,
     water_y: f64,
@@ -1271,7 +1612,7 @@ priv fn solve_large_island(
         // 1. Kick dynamic bodies
         for i in 0u64..dc {
             if moving[i].sleeping && !moving[i].woken { continue }
-            bodies[moving[i].global.to_u64()].kick_solver_body(mut moving[i], gravity, terrain, water_y, h)?
+            bodies[moving[i].global.to_u64()].kick_solver_body_in(entries, mut moving[i], gravity, terrain, water_y, h)?
         }
 
         // 2. Build joint rows & warm-start
@@ -1336,11 +1677,7 @@ priv fn solve_large_island(
         for oi in ov_c_lo..ov_c_hi {
             let idx = cg.contacts.order[oi].to_u64()
             let p = contacts[idx].pair
-            let ba = moving[p.a.to_u64()]
-            let bb = moving[p.b.to_u64()]
-            contacts[idx].warm_start_pair(mut ba, mut bb, 1.0)
-            if ba.dynamic { moving[p.a.to_u64()] = ba }
-            if bb.dynamic { moving[p.b.to_u64()] = bb }
+            contacts[idx].warm_start_at(mut moving.slice_mut(0u64, nm), p.a.to_u64(), p.b.to_u64(), 1.0)
         }
 
         // 3. Bias solve
@@ -1466,10 +1803,10 @@ priv fn solve_large_island(
         for oi in ov_c_lo..ov_c_hi {
             let idx = cg.contacts.order[oi].to_u64()
             let p = contacts[idx].pair
-            let ba = moving[p.a.to_u64()]
-            let bb = moving[p.b.to_u64()]
-            if !dvec3_is_zero(ba.w) || !dvec3_is_zero(bb.w) {
-                contacts[idx].refresh_jacobians(ba, bb)
+            let ai = p.a.to_u64()
+            let bi = p.b.to_u64()
+            if !dvec3_is_zero(moving[ai].w) || !dvec3_is_zero(moving[bi].w) {
+                contacts[idx].refresh_jacobians_at(moving.view_of(), ai, bi)
             }
         }
 
@@ -1508,11 +1845,7 @@ priv fn solve_large_island(
             oi -= 1u64
             let idx = cg.contacts.order[oi].to_u64()
             let p = contacts[idx].pair
-            let ba = moving[p.a.to_u64()]
-            let bb = moving[p.b.to_u64()]
-            contacts[idx].solve_pair(mut ba, mut bb, inv_h, false)
-            if ba.dynamic { moving[p.a.to_u64()] = ba }
-            if bb.dynamic { moving[p.b.to_u64()] = bb }
+            contacts[idx].solve_at(mut moving.slice_mut(0u64, nm), p.a.to_u64(), p.b.to_u64(), inv_h, false)
         }
         let c = active_c_colors
         while c > 0u64 {
@@ -1528,11 +1861,7 @@ priv fn solve_large_island(
             for oi2 in ov_c_lo..ov_c_hi {
                 let idx = cg.contacts.order[oi2].to_u64()
                 let p = contacts[idx].pair
-                let ba = moving[p.a.to_u64()]
-                let bb = moving[p.b.to_u64()]
-                contacts[idx].apply_restitution_pair(mut ba, mut bb)
-                if ba.dynamic { moving[p.a.to_u64()] = ba }
-                if bb.dynamic { moving[p.b.to_u64()] = bb }
+                contacts[idx].apply_restitution_at(mut moving.slice_mut(0u64, nm), p.a.to_u64(), p.b.to_u64())
             }
         }
 
@@ -1572,7 +1901,7 @@ priv fn solve_large_island(
         bodies[g].up = sb.up
         if sb.woken { bodies[g].wake() }
         if bodies[g].buoyancy > 0.0f32 {
-            let frac = surface_immersion(bodies[g].shape, bodies[g].mesh_tree, bodies[g].origin(), bodies[g].q, terrain, water_y)
+            let frac = rigid_surface_immersion(entries, bodies[g], bodies[g].origin(), bodies[g].q, terrain, water_y)
             bodies[g].lift = .Some(zero_f32((frac * bodies[g].buoyancy.to_f64()).to_f32()))
         }
     }
@@ -1620,7 +1949,13 @@ priv fn solve_large_island(
                 .None
             }
         } else {
-            c.export_manifold(bodies[c.global_a].id, bodies[c.global_b].id, ba, bb)
+            let ea = bodies[c.global_a].entry_idx
+            let eb = bodies[c.global_b].entry_idx
+            if eb == NONE_U32 {
+                c.export_manifold(entries[ea.to_u64()].id, GROUND_ID, ba, bb)
+            } else {
+                c.export_manifold(entries[ea.to_u64()].id, entries[eb.to_u64()].id, ba, bb)
+            }
         }
         exported_manifolds[t_idx.to_u64()] = move mf
 
@@ -1653,71 +1988,248 @@ priv fn solve_large_island(
 priv fn sort_obs(mut xs: Vec<ObsRec>) {
     let n = xs.len()
     if n <= 1u64 { return }
-    let gap: u64 = n / 2u64
-    while gap > 0u64 {
-        for i in gap..n {
-            let tmp = xs[i]
-            let j = i
-            while j >= gap && pair_less(tmp.pair, xs[j - gap].pair) {
-                xs[j] = xs[j - gap]
-                j -= gap
-            }
-            xs[j] = tmp
-        }
-        gap /= 2u64
-    }
+    std.slice.sort_unstable_by(mut xs.slice_mut(0u64, n), |x, y| {
+        if x.pair.a < y.pair.a { Ordering.Less }
+        else if x.pair.a > y.pair.a { Ordering.Greater }
+        else if x.pair.b < y.pair.b { Ordering.Less }
+        else if x.pair.b > y.pair.b { Ordering.Greater }
+        else { Ordering.Equal }
+    })
 }
 
 priv fn sort_manifolds(mut xs: Vec<CachedManifold>) {
     let n = xs.len()
     if n <= 1u64 { return }
-    let i: u64 = 1u64
-    while i < n {
-        let j = i
-        while j > 0u64 {
-            let c1 = pe_codec.cmp_str_bytes(xs[j - 1u64].a, xs[j].a)
-            let gt = match c1 {
-                .Greater => true
-                .Less => false
-                .Equal => pe_codec.cmp_str_bytes(xs[j - 1u64].b, xs[j].b) is .Greater
-            }
-            if !gt { break }
-            xs.swap(j - 1u64, j)
-            j -= 1u64
-        }
-        i += 1u64
-    }
+    std.slice.sort_unstable_by(mut xs.slice_mut(0u64, n), |x, y| {
+        cmp_pair_str(x.a, x.b, y.a, y.b)
+    })
 }
 
 priv fn sort_supports(mut xs: Vec<SupportMark>) {
     let n = xs.len()
     if n <= 1u64 { return }
-    for i in 1u64..n {
-        let tmp = xs[i]
-        let j = i
-        while j > 0u64 && xs[j - 1u64].touch_idx > tmp.touch_idx {
-            xs[j] = xs[j - 1u64]
-            j -= 1u64
-        }
-        xs[j] = tmp
-    }
+    std.slice.sort_unstable_by(mut xs.slice_mut(0u64, n), |x, y| {
+        if x.touch_idx < y.touch_idx { Ordering.Less }
+        else if x.touch_idx > y.touch_idx { Ordering.Greater }
+        else { Ordering.Equal }
+    })
 }
 
 pub fn Physics.step(mut w: Physics, terrain: Terrain, water_y: f32) -> Result<(), str> {
     w.step_at(terrain, water_y, 1u32)
 }
 
-pub fn Physics.step_at(mut w: Physics, terrain: Terrain, water_y: f32, _tick: u32) -> Result<(), str> {
-    let n_entries = w.entries.len()
-    // 1. Plan queued character `MoveAndSlide` controllers before stepping rigid bodies.
-    let moves = Vec.with_capacity<Option<Movement>>(n_entries)
-    for i in 0u64..n_entries {
-        if w.entries[i].controller is .Some(req) {
-            moves.push(.Some(physics_plan_move(w, terrain, i, req)))
-        } else {
-            moves.push(.None)
+priv fn find_rigid_by_id(entries: [BodyEntry], bodies: [Rigid], end: u64, id: str) -> u64 {
+    let lo: u64 = 0u64
+    let hi: u64 = end
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        match pe_codec.cmp_str_bytes(entries[bodies[mid].entry_idx.to_u64()].id, id) {
+            .Equal => return mid
+            .Less => lo = mid + 1u64
+            .Greater => hi = mid
         }
     }
+    end
+}
+
+priv fn find_cached_manifold_subset(
+    all_mf: [CachedManifold],
+    active_mf: [u32],
+    is_partial: bool,
+    a: str,
+    b: str,
+) -> u32 {
+    if !is_partial {
+        return find_cached_manifold(all_mf, a, b)
+    }
+    let lo: u64 = 0u64
+    let hi: u64 = active_mf.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let idx = active_mf[mid].to_u64()
+        let m = all_mf[idx]
+        match cmp_pair_str(m.a, m.b, a, b) {
+            .Equal => return active_mf[mid]
+            .Less => lo = mid + 1u64
+            .Greater => hi = mid
+        }
+    }
+    NONE_U32
+}
+
+priv fn plan_character_moves(
+    mut w: Physics,
+    terrain: Terrain,
+    is_partial: bool,
+    mut mover_globals: Vec<u32>,
+    mut mover_results: Vec<Movement>,
+) {
+    let n_entries = w.entries.len()
+    let mover_reqs = Vec.new<CharacterMove>()
+    if is_partial {
+        let n_act = w.sleep_groups.active_bodies.len()
+        for k in 0u64..n_act {
+            let gi_u32 = w.sleep_groups.active_bodies[k]
+            let gi = gi_u32.to_u64()
+            if w.entries[gi].controller is .Some(req) {
+                mover_globals.push(gi_u32)
+                mover_reqs.push(req)
+            }
+        }
+    } else {
+        for i in 0u64..n_entries {
+            if w.entries[i].controller is .Some(req) {
+                mover_globals.push(i.to_u32())
+                mover_reqs.push(req)
+            }
+        }
+    }
+    let n_movers = mover_globals.len()
+    if n_movers == 0u64 { return }
+
+    let use_bvh = n_entries >= 32u64
+    let moving_bvh = QueryBvh.empty()
+    if use_bvh {
+        if !w.fixed_bvh_valid {
+            w.fixed_bvh = build_fixed_query_bvh(w.entries.view_of())
+            w.fixed_bvh_valid = true
+        }
+        if !w.resting_bvh_valid {
+            w.resting_bvh = build_resting_query_bvh(w.entries.view_of())
+            w.resting_bvh_valid = true
+        }
+        moving_bvh = build_moving_query_bvh(w.entries.view_of())
+    }
+    let entries_v = w.entries.view_of()
+    let t_layer = w.config.terrain_layer
+    let t_surf = w.config.terrain_surface
+    let f_bvh = w.fixed_bvh
+    let r_bvh = w.resting_bvh
+    let threads = std.sync.SimPool.configured_threads()
+    if n_movers >= 4u64 && threads > 1u64 {
+        let move_out = Vec.with_capacity<Option<Movement>>(n_movers)
+        for _ in 0u64..n_movers { move_out.push(.None) }
+        let m_idx_v = mover_globals.view_of()
+        let m_req_v = mover_reqs.view_of()
+        let chunk_raw = (n_movers + threads * 2u64 - 1u64) / (threads * 2u64)
+        let chunk_len = if chunk_raw < 1u64 { 1u64 } else { chunk_raw }
+        let out_sl = move_out.slice_mut(0u64, n_movers)
+        std.sync.SimPool.par_chunks_mut(mut out_sl, chunk_len, |ci, mut chunk| {
+            let base = ci * chunk_len
+            for k in 0u64..chunk.len() {
+                let mi = base + k
+                chunk[k] = .Some(physics_plan_move_indexed(
+                    entries_v, t_layer, t_surf, terrain, use_bvh, f_bvh, r_bvh, moving_bvh,
+                    m_idx_v[mi].to_u64(), m_req_v[mi],
+                ))
+            }
+        })
+        for k in 0u64..n_movers {
+            if move_out[k] is .Some(m) {
+                mover_results.push(m.clone_movement())
+            }
+        }
+    } else {
+        for k in 0u64..n_movers {
+            let idx = mover_globals[k].to_u64()
+            mover_results.push(physics_plan_move_indexed(
+                entries_v, t_layer, t_surf, terrain, use_bvh, f_bvh, r_bvh, moving_bvh,
+                idx, mover_reqs[k],
+            ))
+        }
+    }
+}
+
+pub fn Physics.step_at(mut w: Physics, terrain: Terrain, water_y: f32, _tick: u32) -> Result<(), str> {
+    let n_entries = w.entries.len()
+    if n_entries == 0u64 {
+        w.callbacks_consumed = false
+        return .Ok(())
+    }
+
+    // 0. Whole-world resting fast-path & sleeping-group partial tick (`groups.rs`, `rest.rs`)
+    if w.has_sleep_groups {
+        if !w.sleep_groups.holds(terrain, water_y, n_entries) {
+            w.forget_sleep_groups()
+        }
+    }
+    if w.has_sleep_groups && w.broken_joints.is_empty() && !w.sleep_groups.asked && w.sleep_groups.resting() {
+        w.sleep_groups.age += 1u32
+        w.callbacks_consumed = false
+        return .Ok(())
+    }
+    if w.has_sleep_groups {
+        w.sleep_groups.refresh()
+        let mover_globals = Vec.new<u32>()
+        let mover_results = Vec.new<Movement>()
+        if w.sleep_groups.asked {
+            plan_character_moves(mut w, terrain, true, mut mover_globals, mut mover_results)
+        }
+        let partial_ok = false
+        while w.has_sleep_groups {
+            w.sleep_groups.asked = false
+            w.sleep_groups.refresh()
+            match step_subset(mut w, terrain, water_y, true, mover_globals.view_of(), mover_results.view_of()) {
+                .Ok(true) => {
+                    partial_ok = true
+                    break
+                }
+                .Ok(false) => {
+                    continue
+                }
+                .Err(_) => {
+                    w.forget_sleep_groups()
+                    break
+                }
+            }
+        }
+        if partial_ok {
+            return .Ok(())
+        }
+    }
+
+    let mover_globals = Vec.new<u32>()
+    let mover_results = Vec.new<Movement>()
+    plan_character_moves(mut w, terrain, false, mut mover_globals, mut mover_results)
+    let _ = step_subset(mut w, terrain, water_y, false, mover_globals.view_of(), mover_results.view_of())?
+    .Ok(())
+}
+
+priv fn step_subset(
+    mut w: Physics,
+    terrain: Terrain,
+    water_y: f32,
+    is_partial: bool,
+    mover_globals: [u32],
+    mover_results: [Movement],
+) -> Result<bool, str> {
+    let n_entries = w.entries.len()
+    let list = Vec.new<u32>()
+    let active_joints = Vec.new<u32>()
+    if is_partial {
+        let nb_p = w.sleep_groups.active_bodies.len()
+        for k in 0u64..nb_p {
+            list.push(w.sleep_groups.active_bodies[k])
+        }
+        let nj_p = w.sleep_groups.active_joints.len()
+        for k in 0u64..nj_p {
+            let ji = w.sleep_groups.active_joints[k]
+            if w.config.joints[ji.to_u64()].enabled {
+                active_joints.push(ji)
+            }
+        }
+    } else {
+        for i in 0u64..n_entries {
+            list.push(i.to_u32())
+        }
+        for ji in 0u64..w.config.joints.len() {
+            if w.config.joints[ji].enabled {
+                active_joints.push(ji.to_u32())
+            }
+        }
+    }
+    let end = list.len()
 
     let gravity = vec3_d(w.config.gravity)
     let tick_dt: f64 = 1.0 / HZ.to_f64()
@@ -1729,14 +2241,31 @@ pub fn Physics.step_at(mut w: Physics, terrain: Terrain, water_y: f32, _tick: u3
     let water_y_d = water_y.to_f64()
 
     // 2. Stage `Rigid` bodies (+ trailing `@terrain` ground body at index `end`)
-    let bodies = Vec.with_capacity<Rigid>(n_entries + 1u64)
-    for i in 0u64..n_entries {
-        let e = w.entries[i]
+    let bodies = Vec.with_capacity<Rigid>(end + 1u64)
+    let local_mover = Vec.with_capacity<u32>(end)
+    let mc: u64 = 0u64
+    let n_movers = mover_globals.len()
+    for i in 0u64..end {
+        let gi_u32 = list[i]
+        let gi = gi_u32.to_u64()
+        let e = w.entries[gi]
+        while mc < n_movers && mover_globals[mc] < gi_u32 {
+            mc += 1u64
+        }
+        let m_slot = if mc < n_movers && mover_globals[mc] == gi_u32 {
+            let s = mc.to_u32()
+            mc += 1u64
+            s
+        } else {
+            NONE_U32
+        }
+        local_mover.push(m_slot)
         let p = vec3_d(e.pose.translation)
         let q = quat_d(e.pose.rotation)
-        let (v, av) = match moves[i] {
-            .Some(m) => (vec3_d(m.translation).sub(p).scale(HZ.to_f64()), pe_math.DVec3.zero())
-            .None => match e.target {
+        let (v, av) = if m_slot != NONE_U32 {
+            (vec3_d(mover_results[m_slot.to_u64()].translation).sub(p).scale(HZ.to_f64()), pe_math.DVec3.zero())
+        } else {
+            match e.target {
                 .Some((dest, orient)) => (vec3_d(dest).sub(p).scale(HZ.to_f64()), rotation_delta(q, quat_d(orient)).scale(HZ.to_f64()))
                 .None => {
                     let pv = vec3_d(e.pose.velocity)
@@ -1750,8 +2279,16 @@ pub fn Physics.step_at(mut w: Physics, terrain: Terrain, water_y: f32, _tick: u3
         }
         let frame_idx: Option<u64> = match e.pose.frame {
             .Some(fid) => {
-                let (ff, fi) = w.find_body(fid)
-                if ff { .Some(fi) } else { .None }
+                let (ff, fi_g) = w.find_body(fid)
+                if !ff {
+                    .None
+                } else if !is_partial {
+                    .Some(fi_g)
+                } else {
+                    let (fl, fi_l) = find_u32_sorted(list.view_of(), fi_g.to_u32())
+                    if !fl { return .Err("missing frame body in subset") }
+                    .Some(fi_l)
+                }
             }
             .None => .None
         }
@@ -1759,14 +2296,18 @@ pub fn Physics.step_at(mut w: Physics, terrain: Terrain, water_y: f32, _tick: u3
         let moments = if is_dyn && !e.body.lock_rotation { e.moments } else { pe_math.DVec3.zero() }
         let inv_i = if !dvec3_is_zero(moments) { inv_inertia_world(q, moments, e.body.inertia_orientation) } else { pe_math.DMat3.zero() }
         let com = vec3_d(e.body.center_of_mass)
+        let light_shape: Shape = match e.body.shape {
+            .Sphere { radius } => .Sphere { radius }
+            .Box { half_extents } => .Box { half_extents }
+            .Capsule { radius, half_height } => .Capsule { radius, half_height }
+            .Mesh { .. } => .Sphere { radius: 0.0f32 }
+        }
         bodies.push(Rigid {
-            id: e.id.clone()
+            id: ""
+            entry_idx: gi_u32
             kind: e.body.kind
-            shape: e.body.shape.clone_shape()
-            mesh_tree: match e.mesh_tree { .Some(t) => .Some(MeshTree {
-                nodes: t.nodes, order: t.order, tri_normals: t.tri_normals,
-                tri_edges: t.tri_edges, canon: t.canon, vertex_flat: t.vertex_flat, radius: t.radius
-            }), .None => .None }
+            shape: move light_shape
+            mesh_tree: .None
             sensor: e.body.sensor
             layer: e.body.layer, mask: e.body.mask, group: e.body.group
             terrain_on: e.body.terrain
@@ -1775,7 +2316,7 @@ pub fn Physics.step_at(mut w: Physics, terrain: Terrain, water_y: f32, _tick: u3
             linear_damping: e.body.linear_damping, angular_damping: e.body.angular_damping
             lock_rotation: e.body.lock_rotation, can_sleep: e.body.can_sleep, buoyancy: e.body.buoyancy
             com: com, inertia_orientation: e.body.inertia_orientation
-            surface: match e.body.surface { .Some(s) => .Some(s.clone()), .None => .None }
+            surface: .None
             p: p.add(q.mul_vec3(com)), q: q, v: v, w: av
             force: vec3_d(e.force), torque: vec3_d(e.torque)
             mass_inv: if is_dyn { 1.0 / e.body.mass.to_f64() } else { 0.0 }
@@ -1785,9 +2326,9 @@ pub fn Physics.step_at(mut w: Physics, terrain: Terrain, water_y: f32, _tick: u3
             supported_up: false, frame: frame_idx, up: pe_math.DVec3.unit_y()
         })
     }
-    let end = bodies.len()
     bodies.push(Rigid {
         id: GROUND_ID
+        entry_idx: NONE_U32
         kind: .Static
         shape: .Sphere { radius: 0.5f32 }
         mesh_tree: .None
@@ -1807,26 +2348,27 @@ pub fn Physics.step_at(mut w: Physics, terrain: Terrain, water_y: f32, _tick: u3
 
     // Apply reference-frame velocity carry (`crates/world/src/physics/solver.rs:1855`)
     let any_framed = false
-    for i in 0u64..n_entries {
+    for i in 0u64..end {
         if bodies[i].frame is .Some(_) { any_framed = true; break }
     }
     if any_framed {
-        let f_p = Vec.with_capacity<pe_math.DVec3>(n_entries)
-        let f_q = Vec.with_capacity<pe_math.DQuat>(n_entries)
-        let f_v = Vec.with_capacity<pe_math.DVec3>(n_entries)
-        let f_w = Vec.with_capacity<pe_math.DVec3>(n_entries)
-        for i in 0u64..n_entries {
+        let f_p = Vec.with_capacity<pe_math.DVec3>(end)
+        let f_q = Vec.with_capacity<pe_math.DQuat>(end)
+        let f_v = Vec.with_capacity<pe_math.DVec3>(end)
+        let f_w = Vec.with_capacity<pe_math.DVec3>(end)
+        for i in 0u64..end {
             f_p.push(bodies[i].p); f_q.push(bodies[i].q); f_v.push(bodies[i].v); f_w.push(bodies[i].w)
         }
-        for i in 0u64..n_entries {
+        for i in 0u64..end {
             if bodies[i].frame is .Some(fi) {
                 let fp = f_p[fi]; let fq = f_q[fi]; let fv = f_v[fi]; let fw = f_w[fi]
                 bodies[i].up = fq.mul_vec3(pe_math.DVec3.unit_y()).normalize()
                 if bodies[i].enabled && bodies[i].is_dynamic() {
+                    let gi = list[i].to_u64()
                     let (v_rel, w_rel) = if bodies[i].sleeping {
                         (pe_math.DVec3.zero(), pe_math.DVec3.zero())
                     } else {
-                        match w.entries[i].frame_motion {
+                        match w.entries[gi].frame_motion {
                             .Some((pv, pw)) => (bodies[i].v.sub(vec3_d(pv)), bodies[i].w.sub(vec3_d(pw)))
                             .None => (bodies[i].v, bodies[i].w)
                         }
@@ -1839,15 +2381,34 @@ pub fn Physics.step_at(mut w: Physics, terrain: Terrain, water_y: f32, _tick: u3
         }
     }
 
-    // 3. Resolve enabled joints & contact exclusions
-    let links = Vec.new<LinkItem>()
+    // 3. Resolve enabled active joints & contact exclusions (using cached global body indices)
+    if !w.joint_body_cache_valid && !w.config.joints.is_empty() {
+        w.joint_body_cache.clear()
+        for ji in 0u64..w.config.joints.len() {
+            let j = w.config.joints[ji]
+            let (fa, ga) = w.find_body(j.a)
+            let (fb, gb) = w.find_body(j.b)
+            w.joint_body_cache.push((if fa { ga.to_u32() } else { NONE_U32 }, if fb { gb.to_u32() } else { NONE_U32 }))
+        }
+        w.joint_body_cache_valid = true
+    }
+    let links = Vec.with_capacity<LinkItem>(active_joints.len())
     let excluded = Vec.new<BodyPair>()
-    for ji in 0u64..w.config.joints.len() {
+    for ak in 0u64..active_joints.len() {
+        let ji = active_joints[ak].to_u64()
         let j = w.config.joints[ji]
-        if !j.enabled { continue }
-        let (fa, ia) = w.find_body(j.a)
-        let (fb, ib) = w.find_body(j.b)
-        if !fa || !fb { return .Err("missing joint body") }
+        let (ga_u, gb_u) = w.joint_body_cache[ji]
+        if ga_u == NONE_U32 || gb_u == NONE_U32 { return .Err("missing joint body") }
+        let ga = ga_u.to_u64()
+        let gb = gb_u.to_u64()
+        let (ia, ib) = if !is_partial {
+            (ga, gb)
+        } else {
+            let (fla, la) = find_u32_sorted(list.view_of(), ga_u)
+            let (flb, lb) = find_u32_sorted(list.view_of(), gb_u)
+            if !fla || !flb { return .Err("missing joint body in subset") }
+            (la, lb)
+        }
         if !j.contacts {
             let lo = if ia < ib { ia } else { ib }
             let hi = if ia < ib { ib } else { ia }
@@ -1876,25 +2437,33 @@ pub fn Physics.step_at(mut w: Physics, terrain: Terrain, water_y: f32, _tick: u3
         peak_twist.push(0.0)
     }
 
-    // 4. Broadphase candidates (TickSwept with `spec`)
+    // 4. Broadphase candidates (TickSwept with `spec`) + cached static BVH + pre-solve `alone`
     let spec_cfg = w.config.speculative_distance.to_f64()
     let spec = if spec_cfg > 0.0 { pe_math.f64_max(spec_cfg, PHYS_MARGIN) } else { PHYS_MARGIN }
+    let use_broad_bvh = !is_partial && end >= 64u64
+    if use_broad_bvh && !w.static_broad_valid {
+        w.static_broad_bvh = build_static_broad_bvh(w.entries.view_of())
+        w.static_broad_valid = true
+    }
     let mobile_ivs = Vec.new<BroadInterval>()
     let fixed_ivs = Vec.new<BroadInterval>()
     let candidates = Vec.new<BodyPair>()
     let flat = terrain.is_flat_plane()
     let elev = terrain.elevation.to_f64()
 
+    let ev_broad = w.entries.view_of()
     for i in 0u64..end {
         let r = bodies[i]
         if !r.enabled { continue }
         if r.kind is .Static {
-            let b = shape_bounds(r.shape, r.mesh_tree, r.origin(), r.q).grow(PHYS_MARGIN)
-            fixed_ivs.push(BroadInterval { index: i, bounds: b })
+            if !use_broad_bvh {
+                let b = rigid_bounds(ev_broad, r).grow(PHYS_MARGIN)
+                fixed_ivs.push(BroadInterval { index: i, bounds: b })
+            }
         } else {
             let accel = estimated_accel(r, gravity)
             let d = r.v.scale(tick_dt).add(accel.scale(0.5 * tick_dt * tick_dt))
-            let b = shape_swept_bounds(r.shape, r.mesh_tree, r.origin(), r.q, d, r.w.scale(tick_dt), r.com).grow(spec)
+            let b = rigid_swept_bounds(ev_broad, r, d, r.w.scale(tick_dt)).grow(spec)
             if r.terrain_on && !(terrain.form is .Void) && (w.config.terrain_layer & r.mask) != 0u32 {
                 if !flat || b.min.y <= elev + PHYS_MARGIN {
                     candidates.push(BodyPair { a: i, b: end })
@@ -1904,39 +2473,78 @@ pub fn Physics.step_at(mut w: Physics, terrain: Terrain, water_y: f32, _tick: u3
         }
     }
 
-    broad_collect_pairs(mobile_ivs.view_of(), fixed_ivs.view_of(), mut candidates, |lo, hi| {
-        let a = bodies[lo]
-        let b = bodies[hi]
-        (a.layer & b.mask) != 0u32
-            && (b.layer & a.mask) != 0u32
-            && (a.group == 0u32 || a.group != b.group)
-            && !pair_is_excluded(excluded.view_of(), lo, hi)
-    })
+    if is_partial {
+        let reached = Vec.new<u32>()
+        for mi in 0u64..mobile_ivs.len() {
+            let idx = mobile_ivs[mi].index
+            let b = mobile_ivs[mi].bounds
+            let r = bodies[idx]
+            let size = pe_math.f64_max(b.max.x - b.min.x, pe_math.f64_max(b.max.y - b.min.y, b.max.z - b.min.z))
+            let pad_raw = 0.01 + (r.v.length() + r.w.length() * size) * tick_dt
+            let pad = pe_math.f64_min(pad_raw, 0.5 * size + 0.01)
+            w.sleep_groups.reach(b, 8.0 * pad, mut reached)
+        }
+        if !reached.is_empty() {
+            for ri in 0u64..reached.len() {
+                w.sleep_groups.include_body(reached[ri])
+            }
+            return .Ok(false)
+        }
+    }
+
+    if use_broad_bvh {
+        broad_collect_pairs_bvh(
+            mobile_ivs.view_of(), w.static_broad_bvh, bodies.view_of(), excluded.view_of(), mut candidates,
+        )
+    } else {
+        broad_collect_pairs(mobile_ivs.view_of(), fixed_ivs.view_of(), mut candidates, |lo, hi| {
+            let a = bodies[lo]
+            let b = bodies[hi]
+            (a.layer & b.mask) != 0u32
+                && (b.layer & a.mask) != 0u32
+                && (a.group == 0u32 || a.group != b.group)
+                && !pair_is_excluded(excluded.view_of(), lo, hi)
+        })
+    }
 
     let most_p = w.most_pairs()
-    if candidates.len() > most_p {
+    let idle_pairs = if is_partial { w.sleep_groups.idle_pairs } else { 0u64 }
+    if candidates.len() + idle_pairs > most_p {
         return .Err("More than ${most_p} pairs of bodies overlap in one tick")
     }
 
-    // 5. Parallel Narrowphase via Venom `SimPool.par_chunks_mut` (ZERO `std.Unsafe`!)
+    // 5. Weighted Parallel Narrowphase via `SimPool.par_chunks_mut` (`WORKER_LOAD = 128`, `POLYHEDRAL = 16`)
     let nc = candidates.len()
     let patches = Vec.with_capacity<WitnessedPatch>(nc)
+    let ev_np = w.entries.view_of()
+    let np_load: u64 = 0u64
     for k in 0u64..nc {
-        patches.push(WitnessedPatch { pair: candidates[k], patch: Patch.empty() })
+        let p = candidates[k]
+        patches.push(WitnessedPatch { pair: p, patch: Patch.empty() })
+        let sa = ev_np[bodies[p.a].entry_idx.to_u64()].body.shape
+        let a_round = (sa is .Sphere { .. }) || (sa is .Capsule { .. })
+        let b_round = p.b == end || {
+            let sb = ev_np[bodies[p.b].entry_idx.to_u64()].body.shape
+            (sb is .Sphere { .. }) || (sb is .Capsule { .. })
+        }
+        np_load += if a_round && b_round { 1u64 } else { 16u64 }
     }
-    if nc >= 16u64 && std.sync.SimPool.configured_threads() > 1u64 {
+    let threads = std.sync.SimPool.configured_threads()
+    if nc >= 4u64 && threads > 1u64 && np_load >= 256u64 {
+        let chunk_raw = (nc + threads * 4u64 - 1u64) / (threads * 4u64)
+        let chunk_len = if chunk_raw < 4u64 { 4u64 } else { chunk_raw }
         let psl = patches.slice_mut(0u64, nc)
         let bview = bodies.view_of()
-        std.sync.SimPool.par_chunks_mut(mut psl, 8u64, |_ci, mut chunk| {
+        std.sync.SimPool.par_chunks_mut(mut psl, chunk_len, |_ci, mut chunk| {
             for k in 0u64..chunk.len() {
                 let p = chunk[k].pair
-                chunk[k].patch = patch_tick_pair(bview, terrain, gravity, spec_cfg, tick_dt, p.a, p.b)
+                chunk[k].patch = patch_tick_pair(ev_np, bview, terrain, gravity, spec_cfg, tick_dt, p.a, p.b)
             }
         })
     } else {
         for k in 0u64..nc {
             let p = patches[k].pair
-            patches[k].patch = patch_tick_pair(bodies.view_of(), terrain, gravity, spec_cfg, tick_dt, p.a, p.b)
+            patches[k].patch = patch_tick_pair(ev_np, bodies.view_of(), terrain, gravity, spec_cfg, tick_dt, p.a, p.b)
         }
     }
 
@@ -1987,7 +2595,11 @@ pub fn Physics.step_at(mut w: Physics, terrain: Terrain, water_y: f32, _tick: u3
             continue
         }
         let .Some(c) = wp.patch.deepest() else { continue }
-        let cached = find_cached_manifold(w.contact_impulses.view_of(), bodies[i].id, bodies[j].id)
+        let cached = if bodies[j].entry_idx == NONE_U32 {
+            find_cached_manifold_subset(w.contact_impulses.view_of(), w.sleep_groups.active_manifolds.view_of(), is_partial, ev_np[bodies[i].entry_idx.to_u64()].id, GROUND_ID)
+        } else {
+            find_cached_manifold_subset(w.contact_impulses.view_of(), w.sleep_groups.active_manifolds.view_of(), is_partial, ev_np[bodies[i].entry_idx.to_u64()].id, ev_np[bodies[j].entry_idx.to_u64()].id)
+        }
         if c.gap <= PHYS_MARGIN {
             if bodies[j].kind is .Kinematic && (!dvec3_is_zero(bodies[j].v) || !dvec3_is_zero(bodies[j].w)) {
                 bodies[i].wake()
@@ -2121,7 +2733,7 @@ pub fn Physics.step_at(mut w: Physics, terrain: Terrain, water_y: f32, _tick: u3
             let closing = va.dot(n_to_s)
             let will_hit = touching || (closing > 0.0 && closing * tick_dt >= c.gap - PHYS_MARGIN)
             if !will_hit { continue }
-            let reach = aw.reach()
+            let reach = rigid_reach(ev_np, aw)
             let fast = aw.v.length_squared() > wake_speed_sq || aw.w.length_squared() * reach * reach > wake_speed_sq || closing > wake_closing
             let wake_it = fast || (touching && (n_to_s.dot(sl.up) > 0.05 || aw.mass_inv < 0.5 * sl.mass_inv))
             if wake_it { bodies[sleep_i].wake(); changed = true }
@@ -2295,11 +2907,13 @@ pub fn Physics.step_at(mut w: Physics, terrain: Terrain, water_y: f32, _tick: u3
     for _ in 0u64..nt { touch_obs.push(.None); exported_manifolds.push(.None) }
     let shared_supports = Vec.new<SupportMark>()
 
-    let small_jobs = Vec.new<SmallIslandJob>()
+    let small_indices = Vec.new<u64>()
+    let small_weights = Vec.new<u64>()
     let large_indices = Vec.new<u64>()
     let hertz = w.config.contact_hertz.to_f64()
     let damping_ratio = w.config.contact_damping_ratio.to_f64()
     let contact_speed = w.config.contact_speed.to_f64()
+    let small_total_weight: u64 = 0u64
 
     for k in 0u64..islands.len() {
         let isl = islands[k]
@@ -2310,185 +2924,228 @@ pub fn Physics.step_at(mut w: Physics, terrain: Terrain, water_y: f32, _tick: u3
             large_indices.push(k)
             continue
         }
-        // Build self-contained `SmallIslandJob`
-        let dc = isl.b_hi - isl.b_lo
-        let moving = Vec.with_capacity<SolverBody>(dc + 8u64)
-        let rigids = Vec.with_capacity<Rigid>(dc)
-        let frame_local = Vec.with_capacity<u32>(dc)
-        for bi_k in isl.b_lo..isl.b_hi {
-            let bi = island_bodies[bi_k].to_u64()
-            moving.push(bodies[bi].to_solver_body(bi))
-            // Copy lightweight scalar metadata needed for kick/drift
-            let r = bodies[bi]
-            rigids.push(Rigid {
-                id: r.id.clone(), kind: r.kind, shape: r.shape.clone_shape(), mesh_tree: .None,
-                sensor: r.sensor, layer: r.layer, mask: r.mask, group: r.group, terrain_on: r.terrain_on,
-                friction: r.friction, restitution: r.restitution, gravity_scale: r.gravity_scale,
-                linear_damping: r.linear_damping, angular_damping: r.angular_damping,
-                lock_rotation: r.lock_rotation, can_sleep: r.can_sleep, buoyancy: r.buoyancy,
-                com: r.com, inertia_orientation: r.inertia_orientation, surface: .None,
-                p: r.p, q: r.q, v: r.v, w: r.w, force: r.force, torque: r.torque,
-                mass_inv: r.mass_inv, moments: r.moments, inverse: r.inverse,
-                enabled: r.enabled, quiet: r.quiet, sleeping: r.sleeping, lift: r.lift,
-                has_support: false, support_idx: 0u64, support_y: 0.0, supported_up: false, frame: r.frame, up: r.up,
-            })
-            frame_local.push(NONE_U32)
-        }
-        for li_f in 0u64..dc {
-            if rigids[li_f].frame is .Some(fi) {
-                frame_local[li_f] = small_local_of(bodies.view_of(), slot.view_of(), dc, fi, mut moving)
-            }
-        }
-        let j_contacts = Vec.with_capacity<ContactConstraint>(tc)
-        let j_tids = Vec.with_capacity<u32>(tc)
-        let j_tcached = Vec.with_capacity<u32>(tc)
+        let rows_sum: u64 = 0u64
         for ti_k in isl.t_lo..isl.t_hi {
-            let t_idx = island_touches[ti_k]
-            let touch = touches[t_idx.to_u64()]
-            let wp = patches[touch.patch_idx.to_u64()]
-            let la = small_local_of(bodies.view_of(), slot.view_of(), dc, wp.pair.a, mut moving)
-            let lb = small_local_of(bodies.view_of(), slot.view_of(), dc, wp.pair.b, mut moving)
-            let lp = LocalPair { a: la, b: lb }
-            let fric = std.f64.sqrt(bodies[wp.pair.a].friction.to_f64() * bodies[wp.pair.b].friction.to_f64())
-            let rest = pe_math.f32_max(bodies[wp.pair.a].restitution, bodies[wp.pair.b].restitution).to_f64()
-            let empty_pts: [CachedPoint; 0] = []
-            let c = if touch.cached_idx != NONE_U32 {
-                let cm = w.contact_impulses[touch.cached_idx.to_u64()]
-                ContactConstraint.prepare(
-                    lp, wp.pair.a, wp.pair.b, t_idx, moving[la.to_u64()], moving[lb.to_u64()],
-                    wp.patch, fric, rest, hertz, damping_ratio, contact_speed, PHYS_SLOP, h,
-                    .Some(cm.normal), cm.points.view_of(),
-                )
-            } else {
-                ContactConstraint.prepare(
-                    lp, wp.pair.a, wp.pair.b, t_idx, moving[la.to_u64()], moving[lb.to_u64()],
-                    wp.patch, fric, rest, hertz, damping_ratio, contact_speed, PHYS_SLOP, h,
-                    .None, empty_pts,
-                )
-            }
-            j_contacts.push(c)
-            j_tids.push(t_idx)
-            j_tcached.push(touch.cached_idx)
+            rows_sum += touches[island_touches[ti_k].to_u64()].rows.to_u64()
         }
-        let j_states = Vec.with_capacity<JointState>(lc)
-        let j_defs = Vec.with_capacity<Joint>(lc)
-        for li_k in isl.l_lo..isl.l_hi {
-            let l_idx = island_links[li_k]
-            let lk = links[l_idx.to_u64()]
-            let la = small_local_of(bodies.view_of(), slot.view_of(), dc, lk.a, mut moving)
-            let lb = small_local_of(bodies.view_of(), slot.view_of(), dc, lk.b, mut moving)
-            let local_ji = j_defs.len().to_u32()
-            j_defs.push(w.config.joints[lk.joint_idx].clone_joint())
-            // Store `local_ji` in `JointState.joint_index`, and map back via `island_links[isl.l_lo + local_ji]`
-            j_states.push(JointState.from_impulses(LocalPair { a: la, b: lb }, local_ji, impulses_push[l_idx.to_u64()], impulses_twist[l_idx.to_u64()]))
-        }
-        small_jobs.push(SmallIslandJob {
-            dynamic_count: dc, moving: move moving, rigids: move rigids, frame_local: move frame_local,
-            contacts: move j_contacts, touch_indices: move j_tids, touch_cached_idx: move j_tcached,
-            joint_states: move j_states, joints_copy: move j_defs,
-            substeps, bias_iters, joint_passes, h, tick_dt, gravity, water_y: water_y_d,
-            err: .None,
-            out_touch_obs: Vec.new<(u32, ObsRec)>(), out_supports: Vec.new<SupportMark>(),
-            out_manifolds: Vec.new<(u32, Option<CachedManifold>)>(),
-        })
+        let w_isl = (rows_sum + 9u64 * lc) * substeps
+        if w_isl == 0u64 { w_isl = substeps }
+        small_total_weight += w_isl
+        small_indices.push(k)
+        small_weights.push(w_isl)
     }
 
-    // Run small islands in parallel via safe `SimPool.par_chunks_mut` (ZERO `std.Unsafe`!)
-    let nj = small_jobs.len()
-    if nj >= 2u64 && std.sync.SimPool.configured_threads() > 1u64 {
-        let jsl = small_jobs.slice_mut(0u64, nj)
-        std.sync.SimPool.par_chunks_mut(mut jsl, 1u64, |_ci, mut chunk| {
-            for j in 0u64..chunk.len() {
-                solve_small_island_job(mut chunk[j], terrain)
+    // Run small islands: zero-alloc inline scratch when serial / below threshold;
+    // Rust-matching `TASK_WEIGHT = 64` + LPT heaviest-first parallel `prepare + solve + export`!
+    let n_small = small_indices.len()
+    let ev_solve = w.entries.view_of()
+    let j_ro = w.config.joints.view_of()
+    let l_ro = links.view_of()
+    let p_ro = patches.view_of()
+    let t_ro = touches.view_of()
+    let cm_ro = w.contact_impulses.view_of()
+    let sl_ro = slot.view_of()
+    let ib_ro = island_bodies.view_of()
+    let it_ro = island_touches.view_of()
+    let il_ro = island_links.view_of()
+    if n_small >= 2u64 && threads > 1u64 && small_total_weight >= 128u64 {
+        let cap_raw = small_total_weight / (threads * 4u64)
+        let task_cap = if cap_raw < 64u64 { 64u64 } else { cap_raw }
+        let task_lo = Vec.new<u64>()
+        let task_hi = Vec.new<u64>()
+        let task_w = Vec.new<u64>()
+        let cur: u64 = 0u64
+        while cur < n_small {
+            let start = cur
+            let acc: u64 = 0u64
+            while cur < n_small && (cur == start || acc < task_cap) {
+                acc += small_weights[cur]
+                cur += 1u64
             }
-        })
-    } else {
-        for j in 0u64..nj {
-            solve_small_island_job(mut small_jobs[j], terrain)
+            task_lo.push(start)
+            task_hi.push(cur)
+            task_w.push(acc)
         }
-    }
-    for j in 0u64..nj {
-        if small_jobs[j].err is .Some(e) {
-            return .Err(e.clone())
+        let n_tasks = task_lo.len()
+        // LPT schedule: dispatch heaviest tasks first so long islands start immediately,
+        // while keeping `orig_idx` so results merge back in exact canonical `0..n_tasks` order!
+        let lpt_order = Vec.with_capacity<u64>(n_tasks)
+        for ti in 0u64..n_tasks { lpt_order.push(ti) }
+        if n_tasks > 1u64 {
+            let tw_v = task_w.view_of()
+            std.slice.sort_unstable_by(mut lpt_order.slice_mut(0u64, n_tasks), |a, b| {
+                if tw_v[a] > tw_v[b] { Ordering.Less }
+                else if tw_v[a] < tw_v[b] { Ordering.Greater }
+                else if a < b { Ordering.Less }
+                else if a > b { Ordering.Greater }
+                else { Ordering.Equal }
+            })
         }
-    }
-
-    // Merge small-island results back deterministically in island order
-    let small_cursor: u64 = 0u64
-    for k in 0u64..islands.len() {
-        let isl = islands[k]
-        if isl.dormant { continue }
-        let tc = isl.t_hi - isl.t_lo
-        let lc = isl.l_hi - isl.l_lo
-        if tc >= LARGE_ISLAND_GRAPH_THRESHOLD || lc >= LARGE_JOINT_ISLAND_GRAPH_THRESHOLD { continue }
-        let job = small_jobs[small_cursor]
-        small_cursor += 1u64
-
-        for i in 0u64..job.dynamic_count {
-            let sb = job.moving[i]
-            let g = sb.global.to_u64()
-            bodies[g].p = sb.com_pos()
-            bodies[g].q = sb.q
-            bodies[g].v = sb.v
-            bodies[g].w = sb.w
-            bodies[g].inverse = sb.inv_inertia
-            bodies[g].up = sb.up
-            if sb.woken { bodies[g].wake() }
-            if bodies[g].buoyancy > 0.0f32 {
-                let frac = surface_immersion(bodies[g].shape, bodies[g].mesh_tree, bodies[g].origin(), bodies[g].q, terrain, water_y_d)
-                bodies[g].lift = .Some(zero_f32((frac * bodies[g].buoyancy.to_f64()).to_f32()))
-            }
-        }
-        for si in 0u64..job.joint_states.len() {
-            let st = job.joint_states[si]
-            let l_idx = island_links[isl.l_lo + st.joint_index.to_u64()].to_u64()
-            impulses_push[l_idx] = st.push
-            impulses_twist[l_idx] = st.twist
-            if st.peak_push > peak_push[l_idx] { peak_push[l_idx] = st.peak_push }
-            if st.peak_twist > peak_twist[l_idx] { peak_twist[l_idx] = st.peak_twist }
-        }
-        for ci in 0u64..job.contacts.len() {
-            let c = job.contacts[ci]
-            let t_idx = job.touch_indices[ci]
-            let c_idx = job.touch_cached_idx[ci]
-            if !c.any_touched() { continue }
-            let ba = job.moving[c.pair.a.to_u64()]
-            let bb = job.moving[c.pair.b.to_u64()]
-            if c.deepest_touched_detail(ba, bb) is .Some((contact, feat, cs, ts)) {
-                touch_obs[t_idx.to_u64()] = .Some(ObsRec {
-                    pair: BodyPair { a: c.global_a, b: c.global_b }
-                    contact, feature: feat, sensor: false,
-                    impulse: c.total_event_impulse(), tangent_impulse: c.total_tangent_impulse(),
-                    closing_speed: cs, tangent_speed: ts,
-                })
-            }
-            for pi in 0u64..c.count {
-                let cp = c.points[pi]
-                if !cp.touched { continue }
-                if cp.normal_speed(ba, bb) <= SUPPORT_MAX_VN {
-                    let ga = c.global_a; let gb = c.global_b
-                    if bodies[ga].is_dynamic() && !bodies[ga].sleeping {
-                        bodies[ga].mark_support(gb, cp.n.dot(bodies[ga].up))
-                    } else if bodies[ga].is_dynamic() || bodies[ga].kind is .Kinematic {
-                        shared_supports.push(SupportMark { touch_idx: t_idx, body_g: ga.to_u32(), sup_g: gb.to_u32(), n: cp.n })
+        let batch_outs = Vec.with_capacity<SmallBatchOut>(n_tasks)
+        for _ in 0u64..n_tasks { batch_outs.push(SmallBatchOut.new()) }
+        let b_ro = bodies.view_of()
+        let ip_ro = impulses_push.view_of()
+        let itw_ro = impulses_twist.view_of()
+        let isl_ro = islands.view_of()
+        let si_ro = small_indices.view_of()
+        let tlo_ro = task_lo.view_of()
+        let thi_ro = task_hi.view_of()
+        let lpt_ro = lpt_order.view_of()
+        let out_sl = batch_outs.slice_mut(0u64, n_tasks)
+        std.sync.SimPool.par_chunks_mut(mut out_sl, 1u64, |exec_i, mut chunk| {
+            let ti = lpt_ro[exec_i]
+            let sc = SmallIslandScratch.new()
+            let lo = tlo_ro[ti]
+            let hi = thi_ro[ti]
+            for si in lo..hi {
+                let isl = isl_ro[si_ro[si]]
+                match prepare_and_solve_small_island(
+                    mut sc, isl, ev_solve, b_ro, j_ro, l_ro, p_ro, t_ro, cm_ro,
+                    sl_ro, ib_ro, it_ro, il_ro, ip_ro, itw_ro, any_framed,
+                    hertz, damping_ratio, contact_speed,
+                    substeps, bias_iters, joint_passes, h, tick_dt, gravity, water_y_d, terrain,
+                ) {
+                    .Ok(()) => {
+                        export_small_island_batch(
+                            sc, isl, ev_solve, b_ro, t_ro, cm_ro, it_ro, terrain, water_y_d, mut chunk[0u64],
+                        )
                     }
-                    if bodies[gb].is_dynamic() && !bodies[gb].sleeping {
-                        bodies[gb].mark_support(ga, cp.n.neg().dot(bodies[gb].up))
-                    } else if bodies[gb].is_dynamic() || bodies[gb].kind is .Kinematic {
-                        shared_supports.push(SupportMark { touch_idx: t_idx, body_g: gb.to_u32(), sup_g: ga.to_u32(), n: cp.n.neg() })
+                    .Err(e) => {
+                        chunk[0u64].err = .Some(e)
+                        return
                     }
                 }
             }
-            let mf: Option<CachedManifold> = if ba.is_still() && bb.is_still() {
-                if c_idx != NONE_U32 && (ba.dynamic || bb.dynamic) {
-                    .Some(w.contact_impulses[c_idx.to_u64()].clone_manifold())
+        })
+        // Map original canonical task index `0..n_tasks` -> `exec_i` slot in `batch_outs`
+        let inv_lpt = Vec.with_capacity<u64>(n_tasks)
+        for _ in 0u64..n_tasks { inv_lpt.push(0u64) }
+        for exec_i in 0u64..n_tasks { inv_lpt[lpt_order[exec_i]] = exec_i }
+        for orig_ti in 0u64..n_tasks {
+            let ei = inv_lpt[orig_ti]
+            if batch_outs[ei].err is .Some(e) { return .Err(e.clone()) }
+        }
+        for orig_ti in 0u64..n_tasks {
+            let bo = batch_outs[inv_lpt[orig_ti]]
+            for bi in 0u64..bo.body_outs.len() {
+                let s = bo.body_outs[bi]
+                let g = s.global.to_u64()
+                bodies[g].p = s.p
+                bodies[g].q = s.q
+                bodies[g].v = s.v
+                bodies[g].w = s.w
+                bodies[g].inverse = s.inv_inertia
+                bodies[g].up = s.up
+                if s.woken { bodies[g].wake() }
+                if s.has_lift { bodies[g].lift = s.lift }
+            }
+            for ji in 0u64..bo.joint_outs.len() {
+                let jo = bo.joint_outs[ji]
+                let l_idx = jo.l_idx.to_u64()
+                impulses_push[l_idx] = jo.push
+                impulses_twist[l_idx] = jo.twist
+                if jo.peak_push > peak_push[l_idx] { peak_push[l_idx] = jo.peak_push }
+                if jo.peak_twist > peak_twist[l_idx] { peak_twist[l_idx] = jo.peak_twist }
+            }
+            for oi in 0u64..bo.obs_outs.len() {
+                let (t_idx, obs) = bo.obs_outs[oi]
+                touch_obs[t_idx.to_u64()] = .Some(obs)
+            }
+            for ds in 0u64..bo.dyn_supports.len() {
+                let s = bo.dyn_supports[ds]
+                bodies[s.body_g.to_u64()].mark_support(s.sup_g.to_u64(), s.y)
+            }
+            for ss in 0u64..bo.shared_supports.len() {
+                shared_supports.push(bo.shared_supports[ss])
+            }
+            for mi in 0u64..bo.mf_outs.len() {
+                let t_idx = bo.mf_outs[mi].0
+                exported_manifolds[t_idx.to_u64()] = .Some(bo.mf_outs[mi].1.clone_manifold())
+            }
+        }
+    } else if n_small > 0u64 {
+        let sc = SmallIslandScratch.new()
+        for si in 0u64..n_small {
+            let isl = islands[small_indices[si]]
+            prepare_and_solve_small_island(
+                mut sc, isl, ev_solve, bodies.view_of(), j_ro, l_ro, p_ro, t_ro, cm_ro,
+                sl_ro, ib_ro, it_ro, il_ro, impulses_push.view_of(), impulses_twist.view_of(), any_framed,
+                hertz, damping_ratio, contact_speed,
+                substeps, bias_iters, joint_passes, h, tick_dt, gravity, water_y_d, terrain,
+            )?
+            let dc = isl.b_hi - isl.b_lo
+            for i in 0u64..dc {
+                let sb = sc.moving[i]
+                let g = sb.global.to_u64()
+                bodies[g].p = sb.com_pos()
+                bodies[g].q = sb.q
+                bodies[g].v = sb.v
+                bodies[g].w = sb.w
+                bodies[g].inverse = sb.inv_inertia
+                bodies[g].up = sb.up
+                if sb.woken { bodies[g].wake() }
+                if bodies[g].buoyancy > 0.0f32 {
+                    let frac = rigid_surface_immersion(ev_solve, bodies[g], bodies[g].origin(), bodies[g].q, terrain, water_y_d)
+                    bodies[g].lift = .Some(zero_f32((frac * bodies[g].buoyancy.to_f64()).to_f32()))
+                }
+            }
+            for jsi in 0u64..sc.joint_states.len() {
+                let st = sc.joint_states[jsi]
+                let l_idx = st.joint_index.to_u64()
+                impulses_push[l_idx] = st.push
+                impulses_twist[l_idx] = st.twist
+                if st.peak_push > peak_push[l_idx] { peak_push[l_idx] = st.peak_push }
+                if st.peak_twist > peak_twist[l_idx] { peak_twist[l_idx] = st.peak_twist }
+            }
+            for ci in 0u64..sc.contacts.len() {
+                let c = sc.contacts[ci]
+                if !c.any_touched() { continue }
+                let t_idx = island_touches[isl.t_lo + ci]
+                let c_idx = touches[t_idx.to_u64()].cached_idx
+                let ba = sc.moving[c.pair.a.to_u64()]
+                let bb = sc.moving[c.pair.b.to_u64()]
+                if c.deepest_touched_detail(ba, bb) is .Some((contact, feat, cs, ts)) {
+                    touch_obs[t_idx.to_u64()] = .Some(ObsRec {
+                        pair: BodyPair { a: c.global_a, b: c.global_b }
+                        contact, feature: feat, sensor: false,
+                        impulse: c.total_event_impulse(), tangent_impulse: c.total_tangent_impulse(),
+                        closing_speed: cs, tangent_speed: ts,
+                    })
+                }
+                for pi in 0u64..c.count {
+                    let cp = c.points[pi]
+                    if !cp.touched { continue }
+                    if cp.normal_speed(ba, bb) <= SUPPORT_MAX_VN {
+                        let ga = c.global_a; let gb = c.global_b
+                        if bodies[ga].is_dynamic() && !bodies[ga].sleeping {
+                            bodies[ga].mark_support(gb, cp.n.dot(bodies[ga].up))
+                        } else if bodies[ga].is_dynamic() || bodies[ga].kind is .Kinematic {
+                            shared_supports.push(SupportMark { touch_idx: t_idx, body_g: ga.to_u32(), sup_g: gb.to_u32(), n: cp.n })
+                        }
+                        if bodies[gb].is_dynamic() && !bodies[gb].sleeping {
+                            bodies[gb].mark_support(ga, cp.n.neg().dot(bodies[gb].up))
+                        } else if bodies[gb].is_dynamic() || bodies[gb].kind is .Kinematic {
+                            shared_supports.push(SupportMark { touch_idx: t_idx, body_g: gb.to_u32(), sup_g: ga.to_u32(), n: cp.n.neg() })
+                        }
+                    }
+                }
+                let mf: Option<CachedManifold> = if ba.is_still() && bb.is_still() {
+                    if c_idx != NONE_U32 && (ba.dynamic || bb.dynamic) {
+                        .Some(w.contact_impulses[c_idx.to_u64()].clone_manifold())
+                    } else {
+                        .None
+                    }
                 } else {
-                    .None
+                    let ea = bodies[c.global_a].entry_idx
+                    let eb = bodies[c.global_b].entry_idx
+                    if eb == NONE_U32 {
+                        c.export_manifold(ev_solve[ea.to_u64()].id, GROUND_ID, ba, bb)
+                    } else {
+                        c.export_manifold(ev_solve[ea.to_u64()].id, ev_solve[eb.to_u64()].id, ba, bb)
+                    }
                 }
-            } else {
-                c.export_manifold(bodies[c.global_a].id, bodies[c.global_b].id, ba, bb)
+                exported_manifolds[t_idx.to_u64()] = move mf
             }
-            exported_manifolds[t_idx.to_u64()] = move mf
         }
     }
 
@@ -2496,7 +3153,7 @@ pub fn Physics.step_at(mut w: Physics, terrain: Terrain, water_y: f32, _tick: u3
     for li in 0u64..large_indices.len() {
         let k = large_indices[li]
         solve_large_island(
-            w.config, terrain, gravity, water_y_d, substeps, bias_iters, joint_passes, h, tick_dt,
+            w.config, ev_solve, terrain, gravity, water_y_d, substeps, bias_iters, joint_passes, h, tick_dt,
             links.view_of(), mut bodies.slice_mut(0u64, nb_all),
             mut impulses_push.slice_mut(0u64, n_links), mut impulses_twist.slice_mut(0u64, n_links),
             mut peak_push.slice_mut(0u64, n_links), mut peak_twist.slice_mut(0u64, n_links),
@@ -2544,14 +3201,14 @@ pub fn Physics.step_at(mut w: Physics, terrain: Terrain, water_y: f32, _tick: u3
                         p1: bodies[fi].p, q1: bodies[fi].q, v1: bodies[fi].v, w1: bodies[fi].w,
                     }
                     let half_h = 0.5 * h
-                    bodies[i].kick_free(gravity, terrain, water_y_d, half_h)?
+                    bodies[i].kick_free_in(ev_solve, gravity, terrain, water_y_d, half_h)?
                     bodies[i].drift_in_frame(fm, h)?
-                    bodies[i].kick_free(gravity, terrain, water_y_d, half_h)?
+                    bodies[i].kick_free_in(ev_solve, gravity, terrain, water_y_d, half_h)?
                 } else if !bodies[i].sleeping {
                     let half_h = 0.5 * h
-                    bodies[i].kick_free(gravity, terrain, water_y_d, half_h)?
+                    bodies[i].kick_free_in(ev_solve, gravity, terrain, water_y_d, half_h)?
                     bodies[i].drift_free(h)?
-                    bodies[i].kick_free(gravity, terrain, water_y_d, half_h)?
+                    bodies[i].kick_free_in(ev_solve, gravity, terrain, water_y_d, half_h)?
                 }
             }
         }
@@ -2562,9 +3219,9 @@ pub fn Physics.step_at(mut w: Physics, terrain: Terrain, water_y: f32, _tick: u3
                 if slot[i] != NONE_U32 || bodies[i].sleeping { continue }
                 for _ in 0u64..substeps {
                     let half_h = 0.5 * h
-                    bodies[i].kick_free(gravity, terrain, water_y_d, half_h)?
+                    bodies[i].kick_free_in(ev_solve, gravity, terrain, water_y_d, half_h)?
                     bodies[i].drift_free(h)?
-                    bodies[i].kick_free(gravity, terrain, water_y_d, half_h)?
+                    bodies[i].kick_free_in(ev_solve, gravity, terrain, water_y_d, half_h)?
                 }
             } else if bodies[i].kind is .Kinematic {
                 for _ in 0u64..substeps {
@@ -2574,10 +3231,28 @@ pub fn Physics.step_at(mut w: Physics, terrain: Terrain, water_y: f32, _tick: u3
         }
     }
 
+    // Post-solve `alone` check (matching `constraints.rs:3060`) before deferred checks
+    if is_partial {
+        let reached = Vec.new<u32>()
+        for mi in 0u64..mobile_ivs.len() {
+            let idx = mobile_ivs[mi].index
+            let r = bodies[idx]
+            let eb = rigid_bounds(w.entries.view_of(), r).grow(PHYS_MARGIN)
+            w.sleep_groups.reach(eb, 0.0, mut reached)
+        }
+        if !reached.is_empty() {
+            for ri in 0u64..reached.len() {
+                w.sleep_groups.include_body(reached[ri])
+            }
+            return .Ok(false)
+        }
+    }
+
     // Deferred sensor and kinematic checks
+    let ev_post = w.entries.view_of()
     for k in 0u64..pending_sensors.len() {
         let pair = pending_sensors[k]
-        let p = patch_at_pair(bodies.view_of(), terrain, pair.a, pair.b, PHYS_MARGIN)
+        let p = patch_at_pair(ev_post, bodies.view_of(), terrain, pair.a, pair.b, PHYS_MARGIN)
         if p.deepest_feature() is .Some((c, feat)) {
             if c.gap <= PHYS_MARGIN {
                 let (vn, vt) = relative_speeds(bodies[pair.a], bodies[pair.b], c)
@@ -2587,7 +3262,7 @@ pub fn Physics.step_at(mut w: Physics, terrain: Terrain, water_y: f32, _tick: u3
     }
     for k in 0u64..pending_kinematic.len() {
         let pair = pending_kinematic[k]
-        let p = patch_at_pair(bodies.view_of(), terrain, pair.a, pair.b, PHYS_MARGIN)
+        let p = patch_at_pair(ev_post, bodies.view_of(), terrain, pair.a, pair.b, PHYS_MARGIN)
         if p.deepest_feature() is .Some((c, feat)) {
             if c.gap <= PHYS_MARGIN {
                 let (vn, vt) = relative_speeds(bodies[pair.a], bodies[pair.b], c)
@@ -2649,7 +3324,7 @@ pub fn Physics.step_at(mut w: Physics, terrain: Terrain, water_y: f32, _tick: u3
     let quiet = Vec.with_capacity<u16>(nb_all)
     for i in 0u64..nb_all {
         let is_h = !held_sleep.is_empty() && held_sleep[i]
-        quiet.push(bodies[i].quiet_ticks(bodies.view_of(), gravity, is_h))
+        quiet.push(bodies[i].quiet_ticks_in(ev_post, bodies.view_of(), gravity, is_h))
     }
     while true {
         let ch = false
@@ -2673,11 +3348,8 @@ pub fn Physics.step_at(mut w: Physics, terrain: Terrain, water_y: f32, _tick: u3
         if !ch { break }
     }
 
-    // 12. Joint impulses & break events
-    let new_joint_impulses = Vec.with_capacity<[f32; 6]>(w.config.joints.len())
-    for _ in 0u64..w.config.joints.len() {
-        new_joint_impulses.push([0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32])
-    }
+    // 12. Joint impulses & break events (only active joints on partial ticks)
+    let active_joint_impulses = Vec.with_capacity<[f32; 6]>(n_links)
     let broken = Vec.new<JointBreakEvent>()
     let inv_h = 1.0 / h
     for li in 0u64..n_links {
@@ -2685,7 +3357,7 @@ pub fn Physics.step_at(mut w: Physics, terrain: Terrain, water_y: f32, _tick: u3
         let p3 = arr_f32(impulses_push[li])
         let t3 = arr_f32(impulses_twist[li])
         let stored: [f32; 6] = [p3[0u64], p3[1u64], p3[2u64], t3[0u64], t3[1u64], t3[2u64]]
-        new_joint_impulses[ji] = stored
+        active_joint_impulses.push(stored)
         let j = w.config.joints[ji]
         if j.break_force is .None && j.break_torque is .None { continue }
         let end_force = vec3_d(p3).length() * inv_h
@@ -2704,60 +3376,176 @@ pub fn Physics.step_at(mut w: Physics, terrain: Terrain, water_y: f32, _tick: u3
         }
     }
 
-    // 13. Build canonical sorted contact events (Begin / Stay / End)
-    // Order `seen` by `(a_id, b_id)` string order (remember `@terrain` ASCII 64 sorts before `'a'`..`'z'`)!
+    // 13. Validate all staged poses transactionally BEFORE preparing outputs / publishing
+    for i in 0u64..end {
+        let r = bodies[i]
+        if r.enabled && !(r.kind is .Static) {
+            let pv = r.v
+            let pw = r.w
+            check_body_state(ev_post[r.entry_idx.to_u64()].id, r.origin(), r.q, mut pv, mut pw)?
+            bodies[i].v = pv
+            bodies[i].w = pw
+        }
+    }
+
+    // Stage outputs before mutating `w.entries` so `entry_stays` can compare old vs new
+    let out_poses = Vec.with_capacity<Option<Pose>>(end)
+    let out_lifts = Vec.with_capacity<Option<f32>>(end)
+    let out_frame_motions = Vec.with_capacity<Option<([f32; 3], [f32; 3])>>(end)
+    let new_sleeping = Vec.with_capacity<bool>(end)
+    let new_has_frame = Vec.with_capacity<bool>(end)
+    let busy: u64 = 0u64
+    for i in 0u64..end {
+        let gi = list[i].to_u64()
+        let r = bodies[i]
+        new_has_frame.push(w.entries[gi].pose.frame is .Some(_))
+        if r.enabled && !(r.kind is .Static) {
+            let qi = quiet[i]
+            let sleeping = qi >= SLEEP_TICKS
+            new_sleeping.push(sleeping)
+            let moves_b = if r.is_dynamic() {
+                !sleeping
+            } else {
+                !dvec3_is_zero(r.v) || !dvec3_is_zero(r.w)
+            }
+            if moves_b { busy += 1u64 }
+            let support: Option<str> = if r.has_support {
+                let se = bodies[r.support_idx].entry_idx
+                if se == NONE_U32 { .Some(GROUND_ID) } else { .Some(ev_post[se.to_u64()].id.clone()) }
+            } else {
+                .None
+            }
+            let frame_opt: Option<str> = match w.entries[gi].pose.frame { .Some(s) => .Some(s.clone()), .None => .None }
+            let pv = r.v
+            let pw = r.w
+            hold_vec(mut pv, MAX_SPEED)
+            hold_vec(mut pw, MAX_SPIN)
+            let new_t = vector_snap(r.origin())
+            let new_r = rotation_snap(r.q)
+            let m_slot = local_mover[i]
+            let pose = Pose {
+                translation: new_t
+                rotation: new_r
+                velocity: if sleeping { [0.0f32, 0.0f32, 0.0f32] } else { vector_snap(pv) }
+                angular_velocity: if sleeping { [0.0f32, 0.0f32, 0.0f32] } else { vector_snap(pw) }
+                enabled: true
+                sleeping: sleeping
+                grounded: r.has_support
+                support: move support
+                frame: move frame_opt
+                movement: if m_slot != NONE_U32 { .Some(mover_results[m_slot.to_u64()].clone_movement()) } else { .None }
+            }
+            if m_slot != NONE_U32 {
+                let m = mover_results[m_slot.to_u64()]
+                pose.translation = m.translation
+                if m.rotation is .Some(mr) { pose.rotation = mr }
+                pose.grounded = m.grounded
+                pose.support = match m.support { .Some(s) => .Some(s.clone()), .None => .None }
+                pose.velocity = [0.0f32, 0.0f32, 0.0f32]
+                pose.angular_velocity = [0.0f32, 0.0f32, 0.0f32]
+            }
+            if w.entries[gi].target is .Some((dest, orient)) {
+                pose.translation = dest
+                pose.rotation = orient
+                pose.velocity = [0.0f32, 0.0f32, 0.0f32]
+                pose.angular_velocity = [0.0f32, 0.0f32, 0.0f32]
+            }
+            out_poses.push(.Some(move pose))
+            out_lifts.push(if sleeping { r.lift } else { .None })
+            out_frame_motions.push(match r.frame {
+                .Some(fi) => {
+                    if r.enabled && r.is_dynamic() && !sleeping {
+                        let f = bodies[fi]
+                        let v_f = f.v.add(f.w.cross(r.p.sub(f.p)))
+                        .Some((vector_snap(v_f), vector_snap(f.w)))
+                    } else {
+                        .None
+                    }
+                }
+                .None => .None
+            })
+        } else {
+            new_sleeping.push(w.entries[gi].pose.sleeping)
+            out_poses.push(.None)
+            out_lifts.push(w.entries[gi].lift)
+            out_frame_motions.push(.None)
+        }
+    }
+
+    let idle = end - busy
+    let terrain_ok = terrain.brushes.is_empty() && (terrain.field is .None)
+    let want_find = !w.callbacks_consumed && terrain_ok && w.sleep_watch.due(idle, busy, n_entries)
+    let track_notes = want_find || is_partial
+    let changed = Vec.new<bool>()
+    if want_find {
+        for _ in 0u64..nb_all { changed.push(false) }
+    }
+    let lost = false
+
+    // 14. Build canonical sorted contact events (Begin / Stay / End)
+    let ev_events = w.entries.view_of()
     let ground_slot: u64 = 0u64
-    while ground_slot < end && pe_codec.cmp_str_bytes(bodies[ground_slot].id, GROUND_ID) is .Less {
+    while ground_slot < end && pe_codec.cmp_str_bytes(ev_events[bodies[ground_slot].entry_idx.to_u64()].id, GROUND_ID) is .Less {
         ground_slot += 1u64
     }
     let ground_rank = 2u64 * ground_slot
     let order = Vec.with_capacity<u64>(seen.len())
     for k in 0u64..seen.len() { order.push(k) }
-    // Shell sort `order` by `(pair.a, b_rank)`
     let n_ord = order.len()
     if n_ord > 1u64 {
-        let gap: u64 = n_ord / 2u64
-        while gap > 0u64 {
-            for i in gap..n_ord {
-                let tmp = order[i]
-                let tp = seen[tmp].pair
-                let tr_b = if tp.b == end { ground_rank } else { 2u64 * tp.b + 1u64 }
-                let j = i
-                while j >= gap {
-                    let prev_p = seen[order[j - gap]].pair
-                    let pr_b = if prev_p.b == end { ground_rank } else { 2u64 * prev_p.b + 1u64 }
-                    if prev_p.a > tp.a || (prev_p.a == tp.a && pr_b > tr_b) {
-                        order[j] = order[j - gap]
-                        j -= gap
-                    } else {
-                        break
-                    }
-                }
-                order[j] = tmp
+        let seen_v = seen.view_of()
+        std.slice.sort_unstable_by(mut order.slice_mut(0u64, n_ord), |x, y| {
+            let px = seen_v[x].pair
+            let py = seen_v[y].pair
+            if px.a < py.a {
+                Ordering.Less
+            } else if px.a > py.a {
+                Ordering.Greater
+            } else {
+                let rx = if px.b == end { ground_rank } else { 2u64 * px.b + 1u64 }
+                let ry = if py.b == end { ground_rank } else { 2u64 * py.b + 1u64 }
+                if rx < ry { Ordering.Less } else if rx > ry { Ordering.Greater } else { Ordering.Equal }
             }
-            gap /= 2u64
+        })
+    }
+
+    let prev_active_idx = Vec.new<u64>()
+    if is_partial {
+        for k in 0u64..w.sleep_groups.active_events.len() {
+            let ei = w.sleep_groups.active_events[k].to_u64()
+            if !(w.events[ei].phase is .End) { prev_active_idx.push(ei) }
+        }
+    } else {
+        for i in 0u64..w.events.len() {
+            if !(w.events[i].phase is .End) { prev_active_idx.push(i) }
         }
     }
 
-    let prev_active = Vec.new<ContactEvent>()
-    for i in 0u64..w.events.len() {
-        if !(w.events[i].phase is .End) { prev_active.push(w.events[i].clone_event()) }
-    }
     let p_cur: u64 = 0u64
-    let new_events = Vec.with_capacity<ContactEvent>(order.len() + prev_active.len())
+    let new_events = Vec.with_capacity<ContactEvent>(order.len() + prev_active_idx.len())
+    let new_event_owners = Vec.new<u32>()
     for oi in 0u64..n_ord {
         let obs = seen[order[oi]]
-        let a_id = bodies[obs.pair.a].id
-        let b_id = bodies[obs.pair.b].id
-        while p_cur < prev_active.len() {
-            let pe = prev_active[p_cur]
-            let c1 = pe_codec.cmp_str_bytes(pe.a, a_id)
-            let lt = match c1 {
-                .Less => true
-                .Greater => false
-                .Equal => pe_codec.cmp_str_bytes(pe.b, b_id) is .Less
+        let a_id = ev_events[bodies[obs.pair.a].entry_idx.to_u64()].id
+        let b_is_ground = bodies[obs.pair.b].entry_idx == NONE_U32
+        let b_id = if b_is_ground { GROUND_ID } else { ev_events[bodies[obs.pair.b].entry_idx.to_u64()].id }
+        while p_cur < prev_active_idx.len() {
+            let pe = w.events[prev_active_idx[p_cur]]
+            if !(cmp_pair_str(pe.a, pe.b, a_id, b_id) is .Less) { break }
+            if track_notes {
+                let ia = find_rigid_by_id(ev_events, bodies.view_of(), end, pe.a)
+                let ib = find_rigid_by_id(ev_events, bodies.view_of(), end, pe.b)
+                if want_find { changed[ia] = true; changed[ib] = true }
+                let ow = if ia < end && !(bodies[ia].kind is .Static) {
+                    list[ia]
+                } else if ib < end && !(bodies[ib].kind is .Static) {
+                    list[ib]
+                } else {
+                    lost = true
+                    NONE_U32
+                }
+                new_event_owners.push(ow)
             }
-            if !lt { break }
             new_events.push(ContactEvent {
                 a: pe.a.clone(), b: pe.b.clone(), phase: .End, sensor: pe.sensor,
                 point: pe.point, normal: pe.normal,
@@ -2770,17 +3558,22 @@ pub fn Physics.step_at(mut w: Physics, terrain: Terrain, water_y: f32, _tick: u3
             p_cur += 1u64
         }
         let is_stay = false
-        if p_cur < prev_active.len() && prev_active[p_cur].a == a_id && prev_active[p_cur].b == b_id {
-            is_stay = true
-            p_cur += 1u64
+        let matched_ei: u64 = 0u64
+        if p_cur < prev_active_idx.len() {
+            let pe = w.events[prev_active_idx[p_cur]]
+            if pe.a == a_id && pe.b == b_id {
+                is_stay = true
+                matched_ei = prev_active_idx[p_cur]
+                p_cur += 1u64
+            }
         }
-        let sa: Option<str> = match bodies[obs.pair.a].surface { .Some(s) => .Some(s.clone()), .None => .None }
+        let sa: Option<str> = match ev_events[bodies[obs.pair.a].entry_idx.to_u64()].body.surface { .Some(s) => .Some(s.clone()), .None => .None }
         let sb: Option<str> = if obs.pair.b == end {
             match w.config.terrain_surface { .Some(s) => .Some(s.clone()), .None => .None }
         } else {
-            match bodies[obs.pair.b].surface { .Some(s) => .Some(s.clone()), .None => .None }
+            match ev_events[bodies[obs.pair.b].entry_idx.to_u64()].body.surface { .Some(s) => .Some(s.clone()), .None => .None }
         }
-        new_events.push(ContactEvent {
+        let ev = ContactEvent {
             a: a_id.clone(), b: b_id.clone()
             phase: if is_stay { .Stay } else { .Begin }
             sensor: obs.sensor
@@ -2794,10 +3587,43 @@ pub fn Physics.step_at(mut w: Physics, terrain: Terrain, water_y: f32, _tick: u3
             part_a: if obs.feature.part_a == 0xffffffffu32 { .None } else { .Some(obs.feature.part_a.to_u16()) }
             part_b: if obs.feature.part == 0xffffffffu32 { .None } else { .Some(obs.feature.part.to_u16()) }
             surface_a: move sa, surface_b: move sb,
-        })
+        }
+        if track_notes {
+            if want_find {
+                let same_ev = is_stay && event_stays(w.events[matched_ei], ev)
+                if !same_ev {
+                    changed[obs.pair.a] = true
+                    changed[obs.pair.b] = true
+                }
+            }
+            let ow = if obs.pair.a < end && !(bodies[obs.pair.a].kind is .Static) {
+                list[obs.pair.a]
+            } else if obs.pair.b < end && !(bodies[obs.pair.b].kind is .Static) {
+                list[obs.pair.b]
+            } else {
+                lost = true
+                NONE_U32
+            }
+            new_event_owners.push(ow)
+        }
+        new_events.push(move ev)
     }
-    while p_cur < prev_active.len() {
-        let pe = prev_active[p_cur]
+    while p_cur < prev_active_idx.len() {
+        let pe = w.events[prev_active_idx[p_cur]]
+        if track_notes {
+            let ia = find_rigid_by_id(ev_events, bodies.view_of(), end, pe.a)
+            let ib = find_rigid_by_id(ev_events, bodies.view_of(), end, pe.b)
+            if want_find { changed[ia] = true; changed[ib] = true }
+            let ow = if ia < end && !(bodies[ia].kind is .Static) {
+                list[ia]
+            } else if ib < end && !(bodies[ib].kind is .Static) {
+                list[ib]
+            } else {
+                lost = true
+                NONE_U32
+            }
+            new_event_owners.push(ow)
+        }
         new_events.push(ContactEvent {
             a: pe.a.clone(), b: pe.b.clone(), phase: .End, sensor: pe.sensor,
             point: pe.point, normal: pe.normal,
@@ -2810,7 +3636,7 @@ pub fn Physics.step_at(mut w: Physics, terrain: Terrain, water_y: f32, _tick: u3
         p_cur += 1u64
     }
 
-    // 14. Collect canonical sorted warm-start manifolds
+    // 15. Collect canonical sorted warm-start manifolds & diff against previous
     let next_manifolds = Vec.with_capacity<CachedManifold>(dormant_manifolds.len() + nt)
     for i in 0u64..dormant_manifolds.len() { next_manifolds.push(dormant_manifolds[i].clone_manifold()) }
     for i in 0u64..nt {
@@ -2818,97 +3644,235 @@ pub fn Physics.step_at(mut w: Physics, terrain: Terrain, water_y: f32, _tick: u3
     }
     sort_manifolds(mut next_manifolds)
 
-    // 15. Validate all staged poses transactionally BEFORE publishing back to `w.entries`
-    for i in 0u64..n_entries {
-        let r = bodies[i]
-        if r.enabled && !(r.kind is .Static) {
-            let pv = r.v
-            let pw = r.w
-            check_body_state(r.id, r.origin(), r.q, mut pv, mut pw)?
-            bodies[i].v = pv
-            bodies[i].w = pw
-        }
-    }
-    for i in 0u64..n_entries {
-        let r = bodies[i]
-        if r.enabled && !(r.kind is .Static) {
-            let qi = quiet[i]
-            let sleeping = qi >= SLEEP_TICKS
-            let support: Option<str> = if r.has_support { .Some(bodies[r.support_idx].id.clone()) } else { .None }
-            let frame_opt: Option<str> = match w.entries[i].pose.frame { .Some(s) => .Some(s.clone()), .None => .None }
-            let pv = r.v
-            let pw = r.w
-            hold_vec(mut pv, MAX_SPEED)
-            hold_vec(mut pw, MAX_SPIN)
-            let pose = Pose {
-                translation: vector_snap(r.origin())
-                rotation: rotation_snap(r.q)
-                velocity: if sleeping { [0.0f32, 0.0f32, 0.0f32] } else { vector_snap(pv) }
-                angular_velocity: if sleeping { [0.0f32, 0.0f32, 0.0f32] } else { vector_snap(pw) }
-                enabled: true
-                sleeping: sleeping
-                grounded: r.has_support
-                support: move support
-                frame: move frame_opt
-                movement: match moves[i] { .Some(m) => .Some(m.clone_movement()), .None => .None }
-            }
-            if moves[i] is .Some(m) {
-                pose.translation = m.translation
-                if m.rotation is .Some(mr) { pose.rotation = mr }
-                pose.grounded = m.grounded
-                pose.support = match m.support { .Some(s) => .Some(s.clone()), .None => .None }
-                pose.velocity = [0.0f32, 0.0f32, 0.0f32]
-                pose.angular_velocity = [0.0f32, 0.0f32, 0.0f32]
-            }
-            if w.entries[i].target is .Some((dest, orient)) {
-                pose.translation = dest
-                pose.rotation = orient
-                pose.velocity = [0.0f32, 0.0f32, 0.0f32]
-                pose.angular_velocity = [0.0f32, 0.0f32, 0.0f32]
-            }
-            w.entries[i].pose = move pose
-            w.entries[i].quiet = qi
-            w.entries[i].lift = if sleeping { r.lift } else { .None }
-            w.entries[i].frame_motion = match r.frame {
-                .Some(fi) => {
-                    if r.enabled && r.is_dynamic() && !sleeping {
-                        let f = bodies[fi]
-                        let v_f = f.v.add(f.w.cross(r.p.sub(f.p)))
-                        .Some((vector_snap(v_f), vector_snap(f.w)))
-                    } else {
-                        .None
-                    }
+    let new_mf_owners = Vec.new<u32>()
+    if track_notes {
+        let prev_mf_len = if is_partial { w.sleep_groups.active_manifolds.len() } else { w.contact_impulses.len() }
+        let pm_cur: u64 = 0u64
+        for ni in 0u64..next_manifolds.len() {
+            let m = next_manifolds[ni]
+            while pm_cur < prev_mf_len {
+                let old_idx = if is_partial { w.sleep_groups.active_manifolds[pm_cur].to_u64() } else { pm_cur }
+                let old = w.contact_impulses[old_idx]
+                if !(cmp_pair_str(old.a, old.b, m.a, m.b) is .Less) { break }
+                if want_find {
+                    changed[find_rigid_by_id(ev_events, bodies.view_of(), end, old.a)] = true
+                    changed[find_rigid_by_id(ev_events, bodies.view_of(), end, old.b)] = true
                 }
-                .None => .None
+                pm_cur += 1u64
             }
+            let ia = find_rigid_by_id(ev_events, bodies.view_of(), end, m.a)
+            let ib = find_rigid_by_id(ev_events, bodies.view_of(), end, m.b)
+            let matched = false
+            let stays = false
+            if pm_cur < prev_mf_len {
+                let old_idx = if is_partial { w.sleep_groups.active_manifolds[pm_cur].to_u64() } else { pm_cur }
+                let old = w.contact_impulses[old_idx]
+                if old.a == m.a && old.b == m.b {
+                    matched = true
+                    if want_find { stays = manifold_stays(old, m) }
+                    pm_cur += 1u64
+                }
+            }
+            if want_find && (!matched || !stays) {
+                changed[ia] = true
+                changed[ib] = true
+            }
+            let ow = if ia < end && !(bodies[ia].kind is .Static) {
+                list[ia]
+            } else if ib < end && !(bodies[ib].kind is .Static) {
+                list[ib]
+            } else {
+                lost = true
+                NONE_U32
+            }
+            new_mf_owners.push(ow)
         }
-        w.entries[i].force = [0.0f32, 0.0f32, 0.0f32]
-        w.entries[i].torque = [0.0f32, 0.0f32, 0.0f32]
-        w.entries[i].target = .None
-        w.entries[i].controller = .None
+        while pm_cur < prev_mf_len {
+            let old_idx = if is_partial { w.sleep_groups.active_manifolds[pm_cur].to_u64() } else { pm_cur }
+            let old = w.contact_impulses[old_idx]
+            if want_find {
+                changed[find_rigid_by_id(ev_events, bodies.view_of(), end, old.a)] = true
+                changed[find_rigid_by_id(ev_events, bodies.view_of(), end, old.b)] = true
+            }
+            pm_cur += 1u64
+        }
     }
 
-    w.events = move new_events
-    w.contact_impulses = move next_manifolds
+    // 16. Discover resting sleep groups when `SleepWatch` fires
+    let found_groups: Option<SleepGroups> = if want_find && !lost {
+        for i in 0u64..end {
+            let gi = list[i].to_u64()
+            if out_poses[i] is .Some(np) {
+                if !entry_stays(w.entries[gi], np, quiet[i], out_lifts[i]) {
+                    changed[i] = true
+                }
+            } else {
+                let e = w.entries[gi]
+                let zero_f = [0.0f32, 0.0f32, 0.0f32]
+                let same_static = std.f32.to_bits(e.force[0u64]) == std.f32.to_bits(zero_f[0u64])
+                    && std.f32.to_bits(e.force[1u64]) == std.f32.to_bits(zero_f[1u64])
+                    && std.f32.to_bits(e.force[2u64]) == std.f32.to_bits(zero_f[2u64])
+                    && std.f32.to_bits(e.torque[0u64]) == std.f32.to_bits(zero_f[0u64])
+                    && std.f32.to_bits(e.torque[1u64]) == std.f32.to_bits(zero_f[1u64])
+                    && std.f32.to_bits(e.torque[2u64]) == std.f32.to_bits(zero_f[2u64])
+                    && (e.target is .None)
+                    && (e.controller is .None)
+                    && (e.frame_motion is .None)
+                    && (e.pose.movement is .None)
+                if !same_static {
+                    changed[i] = true
+                }
+            }
+        }
+        for li in 0u64..n_links {
+            let lk = links[li]
+            let ji = lk.joint_idx
+            let same_j = if ji < w.joint_impulses.len() {
+                same_f32_6(w.joint_impulses[ji], active_joint_impulses[li])
+            } else {
+                false
+            }
+            if !same_j {
+                changed[lk.a] = true
+                changed[lk.b] = true
+            }
+        }
+        let rest_bounds = Vec.with_capacity<Bounds>(end)
+        let ev_rest = w.entries.view_of()
+        for i in 0u64..end {
+            let r = bodies[i]
+            let pad = if r.kind is .Static { PHYS_MARGIN } else { spec }
+            rest_bounds.push(rigid_bounds(ev_rest, r).grow(pad))
+        }
+        let sw = w.sleep_watch
+        let res = find_sleep_groups(
+            n_entries, list.view_of(), active_joints.view_of(),
+            bodies.view_of(), new_sleeping.view_of(), new_has_frame.view_of(),
+            changed.view_of(), rest_bounds.view_of(), seen.view_of(),
+            links.view_of(), patches.view_of(),
+            is_partial, w.sleep_groups, idle, mut sw, terrain, water_y,
+        )
+        w.sleep_watch = sw
+        move res
+    } else {
+        .None
+    }
+
+    // 17. Publish outputs back to `w.entries`, `w.events`, `w.contact_impulses`, `w.joint_impulses`
+    let resting_changed = false
+    for i in 0u64..end {
+        let gi = list[i].to_u64()
+        if out_poses[i] is .Some(np) {
+            if bodies[i].kind is .Dynamic {
+                let was_sleeping = w.entries[gi].pose.sleeping
+                let now_sleeping = np.sleeping
+                if was_sleeping != now_sleeping {
+                    resting_changed = true
+                } else if now_sleeping {
+                    let old_t = w.entries[gi].pose.translation
+                    let old_r = w.entries[gi].pose.rotation
+                    let new_t = np.translation
+                    let new_r = np.rotation
+                    if old_t[0u64] != new_t[0u64] || old_t[1u64] != new_t[1u64] || old_t[2u64] != new_t[2u64]
+                        || old_r[0u64] != new_r[0u64] || old_r[1u64] != new_r[1u64]
+                        || old_r[2u64] != new_r[2u64] || old_r[3u64] != new_r[3u64]
+                    {
+                        resting_changed = true
+                    }
+                }
+            }
+            w.entries[gi].pose = np.clone_pose()
+            w.entries[gi].quiet = quiet[i]
+            w.entries[gi].lift = out_lifts[i]
+            w.entries[gi].frame_motion = out_frame_motions[i]
+        }
+        w.entries[gi].force = [0.0f32, 0.0f32, 0.0f32]
+        w.entries[gi].torque = [0.0f32, 0.0f32, 0.0f32]
+        w.entries[gi].target = .None
+        w.entries[gi].controller = .None
+    }
+
     if w.config.joints.is_empty() {
         w.joint_impulses.clear()
+    } else if is_partial {
+        while w.joint_impulses.len() < w.config.joints.len() {
+            w.joint_impulses.push([0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32])
+        }
+        for li in 0u64..n_links {
+            w.joint_impulses[links[li].joint_idx] = active_joint_impulses[li]
+        }
     } else {
+        let new_joint_impulses = Vec.with_capacity<[f32; 6]>(w.config.joints.len())
+        for _ in 0u64..w.config.joints.len() {
+            new_joint_impulses.push([0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32])
+        }
+        for li in 0u64..n_links {
+            new_joint_impulses[links[li].joint_idx] = active_joint_impulses[li]
+        }
         w.joint_impulses = move new_joint_impulses
     }
-    w.broken_joints = move broken
-    for i in 0u64..w.broken_joints.len() {
-        let brk = w.broken_joints[i]
-        w.config.joints[brk.index].enabled = false
-        if brk.index < w.joint_impulses.len() {
-            w.joint_impulses[brk.index] = [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+
+    if is_partial {
+        w.sleep_groups.age += 1u32
+        merge_partial_events(mut w.sleep_groups, mut w.events, move new_events, new_event_owners.view_of())
+        merge_partial_manifolds(mut w.sleep_groups, mut w.contact_impulses, move next_manifolds, new_mf_owners.view_of())
+        match found_groups {
+            .Some(fg) => {
+                let next_g = move fg
+                let eo = Vec.with_capacity<u32>(w.sleep_groups.event_owners.len())
+                for k in 0u64..w.sleep_groups.event_owners.len() { eo.push(w.sleep_groups.event_owners[k]) }
+                let mo = Vec.with_capacity<u32>(w.sleep_groups.manifold_owners.len())
+                for k in 0u64..w.sleep_groups.manifold_owners.len() { mo.push(w.sleep_groups.manifold_owners[k]) }
+                next_g.event_owners = move eo
+                next_g.manifold_owners = move mo
+                next_g.stale = true
+                next_g.refresh()
+                w.sleep_groups = move next_g
+                w.has_sleep_groups = true
+            }
+            .None => {}
         }
-        let (fa, ia) = w.find_body(brk.a)
-        if fa { w.entries[ia].quiet = 0u16; w.entries[ia].lift = .None; w.entries[ia].pose.sleeping = false }
-        let (fb, ib) = w.find_body(brk.b)
-        if fb { w.entries[ib].quiet = 0u16; w.entries[ib].lift = .None; w.entries[ib].pose.sleeping = false }
+    } else {
+        w.events = move new_events
+        w.contact_impulses = move next_manifolds
+        match found_groups {
+            .Some(fg) => {
+                let next_g = move fg
+                next_g.event_owners = move new_event_owners
+                next_g.manifold_owners = move new_mf_owners
+                next_g.stale = true
+                next_g.refresh()
+                w.sleep_groups = move next_g
+                w.has_sleep_groups = true
+            }
+            .None => {}
+        }
     }
+
+    w.broken_joints = move broken
+    if !w.broken_joints.is_empty() {
+        for i in 0u64..w.broken_joints.len() {
+            let brk = w.broken_joints[i]
+            w.config.joints[brk.index].enabled = false
+            if brk.index < w.joint_impulses.len() {
+                w.joint_impulses[brk.index] = [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+            }
+            let (fa, ia) = w.find_body(brk.a)
+            if fa {
+                if w.entries[ia].pose.sleeping { resting_changed = true }
+                w.entries[ia].quiet = 0u16; w.entries[ia].lift = .None; w.entries[ia].pose.sleeping = false
+            }
+            let (fb, ib) = w.find_body(brk.b)
+            if fb {
+                if w.entries[ib].pose.sleeping { resting_changed = true }
+                w.entries[ib].quiet = 0u16; w.entries[ib].lift = .None; w.entries[ib].pose.sleeping = false
+            }
+        }
+        w.forget_sleep_groups()
+    }
+    if resting_changed { w.resting_bvh_valid = false }
     w.callbacks_consumed = false
-    .Ok(())
+    .Ok(true)
 }
 
 /// Steps physics with a live `pe_plugin.WaterField` driving buoyancy on buoyant bodies.
@@ -2919,6 +3883,7 @@ pub fn Physics.step_at_with_water<W: pe_plugin.WaterField>(
     tick: u32,
     field: W,
 ) -> Result<(), str> {
+    w.forget_sleep_groups()
     let gravity = vec3_d(w.config.gravity)
     let dt = 1.0 / HZ.to_f64()
     let seconds = (tick.to_f32() - 0.5f32) / HZ.to_f32()
@@ -2929,7 +3894,7 @@ pub fn Physics.step_at_with_water<W: pe_plugin.WaterField>(
                 let q = quat_d(e.pose.rotation)
                 let inv_i = if !e.body.lock_rotation { inv_inertia_world(q, e.moments, e.body.inertia_orientation) } else { pe_math.DMat3.zero() }
                 Rigid {
-                    id: e.id.clone(), kind: e.body.kind, shape: e.body.shape.clone_shape(), mesh_tree: .None,
+                    id: e.id.clone(), entry_idx: NONE_U32, kind: e.body.kind, shape: e.body.shape.clone_shape(), mesh_tree: .None,
                     sensor: e.body.sensor, layer: e.body.layer, mask: e.body.mask, group: e.body.group,
                     terrain_on: e.body.terrain, friction: e.body.friction, restitution: e.body.restitution,
                     gravity_scale: e.body.gravity_scale, linear_damping: e.body.linear_damping,

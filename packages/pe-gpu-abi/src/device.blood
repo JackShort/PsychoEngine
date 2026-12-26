@@ -262,6 +262,7 @@ pub fn CommandEncoder.draw(mut e: CommandEncoder, vertices: u32, instances: u32,
     e.stream.draw_calls += 1u32
 }
 
+@inline(always)
 pub fn CommandEncoder.draw_indexed(
     mut e: CommandEncoder,
     indices: u32,
@@ -270,12 +271,7 @@ pub fn CommandEncoder.draw_indexed(
     base_vertex: i32,
     first_instance: u32,
 ) {
-    e.stream.push_hdr(OP_DRAW_INDEXED, 5u32)
-    e.stream.push_word(indices)
-    e.stream.push_word(instances)
-    e.stream.push_word(first_index)
-    e.stream.push_word(base_vertex.to_u32())
-    e.stream.push_word(first_instance)
+    e.stream.push_cmd5(OP_DRAW_INDEXED, indices, instances, first_index, base_vertex.to_u32(), first_instance)
     e.stream.draw_calls += 1u32
 }
 
@@ -822,18 +818,22 @@ fn GpuDevice.splice(mut d: GpuDevice, enc: CommandEncoder) -> gpu.Fence fails { 
     // Splice the commands, then move the payload offsets of those that carry one
     let base: u64 = d.stream.cmds.len()
     d.stream.cmds.append_copy(enc.stream.cmds)
-    let n: u64 = d.stream.cmds.len()
-    let ip: u64 = base
-    while ip < n {
-        let hdr = d.stream.cmds[ip]
-        let op = hdr & 0xffffu32
-        let at: u64 = if op == OP_BEGIN_RENDER_PASS { 10u64 }
-            else if op == OP_BEGIN_COMPUTE_PASS || op == OP_WIDE_RENDER_PASS || op == OP_WIDE_COMPUTE_PASS { 1u64 }
-            else if op == OP_WRITE_BUFFER { 3u64 }
-            else if op == OP_WRITE_TEXTURE { 8u64 }
-            else { 0u64 }
-        if at != 0u64 { d.stream.cmds[ip + at] += pay_delta }
-        ip += (hdr >> 16u32).to_u64()
+    if pay_delta != 0u32 {
+        let n: u64 = d.stream.cmds.len()
+        let dst = d.stream.cmds.items.slice_mut(base, n)
+        let len = n - base
+        let ip: u64 = 0u64
+        while ip < len {
+            let hdr = dst[ip]
+            let op = hdr & 0xffffu32
+            let at: u64 = if op == OP_BEGIN_RENDER_PASS { 10u64 }
+                else if op == OP_BEGIN_COMPUTE_PASS || op == OP_WIDE_RENDER_PASS || op == OP_WIDE_COMPUTE_PASS { 1u64 }
+                else if op == OP_WRITE_BUFFER { 3u64 }
+                else if op == OP_WRITE_TEXTURE { 8u64 }
+                else { 0u64 }
+            if at != 0u64 { dst[ip + at] += pay_delta }
+            ip += (hdr >> 16u32).to_u64()
+        }
     }
     d.stream.cmd_count += enc.stream.cmd_count
     d.stream.draw_calls += enc.stream.draw_calls

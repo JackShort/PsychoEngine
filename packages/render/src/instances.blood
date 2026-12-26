@@ -82,15 +82,25 @@ pub fn FrustumPlanes.from_clip(clip: pe_math.Mat4) -> FrustumPlanes {
     }
 }
 
+@inline(always)
 @deterministic
 pub fn FrustumPlanes.contains_sphere(fp: FrustumPlanes, center: pe_math.Vec3, radius: f32) -> bool {
     if !fp.valid { return true }
-    let r = pe_math.f32_max(radius, 0.0f32)
-    for i in 0u64..6u64 {
-        let p = fp.planes[i]
-        let dist = ((p.x * center.x + p.y * center.y) + p.z * center.z) + p.w
-        if dist < -r { return false }
-    }
+    let r = if radius > 0.0f32 { radius } else { 0.0f32 }
+    let nr = -r
+    let cx = center.x; let cy = center.y; let cz = center.z
+    let p0 = fp.planes[0u64]
+    if ((p0.x * cx + p0.y * cy) + p0.z * cz) + p0.w < nr { return false }
+    let p1 = fp.planes[1u64]
+    if ((p1.x * cx + p1.y * cy) + p1.z * cz) + p1.w < nr { return false }
+    let p2 = fp.planes[2u64]
+    if ((p2.x * cx + p2.y * cy) + p2.z * cz) + p2.w < nr { return false }
+    let p3 = fp.planes[3u64]
+    if ((p3.x * cx + p3.y * cy) + p3.z * cz) + p3.w < nr { return false }
+    let p4 = fp.planes[4u64]
+    if ((p4.x * cx + p4.y * cy) + p4.z * cz) + p4.w < nr { return false }
+    let p5 = fp.planes[5u64]
+    if ((p5.x * cx + p5.y * cy) + p5.z * cz) + p5.w < nr { return false }
     true
 }
 
@@ -256,6 +266,7 @@ pub struct CullBatchResult {
     pub visible_order: Vec<u32>
 }
 
+@inline(always)
 @deterministic
 priv fn eval_cull_candidate(
     c: CullCandidate,
@@ -266,14 +277,33 @@ priv fn eval_cull_candidate(
 ) -> CullVerdict {
     let pad_r = c.radius + 0.25f32
     let vis = frustum.contains_sphere(c.center, pad_r)
-    let dsq = c.center.distance_squared(eye)
+    if !vis {
+        return CullVerdict {
+            visible: false
+            occluded: false
+            use_fine: false
+            distance_sq: 0.0f32
+            screen_px: 0.0f32
+            instance_id: c.instance_id
+            mesh_id: c.mesh_id
+            material_id: c.material_id
+            index_count: c.index_count
+            first_index: c.first_index
+            base_vertex: c.base_vertex
+        }
+    }
+    let dx = c.center.x - eye.x
+    let dy = c.center.y - eye.y
+    let dz = c.center.z - eye.z
+    let dsq = (dx * dx + dy * dy) + dz * dz
     let dist = std.f32.sqrt(dsq)
-    let denom = pe_math.f32_max(dist - 0.32f32 * c.radius, 0.1f32)
+    let raw_d = dist - 0.32f32 * c.radius
+    let denom = if raw_d > 0.1f32 { raw_d } else { 0.1f32 }
     let px = (c.radius * focal_px * 2.0f32) / denom
     let th = c.fine_threshold_px * (if compact { 1.34f32 } else { 1.0f32 })
-    let use_fine = vis && th > 0.0f32 && px >= th
+    let use_fine = th > 0.0f32 && px >= th
     CullVerdict {
-        visible: vis
+        visible: true
         occluded: false
         use_fine
         distance_sq: dsq
@@ -287,18 +317,32 @@ priv fn eval_cull_candidate(
     }
 }
 
-priv fn verdict_before(a: CullVerdict, b: CullVerdict) -> bool {
-    if a.material_id < b.material_id { return true }
-    if a.material_id > b.material_id { return false }
-    if a.mesh_id < b.mesh_id { return true }
-    if a.mesh_id > b.mesh_id { return false }
-    if a.distance_sq < b.distance_sq { return true }
-    if a.distance_sq > b.distance_sq { return false }
-    a.instance_id < b.instance_id
+@inline(always)
+@deterministic
+priv fn cull_f32_order_u32(v: f32) -> u32 {
+    let bits = std.f32.to_bits(v)
+    if (bits & 0x8000_0000u32) != 0u32 {
+        bits ^ 0xffff_ffffu32
+    } else {
+        bits ^ 0x8000_0000u32
+    }
+}
+
+priv fn verdict_cmp(a: CullVerdict, b: CullVerdict) -> std.Ordering {
+    if a.material_id < b.material_id { return .Less }
+    if a.material_id > b.material_id { return .Greater }
+    if a.mesh_id < b.mesh_id { return .Less }
+    if a.mesh_id > b.mesh_id { return .Greater }
+    if a.distance_sq < b.distance_sq { return .Less }
+    if a.distance_sq > b.distance_sq { return .Greater }
+    if a.instance_id < b.instance_id { return .Less }
+    if a.instance_id > b.instance_id { return .Greater }
+    .Equal
 }
 
 /// Deterministic parallel frustum culling & instanced draw batching powered by
 /// Venom's `std.sync.SimPool.par_chunks_mut` (`1T == 2T == 4T == 8T` bit-exact!).
+@overflow(wrap)
 pub fn cull_and_batch_instances_parallel(
     candidates: [CullCandidate],
     frustum: FrustumPlanes,
@@ -308,78 +352,228 @@ pub fn cull_and_batch_instances_parallel(
     compact: bool,
 ) -> CullBatchResult {
     let n = candidates.len()
-    let work = Vec.with_capacity<CullWorkItem>(n)
-    for i in 0u64..n {
-        let c = candidates[i]
-        work.push(CullWorkItem {
-            cand: c
-            verdict: CullVerdict {
-                visible: false, occluded: false, use_fine: false,
-                distance_sq: 0.0f32, screen_px: 0.0f32,
-                instance_id: c.instance_id, mesh_id: c.mesh_id, material_id: c.material_id,
-                index_count: c.index_count, first_index: c.first_index, base_vertex: c.base_vertex,
-            }
-        })
-    }
+    let visible_items = Vec.with_capacity<CullVerdict>(n)
+    let culled_count: u32 = 0u32
+    let occluded_count: u32 = 0u32
+    let fine_count: u32 = 0u32
+    let or_mat: u32 = 0u32
+    let or_mesh: u32 = 0u32
 
-    // Parallel per-instance frustum + LOD evaluation via Venom SimPool
-    if n >= 32u64 && std.sync.SimPool.configured_threads() > 1u64 {
+    // Parallel SimPool path only when workload amortizes thread synchronization (`n >= 8192`)
+    if n >= 8192u64 && std.sync.SimPool.configured_threads() > 1u64 {
+        let work = Vec.with_capacity<CullWorkItem>(n)
+        for i in 0u64..n {
+            let c = candidates[i]
+            work.push(CullWorkItem {
+                cand: c
+                verdict: CullVerdict {
+                    visible: false, occluded: false, use_fine: false,
+                    distance_sq: 0.0f32, screen_px: 0.0f32,
+                    instance_id: c.instance_id, mesh_id: c.mesh_id, material_id: c.material_id,
+                    index_count: c.index_count, first_index: c.first_index, base_vertex: c.base_vertex,
+                }
+            })
+        }
         let sl = work.items.slice_mut(0u64, n)
-        std.sync.SimPool.par_chunks_mut<CullWorkItem>(mut sl, 32u64, |_ci, mut chunk| {
+        std.sync.SimPool.par_chunks_mut<CullWorkItem>(mut sl, 512u64, |_ci, mut chunk| {
             for j in 0u64..chunk.len() {
                 chunk[j].verdict = eval_cull_candidate(chunk[j].cand, frustum, eye, focal_px, compact)
             }
         })
-    } else {
         for i in 0u64..n {
-            work[i].verdict = eval_cull_candidate(work[i].cand, frustum, eye, focal_px, compact)
-        }
-    }
-
-    // Optional Hi-Z occlusion check on frustum-visible survivors
-    let visible_items = Vec.with_capacity<CullVerdict>(n)
-    let culled_count = 0u32
-    let occluded_count = 0u32
-    let fine_count = 0u32
-    for i in 0u64..n {
-        let v = work[i].verdict
-        if !v.visible {
-            culled_count += 1u32
-        } else {
-            let occ = match hiz {
-                .Some(p) => p.is_occluded(work[i].cand.center, work[i].cand.radius + 0.25f32)
-                .None => false
-            }
-            if occ {
-                occluded_count += 1u32
+            let v = work[i].verdict
+            if !v.visible {
                 culled_count += 1u32
             } else {
-                if v.use_fine { fine_count += 1u32 }
-                visible_items.push(v)
+                let occ = match hiz {
+                    .Some(p) => p.is_occluded(work[i].cand.center, work[i].cand.radius + 0.25f32)
+                    .None => false
+                }
+                if occ {
+                    occluded_count += 1u32
+                    culled_count += 1u32
+                } else {
+                    if v.use_fine { fine_count += 1u32 }
+                    or_mat = or_mat | v.material_id
+                    or_mesh = or_mesh | v.mesh_id
+                    visible_items.push(v)
+                }
             }
         }
-    }
-
-    // Deterministic sort by (material_id, mesh_id, distance_sq, instance_id) for instanced batching
-    let vn = visible_items.len()
-    let si = 1u64
-    while si < vn {
-        let key = visible_items[si]
-        let sj = si
-        while sj > 0u64 && verdict_before(key, visible_items[sj - 1u64]) {
-            visible_items[sj] = visible_items[sj - 1u64]
-            sj -= 1u64
+    } else {
+        // Direct single-pass cull without intermediate `CullWorkItem` buffer or thread barrier
+        let has_hiz = hiz is .Some(_)
+        let focal2 = focal_px * 2.0f32
+        let compact_scale = if compact { 1.34f32 } else { 1.0f32 }
+        for i in 0u64..n {
+            let c = candidates[i]
+            let pad_r = c.radius + 0.25f32
+            if !frustum.contains_sphere(c.center, pad_r) {
+                culled_count += 1u32
+                continue
+            }
+            if has_hiz {
+                let occ = match hiz {
+                    .Some(p) => p.is_occluded(c.center, pad_r)
+                    .None => false
+                }
+                if occ {
+                    occluded_count += 1u32
+                    culled_count += 1u32
+                    continue
+                }
+            }
+            let dx = c.center.x - eye.x
+            let dy = c.center.y - eye.y
+            let dz = c.center.z - eye.z
+            let dsq = (dx * dx + dy * dy) + dz * dz
+            let dist = std.f32.sqrt(dsq)
+            let raw_d = dist - 0.32f32 * c.radius
+            let denom = if raw_d > 0.1f32 { raw_d } else { 0.1f32 }
+            let px = (c.radius * focal2) / denom
+            let th = c.fine_threshold_px * compact_scale
+            let use_fine = th > 0.0f32 && px >= th
+            if use_fine { fine_count += 1u32 }
+            or_mat = or_mat | c.material_id
+            or_mesh = or_mesh | c.mesh_id
+            visible_items.push(CullVerdict {
+                visible: true
+                occluded: false
+                use_fine
+                distance_sq: dsq
+                screen_px: px
+                instance_id: c.instance_id
+                mesh_id: c.mesh_id
+                material_id: c.material_id
+                index_count: c.index_count
+                first_index: c.first_index
+                base_vertex: c.base_vertex
+            })
         }
-        visible_items[sj] = key
-        si += 1u64
     }
 
-    // Coalesce contiguous identical (material_id, mesh_id) into instanced draw batches
-    let batches = Vec.with_capacity<InstancedBatch>(32u64)
-    let visible_order = Vec.with_capacity<u32>(vn)
+    let vn = visible_items.len()
+    let batch_cap = if vn < 512u64 { vn } else { 512u64 }
+    let batches = Vec.with_capacity<InstancedBatch>(batch_cap)
+    let visible_order = Vec.filled<u32>(vn, 0u32)
+
+    if vn == 0u64 {
+        return CullBatchResult {
+            visible_count: 0u32
+            culled_count
+            occluded_count
+            fine_count
+            batches: move batches
+            visible_order: move visible_order
+        }
+    }
+
+    // Fast path: pack `(mat8 << 56) | (mesh8 << 48) | (dist_bits32 << 16) | idx16` and sort
+    // via zero-alloc stack MSD/LSD radix sort (`std.slice.sort_u64`), with exact `instance_id` tie fixup.
+    if or_mat < 256u32 && or_mesh < 256u32 && vn <= 65536u64 {
+        let vis_r = visible_items.view_of()
+        let keys = Vec.filled<u64>(vn, 0u64)
+        let ks = keys.items.slice_mut(0u64, vn)
+        for i in 0u64..vn {
+            let v = vis_r[i]
+            let db = cull_f32_order_u32(v.distance_sq).to_u64()
+            ks[i] = (v.material_id.to_u64() << 56u64) | (v.mesh_id.to_u64() << 48u64) | (db << 16u64) | i
+        }
+        std.slice.sort_u64(mut ks)
+
+        // Exact tie-break by `instance_id` for any identical `(mat, mesh, distance_sq)` runs
+        let ti: u64 = 1u64
+        while ti < vn {
+            if (ks[ti] >> 16u64) == (ks[ti - 1u64] >> 16u64) {
+                let run_start = ti - 1u64
+                let run_end = ti + 1u64
+                while run_end < vn && (ks[run_end] >> 16u64) == (ks[run_start] >> 16u64) {
+                    run_end += 1u64
+                }
+                for a in (run_start + 1u64)..run_end {
+                    let kv = ks[a]
+                    let kid = vis_r[kv & 0xffffu64].instance_id
+                    let b = a
+                    while b > run_start && kid < vis_r[ks[b - 1u64] & 0xffffu64].instance_id {
+                        ks[b] = ks[b - 1u64]
+                        b -= 1u64
+                    }
+                    ks[b] = kv
+                }
+                ti = run_end
+            } else {
+                ti += 1u64
+            }
+        }
+
+        let vo = visible_order.items.slice_mut(0u64, vn)
+        let v0 = vis_r[ks[0u64] & 0xffffu64]
+        vo[0u64] = v0.instance_id
+        let cur_mat = v0.material_id
+        let cur_mesh = v0.mesh_id
+        let cur_first: u32 = 0u32
+        let cur_count: u32 = 1u32
+        let cur_ic = v0.index_count
+        let cur_fi = v0.first_index
+        let cur_bv = v0.base_vertex
+        let cur_min_d = v0.distance_sq
+
+        for i in 1u64..vn {
+            let v = vis_r[ks[i] & 0xffffu64]
+            vo[i] = v.instance_id
+            if v.material_id == cur_mat && v.mesh_id == cur_mesh {
+                cur_count += 1u32
+                if v.distance_sq < cur_min_d { cur_min_d = v.distance_sq }
+            } else {
+                batches.push(InstancedBatch {
+                    mesh_id: cur_mesh
+                    material_id: cur_mat
+                    first_instance: cur_first
+                    instance_count: cur_count
+                    index_count: cur_ic
+                    first_index: cur_fi
+                    base_vertex: cur_bv
+                    min_distance_sq: cur_min_d
+                })
+                cur_mat = v.material_id
+                cur_mesh = v.mesh_id
+                cur_first = i.to_u32()
+                cur_count = 1u32
+                cur_ic = v.index_count
+                cur_fi = v.first_index
+                cur_bv = v.base_vertex
+                cur_min_d = v.distance_sq
+            }
+        }
+        batches.push(InstancedBatch {
+            mesh_id: cur_mesh
+            material_id: cur_mat
+            first_instance: cur_first
+            instance_count: cur_count
+            index_count: cur_ic
+            first_index: cur_fi
+            base_vertex: cur_bv
+            min_distance_sq: cur_min_d
+        })
+
+        return CullBatchResult {
+            visible_count: vn.to_u32()
+            culled_count
+            occluded_count
+            fine_count
+            batches: move batches
+            visible_order: move visible_order
+        }
+    }
+
+    // General O(N log N) fallback via `std.slice.sort_unstable_by`
+    let vsl = visible_items.items.slice_mut(0u64, vn)
+    std.slice.sort_unstable_by<CullVerdict>(mut vsl, |a, b| -> std.Ordering { verdict_cmp(a, b) })
+
+    let vo = visible_order.items.slice_mut(0u64, vn)
     for i in 0u64..vn {
-        let v = visible_items[i]
-        visible_order.push(v.instance_id)
+        let v = vsl[i]
+        vo[i] = v.instance_id
         let blen = batches.len()
         if blen > 0u64
             && batches[blen - 1u64].material_id == v.material_id
@@ -413,28 +607,42 @@ pub fn cull_and_batch_instances_parallel(
     }
 }
 
+@inline(always)
+@overflow(wrap)
+priv fn write_u32_le_at(mut dst: [u8], off: u64, v: u32) {
+    dst[off] = (v & 255u32).to_u8()
+    dst[off + 1u64] = ((v >> 8u32) & 255u32).to_u8()
+    dst[off + 2u64] = ((v >> 16u32) & 255u32).to_u8()
+    dst[off + 3u64] = ((v >> 24u32) & 255u32).to_u8()
+}
+
 /// Computes a deterministic BLAKE3 digest of a `CullBatchResult` for 1T/2T/4T/8T & Wasm32 parity checks.
+@overflow(wrap)
 pub fn digest_cull_result(r: CullBatchResult) -> str {
-    let buf = Vec.with_capacity<u8>(64u64 + r.visible_order.len() * 4u64 + r.batches.len() * 16u64)
-    let push_u32 = |v: u32| {
-        buf.push((v & 255u32).to_u8())
-        buf.push(((v >> 8u32) & 255u32).to_u8())
-        buf.push(((v >> 16u32) & 255u32).to_u8())
-        buf.push(((v >> 24u32) & 255u32).to_u8())
+    let vn = r.visible_order.len()
+    let bn = r.batches.len()
+    let total = 20u64 + vn * 4u64 + bn * 16u64
+    let buf = Vec.filled<u8>(total, 0u8)
+    let dst = buf.items.slice_mut(0u64, total)
+    write_u32_le_at(mut dst, 0u64, r.visible_count)
+    write_u32_le_at(mut dst, 4u64, r.culled_count)
+    write_u32_le_at(mut dst, 8u64, r.occluded_count)
+    write_u32_le_at(mut dst, 12u64, r.fine_count)
+    write_u32_le_at(mut dst, 16u64, bn.to_u32())
+    let off: u64 = 20u64
+    let vo = r.visible_order.view_of()
+    for i in 0u64..vn {
+        write_u32_le_at(mut dst, off, vo[i])
+        off += 4u64
     }
-    push_u32(r.visible_count)
-    push_u32(r.culled_count)
-    push_u32(r.occluded_count)
-    push_u32(r.fine_count)
-    push_u32(r.batches.len().to_u32())
-    for i in 0u64..r.visible_order.len() {
-        push_u32(r.visible_order[i])
-    }
-    for i in 0u64..r.batches.len() {
-        push_u32(r.batches[i].mesh_id)
-        push_u32(r.batches[i].material_id)
-        push_u32(r.batches[i].first_instance)
-        push_u32(r.batches[i].instance_count)
+    let bs = r.batches.view_of()
+    for i in 0u64..bn {
+        let b = bs[i]
+        write_u32_le_at(mut dst, off, b.mesh_id)
+        write_u32_le_at(mut dst, off + 4u64, b.material_id)
+        write_u32_le_at(mut dst, off + 8u64, b.first_instance)
+        write_u32_le_at(mut dst, off + 12u64, b.instance_count)
+        off += 16u64
     }
     pe_codec.digest(buf.view_of())
 }

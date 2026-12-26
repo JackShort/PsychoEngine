@@ -85,6 +85,7 @@ pub struct FullRenderer {
     pub exposure: AutoExposureParams
     pub occlusion: OcclusionParams
     pub render_scale: f32
+    priv readback_scratch: Vec<u8>
 }
 
 pub fn FullRenderer.new(width: u32, height: u32, tier: QualityTier, headless_readback: bool) -> FullRenderer {
@@ -120,17 +121,22 @@ pub fn FullRenderer.new(width: u32, height: u32, tier: QualityTier, headless_rea
         exposure: AutoExposureParams.default()
         occlusion: OcclusionParams.for_tier(tier)
         render_scale: 1.0f32
+        readback_scratch: Vec.new<u8>()
     }
 }
 
+@overflow(wrap)
 priv fn digest_command_stream_words(words: [u32]) -> str {
-    let bytes = Vec.with_capacity<u8>(words.len() * 4u64)
-    for i in 0u64..words.len() {
+    let n = words.len()
+    let bytes = Vec.filled<u8>(n * 4u64, 0u8)
+    let dst = bytes.items.slice_mut(0u64, n * 4u64)
+    for i in 0u64..n {
         let w = words[i]
-        bytes.push((w & 255u32).to_u8())
-        bytes.push(((w >> 8u32) & 255u32).to_u8())
-        bytes.push(((w >> 16u32) & 255u32).to_u8())
-        bytes.push(((w >> 24u32) & 255u32).to_u8())
+        let off = i * 4u64
+        dst[off] = (w & 255u32).to_u8()
+        dst[off + 1u64] = ((w >> 8u32) & 255u32).to_u8()
+        dst[off + 2u64] = ((w >> 16u32) & 255u32).to_u8()
+        dst[off + 3u64] = ((w >> 24u32) & 255u32).to_u8()
     }
     pe_codec.digest(bytes.view_of())
 }
@@ -332,8 +338,13 @@ pub fn FullRenderer.execute_full_frame(
         if tgts.present_tex is .Some(pt) && tgts.readback_buf is .Some(rb) && tgts.readback_plan is .Some(plan) {
             let _ = try enc.copy_texture_to_buffer(pt, 0u32, rb, 0u32, plan.layout)
             enc.request_readback(next_frame, rb, 0u32, plan.stripe_bytes.to_u32())
-            let synth = synthesize_headless_rgba8(w, h, tick)
-            let d = digest_tight_rgba8(w, h, synth.view_of())
+            let need_rb = w.to_u64() * h.to_u64() * 4u64
+            if fr.readback_scratch.len() != need_rb {
+                fr.readback_scratch = Vec.filled<u8>(need_rb, 0u8)
+            }
+            let rb_dst = fr.readback_scratch.items.slice_mut(0u64, need_rb)
+            synthesize_headless_rgba8_into(w, h, tick, mut rb_dst)
+            let d = digest_tight_rgba8(w, h, rb_dst)
             rb_hex = d.blake3_hex
         }
     }

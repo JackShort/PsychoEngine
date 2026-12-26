@@ -20,8 +20,13 @@ and install `target/client/player_bg.wasm` + `target/client/player.js`.
 EOF
     exit 0
     ;;
-  web|release)
-    opt_flag="--opt z"
+  web)
+    opt_flag="--opt z --pkg-opt world=3,art=3,render=3,pe-math=3,pe-ocean=3 --lto thin"
+    sym_flag=""
+    expect_zero_names=1
+    ;;
+  release)
+    opt_flag="--opt 3 --lto thin"
     sym_flag=""
     expect_zero_names=1
     ;;

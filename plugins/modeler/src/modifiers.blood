@@ -390,9 +390,15 @@ pub fn mod_bevel(
     let cur = of.clone_solid()
     let applied: u64 = 0u64
 
-    // Deduplicate collinear edge segments sharing the same (surf_a, surf_b, edge_line) so multi-triangle faces
-    // are sliced once cleanly instead of redundantly.
-    let done_keys = std.BTreeSet.new<u64>()
+    // Collect unique bevel cut planes: deduplicate collinear ridge segments by quantized
+    // (bisector, plane offset, dihedral angle) so multi-triangle / multi-surface collinear
+    // edges (e.g. a CSG union of two boxes) are sliced ONCE cleanly instead of redundantly!
+    let plane_pts = Vec.with_capacity<DVec3>(selected.len() * segs.to_u64())
+    let plane_ups = Vec.with_capacity<DVec3>(selected.len() * segs.to_u64())
+    let seen_bis = Vec.with_capacity<DVec3>(selected.len())
+    let seen_d = Vec.with_capacity<f64>(selected.len())
+    let seen_ang = Vec.with_capacity<f64>(selected.len())
+
     for ei in 0u64..selected.len() {
         let e = selected[ei]
         if !e.convex { continue }
@@ -401,35 +407,51 @@ pub fn mod_bevel(
         let n0 = of.normal(e.tri_a.to_u64())
         let n1 = of.normal(e.tri_b.to_u64())
         let bis = unwrap.dvec3_normalize_or(n0 + n1, DVec3.Y)
-        // Quantize (surf_a, surf_b, mid_proj) to avoid duplicate slices on split collinear edges.
-        let s_lo = if e.surf_a < e.surf_b { e.surf_a } else { e.surf_b }
-        let s_hi = if e.surf_a < e.surf_b { e.surf_b } else { e.surf_a }
-        let proj_d = std.f64.round(DVec3.dot(pa, bis) * 1.0e4).to_i64()
-        let key = ((s_lo.to_u64() & 0xffffu64) << 48u64)
-            | ((s_hi.to_u64() & 0xffffu64) << 32u64)
-            | ((proj_d + 0x7fff_ffffi64).to_u64() & 0xffff_ffffu64)
-        if done_keys.contains(key) { continue }
-        let _ = done_keys.insert(key)
+        let proj_d = DVec3.dot(pa, bis)
+
+        let dup = false
+        for si in 0u64..seen_bis.len() {
+            if DVec3.dot(seen_bis[si], bis) > 0.99999
+                && std.f64.abs(seen_d[si] - proj_d) <= 1.0e-4
+                && std.f64.abs(seen_ang[si] - e.angle_deg) <= 0.1
+            {
+                dup = true
+                break
+            }
+        }
+        if dup { continue }
+        seen_bis.push(bis)
+        seen_d.push(proj_d)
+        seen_ang.push(e.angle_deg)
 
         let half_ang = std.math.rad64(e.angle_deg) * 0.5
-        let cos_h = unwrap.f64_max(std.f64.cos(half_ang), 0.15)
         let sin_h = unwrap.f64_max(std.f64.sin(half_ang), 0.05)
-        // Perpendicular cut depth from edge line along `-bis` so both face setbacks equal `eff_width`.
         let depth = eff_width * sin_h
-        let _ = cos_h
         let edge_mid = (pa + pb) * 0.5
+        let plane_pt = edge_mid - bis * depth
 
         for s_idx in 0u32..segs {
             let frac = (s_idx.to_f64() + 0.5) / segs.to_f64()
             let cut_n = unwrap.dvec3_normalize_or(DVec3.lerp(n0, n1, frac), bis)
-            // Keep the inside of the solid (`-cut_n` points inward from the beveled edge).
-            let plane_pt = edge_mid - bis * depth
-            let sliced = try {
-                Option<Solid>.Some(csg_slice(cur, plane_pt, -cut_n, .Some("bevel"))?)
-            } catch {
-                Fault { .. } => Option<Solid>.None
-            }
-            if sliced is .Some(next_s) {
+            plane_pts.push(plane_pt)
+            plane_ups.push(-cut_n)
+        }
+    }
+
+    // Fast path: locally-welded `csg_slice_raw` across all bevel planes with ZERO intermediate
+    // full-solid `weld` or `closure` calls, verified once at the end by `finish_solid`!
+    let n_planes = plane_pts.len()
+    for pi in 0u64..n_planes {
+        let bevel_sid: Option<u32> = for si in 0u64..cur.surfaces.len() {
+            if cur.surfaces[si].name == "bevel" { break .Some(si.to_u32()) }
+        } else { .None }
+        let sliced = try {
+            csg_slice_raw(cur, plane_pts[pi], plane_ups[pi], bevel_sid, .Some("bevel"))?
+        } catch {
+            Fault { .. } => Option<(Solid, bool)>.None
+        }
+        if sliced is .Some((next_s, cap_closed)) {
+            if cap_closed && !next_s.is_empty() {
                 cur = move next_s
                 applied += 1u64
             }
@@ -443,7 +465,38 @@ pub fn mod_bevel(
     if applied == 0u64 {
         return finish_solid(move cur)?
     }
-    finish_solid(move cur)?
+    // Single final verification; if any grazing bevel corner broke closure, fall back to per-cut verified slicing.
+    let fast_res = try {
+        Option<Solid>.Some(finish_solid(move cur)?)
+    } catch {
+        Fault { .. } => Option<Solid>.None
+    }
+    if fast_res is .Some(verified) {
+        return verified
+    }
+    let safe = of.clone_solid()
+    for pi in 0u64..n_planes {
+        let bevel_sid: Option<u32> = for si in 0u64..safe.surfaces.len() {
+            if safe.surfaces[si].name == "bevel" { break .Some(si.to_u32()) }
+        } else { .None }
+        let sliced = try {
+            csg_slice_raw(safe, plane_pts[pi], plane_ups[pi], bevel_sid, .Some("bevel"))?
+        } catch {
+            Fault { .. } => Option<(Solid, bool)>.None
+        }
+        if sliced is .Some((next_s, _)) {
+            next_s.weld(WELD)
+            if !next_s.is_empty() && next_s.closure().is_closed() && next_s.volume() > 0.0 {
+                safe = move next_s
+            }
+        }
+    }
+    for i in 0u64..safe.surfaces.len() {
+        if safe.surfaces[i].name == "bevel" {
+            safe.surfaces[i].kind = unwrap.SurfaceKind.Bevel
+        }
+    }
+    finish_solid(move safe)?
 }
 
 /// Hollow a solid to walls of thickness `wall`, opening any surfaces listed in `open`.

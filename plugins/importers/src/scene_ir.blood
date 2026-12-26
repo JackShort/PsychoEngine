@@ -1186,20 +1186,25 @@ pub fn ImportMesh.vertex_count(m: ImportMesh) -> u64 { m.positions.len() }
 
 @deterministic
 pub fn ImportMesh.recompute_bounds(mut m: ImportMesh) {
-    if m.positions.is_empty() {
+    let pv = m.positions.view_of()
+    let n = pv.len()
+    if n == 0u64 {
         m.min = [0.0f32; 3]
         m.max = [0.0f32; 3]
         return
     }
-    let lo = pe_math.Vec3.from_array(m.positions[0u64])
-    let hi = lo
-    for i in 1u64..m.positions.len() {
-        let p = pe_math.Vec3.from_array(m.positions[i])
-        lo = lo.min(p)
-        hi = hi.max(p)
+    let p0 = pv[0u64]
+    let lx = p0[0u64]; let ly = p0[1u64]; let lz = p0[2u64]
+    let hx = lx; let hy = ly; let hz = lz
+    for i in 1u64..n {
+        let p = pv[i]
+        let x = p[0u64]; let y = p[1u64]; let z = p[2u64]
+        if x < lx { lx = x } else if x > hx { hx = x }
+        if y < ly { ly = y } else if y > hy { hy = y }
+        if z < lz { lz = z } else if z > hz { hz = z }
     }
-    m.min = lo.to_array()
-    m.max = hi.to_array()
+    m.min = [lx, ly, lz]
+    m.max = [hx, hy, hz]
 }
 
 /// Converts an `ImportMesh` to packed 48-byte `art.ModelVertex` records.
@@ -1675,14 +1680,45 @@ pub fn normalize_scene_bounds(mut scene: ImportedScene, cfg: NormalizeSettings) 
             .None => pe_math.Mat4.identity()
         }
         let xform = m.mul_mat4(node_m)
-        for vi in 0u64..mesh.positions.len() {
-            let pt = xform.transform_point3(pe_math.Vec3.from_array(mesh.positions[vi]))
-            if !pt.is_finite() {
-                fail .InvalidData { reason: "non-finite normalized vertex position" }
+        let pv = mesh.positions.view_of()
+        let n_pv = pv.len()
+        let cols = xform.to_cols_array()
+        let is_id = cols[0u64] == 1.0f32 && cols[5u64] == 1.0f32 && cols[10u64] == 1.0f32 && cols[15u64] == 1.0f32
+            && cols[1u64] == 0.0f32 && cols[2u64] == 0.0f32 && cols[3u64] == 0.0f32
+            && cols[4u64] == 0.0f32 && cols[6u64] == 0.0f32 && cols[7u64] == 0.0f32
+            && cols[8u64] == 0.0f32 && cols[9u64] == 0.0f32 && cols[11u64] == 0.0f32
+            && cols[12u64] == 0.0f32 && cols[13u64] == 0.0f32 && cols[14u64] == 0.0f32
+        if is_id {
+            let lx = lo.x; let ly = lo.y; let lz = lo.z
+            let hx = hi.x; let hy = hi.y; let hz = hi.z
+            for vi in 0u64..n_pv {
+                let p = pv[vi]
+                let x = p[0u64]; let y = p[1u64]; let z = p[2u64]
+                if !std.f32.is_finite(x) || !std.f32.is_finite(y) || !std.f32.is_finite(z) {
+                    fail .InvalidData { reason: "non-finite normalized vertex position" }
+                }
+                if x < lx { lx = x }
+                if y < ly { ly = y }
+                if z < lz { lz = z }
+                if x > hx { hx = x }
+                if y > hy { hy = y }
+                if z > hz { hz = z }
             }
-            lo = lo.min(pt)
-            hi = hi.max(pt)
-            any_pt = true
+            if n_pv > 0u64 {
+                lo = pe_math.Vec3.new(lx, ly, lz)
+                hi = pe_math.Vec3.new(hx, hy, hz)
+                any_pt = true
+            }
+        } else {
+            for vi in 0u64..n_pv {
+                let pt = xform.transform_point3(pe_math.Vec3.from_array(pv[vi]))
+                if !pt.is_finite() {
+                    fail .InvalidData { reason: "non-finite normalized vertex position" }
+                }
+                lo = lo.min(pt)
+                hi = hi.max(pt)
+                any_pt = true
+            }
         }
     }
     if !any_pt {
