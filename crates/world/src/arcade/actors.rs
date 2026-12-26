@@ -25,7 +25,7 @@ impl Actor {
 
 /// All actors of a stage by ID, each with its `Driver`, or an empty one. Copies share them.
 #[derive(Clone, Debug, Default)]
-pub struct Actors(Arc<Vec<Arc<Actor>>>);
+pub struct Actors(Arc<Vec<Arc<Actor>>>, Arc<Vec<usize>>);
 
 impl Actors {
     /// Those that a run of this project starts with.
@@ -40,7 +40,15 @@ impl Actors {
             while last.next_if(|a| a.id.as_str() < id).is_some() {}
             last.next_if(|a| a.id == id).cloned().unwrap_or_else(|| Arc::new(Actor::new(e)))
         });
-        Self(Arc::new(list.collect()))
+        let list: Vec<_> = list.collect();
+        let recipients = list.iter().enumerate().filter_map(|(i, actor)| {
+            (actor.driver.receive != Some(false)).then_some(i)
+        }).collect();
+        Self(Arc::new(list), Arc::new(recipients))
+    }
+    /// Skip explicitly silent drivers before walking the live pose tables.
+    pub(crate) fn recipients(&self) -> impl Iterator<Item = (&String, &Driver)> {
+        self.1.iter().map(|&i| (&self.0[i].id, &self.0[i].driver))
     }
     fn place(&self, id: &str) -> Option<usize> {
         self.0.binary_search_by(|a| a.id.as_str().cmp(id)).ok()
@@ -67,10 +75,23 @@ impl Actors {
     /// Looks up ascending IDs, like [`crate::shared::Along`]. Every call needs an ID after the one
     /// before.
     pub(crate) fn along<'a>(&'a self) -> impl FnMut(&str) -> Option<&'a Driver> {
-        let mut rest = self.0.iter().peekable();
+        let mut rest = self.0.as_slice();
         move |id| {
-            while rest.next_if(|a| a.id.as_str() < id).is_some() {}
-            rest.next_if(|a| a.id == id).map(|a| &a.driver)
+            // A small number of drivers can be separated by entire blocks
+            // of scenery. Stay linear for neighbours, skip long gaps.
+            if rest.first().is_some_and(|a| a.id.as_str() < id) {
+                if rest.get(8).is_some_and(|a| a.id.as_str() < id) {
+                    rest = &rest[rest.partition_point(|a| a.id.as_str() < id)..];
+                } else {
+                    while rest.first().is_some_and(|a| a.id.as_str() < id) {
+                        rest = &rest[1..];
+                    }
+                }
+            }
+            let (a, left) = rest.split_first()?;
+            if a.id != id { return None }
+            rest = left;
+            Some(&a.driver)
         }
     }
 }

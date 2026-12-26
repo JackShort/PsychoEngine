@@ -27,7 +27,13 @@ macro_rules! refill {
 refill!(bool, u8, u16, u32, u64, usize, i32, f32, f64, String);
 impl<T: Copy + PartialEq + Send + Sync, const N: usize> Refill for [T; N] {}
 impl<A: Copy + PartialEq + Send + Sync, B: Copy + PartialEq + Send + Sync> Refill for (A, B) {}
-impl<T: Clone + PartialEq + Send + Sync> Refill for Lent<T> {}
+impl<T: Clone + PartialEq + Send + Sync> Refill for Lent<T> {
+    fn refill(&mut self, from: &Self) {
+        if !self.shares(from) {
+            self.clone_from(from);
+        }
+    }
+}
 impl<K: Clone + Ord + Send + Sync, V: Refill> Refill for BTreeMap<K, V> {
     fn refill(&mut self, from: &Self) {
         if !over(self, from) {
@@ -101,6 +107,7 @@ impl Refill for Value {
 impl<T: Refill> Refill for Option<T> {
     fn refill(&mut self, from: &Self) {
         match (self, from) {
+            (None, None) => {}
             (Some(to), Some(from)) => to.refill(from),
             (to, from) => to.clone_from(from),
         }
@@ -108,6 +115,13 @@ impl<T: Refill> Refill for Option<T> {
 }
 impl<T: Refill> Refill for Vec<T> {
     fn refill(&mut self, from: &Self) {
+        // With no allocations to keep in individual rows, let Vec copy the
+        // entire slice in one pass for Copy types (notably emitter trails).
+        if !std::mem::needs_drop::<T>() {
+            self.clear();
+            self.extend_from_slice(from);
+            return;
+        }
         self.truncate(from.len());
         let (known, new) = from.split_at(self.len());
         for (to, from) in self.iter_mut().zip(known) {

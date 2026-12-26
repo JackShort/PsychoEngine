@@ -122,6 +122,11 @@ pub struct RuntimeDecal {
     pub serial: u32,
 }
 
+crate::refill!(RuntimeDecal {
+    translation, rotation, size, color, opacity, shape, edge, roughness, metallic, normal, emission,
+    texture, emissive, attach, bone, target_only, local_space, born_tick, ttl_ticks, fade_ticks, serial,
+});
+
 impl RuntimeDecal {
     pub fn validate(&self) -> Result<()> {
         let ok = |a: &[f32], lo: f32, hi: f32| a.iter().all(|v| (lo..=hi).contains(v));
@@ -190,8 +195,8 @@ impl RuntimeDecal {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields, default)]
 pub struct RuntimeDecals {
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    pub items: BTreeMap<String, RuntimeDecal>,
+    #[serde(skip_serializing_if = "crate::shared::none")]
+    pub items: crate::Shared<RuntimeDecal>,
     #[serde(skip_serializing_if = "is_zero_u32")]
     pub serial: u32,
 }
@@ -216,13 +221,11 @@ impl RuntimeDecals {
     }
     /// Remove decals whose `ttl_ticks` has elapsed (`tick >= born_tick + ttl_ticks`).
     pub fn expire(&mut self, tick: u32) {
-        if self.items.is_empty() {
-            return;
+        // Keep the snapshot shared until at least one mark actually expires.
+        let expired = |d: &RuntimeDecal| d.ttl_ticks.is_some_and(|ttl| tick >= d.born_tick.saturating_add(ttl));
+        if self.items.values().any(expired) {
+            self.items.retain(|_, d| !expired(d));
         }
-        self.items.retain(|_, d| {
-            d.ttl_ticks
-                .is_none_or(|ttl| tick < d.born_tick.saturating_add(ttl))
-        });
     }
     /// Rebase unattached world-space runtime decals during open-world origin shifts.
     pub(crate) fn shift(&mut self, delta: [f32; 3]) {

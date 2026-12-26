@@ -263,7 +263,9 @@ impl State {
 }
 
 /// Keep the items that `stay` marks.
-fn retain<T>(items: &mut Vec<T>, stay: &[bool]) {
+fn retain<T: Clone>(items: &mut crate::Lent<Vec<T>>, stay: &[bool]) {
+    // Take a mutable reference to the vector only once a contact needs to
+    // go. Most shape replacements are unrelated to the resting contacts.
     if stay.contains(&false) {
         let mut stay = stay.iter();
         items.retain(|_| stay.next() == Some(&true));
@@ -273,10 +275,12 @@ fn retain<T>(items: &mut Vec<T>, stay: &[bool]) {
 impl Pose {
     /// Whether one of the bodies that are gone carries this one or touches it.
     fn holds(&self, gone: impl Fn(&String) -> bool) -> bool {
-        let moved = self.movement.as_ref();
-        let hits = moved.iter().flat_map(|m| &m.hits).chain(self.wheels.iter().filter_map(|w| w.hit.as_ref()));
-        let carriers = self.support.iter().chain(&self.frame).chain(moved.and_then(|m| m.support.as_ref()));
-        carriers.chain(hits.map(|h| &h.id)).any(gone)
+        self.support.as_ref().is_some_and(&gone)
+            || self.frame.as_ref().is_some_and(&gone)
+            || self.movement.as_ref().is_some_and(|m| {
+                m.support.as_ref().is_some_and(&gone) || m.hits.iter().any(|hit| gone(&hit.id))
+            })
+            || self.wheels.iter().any(|wheel| wheel.hit.as_ref().is_some_and(|hit| gone(&hit.id)))
     }
     /// Let go of all bodies that are gone.
     fn release(&mut self, gone: impl Fn(&String) -> bool) {

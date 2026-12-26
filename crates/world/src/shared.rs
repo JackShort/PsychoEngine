@@ -191,6 +191,7 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for Lent<T> {
 /// Looks up ascending keys by walking along a sorted map. For most of the keys
 /// of a large map that takes far fewer string comparisons than a search each.
 pub struct Along<'a, V> {
+    map: &'a BTreeMap<String, V>,
     rest: std::iter::Peekable<btree_map::Range<'a, String, V>>,
 }
 impl<'a, V> Along<'a, V> {
@@ -199,11 +200,20 @@ impl<'a, V> Along<'a, V> {
     }
     /// For keys that all come at or after this one.
     pub fn from(map: &'a BTreeMap<String, V>, first: &str) -> Self {
-        Self { rest: map.range::<str, _>((std::ops::Bound::Included(first), std::ops::Bound::Unbounded)).peekable() }
+        Self { map, rest: map.range::<str, _>((std::ops::Bound::Included(first), std::ops::Bound::Unbounded)).peekable() }
     }
     /// Every call needs a key after the one before.
     pub fn get(&mut self, key: &str) -> Option<&'a V> {
-        while self.rest.next_if(|(k, _)| k.as_str() < key).is_some() {}
+        // Neighbouring keys are the common case. A sparse reader (for example
+        // emitters mounted on a few actors) can skip thousands in a single seek.
+        for _ in 0..12 {
+            match self.rest.peek()?.0.as_str().cmp(key) {
+                std::cmp::Ordering::Equal => return self.rest.next().map(|(_, v)| v),
+                std::cmp::Ordering::Greater => return None,
+                std::cmp::Ordering::Less => { self.rest.next(); }
+            }
+        }
+        *self = Self::from(self.map, key);
         self.rest.next_if(|(k, _)| *k == key).map(|(_, v)| v)
     }
 }
@@ -211,6 +221,16 @@ impl<'a, V> Along<'a, V> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn along_seeks_across_sparse_runs_without_skipping_neighbours() {
+        let map = (0..1000).step_by(2).map(|i| (format!("i{i:04}"), i)).collect::<BTreeMap<_, _>>();
+        let mut iter = Along::from(&map, "i0002");
+        for n in [2, 4, 5, 6, 30, 32, 357, 358, 726, 993, 994, 998, 999, 1600] {
+            let key = format!("i{n:04}");
+            assert_eq!(iter.get(&key), map.get(&key));
+        }
+    }
 
     #[derive(Clone, Debug, PartialEq)]
     struct Row {

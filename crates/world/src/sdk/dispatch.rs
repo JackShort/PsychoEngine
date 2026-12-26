@@ -149,7 +149,8 @@ impl<'a> Turn<'a>{
         let mut timers=Map::<String,Vec<String>>::new();
         for (key,timer) in &store.timers{timers.entry(timer.owner.clone()).or_default().push(key.clone());}
         let mut contacts=Map::<String,Vec<Value>>::new();
-        let pending=game.physics.pending_contacts();
+        let world_only=plan.config.behaviors.is_empty();
+        let pending=if world_only{&[][..]}else{game.physics.pending_contacts()};
         let build_contact=|c:&crate::physics::ContactEvent|->Vec<(String,Value)>{
             let mut out=Vec::with_capacity(2);
             for(id,other,sign)in [(&c.a,&c.b,1.),(&c.b,&c.a,-1.)]{
@@ -187,19 +188,29 @@ impl<'a> Turn<'a>{
             }
         }
         let sg=plan.config.uses_scene_graph();
-        let mut all_visible=Vec::with_capacity(store.members.len());
+        let mut all_visible=Vec::new();
         let mut marker_actors:Vec<&str>=Vec::new();
         let mut quiet=Set::new();
-        let mut driver_of=stage.actors.along();
-        for(id,member)in &store.members{
-            let driver=driver_of(id).ok_or_else(||format!("member {id} has no driver"))?;
-            for (k,b) in driver.bindings.iter().filter(|(_,b)|!b.watch.is_empty()){
-                if !b.watch.iter().any(|other|stirs(game,other)){quiet.insert(format!("{id}/{k}"));}
+        if world_only{
+            // No behavior can observe a silent actor or widen the world's view.
+            // Most of a large scene may be scenery or a dormant pool.
+            let mut members=crate::shared::Along::new(&store.members);
+            let view=plan.config.actor_view.as_ref();
+            for (id,_) in stage.actors.recipients(){
+                if view.is_none_or(|v|v.includes(id))&&members.get(id).is_some(){all_visible.push(id.clone());}
             }
-            if driver.receive==Some(false)&&member.bindings.is_empty(){continue}
-            all_visible.push(id.clone());
-            if !member.bindings.is_empty()&&stage.timelines.has_actor(id){
-                marker_actors.push(id.as_str());
+        }else{
+            let mut driver_of=stage.actors.along();
+            for(id,member)in &store.members{
+                let driver=driver_of(id).ok_or_else(||format!("member {id} has no driver"))?;
+                for (k,b) in driver.bindings.iter().filter(|(_,b)|!b.watch.is_empty()){
+                    if !b.watch.iter().any(|other|stirs(game,other)){quiet.insert(format!("{id}/{k}"));}
+                }
+                if driver.receive==Some(false)&&member.bindings.is_empty(){continue}
+                all_visible.push(id.clone());
+                if !member.bindings.is_empty()&&stage.timelines.has_actor(id){
+                    marker_actors.push(id.as_str());
+                }
             }
         }
         let mut markers=Map::<String,Value>::new();
@@ -273,6 +284,7 @@ impl<'a> Turn<'a>{
             let view=self.plan.config.actor_view.as_ref();
             let visible=match view{
                 Some(v) if v.empty()=>Default::default(),
+                Some(_) if self.plan.config.behaviors.is_empty()=>self.all_visible.clone(),
                 Some(v)=>world_view::Visible::new(self.all_visible.iter().filter(|id|v.includes(id)).cloned().collect()),
                 None=>self.all_visible.clone(),
             };
@@ -524,6 +536,7 @@ impl<'a> Turn<'a>{
             let reply=self.execute(store,mode,"world",&["world".into()],rules,temp)?;
             out=reply.output;replies.extend(reply.results);
         }
+        if self.plan.config.behaviors.is_empty(){return Ok((out,replies))}
         let mut by_module=Map::<(i16,&str),Vec<String>>::new();
         for(id,m)in &store.members{
             if mode=="destroy"&&!targets.contains(id){continue}

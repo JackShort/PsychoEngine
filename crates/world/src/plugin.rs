@@ -489,6 +489,31 @@ pub struct QueryCtx<'a> {
     pub registry: &'a PluginRegistry,
 }
 
+type PoseMap = BTreeMap<String, crate::arcade::Presentation>;
+
+/// The actor poses of a native tick. Both a stand-alone map and a live
+/// snapshot dereference to the same map. Taking a context (for instance for
+/// a command that only reads the scene) must not itself copy every pose.
+pub trait TickPoses: Send + Sync {
+    fn as_map(&self) -> &PoseMap;
+    fn as_map_mut(&mut self) -> &mut PoseMap;
+}
+impl TickPoses for PoseMap {
+    fn as_map(&self) -> &PoseMap { self }
+    fn as_map_mut(&mut self) -> &mut PoseMap { self }
+}
+impl TickPoses for crate::Shared<crate::arcade::Presentation> {
+    fn as_map(&self) -> &PoseMap { self }
+    fn as_map_mut(&mut self) -> &mut PoseMap { self }
+}
+impl std::ops::Deref for dyn TickPoses + '_ {
+    type Target = PoseMap;
+    fn deref(&self) -> &Self::Target { self.as_map() }
+}
+impl std::ops::DerefMut for dyn TickPoses + '_ {
+    fn deref_mut(&mut self) -> &mut Self::Target { self.as_map_mut() }
+}
+
 /// Mutable tick context for `pre_physics`, `animation`, `post_physics`, and script commands.
 pub struct TickCtx<'a> {
     pub tick: u32,
@@ -496,7 +521,7 @@ pub struct TickCtx<'a> {
     pub seed: u32,
     pub stage: &'a crate::Stage,
     pub physics: &'a mut crate::Physics,
-    pub poses: &'a mut BTreeMap<String, crate::arcade::Presentation>,
+    pub poses: &'a mut dyn TickPoses,
     pub other_states: &'a BTreeMap<PluginId, Box<dyn PluginState>>,
     pub registry: &'a PluginRegistry,
 }

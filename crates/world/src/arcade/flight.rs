@@ -200,10 +200,14 @@ impl super::Arcade {
         }
         let (mut over, mut led) = (vec![], vec![]);
         let (sdk, physics, held) = (self.sdk.as_ref(), !self.physics.is_empty(), locks.has("physics"));
-        let mut poses = self.poses.iter_mut().peekable();
+        // Most flights belong to the same family. Seek to its first actor
+        // rather than comparing every static pose before it on every tick.
+        let first = self.flights.keys().next().expect("checked above");
+        let mut poses = self.poses.range_mut::<String,_>(first..).peekable();
+        let mut members = sdk.map(|s| crate::shared::Along::from(&s.members, first));
         for (id, flight) in self.flights.iter() {
             while poses.next_if(|(key, _)| *key < id).is_some() {}
-            let Some((_, pose)) = poses.next_if(|(key, _)| *key == id).filter(|_| sdk.is_none_or(|s| s.members.contains_key(id))) else {
+            let Some((_, pose)) = poses.next_if(|(key, _)| *key == id).filter(|_| members.as_mut().is_none_or(|m| m.get(id).is_some())) else {
                 over.push(id.clone());
                 continue;
             };

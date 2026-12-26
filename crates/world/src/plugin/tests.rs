@@ -919,6 +919,27 @@ fn plugin_states_snapshot_restore_seek_and_replay_digest_parity() {
 }
 
 #[test]
+fn tick_poses_detach_only_on_write_and_accept_plain_maps() {
+    fn read(poses: &PoseMap) -> f32 { poses["a"].seconds }
+    fn write(poses: &mut PoseMap) { poses.get_mut("a").unwrap().seconds += 1.; }
+    fn edit(poses: &mut dyn TickPoses) {
+        assert_eq!(read(poses), 0.);
+        write(poses);
+        assert_eq!(poses["a"].seconds, 1.);
+    }
+    let mut plain = BTreeMap::from([("a".to_owned(), crate::arcade::Presentation::default())]);
+    let mut live = crate::Shared::from(plain.clone());
+    let saved = live.clone();
+    let view: &mut dyn TickPoses = &mut live;
+    assert_eq!(read(view), 0.);
+    assert!(live.shares(&saved));
+    edit(&mut plain);
+    edit(&mut live);
+    assert_eq!(*live, plain);
+    assert_eq!(read(&saved), 0.);
+}
+
+#[test]
 fn psychoscript_plugin_queries_commands_behaviors_and_atomic_rollback() {
     let mut reg = PluginRegistry::new();
     reg.register(TestOceanPlugin::new()).unwrap();
@@ -964,8 +985,10 @@ fn psychoscript_plugin_queries_commands_behaviors_and_atomic_rollback() {
     let mut run = Run::new_with_plugins(&p, &code, 5, 0, reg.clone()).unwrap();
 
     // Tick 1: world queues setStorm(4). Query sees pre-commit stormLevel=0, command runs at commit.
+    let before = run.state.play.as_ref().unwrap().poses.clone();
     run.step().unwrap();
     let play1 = run.state.play.as_ref().unwrap();
+    assert!(play1.previous.shares(&before), "a plugin-only command copied the actor snapshot");
     assert_eq!(play1.state["storm"], 0);
     assert_eq!(play1.state["mailbox"], Value::Null);
     assert_eq!(

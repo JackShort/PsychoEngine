@@ -129,6 +129,13 @@ impl Billboard {
 }
 crate::refill!(Billboard);
 
+/// Hidden actors also return a default pose in every picture. Share its
+/// empty material map until an actor gets a per-slot override.
+fn empty_overrides()->crate::visual::MaterialOverrides{
+    static EMPTY:std::sync::LazyLock<crate::visual::MaterialOverrides>=std::sync::LazyLock::new(Default::default);
+    EMPTY.clone()
+}
+
 #[derive(Debug,Clone,Serialize,Deserialize,PartialEq)]
 #[serde(rename_all="camelCase",deny_unknown_fields)]
 pub struct Presentation{
@@ -150,15 +157,15 @@ pub struct Presentation{
  #[serde(default,skip_serializing_if="Option::is_none")] pub layer_blend:Option<f32>,
  #[serde(default,skip_serializing_if="Option::is_none")] pub layer_blend_offset:Option<f32>,
  /// Shared with the tick before and with what is drawn until it changes.
- #[serde(default,skip_serializing_if="crate::visual::no_overrides")] pub materials:crate::visual::MaterialOverrides,
+ #[serde(default="empty_overrides",skip_serializing_if="crate::visual::no_overrides")] pub materials:crate::visual::MaterialOverrides,
  /// Set only in what [`State::presentation`] returns, for a model that has broken.
  #[serde(skip)] pub pieces:Option<crate::visual::Pieces>,
 }
 crate::refill!(Presentation{light,emitter,animation,staged,translation,rotation,scale,visible,section_mask,clip,seconds,tint,emission,opacity,sort_offset,billboard,
  roughness,metallic,wetness,wetness_direct,layer_blend,layer_blend_offset,materials,pieces});
-crate::refill!(Light,illumination::Emission,crate::visual::Animation,Box<crate::visual::film::Pose>,crate::visual::Pieces);
+crate::refill!(crate::visual::Animation,Box<crate::visual::film::Pose>,crate::visual::Pieces);
 impl Default for Presentation{
- fn default()->Self{Self{light:None,emitter:None,animation:None,staged:None,translation:[0.;3],rotation:[0.,0.,0.,1.],scale:[1.;3],visible:true,section_mask:u32::MAX,clip:None,seconds:0.,tint:[1.;3],emission:1.,opacity:1.,sort_offset:0.,billboard:None,roughness:None,metallic:None,wetness:None,wetness_direct:None,layer_blend:None,layer_blend_offset:None,materials:Default::default(),pieces:None}}
+ fn default()->Self{Self{light:None,emitter:None,animation:None,staged:None,translation:[0.;3],rotation:[0.,0.,0.,1.],scale:[1.;3],visible:true,section_mask:u32::MAX,clip:None,seconds:0.,tint:[1.;3],emission:1.,opacity:1.,sort_offset:0.,billboard:None,roughness:None,metallic:None,wetness:None,wetness_direct:None,layer_blend:None,layer_blend_offset:None,materials:empty_overrides(),pieces:None}}
 }
 /// What the actors show in one picture. Whoever asks for them in the order of
 /// their ids, which most do, finds each with one comparison instead of a search.
@@ -425,7 +432,7 @@ impl<'a,F:FnMut(&str)->Option<&'a Presentation>> Mounts<'a,F>{
 #[derive(Clone,Copy)]
 struct Emitted{pos:[f32;3],rot:[f32;4],prev_pos:[f32;3],prev_rot:[f32;4],rate:f32,scale:crate::particles::Scale,color:[f32;3],opacity:f32,visible:bool}
 impl Emitted{
-    fn of(spec:&EmitterSpec,(pose,prev,member):Mount<'_>,enabled:impl Fn(&str)->bool,trail:&crate::particles::EmitterTrail)->Self{
+    fn of(spec:&EmitterSpec,(pose,prev,member):Mount<'_>,enabled:impl FnOnce(&str)->bool,trail:&crate::particles::EmitterTrail)->Self{
         use crate::particles::Scale;
         let Some(actor)=&spec.mount_actor else{
             return Self{pos:spec.static_pos,rot:spec.static_rot,prev_pos:spec.static_pos,prev_rot:spec.static_rot,rate:spec.base_rate,scale:Scale::default(),
@@ -1296,24 +1303,41 @@ impl Arcade{
         use crate::particles::{EmitterTrail,Scale,Space};
         use crate::shared::Along;
         let world=|spec:&&EmitterSpec|spec.config.space!=Space::Local;
-        // Emitters stand in the order of their actors, which is mostly the one of their own ids too.
-        let mut known=self.emitter_trails.keys().peekable();
-        let new=stage.emitters.iter().filter(world).filter(|spec|{
-            while known.next_if(|id|**id<spec.id).is_some(){}
-            known.next_if(|id|**id==spec.id).is_none()&&!self.emitter_trails.contains_key(&spec.id)
-        }).map(|spec|(spec.id.clone(),EmitterTrail::default())).collect::<Vec<_>>();
-        if !new.is_empty(){self.emitter_trails.extend(new)}
-        let mut trails=self.emitter_trails.iter_mut().map(|(id,trail)|(id,Some(trail))).collect::<Vec<_>>();
-        let mut next=0;
-        let mut jobs=stage.emitters.iter().filter(world).map(|spec|{
-            if trails.get(next).is_none_or(|(id,_)|**id!=spec.id){next=trails.binary_search_by(|(id,_)|(*id).cmp(&spec.id)).unwrap();}
-            next+=1;
-            (spec,trails[next-1].1.take().unwrap(),None)
-        }).collect::<Vec<_>>();
+        let mut jobs=loop{
+            let mut jobs=Vec::with_capacity(self.emitter_trails.len().min(stage.emitters.len()));
+            let mut ordered=self.emitter_trails.iter_mut().peekable();
+            let mut rest=Vec::new();
+            let mut new=Vec::new();
+            let mut next=0;
+            for spec in stage.emitters.iter().filter(world){
+                if let Some((_,trail))=ordered.next_if(|(id,_)|**id==spec.id){
+                    jobs.push((spec,trail,None));
+                    continue
+                }
+                // Children and unmounted emitters can interrupt the order of IDs.
+                // Index only the remaining trails and seek once per ordered run.
+                if rest.is_empty(){rest=ordered.by_ref().map(|(id,t)|(id,Some(t))).collect();}
+                if rest.get(next).is_none_or(|(id,_)|**id!=spec.id){
+                    let Ok(at)=rest.binary_search_by(|(id,_)|(*id).cmp(&spec.id)) else{
+                        new.push((spec.id.clone(),EmitterTrail::default()));
+                        continue
+                    };
+                    next=at;
+                }
+                jobs.push((spec,rest[next].1.take().expect("duplicate emitter ID"),None));
+                next+=1;
+            }
+            if new.is_empty(){break jobs}
+            // Only a new or restored stage needs another pass. No writes yet.
+            drop(jobs);
+            let expected=self.emitter_trails.len()+new.len();
+            self.emitter_trails.extend(new);
+            assert_eq!(self.emitter_trails.len(),expected,"duplicate emitter ID");
+        };
         let (physics,poses,previous,members,ledger)=(&self.physics,&self.poses,&self.previous,self.sdk.as_ref().map(|s|&s.members),&self.emission);
         let mounts=|first|Mounts{poses:Along::from(poses,first),before:previous.along(first),members:members.map(|m|Along::from(m,first)),last:None};
-        let record=|spec:&EmitterSpec,mount:Mount<'_>,trail:&mut EmitterTrail|{
-            let now=Emitted::of(spec,mount,|id|physics.pose(id).is_none_or(|b|b.enabled),trail);
+        let record=|spec:&EmitterSpec,mount:Mount<'_>,trail:&mut EmitterTrail,enabled:&mut dyn FnMut(&str)->bool|{
+            let now=Emitted::of(spec,mount,enabled,trail);
             // The trail is gameplay state and stops while its actor is hidden. A hidden emitter
             // keeps emitting, and a destroyed one takes its particles along, so the renderer
             // follows a copy from the first tick that differs.
@@ -1326,7 +1350,16 @@ impl Arcade{
         };
         crate::parallel::par_for_each_mut_chunks(&mut jobs,64,16,|_,jobs|{
             let mut mounts=mounts(jobs.iter().find_map(|(spec,..)|spec.mount_actor.as_deref()).unwrap_or(""));
-            for (spec,trail,told) in jobs{*told=record(spec,mounts.of(spec),trail);}
+            // Mount IDs are ordered, possibly repeated. Physics may contain
+            // none of them. Walk it once for dense chunks only.
+            let mut bodies=physics.poses().peekable();
+            let dense=jobs.len().saturating_mul(4)>=physics.len();
+            let mut enabled=|id:&str|{
+                if !dense{return physics.pose(id).is_none_or(|b|b.enabled)}
+                while bodies.next_if(|(key,_)|*key<id).is_some(){}
+                bodies.peek().is_none_or(|&(key,body)|key!=id||body.enabled)
+            };
+            for (spec,trail,told) in jobs{*told=record(spec,mounts.of(spec),trail,&mut enabled);}
         });
         let told=jobs.into_iter().filter_map(|(spec,_,told)|Some((spec,told?))).collect::<Vec<_>>();
         let mut at=mounts("");
@@ -1338,7 +1371,7 @@ impl Arcade{
         }).collect::<Vec<_>>();
         for (spec,rate,scale) in local{self.emission.local(&spec.id,tick,rate,scale,spec.base_rate,&spec.config)}
         for (spec,(before,now)) in told{
-            if let Some(trail)=before{self.emission.split(&spec.id,&trail)}
+            if let Some(trail)=before{self.emission.split(&spec.id,trail)}
             self.emission.world(&spec.id,now.map(|now|move |trail:&mut EmitterTrail|now.record(trail,tick,true,&spec.config)));
         }
         self.emission.recorded(tick);
@@ -1410,8 +1443,8 @@ impl Arcade{
         let mut poses=crate::shared::Along::new(&self.poses);
         let mut members=self.sdk.as_ref().map(|s|crate::shared::Along::new(&s.members));
         let mut bodies=self.physics.bodies().peekable();
-        for (key,spec) in stage.actors.iter(){
-            if spec.receive==Some(false)||poses.get(key).is_none(){continue}
+        for (key,spec) in stage.actors.recipients(){
+            if poses.get(key).is_none(){continue}
             if members.as_mut().is_some_and(|m|m.get(key).is_none()){continue}
             if spec.receive.is_none(){
                 while bodies.next_if(|(id,..)|*id<key.as_str()).is_some(){}
@@ -2351,7 +2384,12 @@ impl State{
             game.run_native_phase(stage,tick,self.seed,crate::plugin::NativePhase::PostPhysics)?;
         }
         if !locks.has("camera"){game.aim(stage,tick,&due)}
-        game.record_emitter_trails(stage,tick);
+        // Streaming can shift the frame or release actors. Record before that
+        // happens. Elsewhere the final poses still apply at commit.
+        let prior_trails=self.play.as_mut()
+            .filter(|_|!game.emitter_trails.is_empty()&&stage.level.as_ref().is_none_or(|s|s.cells.is_none()))
+            .map(|old|&mut old.emitter_trails);
+        if prior_trails.is_none(){game.record_emitter_trails(stage,tick);}
         game.advance_bends();
         let (total,active,sleeping,static_b)=game.physics.body_counts();
         game.telemetry.record_physics(total,active,sleeping,static_b);
@@ -2368,6 +2406,12 @@ impl State{
             if end.reason.trim().is_empty()||end.reason.len()>256{return Err("finish needs a reason of 1–256 bytes".into())}
             step.events.push(Event::new(tick,"match.ended",&end.reason));
             self.result=Some(MatchEnd{tick,winner:end.win.then_some(0),reason:end.reason,active:vec![1]});
+        }
+        if let Some(prior)=prior_trails{
+            // Validation succeeded. Release the rollback reference so recording
+            // copies the histories only when a snapshot still owns them.
+            *prior=Default::default();
+            game.record_emitter_trails(stage,tick);
         }
         if let Some(held)=players{game.return_input(held)}
         self.tick=tick;self.orders+=step.receipts.iter().filter(|r|r.accepted).count()as u32;
@@ -2396,6 +2440,14 @@ mod tests{
     Run::new(&p,&cook_rules(src).unwrap(),119,0).unwrap()
  }
  fn input(tick:u32,id:&str,x:f32)->Command{Command{id:id.into(),tick,action:Action::Input,input:json!({"right":x}),..Default::default()}}
+ #[test]fn default_poses_share_only_empty_overrides(){
+    let mut first=Presentation::default();
+    let restored:Presentation=serde_json::from_value(json!(&first)).unwrap();
+    assert!(first.materials.shares(&restored.materials));
+    first.materials.insert("*".into(),MaterialOverride::default());
+    assert!(restored.materials.is_empty());
+    assert!(Presentation::default().materials.shares(&restored.materials));
+ }
  #[test]fn a_picture_shows_every_actor_as_a_search_for_it_does(){
     let mut run=start("return {step(f){return {actors:{mover:{translation:[f.tick,1,0]}}}}}");
     run.advance(3).unwrap();
@@ -3108,10 +3160,13 @@ mod tests{
         assert_eq!(s.translation,[0.5,0.5,0.]);
     }
     // At tick 4 (born_tick=1, ttl=4 => expires at tick 5), _d0 is still alive.
+    let before=r.state.play.as_ref().unwrap().decals.clone();
     r.advance(2).unwrap();
+    assert!(r.state.play.as_ref().unwrap().decals.items.shares(&before.items));
     assert!(r.state.play.as_ref().unwrap().decals.items.contains_key("_d0"));
     // At tick 5, _d0 expires deterministically.
     r.step().unwrap();
+    assert!(before.items.contains_key("_d0"));
     assert!(!r.state.play.as_ref().unwrap().decals.items.contains_key("_d0"));
     assert!(r.state.play.as_ref().unwrap().decals.items.contains_key("scorch"));
     // Tick 6 removes scorch; tick 7 spawns temp; tick 8 clears while keeping monotonic serial.

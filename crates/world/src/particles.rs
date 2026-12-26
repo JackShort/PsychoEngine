@@ -683,7 +683,7 @@ impl Scale {
 
 /// One deterministic fixed-tick sample of a world-space emitter's transform,
 /// cumulative birth count and appearance.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct TrailSample {
     pub tick: u32,
@@ -775,7 +775,6 @@ impl EmitterTrail {
             }
         };
         let rot = norm_rot(rotation);
-        let prev_rot = norm_rot(prev_rotation);
         let opacity = if opacity.is_finite() {
             opacity.clamp(0., 1.)
         } else {
@@ -815,7 +814,7 @@ impl EmitterTrail {
             self.samples.push(TrailSample {
                 tick: tick - 1,
                 position: prev_position,
-                rotation: prev_rot,
+                rotation: norm_rot(prev_rotation),
                 births: self.total_births,
                 color,
                 opacity,
@@ -837,7 +836,7 @@ impl EmitterTrail {
                 self.samples.push(TrailSample {
                     tick: self.last_tick,
                     position: prev_position,
-                    rotation: prev_rot,
+                    rotation: norm_rot(prev_rotation),
                     births: prev_births,
                     color,
                     opacity,
@@ -853,6 +852,7 @@ impl EmitterTrail {
             && !((self.last_rate > 0. || self.held) && t_prev > start);
         if pulse {
             // Two samples at one moment, so the whole burst is born then and there.
+            let prev_rot = norm_rot(prev_rotation);
             for births in [prev_births, prev_births.saturating_add(config.burst)] {
                 self.samples.push(TrailSample {
                     tick: self.last_tick,
@@ -904,19 +904,32 @@ impl EmitterTrail {
             scale,
         };
 
-        let lifetime_ticks = (f64::from(config.lifetime) * f64::from(crate::HZ)).ceil() as u32;
-        let stride = (lifetime_ticks + 4)
-            .div_ceil((MAX_TRAIL_SAMPLES - 4) as u32)
-            .max(1);
         let rate_changed = pulse
             || (effective_rate - self.last_rate).abs() > 1e-3
             || visible != self.last_visible
             || scale != self.last_scale;
+        self.last_tick = tick;
+        self.last_rate = effective_rate;
+        self.last_visible = visible;
+        self.last_scale = scale;
+        self.held = config.burst > 0 && !visible && rate > 0.;
 
         let len = self.samples.len();
         let zero_birth_tail = len >= 2
             && self.samples[len - 2].births == self.total_births
             && self.samples[len - 1].births == self.total_births;
+        if zero_birth_tail && len == 2 {
+            // Only the anchor and the latest pose remain. The latter is where
+            // interpolation must start if the next tick turns the emitter on.
+            self.samples[1] = sample;
+            self.admit_period = 0;
+            self.peak_tick = 0;
+            return;
+        }
+        let lifetime_ticks = (f64::from(config.lifetime) * f64::from(crate::HZ)).ceil() as u32;
+        let stride = (lifetime_ticks + 4)
+            .div_ceil((MAX_TRAIL_SAMPLES - 4) as u32)
+            .max(1);
         let collinear = |a: [f32; 3], b: [f32; 3], c: [f32; 3]| -> bool {
             let va = glam::Vec3::from_array(a);
             let vb = glam::Vec3::from_array(b);
@@ -986,9 +999,9 @@ impl EmitterTrail {
         }
 
         // Maintain a stable thinning period while over capacity so fade-outs never flicker.
-        let now = f64::from(tick) / f64::from(crate::HZ);
-        let (first_live, end_live) = self.live_birth_range(now, config);
-        let requested = end_live.saturating_sub(first_live);
+        // At the sample just appended the end of the live range is already known.
+        let expired = self.births_at_or_before(t_cur - f64::from(config.lifetime));
+        let requested = self.total_births.saturating_sub(expired.max(self.samples[0].births));
         if requested == 0 {
             self.admit_period = 0;
             self.peak_tick = 0;
@@ -1008,12 +1021,6 @@ impl EmitterTrail {
             self.admit_period = 0;
             self.peak_tick = 0;
         }
-
-        self.last_tick = tick;
-        self.last_rate = effective_rate;
-        self.last_visible = visible;
-        self.last_scale = scale;
-        self.held = config.burst > 0 && !visible && rate > 0.;
     }
 
     /// Cumulative births whose birth timestamp `t_birth <= query_seconds`.
@@ -1463,12 +1470,12 @@ impl Ledger {
     }
     /// Follow a world emitter that differs from its `trail` from this tick on. Give it the trail
     /// from before the tick.
-    pub(crate) fn split(&mut self, id: &str, trail: &EmitterTrail) {
+    pub(crate) fn split(&mut self, id: &str, trail: EmitterTrail) {
         if !self.entries.contains_key(id) {
             self.entries.insert(
                 id.into(),
                 Entry {
-                    history: History::World(trail.clone()),
+                    history: History::World(trail),
                     life: 0,
                     gone: false,
                 },
@@ -1847,6 +1854,79 @@ mod tests {
                 .collect();
             assert!(cur.is_subset(&pre_cut), "tick {t} introduced unexpected births during fade-out");
         }
+    }
+
+    #[test]
+    fn ordinary_trail_ticks_reuse_storage_without_changing_snapshots_or_failed_ticks() {
+        let emitter = json!({"kind":"smoke","color":"#ffffff","rate":60,
+            "simulation":Config { space:Space::World, ..Default::default() }});
+        let src = r#"return {step(f){return f.tick===4 ? {finish:{win:true,reason:""}} : {}}}"#;
+        let mut run = world_trail_run(src, emitter, vec![]);
+        let trails = |run: &crate::Run| std::ptr::from_ref(&run.state.play.as_ref().unwrap().emitter_trails["mover"]);
+        run.step().unwrap();
+        let first = trails(&run);
+        run.step().unwrap();
+        assert_eq!(first, trails(&run));
+        let saved = run.state.play.as_ref().unwrap().emitter_trails.clone();
+        run.step().unwrap();
+        assert_eq!(saved["mover"].total_births, 2);
+        assert_eq!(run.state.play.as_ref().unwrap().emitter_trails["mover"].total_births, 3);
+        let digest = run.state.digest();
+        assert!(run.step().unwrap_err().contains("finish"));
+        assert_eq!(digest, run.state.digest());
+    }
+
+    #[test]
+    fn an_idle_moving_trail_starts_at_its_last_pose_and_respects_snap() {
+        let config = Config { space:Space::World, ..Default::default() };
+        let emitter = json!({"kind":"smoke","color":"#ffffff","rate":0,"simulation":config});
+        for (snap, expected) in [(false, 11.5), (true, 12.)] {
+            let src = "return {step(f){const t=f.tick;return {actors:{mover:{translation:[t,0,0],snap:SNAP&&t===12,emitter:{rate:t<12?0:60}}}}}}";
+            let mut run = world_trail_run(&src.replace("SNAP", &snap.to_string()), emitter.clone(), vec![]);
+            run.advance(11).unwrap();
+            let idle = &run.state.play.as_ref().unwrap().emitter_trails["mover"];
+            assert_eq!(idle.samples.len(), 2);
+            assert_eq!(idle.samples[1].position[0], 11.);
+            run.step().unwrap();
+            let trail = &run.state.play.as_ref().unwrap().emitter_trails["mover"];
+            let birth = trail.evaluate_birth(0, 12. / 60., &config).unwrap();
+            assert_eq!(birth.position[0], expected);
+        }
+    }
+
+    #[test]
+    fn trail_pairing_keeps_mount_order_distinct_from_id_order() {
+        let emitter = |rate| json!({
+            "kind":"smoke","color":"#ffffff","rate":rate,
+            "simulation":Config { space:Space::World, ..Default::default() }
+        });
+        // The two unmounted emitters precede the driver. Their first ID
+        // matches the trail table, but the next one does not.
+        let mut run = world_trail_run("return {step(){return {}}}", emitter(120), vec![
+            json!({"id":"a","name":"A","components":{"Emitter":emitter(60)}}),
+            json!({"id":"z","name":"Z","components":{"Emitter":emitter(180)}}),
+        ]);
+        let specs = &run.nav.stage.as_ref().unwrap().emitters;
+        assert_eq!(specs.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["a", "z", "mover"]);
+        run.advance(3).unwrap();
+        let trails = &run.state.play.as_ref().unwrap().emitter_trails;
+        assert_eq!((trails["a"].total_births, trails["mover"].total_births, trails["z"].total_births), (3, 6, 9));
+        // A restored table missing one ID must not double-record its matched prefix.
+        run.state.play.as_mut().unwrap().emitter_trails.remove("z");
+        run.step().unwrap();
+        let trails = &run.state.play.as_ref().unwrap().emitter_trails;
+        assert_eq!((trails["a"].total_births, trails["mover"].total_births, trails["z"].total_births), (4, 8, 3));
+    }
+
+    #[test]
+    #[should_panic(expected = "duplicate emitter ID")]
+    fn invalid_duplicate_mount_cannot_retry_pairing_forever() {
+        let emitter = json!({"kind":"smoke","color":"#ffffff","rate":60,
+            "simulation":Config { space:Space::World, ..Default::default() }});
+        let mut run = world_trail_run("return {step(){return {}}}", emitter, vec![]);
+        let mut stage = run.nav.stage.as_deref().unwrap().clone();
+        stage.emitters.push(stage.emitters[0].clone());
+        run.state.play.as_mut().unwrap().record_emitter_trails(&stage, 1);
     }
 
     #[test]

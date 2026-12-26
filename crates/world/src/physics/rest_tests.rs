@@ -50,6 +50,13 @@ fn a_world_at_rest_stays_what_it_is() {
         step_both(&mut loaded, &t, &format!("after loading, tick {tick}"));
     }
     assert!(loaded.0.resting());
+
+    // An unrelated piece can leave without copying any resting contacts.
+    put(&mut w, "far", solid(cube(0.1, 0.1, 0.1)), [90., 2., 0.]);
+    let before = w.clone();
+    w.remove("far").unwrap();
+    assert!(w.0.events.shares(&before.0.events));
+    assert!(w.0.contact_impulses.shares(&before.0.contact_impulses));
 }
 
 #[test]

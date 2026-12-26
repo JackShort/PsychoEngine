@@ -257,8 +257,11 @@ impl<'a> Changeset<'a>{
     pub(super) fn new(store:&'a mut Storage,game:&'a mut Arcade,nav:&'a Navigation,plan:&'a Plan,stage:&'a Stage,step:&'a mut Step,tick:u32,seed:u32,out:&'a mut Value,scene:scene::Reservation)->Result<Self>{
         if !out.is_object(){return Err("world step must return an object".into())}
         if let Some(actors)=out.get("actors"){
+            // A member already names an actor. Only a stage with pools
+            // needs a second lookup to distinguish their roots.
+            let pooled=!plan.pools.is_empty();
             for (id,change) in actors.as_object().ok_or("actors must be a map")?{
-                if !store.members.contains_key(id)||stage.actors[id.as_str()].pool.is_some(){return Err(format!("{id}: pooled actors require live handles"))}
+                if !store.members.contains_key(id)||pooled&&stage.actors[id.as_str()].pool.is_some(){return Err(format!("{id}: pooled actors require live handles"))}
                 if !change.is_object(){return Err("actor intent must be an object".into())}
             }
         }else{out["actors"]=json!({});}

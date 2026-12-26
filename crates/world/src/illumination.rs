@@ -247,6 +247,13 @@ pub struct Emission {
     #[serde(default = "one", skip_serializing_if = "is_one")]
     pub speed: f32,
 }
+// The strings often stay identical for the life of a light or emitter. Reuse
+// their storage when a tick copies the presentation into a spare map.
+crate::refill!(Emission { color, rate, size, speed });
+crate::refill!(Light { color, lumens, radius, spot, shadow, scattering, source, profile, emissive, flicker });
+crate::refill!(Profile { asset, roll });
+crate::refill!(Spot, Shadow, Source, Flicker);
+
 pub(crate) fn one() -> f32 {
     1.
 }
