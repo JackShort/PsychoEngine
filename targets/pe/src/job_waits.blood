@@ -1,0 +1,178 @@
+/// Callers that wait for a job with `job.wait`, while the service goes on with everything else.
+///
+/// The request of such a caller stays unread in `DaemonClient.rx` until the job has ended or the time
+/// is up. Then it is answered like any other, with the state of that moment. So whatever the same
+/// connection has sent after it waits behind it and does not overtake it.
+namespace pe
+
+/// How long to wait for a caller that does not say, and at most.
+priv const JOB_WAIT_MS: u64 = 30000u64
+priv const LONGEST_JOB_WAIT_MS: u64 = 3600000u64
+
+priv struct JobWait {
+    job_id: str
+    /// On the clock of `std.perf.now_ns`.
+    until_ns: u64
+}
+
+/// The wait that this request asks for. Nothing if the answer is known at once: the job has ended, or
+/// the request is wrong. `text` is one as `dispatch_daemon_message` takes it. MCP clients get the
+/// state at once.
+priv fn job_wait_of(svc: engine.EngineService, text: str) -> Option<JobWait> {
+    if !text.contains("job.wait") { return .None }
+    let .Ok(req) = engine.parse_json_obj(text.trim()) else { return .None }
+    let op = match engine.j_opt_str(req, "op") { .Some(o) => o, .None => "" }
+    let args = match engine.j_field_json(req, "args") { .Some(a) => a, .None => "{}" }
+    if op == engine.DAEMON_CLI_OP {
+        let .Ok(line) = engine.parse_json_obj(args) else { return .None }
+        let argv = engine.j_opt_str_list(line, "argv")
+        if argv.is_empty() || argv[0u64] != "job.wait" { return .None }
+        args = build_direct_args_json("job.wait", argv.view_of())
+    } else if op != "job.wait" {
+        return .None
+    }
+    let .Ok(asked) = engine.parse_json_obj(args) else { return .None }
+    let .Some(session) = engine.j_opt_str(asked, "session") else { return .None }
+    let .Some(job_id) = engine.j_opt_str(asked, "job") else { return .None }
+    let .Ok(ms) = engine.j_opt_u64(asked, "timeoutMs", JOB_WAIT_MS) else { return .None }
+    let .Ok(job) = svc.jobs.job_of_session(session, job_id) else { return .None }
+    if job.has_ended() { return .None }
+    .Some(JobWait { job_id, until_ns: std.perf.now_ns() + std.num.min(ms, LONGEST_JOB_WAIT_MS) * 1_000_000u64 })
+}
+
+/// Whether the client waits no longer: the job has ended, the time is up, or it has hung up.
+fn DaemonClient.has_waited_enough(c: DaemonClient, q: engine.JobQueue, now_ns: u64) -> bool {
+    let .Some(w) = c.waiting else { return false }
+    if c.gone || now_ns >= w.until_ns { return true }
+    match q.jobs.get_view(w.job_id) { .Some(j) => j.has_ended(), .None => true }
+}
+
+/// How long the service may sleep, at most `longest`, so that nobody waits longer than they asked for.
+priv fn sleep_before_next_wait_ends(clients: [DaemonClient], longest: u64) -> u64 {
+    let nap = longest
+    let now = std.perf.now_ns()
+    for i in 0u64..clients.len() {
+        if clients[i].closed { continue }
+        if clients[i].waiting is .Some(w) {
+            nap = std.num.min(nap, if w.until_ns > now { w.until_ns - now } else { 0u64 })
+        }
+    }
+    nap
+}
+
+/// Answers whatever is complete in what the client has sent, up to a request that has to wait.
+/// `has_waited`: the first one has waited and gets its answer now.
+///
+/// Returns how many requests that were, and whether the service ends after them. `served` is how many
+/// there were before.
+priv fn answer_client(
+    mut poller: std.sys.Poller,
+    mut c: DaemonClient,
+    mut slots: engine.ConnectionSlots,
+    has_waited: bool,
+    opts: DaemonOptions,
+    actual_http_port: Option<u16>,
+    web_token: str,
+    mut svc: engine.EngineService,
+    mut mcp: engine.McpServer,
+    bundle: StockPluginBundle,
+    reg_summary: PluginRegistrationSummary,
+    sqlite_db: Option<engine.SqliteProjectStore>,
+    served: u64,
+) -> (u64, bool) needs { engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, pe.ffi.sqlite.SqliteRaw } {
+    let count: u64 = 0u64
+    let ends = false
+    let may_wait = !has_waited
+    if c.waiting is .Some(_) { return (0u64, false) }
+    match c.kind {
+        .Unix => {
+            // Process every complete newline-delimited JSON line in rx
+            loop {
+                let line_opt = match engine.decode_framed_line(c.rx.view_of()) {
+                    .Ok(x) => x
+                    .Err(f) => {
+                        let err_env = f.to_envelope_json("transport")
+                        c.tx.push_str("${err_env}\n")
+                        c.rx.clear()
+                        break
+                    }
+                }
+                let .Some((line, consumed)) = line_opt else { break }
+                if may_wait {
+                    let wait = job_wait_of(svc, line)
+                    if wait is .Some(_) {
+                        c.waiting = move wait
+                        break
+                    }
+                }
+                may_wait = true
+                let rem = c.rx.len() - consumed
+                if rem == 0u64 {
+                    c.rx.clear()
+                } else {
+                    let tail = std.bytes.Bytes.with_capacity(rem)
+                    tail.push_bytes(c.rx.view_of()[consumed..c.rx.len()])
+                    c.rx = move tail
+                }
+                count += 1u64
+                let (reply_opt, stop) = dispatch_daemon_message(
+                    line, opts, actual_http_port, mut svc, mut mcp, bundle, reg_summary,
+                    sqlite_db, served + count, slots.active,
+                )
+                if reply_opt is .Some(rep) {
+                    c.tx.push_str(rep)
+                    c.tx.push_byte(10u8)
+                }
+                if stop || opts.once {
+                    ends = true
+                    c.close_after_tx = true
+                }
+            }
+            if c.tx_off < c.tx.len() {
+                flush_client_tx(mut poller, mut c, mut slots)
+            }
+            if !c.closed && c.gone && (c.waiting is .None) && c.tx_off >= c.tx.len() {
+                close_and_deregister_client(mut poller, mut c, mut slots)
+            }
+        }
+        .Http => {
+            match engine.try_parse_complete_http_request(c.rx.view_of()) {
+                .Ok(.Some(http_req)) => {
+                    if may_wait && http_req.method == "POST" && engine.strip_http_query(http_req.path) == "/api/rpc" {
+                        // Who may not ask at all gets that answer at once.
+                        let port = match actual_http_port { .Some(p) => p, .None => 0u16 }
+                        let wait = if engine.refuse_web_request(http_req, port, web_token) is .None { job_wait_of(svc, http_req.body) } else { .None }
+                        if wait is .Some(_) {
+                            c.waiting = move wait
+                            return (0u64, false)
+                        }
+                    }
+                    c.rx.clear()
+                    count = 1u64
+                    let (wire, stop) = dispatch_http_request(
+                        http_req, opts, actual_http_port, web_token, mut svc, mut mcp, bundle, reg_summary,
+                        sqlite_db, served + count, slots.active,
+                    )
+                    c.tx = move wire
+                    c.tx_off = 0u64
+                    c.close_after_tx = true
+                    ends = stop || opts.once
+                    flush_client_tx(mut poller, mut c, mut slots)
+                }
+                .Ok(.None) => {
+                    if c.gone {
+                        close_and_deregister_client(mut poller, mut c, mut slots)
+                    }
+                }
+                .Err(f) => {
+                    let resp = engine.http_text_response(400u32, "Bad Request", "text/plain", f.message)
+                    c.tx = engine.encode_http_binary_response(resp, false)
+                    c.tx_off = 0u64
+                    c.close_after_tx = true
+                    flush_client_tx(mut poller, mut c, mut slots)
+                }
+            }
+        }
+    }
+    (count, ends)
+}
