@@ -104,7 +104,8 @@ def verify(path):
     """Fail packaging if a local host path still occurs inside a compiled binary."""
     data = Path(path).read_bytes()
     for src, kind in mappings(os.environ):
-        if any(os.fsencode(src + slash) in data for slash in ("/", "\\")):
+        # On Windows some tools write C:/Users for C:\Users.
+        if any(os.fsencode(form + slash) in data for form in (src, Path(src).as_posix()) for slash in ("/", "\\")):
             raise ValueError(
                 f"{Path(path).name} contains an absolute local path ({kind}). Rebuild using scripts/build.sh."
             )
