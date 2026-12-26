@@ -73,7 +73,7 @@ These are wall-clock times. A part also grows when the system runs other program
 
 ### Times by name on the graphics card
 
-The passes with a timer leave out copies, compute work between them and all plugins. To name those as well, a script turns on more timers with `{"command": {"kind": "platform", "name": "measureGpu", "data": {"on": true}}}`. They are off otherwise and then cost nothing.
+The passes with a timer leave out copies, compute work between them and all plugins. To name those as well, a script turns on more timers with `{"command": {"kind": "platform", "name": "measureGpu", "data": {"on": true}}}`. They are off otherwise and then cost nothing. While they are on, `encode` and `submit` take longer: by up to 0.13 ms a frame with Vulkan and 0.32 ms with Direct3D 12 on an RTX 4090 Laptop at 1080p and 1440p. The times on the graphics card stay within about 1 %. So take the times of the main thread from a run without this.
 
 - `timed` in `frameTime.gpu` is `allWork` for frames measured this way and `timedPasses` for the others. The totals hold only the first kind as soon as one such frame has arrived.
 - A plugin appears as `plugin.<id>.<stage>`.
