@@ -568,8 +568,8 @@ pub fn NavLayer.offer_hops_from(mut layer: NavLayer, ctx: BakeContext, config: W
                         continue
                     }
                 }
-                let slot_idx: u64 = match sorted_u16_pop_first(mut layer.spare_hops) {
-                    .Some(s) => s.to_u64()
+                let slot_idx: u64 = match layer.spare_hops.pop() {
+                    .Some(s) => s
                     .None => {
                         if layer.hops.len() >= MAX_HOPS || base + layer.hops.len() > 65535u64 {
                             layer.stats.truncated = true
@@ -656,15 +656,15 @@ priv fn edge_less(a: NavEdge, b: NavEdge) -> bool {
 }
 
 @deterministic
-pub fn NavLayer.sort_edges(mut layer: NavLayer) {
-    for si in 0u64..layer.spans.len() {
-        let n = layer.spans[si].edges.len()
-        for i in 1u64..n {
-            let j = i
-            while j > 0u64 && edge_less(layer.spans[si].edges[j], layer.spans[si].edges[j - 1u64]) {
-                layer.spans[si].edges.swap(j, j - 1u64)
-                j -= 1u64
-            }
+pub fn NavLayer.sort_edges(mut layer: NavLayer) { for si in 0u64..layer.spans.len() { layer.spans[si].sort_edges() } }
+
+@deterministic
+pub fn NavSpan.sort_edges(mut s: NavSpan) {
+    for i in 1u64..s.edges.len() {
+        let j = i
+        while j > 0u64 && edge_less(s.edges[j], s.edges[j - 1u64]) {
+            s.edges.swap(j, j - 1u64)
+            j -= 1u64
         }
     }
 }
@@ -736,9 +736,42 @@ priv fn extend_poly(l: NavLayer, anchor: SpanPlace, from: u32, dx: i32, dz: i32,
     .None
 }
 
+/// The areas of a layer, and the area of each span
+pub struct Merged {
+    pub polygons: Vec<NavPolygon>
+    pub portals: Vec<NavPortal>
+    pub polys: Vec<u32>
+}
+
+fn Merged.none() -> Merged { Merged { polygons: Vec.new<NavPolygon>(), portals: Vec.new<NavPortal>(), polys: Vec.new<u32>() } }
+
+/// Whether the areas of the layer are not worked out. A repair takes them away, since nobody needs them to walk:
+/// whoever wants to see them asks `compute_merge`.
+@deterministic
+pub fn NavLayer.unmerged(l: NavLayer) -> bool { l.profile.medium.is_walk() && l.polygons.is_empty() && !l.spans.is_empty() }
+
+@deterministic
+fn NavLayer.unmerge(mut layer: NavLayer) {
+    if !layer.polygons.is_empty() {
+        layer.polygons.clear()
+        layer.portals.clear()
+        for i in 0u64..layer.spans.len() { layer.spans[i].poly = NO_POLY }
+    }
+    layer.stats.portals = 0u64
+}
+
 @deterministic
 pub fn NavLayer.merge(mut layer: NavLayer) {
     if !layer.profile.medium.is_walk() { return }
+    let Merged { polygons, portals, polys } = layer.compute_merge()
+    for i in 0u64..layer.spans.len() { layer.spans[i].poly = polys[i] }
+    layer.polygons = move polygons
+    layer.portals = move portals
+    layer.stats.portals = layer.portals.len()
+}
+
+@deterministic
+pub fn NavLayer.compute_merge(layer: NavLayer) -> Merged {
     let dx = layer.grid.spacing[0u64]
     let dz = layer.grid.spacing[1u64]
     let nspans = layer.spans.len()
@@ -839,10 +872,7 @@ pub fn NavLayer.merge(mut layer: NavLayer) {
             }
         }
     }
-    for i in 0u64..nspans { layer.spans[i].poly = polys[i] }
-    layer.polygons = move polygons
-    layer.portals = move portals
-    layer.stats.portals = layer.portals.len()
+    Merged { polygons: move polygons, portals: move portals, polys: move polys }
 }
 
 // ============================================================================

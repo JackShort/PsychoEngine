@@ -1,0 +1,683 @@
+/// Repairs a walking mesh while the game runs, after Rust's `walk/rebake.rs`. When a baked body moves, breaks or
+/// goes, the columns under its old and new place are emptied at once and rebuilt with the tests of the bake,
+/// `rebakePerTick` of them in a tick. The mesh is changed where it lies: a tick costs what changed, and not
+/// what the city is large.
+namespace pe_walk
+
+/// So many of its last changes a mesh remembers. An agent that saw none of them plans anew.
+const MESH_CHANGES: u64 = 4u64
+
+/// What one repair did to a mesh
+pub struct MeshChange {
+    /// The version that it made
+    pub version: u64
+    /// The revision that was there before
+    pub before: str
+    /// The spans that it touched by layer, in order
+    pub cells: Vec<Vec<u32>>
+}
+
+fn MeshChange.clone_change(c: MeshChange) -> MeshChange {
+    let cells: Vec<Vec<u32>> = []
+    for xs in c.cells { cells.push(xs.clone()) }
+    MeshChange { version: c.version, before: c.before.clone(), cells }
+}
+
+/// A body of the bake, as the mesh knows it
+struct BakedBody {
+    id: str
+    /// Where it stood in the bake, and what it covered there
+    baked: ([f32; 3], [f32; 4])
+    bounds: [f32; 4]
+    /// Where it stands in the mesh, if it is there
+    now: Option<([f32; 3], [f32; 4])>
+    shape: u64
+    /// Its place in the list of the physics, if that has it
+    place: u64
+    known: bool
+    /// Whether `reach` and `soup` are those of `now`
+    measured: bool
+    reach: NearBox
+    soup: bool
+}
+
+/// A baked body that is not as the mesh has it
+struct MovedBody {
+    body: u64
+    was: Option<([f32; 3], [f32; 4])>
+    /// The boxes that changed, where nothing else about it did
+    parts: Option<Vec<[[f32; 3]; 2]>>
+}
+
+/// How far the repair of one mesh has come
+pub struct MeshRepair {
+    /// Counts the ticks in which the mesh changed; 0 is the bake
+    pub epoch: u32
+    pub jobs: u32
+    pub columns_rebuilt: u64
+    /// The revision of the bake
+    of: str
+    bodies: Vec<BakedBody>
+    /// The emptied columns that wait for their floors, by layer
+    dirty: Vec<NumberSet>
+    /// The columns whose spans offer their generated links again, by layer
+    sources: Vec<NumberSet>
+    relink: bool
+    /// The last tick that rebuilt columns
+    worked: u32
+}
+
+@deterministic
+pub fn MeshRepair.none() -> MeshRepair {
+    MeshRepair {
+        epoch: 0u32, jobs: 0u32, columns_rebuilt: 0u64, of: "", bodies: Vec.new<BakedBody>()
+        dirty: Vec.new<NumberSet>(), sources: Vec.new<NumberSet>(), relink: false, worked: 0u32
+    }
+}
+
+const NOTHING_COVERED: [f32; 4] = [1.0e30f32, 1.0e30f32, -1.0e30f32, -1.0e30f32]
+
+@deterministic
+fn MeshRepair.new(bake: NavMesh) -> MeshRepair {
+    let r = MeshRepair.none()
+    r.of = bake.revision.clone()
+    for i in 0u64..bake.fixed.len() {
+        let .Some(id) = bake.fixed.key_at(i) else { continue }
+        let .Some(pose) = bake.fixed.val_at_view(i) else { continue }
+        let baked: ([f32; 3], [f32; 4]) = (pose.0, pose.1)
+        let bounds: [f32; 4] = match bake.fixed_bounds.get_view(id) { .Some(b) => [b[0u64], b[1u64], b[2u64], b[3u64]], .None => NOTHING_COVERED }
+        r.bodies.push(BakedBody {
+            id: id.to_owned(), baked, bounds, now: .Some(baked), shape: 0u64, place: i, known: false
+            measured: false, reach: NearBox { lo: pose.0, hi: pose.0 }, soup: false
+        })
+    }
+    for _ in 0u64..bake.layers.len() {
+        r.dirty.push(NumberSet.new())
+        r.sources.push(NumberSet.new())
+    }
+    r
+}
+
+@deterministic
+pub fn MeshRepair.busy(r: MeshRepair) -> bool { r.relink || waiting(r.dirty) + waiting(r.sources) > 0u64 }
+
+/// How many columns still wait
+@deterministic
+pub fn MeshRepair.pending(r: MeshRepair) -> u64 { waiting(r.dirty) + waiting(r.sources) }
+
+@deterministic
+fn waiting(sets: [NumberSet]) -> u64 {
+    let n = 0u64
+    for s in sets { n += s.len() }
+    n
+}
+
+/// The bodies that are not where they were baked
+@deterministic
+pub fn MeshRepair.moved(r: MeshRepair) -> Vec<str> {
+    let out: Vec<str> = []
+    for b in r.bodies { if b.now != .Some(b.baked) { out.push(b.id.clone()) } }
+    out
+}
+
+/// A mesh in play that follows the walls. Whoever keeps one calls `step` once in a tick, after the bodies have
+/// changed and before anybody walks, and lends `mesh` to all who walk on it: they do not repair it again.
+pub struct MeshKeeper {
+    mesh: NavMesh
+    pub repair: MeshRepair
+}
+
+@deterministic
+pub fn MeshKeeper.new(move bake: NavMesh) -> MeshKeeper {
+    let repair = MeshRepair.new(bake)
+    bake.kept = true
+    MeshKeeper { mesh: move bake, repair }
+}
+
+@deterministic
+pub fn MeshKeeper.mesh(k: MeshKeeper) -> view NavMesh { k.mesh }
+
+@deterministic
+pub fn MeshKeeper.step(mut k: MeshKeeper, terrain: NavTerrain, physics: NavPhysics, water: NavWaterSource, tick: u32) fails { NavError } {
+    if k.mesh.config.rebake_per_tick == 0u64 || k.mesh.is_tiled { return }
+    let moved = k.repair.look(physics)
+    if moved.is_empty() && !(k.repair.worked != tick && k.repair.busy()) { return }
+    k.repair.step(mut k.mesh, terrain, physics, water, tick, moved)?
+}
+
+/// Finds the baked bodies that moved, broke, came or went since the last look
+@deterministic
+fn MeshRepair.look(mut r: MeshRepair, physics: NavPhysics) -> Vec<MovedBody> {
+    let moved: Vec<MovedBody> = []
+    // Both lists are in the order of their names, and mostly a body is as far behind the last one as before
+    let at = 0u64
+    let before = 0u64
+    for i in 0u64..r.bodies.len() {
+        let guess = at + r.bodies[i].place.saturating_sub(before)
+        before = r.bodies[i].place
+        let known = physics.entries.key_at(guess) is .Some(k) && k == r.bodies[i].id
+        if known { at = guess } else {
+            while physics.entries.key_at(at) is .Some(k) && pe_codec.cmp_str_bytes(k, r.bodies[i].id) is .Less { at += 1u64 }
+            known = physics.entries.key_at(at) is .Some(k) && k == r.bodies[i].id
+        }
+        r.bodies[i].place = at
+        r.bodies[i].known = known
+        let now: Option<([f32; 3], [f32; 4])> = .None
+        let shape = 0u64
+        if known && physics.entries.val_at_view(at) is .Some(e) {
+            shape = e.shape_version
+            if e.pose.enabled { now = .Some((e.pose.translation, e.pose.rotation)) }
+        }
+        let was = r.bodies[i].now
+        if now == was && shape == r.bodies[i].shape { continue }
+        let parts: Option<Vec<[[f32; 3]; 2]>> = .None
+        if now == was && now is .Some(_) { parts = physics.reshaped(at, r.bodies[i].shape) }
+        moved.push(MovedBody { body: i, was, parts })
+        r.bodies[i].now = now
+        r.bodies[i].shape = shape
+        r.bodies[i].measured = false
+    }
+    moved
+}
+
+/// One tick of the repair, for the bodies that `look` has found
+@deterministic
+fn MeshRepair.step(
+    mut r: MeshRepair,
+    mut mesh: NavMesh,
+    terrain: NavTerrain,
+    physics: NavPhysics,
+    water: NavWaterSource,
+    tick: u32,
+    moved: [MovedBody],
+) fails { NavError } {
+    let (names, layers) = std.mem.replace(mut mesh.layers, pe_codec.SortedMap.new<NavLayer>()).into_parts()
+    let stats: Vec<BakeStats> = []
+    let touched: Vec<Vec<u32>> = []
+    for l in layers {
+        stats.push(l.stats)
+        touched.push(Vec.new<u32>())
+    }
+    if !moved.is_empty() { r.empty_columns(mut mesh, mut layers, mut touched, physics, moved) }
+    // A column that cannot be rebuilt stays empty, and the rest of the repair goes on in the next tick
+    let trouble: Option<str> = .None
+    if r.worked != tick && r.busy() {
+        r.worked = tick
+        match try r.rebuild(mesh, mut layers, mut touched, terrain, physics, water) {
+            .Ok(_) => {}
+            .Err(e) => { trouble = .Some(e.message.clone()) }
+        }
+    }
+    let changed = false
+    for p in 0u64..layers.len() {
+        // The counts tell of the bake alone
+        layers[p].stats = stats[p]
+        if touched[p].is_empty() { continue }
+        changed = true
+        touched[p].sort_unstable()
+        touched[p].dedup()
+        for k in 0u64..touched[p].len() { layers[p].spans[touched[p][k].to_u64()].sort_edges() }
+        layers[p].unmerge()
+    }
+    mesh.layers = pe_codec.SortedMap.from_sorted<NavLayer>(move names, move layers)
+    if changed {
+        r.epoch += 1u32
+        let h = pe_codec.Blake3Hasher.new()
+        h.update_str(r.of)
+        h.update_u32_le(r.epoch)
+        mesh.version += 1u64
+        if mesh.changes.len() == MESH_CHANGES { let _ = mesh.changes.try_remove(0u64) }
+        let before = std.mem.replace(mut mesh.revision, h.finish_hex())
+        mesh.changes.push(MeshChange { version: mesh.version, before, cells: move touched })
+    }
+    if trouble is .Some(why) { fail nav_err(why) }
+}
+
+/// Empties the columns that the moved bodies stood or stand in
+@deterministic
+fn MeshRepair.empty_columns(
+    mut r: MeshRepair,
+    mut mesh: NavMesh,
+    mut layers: Vec<NavLayer>,
+    mut touched: Vec<Vec<u32>>,
+    physics: NavPhysics,
+    moved: [MovedBody],
+) {
+    let rects: Vec<[f32; 4]> = []
+    for m in moved {
+        let b = r.bodies[m.body]
+        if m.parts is .Some(parts) {
+            for box in parts { rects.push([box[0u64][0u64], box[0u64][2u64], box[1u64][0u64], box[1u64][2u64]]) }
+            continue
+        }
+        let rect = b.bounds
+        if b.known && physics.entries.val_at_view(b.place) is .Some(e) {
+            if m.was is .Some(pose) { shape_footprint_xz(e.body.shape, pose.0, pose.1, mut rect) }
+            if b.now is .Some(pose) { shape_footprint_xz(e.body.shape, pose.0, pose.1, mut rect) }
+        }
+        if rect[0u64] <= rect[2u64] && rect[1u64] <= rect[3u64] { rects.push(rect) }
+    }
+    r.set_fixed(mut mesh, moved)
+    if !r.busy() { r.jobs += 1u32 }
+    r.relink = true
+    for p in 0u64..layers.len() {
+        let columns = layers[p].columns_near(rects)
+        if columns.is_empty() { continue }
+        layers[p].clear_columns(columns, mesh.config.links.len(), mut touched[p])
+        for c in columns { r.dirty[p].put(c) }
+        if !layers[p].profile.medium.is_walk() || !layers[p].profile.traversal.generates() { continue }
+        // A generated link runs straight along one axis of the grid
+        let (_, far_x) = layers[p].hop_scan(0u64)
+        let (_, far_z) = layers[p].hop_scan(1u64)
+        let grid = layers[p].grid
+        for c in columns {
+            r.sources[p].put(c)
+            for k in 1i32..=far_x {
+                if grid.offset(c, k, 0i32) is .Some(s) { r.sources[p].put(s) }
+                if grid.offset(c, -k, 0i32) is .Some(s) { r.sources[p].put(s) }
+            }
+            for k in 1i32..=far_z {
+                if grid.offset(c, 0i32, k) is .Some(s) { r.sources[p].put(s) }
+                if grid.offset(c, 0i32, -k) is .Some(s) { r.sources[p].put(s) }
+            }
+        }
+    }
+}
+
+/// Puts the new places of the moved bodies into the list of those that are part of the mesh
+@deterministic
+fn MeshRepair.set_fixed(r: MeshRepair, mut mesh: NavMesh, moved: [MovedBody]) {
+    let (names, poses) = std.mem.replace(mut mesh.fixed, pe_codec.SortedMap.new<([f32; 3], [f32; 4])>()).into_parts()
+    let keys = Vec.with_capacity<str>(names.len() + moved.len())
+    let vals = Vec.with_capacity<([f32; 3], [f32; 4])>(names.len() + moved.len())
+    let m = 0u64
+    let i = 0u64
+    for name in move names {
+        let same = false
+        while m < moved.len() {
+            let b = r.bodies[moved[m].body]
+            let order = pe_codec.cmp_str_bytes(b.id, name)
+            if order is .Less {
+                // One that was not there comes in before the next
+                if b.now is .Some(pose) { keys.push(b.id.clone()); vals.push(pose) }
+                m += 1u64
+                continue
+            }
+            same = order is .Equal
+            break
+        }
+        if same {
+            if r.bodies[moved[m].body].now is .Some(pose) { keys.push(move name); vals.push(pose) }
+            m += 1u64
+        } else {
+            keys.push(move name)
+            vals.push(poses[i])
+        }
+        i += 1u64
+    }
+    while m < moved.len() {
+        let b = r.bodies[moved[m].body]
+        if b.now is .Some(pose) { keys.push(b.id.clone()); vals.push(pose) }
+        m += 1u64
+    }
+    mesh.fixed = pe_codec.SortedMap.from_sorted<([f32; 3], [f32; 4])>(move keys, move vals)
+}
+
+/// Spends the columns of this tick, the lowest first, then the links
+@deterministic
+fn MeshRepair.rebuild(
+    mut r: MeshRepair,
+    mesh: NavMesh,
+    mut layers: Vec<NavLayer>,
+    mut touched: Vec<Vec<u32>>,
+    terrain: NavTerrain,
+    physics: NavPhysics,
+    water: NavWaterSource,
+) fails { NavError } {
+    let left = mesh.config.rebake_per_tick
+    let places = r.near(layers, mesh.config, left, physics)
+    let tree = physics.tree_at(places)
+    let soup = for b in r.bodies { if b.soup && b.now is .Some(_) { break true } } else { false }
+    let vertical = r.vertical()
+    let context = |p: Profile| -> BakeContext {
+        BakeContext {
+            terrain
+            index: tree.part(BODY_BAKED)
+            simple: if soup { .Some(tree.part(BODY_SIMPLE)) } else { .None }
+            water
+            empty: mesh.fixed.is_empty()
+            ground: (p.mask & physics.terrain_layer) != 0u32
+            vertical
+        }
+    }
+    let spans = 0u64
+    for l in layers { spans += l.spans.len() }
+    let room = MAX_CELLS.saturating_sub(spans)
+    for p in 0u64..layers.len() {
+        while left > 0u64 {
+            let .Some(column) = r.dirty[p].pop() else { break }
+            left -= 1u64
+            r.columns_rebuilt += 1u64
+            layers[p].rebuild_column(context(layers[p].profile), mesh.config, column, mut room, mut touched[p])?
+        }
+    }
+    if waiting(r.dirty) > 0u64 { return }
+    for p in 0u64..layers.len() {
+        while left > 0u64 {
+            let .Some(column) = r.sources[p].pop() else { break }
+            left -= 1u64
+            layers[p].reoffer_column(context(layers[p].profile), mesh.config, column, mut touched[p])
+        }
+    }
+    if !r.relink || waiting(r.sources) > 0u64 { return }
+    r.relink = false
+    if mesh.config.links.is_empty() { return }
+    for p in 0u64..layers.len() {
+        if layers[p].profile.medium.is_walk() { layers[p].relink(context(layers[p].profile), mesh.config, mut touched[p]) }
+    }
+}
+
+/// The places in the physics of the bodies that can matter to the columns whose turn is next. A town has
+/// hundreds of bodies, and a tick repairs a corner of one of them.
+@deterministic
+fn MeshRepair.near(mut r: MeshRepair, layers: [NavLayer], config: WalkConfig, budget: u64, physics: NavPhysics) -> Vec<u32> {
+    // Links reach further than a step does
+    let all = waiting(r.dirty) <= budget && (waiting(r.sources) > 0u64 || (r.relink && !config.links.is_empty()))
+    let whole = NOTHING_COVERED
+    let spots: Vec<[f32; 4]> = []
+    let left = budget
+    for p in 0u64..layers.len() {
+        let next = r.dirty[p].lowest(left)
+        if next.is_empty() { continue }
+        left -= next.len()
+        let grid = layers[p].grid
+        let profile = layers[p].profile
+        if !profile.medium.is_walk() { all = true }
+        let reach = 3.0f32 * profile.radius + profile.padding + 2.0f32 * pe_math.Vec2.from_array(grid.spacing).length() + 0.5f32
+        for c in next {
+            let at = grid.centre(c)
+            let spot: [f32; 4] = [at[0u64] - reach, at[1u64] - reach, at[0u64] + reach, at[1u64] + reach]
+            spots.push(spot)
+            for k in 0u64..2u64 {
+                whole[k] = pe_math.f32_min(whole[k], spot[k])
+                whole[k + 2u64] = pe_math.f32_max(whole[k + 2u64], spot[k + 2u64])
+            }
+        }
+    }
+    let places: Vec<u32> = []
+    for i in 0u64..r.bodies.len() {
+        if r.bodies[i].now is .None { continue }
+        if !r.bodies[i].measured { r.bodies[i].measure(physics) }
+        let on = r.bodies[i].reach
+        if !all {
+            if !on.over(whole) { continue }
+            let close = for spot in spots { if on.over(spot) { break true } } else { false }
+            if !close { continue }
+        }
+        places.push(r.bodies[i].place.to_u32())
+    }
+    places
+}
+
+@deterministic @inline
+fn NearBox.over(b: NearBox, rect: [f32; 4]) -> bool {
+    !(b.lo[0u64] > rect[2u64] || b.hi[0u64] < rect[0u64] || b.lo[2u64] > rect[3u64] || b.hi[2u64] < rect[1u64])
+}
+
+@deterministic
+fn BakedBody.measure(mut b: BakedBody, physics: NavPhysics) {
+    let .Some(e) = physics.entries.val_at_view(b.place) else { return }
+    let (lo, hi) = shape_world_aabb(e.body.shape, e.pose.translation, e.pose.rotation)
+    b.reach = NearBox { lo, hi }
+    b.soup = e.body.shape.is_soup()
+    b.measured = true
+}
+
+/// From the lowest to the highest point of the bodies, with a metre of room
+@deterministic
+fn MeshRepair.vertical(r: MeshRepair) -> [f32; 2] {
+    let lo = 1.0e30f32
+    let hi = -1.0e30f32
+    for b in r.bodies {
+        if b.now is .None { continue }
+        lo = pe_math.f32_min(lo, b.reach.lo[1u64])
+        hi = pe_math.f32_max(hi, b.reach.hi[1u64])
+    }
+    if lo > hi { return [-1000.0f32, 1000.0f32] }
+    [pe_math.f32_clamp(lo - 1.0f32, -100000.0f32, 100000.0f32), pe_math.f32_clamp(hi + 1.0f32, -100000.0f32, 100000.0f32)]
+}
+
+// ---------------------------------------------------------------------------
+// Columns
+// ---------------------------------------------------------------------------
+
+@deterministic
+fn grid_step(v: f32, from: f32, pitch: f32, count: u64) -> u64 {
+    let k = std.f32.floor((v - from) / pitch).to_i64()
+    if k <= 0i64 { 0u64 } else { std.num.min(k.to_u64(), count - 1u64) }
+}
+
+/// The columns from which a walker could touch something in one of `rects`, in order. They reach so far that
+/// every passage that can touch it has an end in one of them.
+@deterministic
+fn NavLayer.columns_near(layer: NavLayer, rects: [[f32; 4]]) -> Vec<u64> {
+    let grid = layer.grid
+    let reach = layer.profile.radius + layer.profile.padding + pe_math.Vec2.from_array(grid.spacing).length() + 0.01f32
+    let out: Vec<u64> = []
+    for rect in rects {
+        if rect[0u64] - reach > grid.bounds[2u64] || rect[2u64] + reach < grid.bounds[0u64]
+            || rect[1u64] - reach > grid.bounds[3u64] || rect[3u64] + reach < grid.bounds[1u64]
+        {
+            continue
+        }
+        let x0 = grid_step(rect[0u64] - reach, grid.bounds[0u64], grid.spacing[0u64], grid.width)
+        let x1 = grid_step(rect[2u64] + reach, grid.bounds[0u64], grid.spacing[0u64], grid.width)
+        let z0 = grid_step(rect[1u64] - reach, grid.bounds[1u64], grid.spacing[1u64], grid.height)
+        let z1 = grid_step(rect[3u64] + reach, grid.bounds[1u64], grid.spacing[1u64], grid.height)
+        for row in z0..=z1 { for col in x0..=x1 { out.push(row * grid.width + col) } }
+    }
+    if rects.len() > 1u64 {
+        out.sort_unstable()
+        out.dedup()
+    }
+    out
+}
+
+/// Empties these columns. Their spans die, and every edge that used one goes with them, be it as an end or as
+/// the side of a diagonal.
+@deterministic
+fn NavLayer.clear_columns(mut layer: NavLayer, columns: [u64], authored: u64, mut touched: Vec<u32>) {
+    let dead: Vec<u32> = []
+    for c in columns {
+        for id in layer.columns[c] { dead.push(id) }
+        layer.columns[c].clear()
+    }
+    if dead.is_empty() { return }
+    // No edge leads to a span that died earlier, so the mark of the dead tells the new ones
+    for id in dead { layer.spans[id.to_u64()].column = DEAD_COLUMN }
+    let near: Vec<u32> = []
+    let around: [[i32; 2]; 8] = [
+        [-1i32, -1i32], [0i32, -1i32], [1i32, -1i32], [-1i32, 0i32], [1i32, 0i32], [-1i32, 1i32], [0i32, 1i32], [1i32, 1i32],
+    ]
+    for c in columns {
+        for d in around {
+            let .Some(n) = layer.grid.offset(c, d[0u64], d[1u64]) else { continue }
+            for id in layer.columns[n] { near.push(id) }
+        }
+    }
+    near.sort_unstable()
+    near.dedup()
+    for id in near {
+        let edges = std.mem.take(mut layer.spans[id.to_u64()].edges)
+        let kept = 0u64
+        for i in 0u64..edges.len() {
+            let e = edges[i]
+            let gone = e.link is .None && (layer.spans[e.to.to_u64()].dead()
+                || (e.sides is .Some(s) && (layer.spans[s[0u64].to_u64()].dead() || layer.spans[s[1u64].to_u64()].dead())))
+            if gone { continue }
+            edges[kept] = e
+            kept += 1u64
+        }
+        if kept < edges.len() {
+            edges.truncate(kept)
+            touched.push(id)
+        }
+        layer.spans[id.to_u64()].edges = move edges
+    }
+    for i in 0u64..layer.links.len() {
+        let pair: [u32; 2] = match layer.links[i] { .Resolved { pair } => pair, .Failed { .. } => continue }
+        let gone: [bool; 2] = [layer.spans[pair[0u64].to_u64()].dead(), layer.spans[pair[1u64].to_u64()].dead()]
+        if !gone[0u64] && !gone[1u64] { continue }
+        for end in 0u64..2u64 {
+            if gone[end] { continue }
+            layer.spans[pair[end].to_u64()].drop_link(i.to_u16())
+            touched.push(pair[end])
+        }
+        if i >= authored { layer.withdraw(i, authored) } else { layer.links[i] = .Failed { reason: "rebaking" } }
+    }
+    for id in dead {
+        layer.spans[id.to_u64()] = NavSpan.blank()
+        layer.free_ids.put(id.to_u64())
+        touched.push(id)
+    }
+}
+
+/// Takes a generated link away; its slot is free for the next
+@deterministic
+fn NavLayer.withdraw(mut layer: NavLayer, link: u64, authored: u64) {
+    layer.links[link] = .Failed { reason: "removed" }
+    layer.hops[link - authored] = generated_hop_link(.Passage, 0u32, 0u32, [0.0f32; 3], [0.0f32; 3], 0.0f32)
+    layer.spare_hops.put(link - authored)
+}
+
+@deterministic
+fn NavSpan.drop_link(mut s: NavSpan, tag: u16) { s.edges.retain(|e| !(e.link is .Some(l) && l == tag)) }
+
+/// A diagonal passage between two spans of diagonal columns, where both ways round exist. It is tested from the
+/// lower row, as in the bake.
+@deterministic
+fn NavLayer.cross(mut layer: NavLayer, ctx: BakeContext, links: [NavLink], m: u32, n: u32, mut touched: Vec<u32>) {
+    let w = layer.grid.width
+    let lower = layer.spans[m.to_u64()].column / w < layer.spans[n.to_u64()].column / w
+    let a = if lower { m } else { n }
+    let b = if lower { n } else { m }
+    for e in layer.spans[a.to_u64()].edges { if e.to == b && e.sides is .Some(_) { return } }
+    let from = layer.spans[a.to_u64()].column
+    let to = layer.spans[b.to_u64()].column
+    let dx = (to % w).to_i32() - (from % w).to_i32()
+    let .Some(cx) = layer.grid.offset(from, dx, 0i32) else { return }
+    let .Some(cz) = layer.grid.offset(from, 0i32, 1i32) else { return }
+    let .Some(sx) = layer.through(a, b, cx) else { return }
+    let .Some(sz) = layer.through(a, b, cz) else { return }
+    let open = ctx.connect_spans(layer.profile, layer.span_place(a), layer.span_place(b), links)
+    if add_span_edges(a, b, mut layer, .Some([sx, sz]), open) {
+        touched.push(a)
+        touched.push(b)
+    }
+}
+
+/// Gives an emptied column its floors and passages back. `room` is how many spans the mesh may still grow by.
+@deterministic
+fn NavLayer.rebuild_column(
+    mut layer: NavLayer,
+    ctx: BakeContext,
+    config: WalkConfig,
+    column: u64,
+    mut room: u64,
+    mut touched: Vec<u32>,
+) fails { NavError } {
+    let floors: Vec<([f32; 3], [f32; 3], str)> = []
+    let counts = BakeStats.zero()
+    ctx.sample_column(layer.profile, layer.grid, column, mut counts, mut floors)?
+    let fresh: Vec<u32> = []
+    for floor in floors {
+        let id = 0u32
+        if layer.free_ids.pop() is .Some(free) { id = free.to_u32() } else {
+            if room == 0u64 { fail nav_err("navigation exceeds ${MAX_CELLS} walkable floor spans") }
+            room -= 1u64
+            id = layer.spans.len().to_u32()
+            layer.spans.push(NavSpan.blank())
+        }
+        layer.spans[id.to_u64()] = NavSpan { column, at: floor.0, normal: floor.1, support: floor.2.clone(), poly: NO_POLY, edges: Vec.with_capacity<NavEdge>(8u64) }
+        layer.columns[column].push(id)
+        fresh.push(id)
+        touched.push(id)
+    }
+    if !layer.profile.medium.is_walk() {
+        for m in fresh { layer.connect_lattice_cell(ctx, m, mut touched) }
+        return
+    }
+    let links = config.links.view_of()
+    // The bake tests a passage from the lower column of the pair
+    let sides: [[i32; 2]; 4] = [[1i32, 0i32], [-1i32, 0i32], [0i32, 1i32], [0i32, -1i32]]
+    for d in sides {
+        let forward = d[0u64] + d[1u64] > 0i32
+        let .Some(next) = layer.grid.offset(column, d[0u64], d[1u64]) else { continue }
+        for m in fresh {
+            for slot in 0u64..layer.columns[next].len() {
+                let n = layer.columns[next][slot]
+                let a = if forward { m } else { n }
+                let b = if forward { n } else { m }
+                let open = ctx.connect_spans(layer.profile, layer.span_place(a), layer.span_place(b), links)
+                if add_span_edges(a, b, mut layer, .None, open) { touched.push(n) }
+            }
+        }
+    }
+    let corners: [[i32; 2]; 4] = [[1i32, 1i32], [-1i32, 1i32], [1i32, -1i32], [-1i32, -1i32]]
+    for d in corners {
+        // The diagonals that start here, then the one that cuts this corner
+        if layer.grid.offset(column, d[0u64], d[1u64]) is .Some(next) {
+            for m in fresh {
+                for slot in 0u64..layer.columns[next].len() { layer.cross(ctx, links, m, layer.columns[next][slot], mut touched) }
+            }
+        }
+        let .Some(p) = layer.grid.offset(column, d[0u64], 0i32) else { continue }
+        let .Some(q) = layer.grid.offset(column, 0i32, d[1u64]) else { continue }
+        for i in 0u64..layer.columns[p].len() {
+            for j in 0u64..layer.columns[q].len() { layer.cross(ctx, links, layer.columns[p][i], layer.columns[q][j], mut touched) }
+        }
+    }
+}
+
+/// Withdraws the generated links that start in a column and offers them again
+@deterministic
+fn NavLayer.reoffer_column(mut layer: NavLayer, ctx: BakeContext, config: WalkConfig, column: u64, mut touched: Vec<u32>) {
+    let authored = config.links.len()
+    for slot in 0u64..layer.columns[column].len() {
+        let from = layer.columns[column][slot]
+        let before = layer.spans[from.to_u64()].edges.clone()
+        for e in before { if e.link is .Some(k) && k.to_u64() >= authored { layer.withdraw(k.to_u64(), authored) } }
+        layer.spans[from.to_u64()].edges.retain(|e| !(e.link is .Some(k) && k.to_u64() >= authored))
+        let _ = layer.offer_hops_from(ctx, config, from)
+        layer.spans[from.to_u64()].sort_edges()
+        if layer.spans[from.to_u64()].edges != before { touched.push(from) }
+    }
+}
+
+/// Resolves every authored link again once the floor is whole
+@deterministic
+fn NavLayer.relink(mut layer: NavLayer, ctx: BakeContext, config: WalkConfig, mut touched: Vec<u32>) {
+    for i in 0u64..config.links.len() {
+        let old = layer.links[i].clone_res()
+        let before = layer.held(old, i.to_u16())
+        if old is .Resolved { pair } { for end in pair { layer.spans[end.to_u64()].drop_link(i.to_u16()) } }
+        let new = layer.attach_link(ctx, config, i)
+        let same = new == old && layer.held(new, i.to_u16()) == before
+        for at in [old.clone_res(), new.clone_res()] {
+            if at is .Resolved { pair } {
+                for end in pair { if same { layer.spans[end.to_u64()].sort_edges() } else { touched.push(end) } }
+            }
+        }
+        layer.links[i] = move new
+    }
+}
+
+/// The edges of a link at both of its ends
+@deterministic
+fn NavLayer.held(layer: NavLayer, at: LinkResolution, tag: u16) -> Vec<NavEdge> {
+    let out: Vec<NavEdge> = []
+    if at is .Resolved { pair } {
+        for end in pair { for e in layer.spans[end.to_u64()].edges { if e.link is .Some(l) && l == tag { out.push(e) } } }
+    }
+    out
+}

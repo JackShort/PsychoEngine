@@ -1,6 +1,6 @@
 /// Local velocity-obstacle (ORCA) collision avoidance, follower state machine (`Agents`),
-/// incremental dynamic runtime rebaking (`rebakePerTick`), and isolated controller proof (`prove`).
-/// 1:1 port of `walk/avoid.rs`, `walk/drive.rs`, `walk/drive/stream.rs`, `walk/rebake.rs`, `walk/proof.rs` (`f51dca77f`).
+/// and isolated controller proof (`prove`).
+/// 1:1 port of `walk/avoid.rs`, `walk/drive.rs`, `walk/drive/stream.rs`, `walk/proof.rs` (`f51dca77f`).
 /// Pure Blood (`caps: []`, `@deterministic`, zero `std.Unsafe`, zero FFI).
 namespace pe_walk
 
@@ -298,6 +298,7 @@ pub struct AvoidOutcome {
 }
 
 /// Solves deterministic local velocity-obstacle steering for `movers[me]` (`avoid.rs::solve`).
+/// It looks at every other mover, so the cost of a tick grows with the square of those that avoid: 0.6 ms for 400.
 @deterministic
 pub fn avoid_solve(
     me: u64,
@@ -414,288 +415,6 @@ pub fn SteerState.settle(mut s: SteerState, out: AvoidOutcome, moved: f32, wish:
     s.pressed = out.pressed
     s.crowded = out.crowded
     s.neighbors = out.neighbors
-}
-
-// ============================================================================
-// Incremental Runtime Rebake (`walk/rebake.rs`)
-// ============================================================================
-
-@derive(Copy, Eq, Show)
-pub struct DirtyColumn {
-    pub ordinal: u8
-    pub column: u64
-}
-
-@deterministic
-priv fn dirty_less(a: DirtyColumn, b: DirtyColumn) -> bool {
-    if a.ordinal != b.ordinal { return a.ordinal < b.ordinal }
-    a.column < b.column
-}
-
-@deterministic
-priv fn insert_dirty(mut xs: Vec<DirtyColumn>, item: DirtyColumn) {
-    let lo: u64 = 0u64
-    let hi: u64 = xs.len()
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2u64
-        if dirty_less(xs[mid], item) { lo = mid + 1u64 }
-        else if dirty_less(item, xs[mid]) { hi = mid }
-        else { return }
-    }
-    xs.push(item)
-    let j = xs.len() - 1u64
-    while j > lo { xs.swap(j, j - 1u64); j -= 1u64 }
-}
-
-@deterministic
-priv fn pop_first_dirty(mut xs: Vec<DirtyColumn>) -> Option<DirtyColumn> {
-    if xs.is_empty() { return .None }
-    let top = xs[0u64]
-    let n = xs.len()
-    for i in 1u64..n { xs[i - 1u64] = xs[i] }
-    xs.truncate(n - 1u64)
-    .Some(top)
-}
-
-pub struct RebakeState {
-    pub epoch: u32
-    pub jobs: u32
-    pub columns_rebuilt: u64
-    pub dirty: Vec<DirtyColumn>
-    pub sources: Vec<DirtyColumn>
-    pub relink: bool
-    pub moved_fixed: pe_codec.SortedMap<Option<([f32; 3], [f32; 4])>>
-    pub shape_versions: pe_codec.SortedMap<u64>
-    pub live_mesh: Option<NavMesh>
-}
-
-pub fn RebakeState.empty() -> RebakeState {
-    RebakeState {
-        epoch: 0u32, jobs: 0u32, columns_rebuilt: 0u64,
-        dirty: Vec.new<DirtyColumn>(), sources: Vec.new<DirtyColumn>(), relink: false,
-        moved_fixed: pe_codec.SortedMap.new<Option<([f32; 3], [f32; 4])>>(),
-        shape_versions: pe_codec.SortedMap.new<u64>(),
-        live_mesh: .None,
-    }
-}
-
-@deterministic
-pub fn RebakeState.busy(r: RebakeState) -> bool {
-    r.relink || !r.dirty.is_empty() || !r.sources.is_empty()
-}
-
-/// Clears columns in `layer`, removing dead spans and incident edges (`rebake.rs::Layer::clear`).
-@deterministic
-priv fn layer_clear_columns(mut layer: NavLayer, cols: [u64], authored: u64, mut touched: Vec<u32>) {
-    let dead = Vec.new<u32>()
-    for ci in 0u64..cols.len() {
-        let c = cols[ci]
-        for k in 0u64..layer.columns[c].len() {
-            let _ = sorted_u32_insert(mut dead, layer.columns[c][k])
-        }
-        layer.columns[c].clear()
-    }
-    if dead.is_empty() { return }
-    let near = Vec.new<u32>()
-    let dirs: [[i32; 2]; 8] = [
-        [-1i32, -1i32], [0i32, -1i32], [1i32, -1i32], [-1i32, 0i32],
-        [1i32, 0i32], [-1i32, 1i32], [0i32, 1i32], [1i32, 1i32],
-    ]
-    for ci in 0u64..cols.len() {
-        let c = cols[ci]
-        for di in 0u64..8u64 {
-            if layer.grid.offset(c, dirs[di][0u64], dirs[di][1u64]) is .Some(nc) {
-                for k in 0u64..layer.columns[nc].len() {
-                    let _ = sorted_u32_insert(mut near, layer.columns[nc][k])
-                }
-            }
-        }
-    }
-    for ni in 0u64..near.len() {
-        let id = near[ni]
-        let old = layer.spans[id.to_u64()].edges
-        let kept = Vec.with_capacity<NavEdge>(old.len())
-        for ei in 0u64..old.len() {
-            let e = old[ei]
-            let drop = if e.link is .Some(_) {
-                false
-            } else {
-                let d_to = sorted_u32_contains(dead.view_of(), e.to)
-                let d_side = match e.sides {
-                    .Some(s) => sorted_u32_contains(dead.view_of(), s[0u64]) || sorted_u32_contains(dead.view_of(), s[1u64])
-                    .None => false
-                }
-                d_to || d_side
-            }
-            if !drop { kept.push(e) }
-        }
-        if kept.len() != old.len() { let _ = sorted_u32_insert(mut touched, id) }
-        layer.spans[id.to_u64()].edges = move kept
-    }
-    for i in 0u64..layer.links.len() {
-        if layer.links[i] is .Resolved { pair } {
-            let a = pair[0u64]
-            let b = pair[1u64]
-            let da = sorted_u32_contains(dead.view_of(), a)
-            let db = sorted_u32_contains(dead.view_of(), b)
-            if !da && !db { continue }
-            let tag = i.to_u16()
-            if !da {
-                remove_edges_with_link(mut layer.spans[a.to_u64()].edges, tag)
-                let _ = sorted_u32_insert(mut touched, a)
-            }
-            if !db {
-                remove_edges_with_link(mut layer.spans[b.to_u64()].edges, tag)
-                let _ = sorted_u32_insert(mut touched, b)
-            }
-            if i >= authored {
-                layer.links[i] = .Failed { reason: "removed" }
-                layer.hops[i - authored] = generated_hop_link(.Passage, 0u32, 0u32, [0.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32], 0.0f32)
-                let _ = sorted_u16_insert(mut layer.spare_hops, (i - authored).to_u16())
-            } else {
-                layer.links[i] = .Failed { reason: "rebaking" }
-            }
-        }
-    }
-    for di in 0u64..dead.len() {
-        let id = dead[di]
-        layer.spans[id.to_u64()] = NavSpan.blank()
-        let _ = sorted_u32_insert(mut layer.free_ids, id)
-        let _ = sorted_u32_insert(mut touched, id)
-    }
-}
-
-@deterministic
-priv fn remove_edges_with_link(mut edges: Vec<NavEdge>, tag: u16) {
-    let out = Vec.with_capacity<NavEdge>(edges.len())
-    for i in 0u64..edges.len() {
-        let keep = match edges[i].link { .Some(l) => l != tag, .None => true }
-        if keep { out.push(edges[i]) }
-    }
-    edges = move out
-}
-
-@deterministic
-priv fn layer_cross_diag(mut layer: NavLayer, ctx: BakeContext, links: [NavLink], m: u32, n: u32, mut touched: Vec<u32>) {
-    let w = layer.grid.width
-    let rm = layer.spans[m.to_u64()].column / w
-    let rn = layer.spans[n.to_u64()].column / w
-    let a = if rm < rn { m } else { n }
-    let b = if rm < rn { n } else { m }
-    let a_edges = layer.spans[a.to_u64()].edges
-    for i in 0u64..a_edges.len() {
-        if a_edges[i].to == b && a_edges[i].sides is .Some(_) { return }
-    }
-    let cfrom = layer.spans[a.to_u64()].column
-    let cto = layer.spans[b.to_u64()].column
-    let dx = (cto % w).to_i32() - (cfrom % w).to_i32()
-    let .Some(cx) = layer.grid.offset(cfrom, dx, 0i32) else { return }
-    let .Some(cz) = layer.grid.offset(cfrom, 0i32, 1i32) else { return }
-    let .Some(sx) = layer.through(a, b, cx) else { return }
-    let .Some(sz) = layer.through(a, b, cz) else { return }
-    let open = ctx.connect_spans(layer.profile, layer.span_place(a), layer.span_place(b), links)
-    if add_span_edges(a, b, mut layer, .Some([sx, sz]), open) {
-        let _ = sorted_u32_insert(mut touched, a)
-        let _ = sorted_u32_insert(mut touched, b)
-    }
-}
-
-@deterministic
-priv fn layer_rebuild_column(mut layer: NavLayer, ctx: BakeContext, config: WalkConfig, column: u64, mut touched: Vec<u32>) fails { NavError } {
-    let floors = Vec.new<([f32; 3], [f32; 3], str)>()
-    let dummy_stats = BakeStats.zero()
-    ctx.sample_column(layer.profile, layer.grid, column, mut dummy_stats, mut floors)?
-    let fresh = Vec.new<u32>()
-    for fi in 0u64..floors.len() {
-        let item = floors[fi]
-        let id = match sorted_u32_pop_first(mut layer.free_ids) {
-            .Some(fid) => fid
-            .None => {
-                let next_id = layer.spans.len().to_u32()
-                layer.spans.push(NavSpan.blank())
-                next_id
-            }
-        }
-        layer.spans[id.to_u64()] = NavSpan {
-            column, at: item.0, normal: item.1, support: item.2.clone(), poly: NO_POLY, edges: Vec.new<NavEdge>(),
-        }
-        layer.columns[column].push(id)
-        fresh.push(id)
-        let _ = sorted_u32_insert(mut touched, id)
-    }
-    if !layer.profile.medium.is_walk() {
-        for fi in 0u64..fresh.len() { layer.connect_lattice_cell(ctx, fresh[fi], mut touched) }
-        return
-    }
-    let ortho: [[i32; 3]; 4] = [[1i32, 0i32, 1i32], [-1i32, 0i32, 0i32], [0i32, 1i32, 1i32], [0i32, -1i32, 0i32]]
-    for di in 0u64..4u64 {
-        let dx = ortho[di][0u64]
-        let dz = ortho[di][1u64]
-        let fwd = ortho[di][2u64] == 1i32
-        let .Some(next) = layer.grid.offset(column, dx, dz) else { continue }
-        for fi in 0u64..fresh.len() {
-            let m = fresh[fi]
-            let ncol = layer.columns[next].len()
-            for slot in 0u64..ncol {
-                let n = layer.columns[next][slot]
-                let a = if fwd { m } else { n }
-                let b = if fwd { n } else { m }
-                let open = ctx.connect_spans(layer.profile, layer.span_place(a), layer.span_place(b), config.links.view_of())
-                if add_span_edges(a, b, mut layer, .None, open) {
-                    let _ = sorted_u32_insert(mut touched, n)
-                }
-            }
-        }
-    }
-    let diags: [[i32; 2]; 4] = [[1i32, 1i32], [-1i32, 1i32], [1i32, -1i32], [-1i32, -1i32]]
-    for di in 0u64..4u64 {
-        let dx = diags[di][0u64]
-        let dz = diags[di][1u64]
-        if layer.grid.offset(column, dx, dz) is .Some(next) {
-            for fi in 0u64..fresh.len() {
-                for slot in 0u64..layer.columns[next].len() {
-                    layer_cross_diag(mut layer, ctx, config.links.view_of(), fresh[fi], layer.columns[next][slot], mut touched)
-                }
-            }
-        }
-        if layer.grid.offset(column, dx, 0i32) is .Some(pcol) && layer.grid.offset(column, 0i32, dz) is .Some(qcol) {
-            for i in 0u64..layer.columns[pcol].len() {
-                for j in 0u64..layer.columns[qcol].len() {
-                    layer_cross_diag(mut layer, ctx, config.links.view_of(), layer.columns[pcol][i], layer.columns[qcol][j], mut touched)
-                }
-            }
-        }
-    }
-}
-
-@deterministic
-priv fn layer_reoffer_column(mut layer: NavLayer, ctx: BakeContext, config: WalkConfig, column: u64, mut touched: Vec<u32>) {
-    let base = config.links.len()
-    let ncol = layer.columns[column].len()
-    for slot in 0u64..ncol {
-        let from = layer.columns[column][slot]
-        let old = layer.spans[from.to_u64()].edges
-        let kept = Vec.with_capacity<NavEdge>(old.len())
-        let gone = Vec.new<u64>()
-        for ei in 0u64..old.len() {
-            let e = old[ei]
-            if e.link is .Some(k) && k.to_u64() >= base {
-                gone.push(k.to_u64())
-            } else {
-                kept.push(e)
-            }
-        }
-        layer.spans[from.to_u64()].edges = move kept
-        for gi in 0u64..gone.len() {
-            let k = gone[gi]
-            layer.links[k] = .Failed { reason: "removed" }
-            layer.hops[k - base] = generated_hop_link(.Passage, 0u32, 0u32, [0.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32], 0.0f32)
-            let _ = sorted_u16_insert(mut layer.spare_hops, (k - base).to_u16())
-        }
-        let _ = layer.offer_hops_from(ctx, config, from)
-        layer.sort_edges()
-        let _ = sorted_u32_insert(mut touched, from)
-    }
 }
 
 // ============================================================================
@@ -842,24 +561,21 @@ priv fn NavAgent.invalidate_with(mut a: NavAgent, block: Block) {
     a.search = .None
 }
 
+/// The mesh was repaired. A route or a search through an untouched part of it goes on, any other begins anew.
 @deterministic
-pub fn NavAgent.remesh(mut a: NavAgent, revision: str, version: u64, touched_cells: [u32]) {
-    if a.search is .Some(s) {
-        if s.touches(touched_cells) { a.search = .None }
+fn NavAgent.remesh(mut a: NavAgent, revision: str, version: u64, cells: [u32], marks: NumberSet) {
+    if a.search is .Some(s) && s.touches(cells, marks) { a.search = .None }
+    if a.on_mesh.wrapping_add(1u64) != version { return }
+    let hit = false
+    if a.route is .Some(r) { for c in r.cells { if marks.has(c.to_u64()) { hit = true; break } } } else { return }
+    if hit {
+        a.invalidate_with(Block.new("meshChanged", .None, .None))
+        return
     }
-    if a.route is .Some(r) {
-        let hit = for i in 0u64..r.cells.len() {
-            if sorted_u32_contains(touched_cells, r.cells[i]) { break true }
-        } else { false }
-        if hit {
-            a.invalidate_with(Block.new("meshChanged", .None, .None))
-        } else {
-            a.on_mesh = version
-            if std.mem.take(mut a.route) is .Some(same) {
-                same.mesh_revision = revision.clone()
-                a.route = .Some(move same)
-            }
-        }
+    a.on_mesh = version
+    if std.mem.take(mut a.route) is .Some(same) {
+        same.mesh_revision = revision.clone()
+        a.route = .Some(move same)
     }
 }
 
@@ -1355,8 +1071,9 @@ pub struct NavAgents {
     pub queries: u64
     pub followers: pe_codec.SortedMap<NavAgent>
     pub long_plans: pe_codec.SortedMap<CoarsePlan>
-    pub rebake: RebakeState
-    pub worked: u32
+    /// How far these agents have repaired the mesh that they walk on, unless somebody keeps it for them
+    pub rebake: MeshRepair
+    live: Option<NavMesh>
     /// The agents of `travel_rows`
     crowd: Crowd
     /// The mesh that all of them walked on last
@@ -1369,8 +1086,8 @@ pub fn NavAgents.new() -> NavAgents {
         tick: 0u32, spent: 0u64, queries: 0u64,
         followers: pe_codec.SortedMap.new<NavAgent>(),
         long_plans: pe_codec.SortedMap.new<CoarsePlan>(),
-        rebake: RebakeState.empty(),
-        worked: 0u32, crowd: Crowd.new(), walked: "", walked_version: 0u64,
+        rebake: MeshRepair.none(), live: .None,
+        crowd: Crowd.new(), walked: "", walked_version: 0u64,
     }
 }
 
@@ -1409,266 +1126,21 @@ fn NavAgent.shift(mut a: NavAgent, d: [f32; 3]) {
     }
 }
 
-/// Detects moved/toggled static bodies and incrementally repairs `rebakePerTick` columns (`rebake.rs::Agents::sync`).
+/// Repairs the mesh where baked bodies moved, broke or went. The first change makes a copy of it, so whoever has
+/// a large one keeps it in a `MeshKeeper`.
 @deterministic
-pub fn NavAgents.sync_rebake(mut a: NavAgents, base: NavMesh, terrain: NavTerrain, physics: NavPhysics, water: NavWaterSource) fails { NavError } {
-    let budget = base.config.rebake_per_tick
-    if budget == 0u64 || base.is_tiled { return }
-    // Detect moved/toggled/reshaped baked static bodies
-    let moved_ids = Vec.new<str>()
-    let moved_rects = Vec.new<[f32; 4]>()
-    for i in 0u64..base.fixed.len() {
-        let .Some(id) = base.fixed.key_at(i) else { continue }
-        let .Some(baked_pose) = base.fixed.val_at_view(i) else { continue }
-        let bp_owned: ([f32; 3], [f32; 4]) = (
-            [baked_pose.0[0u64], baked_pose.0[1u64], baked_pose.0[2u64]],
-            [baked_pose.1[0u64], baked_pose.1[1u64], baked_pose.1[2u64], baked_pose.1[3u64]],
-        )
-        let applied: Option<([f32; 3], [f32; 4])> = match a.rebake.moved_fixed.get_view(id) {
-            .Some(v) => match v {
-                .Some(p) => .Some(([p.0[0u64], p.0[1u64], p.0[2u64]], [p.1[0u64], p.1[1u64], p.1[2u64], p.1[3u64]]))
-                .None => .None
-            }
-            .None => .Some(bp_owned)
-        }
-        let applied_ver: u64 = match a.rebake.shape_versions.get_view(id) { .Some(v) => v + 0u64, .None => 0u64 }
-        let now: Option<([f32; 3], [f32; 4])> = match physics.body_view(id) {
-            .Some(e) => if e.pose.enabled { .Some((e.pose.translation, e.pose.rotation)) } else { .None }
-            .None => .None
-        }
-        let now_ver = physics.shape_version(id)
-        if now != applied || now_ver != applied_ver {
-            moved_ids.push(id.to_owned())
-            let rect: [f32; 4] = match base.fixed_bounds.get_view(id) {
-                .Some(fb) => [fb[0u64], fb[1u64], fb[2u64], fb[3u64]]
-                .None => [1.0e30f32, 1.0e30f32, -1.0e30f32, -1.0e30f32]
-            }
-            if physics.body_view(id) is .Some(e) {
-                if applied is .Some(op) { shape_footprint_xz(e.body.shape, op.0, op.1, mut rect) }
-                if now is .Some(np) { shape_footprint_xz(e.body.shape, np.0, np.1, mut rect) }
-            }
-            if rect[0u64] <= rect[2u64] && rect[1u64] <= rect[3u64] { moved_rects.push(rect) }
-            if now is .Some(np) && np == bp_owned {
-                let _ = a.rebake.moved_fixed.remove(id)
-            } else {
-                let _ = a.rebake.moved_fixed.insert(id.to_owned(), now)
-            }
-            if now_ver == 0u64 { let _ = a.rebake.shape_versions.remove(id) }
-            else { let _ = a.rebake.shape_versions.insert(id.to_owned(), now_ver) }
-        }
+fn NavAgents.sync_rebake(mut a: NavAgents, base: NavMesh, terrain: NavTerrain, physics: NavPhysics, water: NavWaterSource) fails { NavError } {
+    if base.kept || base.config.rebake_per_tick == 0u64 || base.is_tiled { return }
+    if a.rebake.of != base.revision {
+        a.rebake = MeshRepair.new(base)
+        a.live = .None
     }
-    let due = a.worked != a.tick
-    if moved_ids.is_empty() && !(due && a.rebake.busy()) { return }
-    let mesh = match std.mem.take(mut a.rebake.live_mesh) {
-        .Some(m) => m
-        .None => base.clone_mesh()
-    }
-    let pkeys = mesh.layers.keys_cloned()
-    let authored = base.config.links.len()
-    let touched_by_prof = pe_codec.SortedMap.new<Vec<u32>>()
-    for pi in 0u64..pkeys.len() { let _ = touched_by_prof.insert(pkeys[pi].clone(), Vec.new<u32>()) }
-    // Update fixed pose map on mesh and clear affected columns
-    if !moved_ids.is_empty() {
-        for mi in 0u64..moved_ids.len() {
-            let id = moved_ids[mi]
-            match a.rebake.moved_fixed.get_view(id) {
-                .Some(.Some(np)) => {
-                    let np_c: ([f32; 3], [f32; 4]) = ([np.0[0u64], np.0[1u64], np.0[2u64]], [np.1[0u64], np.1[1u64], np.1[2u64], np.1[3u64]])
-                    let _ = mesh.fixed.insert(id.clone(), np_c)
-                }
-                .Some(.None) => { let _ = mesh.fixed.remove(id) }
-                .None => {
-                    if base.fixed.get_view(id) is .Some(bp) {
-                        let bp_c: ([f32; 3], [f32; 4]) = ([bp.0[0u64], bp.0[1u64], bp.0[2u64]], [bp.1[0u64], bp.1[1u64], bp.1[2u64], bp.1[3u64]])
-                        let _ = mesh.fixed.insert(id.clone(), bp_c)
-                    }
-                }
-            }
-        }
-        if !a.rebake.busy() { a.rebake.jobs += 1u32 }
-        for ord in 0u64..pkeys.len() {
-            let pname = pkeys[ord]
-            let .Some(old_l) = mesh.layers.get_view(pname) else { continue }
-            let layer = old_l.clone_layer()
-            let grid = layer.grid
-            let reach = layer.profile.radius + layer.profile.padding + pe_math.Vec2.from_array(grid.spacing).length() + 0.01f32
-            let cols = Vec.new<u64>()
-            for ri in 0u64..moved_rects.len() {
-                let rect = moved_rects[ri]
-                if rect[0u64] - reach > grid.bounds[2u64] || rect[2u64] + reach < grid.bounds[0u64]
-                    || rect[1u64] - reach > grid.bounds[3u64] || rect[3u64] + reach < grid.bounds[1u64]
-                {
-                    continue
-                }
-                let x0 = std.f32.floor((rect[0u64] - reach - grid.bounds[0u64]) / grid.spacing[0u64]).to_i64()
-                let x1 = std.f32.floor((rect[2u64] + reach - grid.bounds[0u64]) / grid.spacing[0u64]).to_i64()
-                let z0 = std.f32.floor((rect[1u64] - reach - grid.bounds[1u64]) / grid.spacing[1u64]).to_i64()
-                let z1 = std.f32.floor((rect[3u64] + reach - grid.bounds[1u64]) / grid.spacing[1u64]).to_i64()
-                let cx0 = (if x0 < 0i64 { 0i64 } else if x0 >= grid.width.to_i64() { grid.width.to_i64() - 1i64 } else { x0 }).to_u64()
-                let cx1 = (if x1 < 0i64 { 0i64 } else if x1 >= grid.width.to_i64() { grid.width.to_i64() - 1i64 } else { x1 }).to_u64()
-                let cz0 = (if z0 < 0i64 { 0i64 } else if z0 >= grid.height.to_i64() { grid.height.to_i64() - 1i64 } else { z0 }).to_u64()
-                let cz1 = (if z1 < 0i64 { 0i64 } else if z1 >= grid.height.to_i64() { grid.height.to_i64() - 1i64 } else { z1 }).to_u64()
-                for row in cz0..=cz1 {
-                    for col in cx0..=cx1 {
-                        let c = row * grid.width + col
-                        let dup = for k in 0u64..cols.len() {
-                            if cols[k] == c { break true }
-                        } else { false }
-                        if !dup { cols.push(c) }
-                    }
-                }
-            }
-            if !cols.is_empty() {
-                let touched = Vec.new<u32>()
-                layer_clear_columns(mut layer, cols.view_of(), authored, mut touched)
-                for ci in 0u64..cols.len() {
-                    let c = cols[ci]
-                    insert_dirty(mut a.rebake.dirty, DirtyColumn { ordinal: ord.to_u8(), column: c })
-                    if layer.profile.medium.is_walk() && layer.profile.traversal.generates() {
-                        insert_dirty(mut a.rebake.sources, DirtyColumn { ordinal: ord.to_u8(), column: c })
-                        let (_n0, f0) = layer.hop_scan(0u64)
-                        let (_n1, f1) = layer.hop_scan(1u64)
-                        let k0: i32 = 1i32
-                        while k0 <= f0 {
-                            if grid.offset(c, k0, 0i32) is .Some(sc) { insert_dirty(mut a.rebake.sources, DirtyColumn { ordinal: ord.to_u8(), column: sc }) }
-                            if grid.offset(c, -k0, 0i32) is .Some(sc) { insert_dirty(mut a.rebake.sources, DirtyColumn { ordinal: ord.to_u8(), column: sc }) }
-                            k0 += 1i32
-                        }
-                        let k1: i32 = 1i32
-                        while k1 <= f1 {
-                            if grid.offset(c, 0i32, k1) is .Some(sc) { insert_dirty(mut a.rebake.sources, DirtyColumn { ordinal: ord.to_u8(), column: sc }) }
-                            if grid.offset(c, 0i32, -k1) is .Some(sc) { insert_dirty(mut a.rebake.sources, DirtyColumn { ordinal: ord.to_u8(), column: sc }) }
-                            k1 += 1i32
-                        }
-                    }
-                }
-                let _ = touched_by_prof.insert(pname.clone(), move touched)
-                let _ = mesh.layers.insert(pname.clone(), move layer)
-            }
-        }
-        a.rebake.relink = true
-    }
-    let worked = a.rebake.busy() && due
-    if worked {
-        a.worked = a.tick
-        let fixed_ids = mesh.fixed.keys_cloned()
-        let tree = physics.tree_of(fixed_ids.view_of())
-        let vertical = vertical_bounds_from_physics(physics, mesh.fixed)
-        let left = budget
-        while left > 0u64 {
-            let .Some(dc) = pop_first_dirty(mut a.rebake.dirty) else { break }
-            left -= 1u64
-            a.rebake.columns_rebuilt += 1u64
-            let pname = pkeys[dc.ordinal.to_u64()]
-            let .Some(old_l) = mesh.layers.get_view(pname) else { continue }
-            let layer = old_l.clone_layer()
-            let ctx = BakeContext {
-                terrain
-                index: tree.part(BODY_BAKED)
-                simple: .None
-                water
-                empty: mesh.fixed.is_empty()
-                ground: (layer.profile.mask & physics.terrain_layer) != 0u32
-                vertical
-            }
-            let touched = match touched_by_prof.remove(pname) { .Some(v) => v, .None => Vec.new<u32>() }
-            let rebuilt = try layer_rebuild_column(mut layer, ctx, base.config, dc.column, mut touched)
-            let _ = touched_by_prof.insert(pname.clone(), move touched)
-            let _ = mesh.layers.insert(pname.clone(), move layer)
-            if rebuilt is .Err(e) {
-                a.rebake.live_mesh = .Some(move mesh)
-                fail nav_err(e.message)
-            }
-        }
-        while left > 0u64 && a.rebake.dirty.is_empty() {
-            let .Some(sc) = pop_first_dirty(mut a.rebake.sources) else { break }
-            left -= 1u64
-            let pname = pkeys[sc.ordinal.to_u64()]
-            let .Some(old_l) = mesh.layers.get_view(pname) else { continue }
-            let layer = old_l.clone_layer()
-            let ctx = BakeContext {
-                terrain
-                index: tree.part(BODY_BAKED)
-                simple: .None
-                water
-                empty: mesh.fixed.is_empty()
-                ground: (layer.profile.mask & physics.terrain_layer) != 0u32
-                vertical
-            }
-            let touched = match touched_by_prof.remove(pname) { .Some(v) => v, .None => Vec.new<u32>() }
-            layer_reoffer_column(mut layer, ctx, base.config, sc.column, mut touched)
-            let _ = touched_by_prof.insert(pname.clone(), move touched)
-            let _ = mesh.layers.insert(pname.clone(), move layer)
-        }
-        if a.rebake.dirty.is_empty() && a.rebake.sources.is_empty() && a.rebake.relink {
-            a.rebake.relink = false
-            if authored > 0u64 {
-                for ord in 0u64..pkeys.len() {
-                    let pname = pkeys[ord]
-                    let .Some(old_l) = mesh.layers.get_view(pname) else { continue }
-                    if !old_l.profile.medium.is_walk() { continue }
-                    let layer = old_l.clone_layer()
-                    let ctx = BakeContext {
-                        terrain
-                        index: tree.part(BODY_BAKED)
-                        simple: .None
-                        water
-                        empty: mesh.fixed.is_empty()
-                        ground: (layer.profile.mask & physics.terrain_layer) != 0u32
-                        vertical
-                    }
-                    let touched = match touched_by_prof.remove(pname) { .Some(v) => v, .None => Vec.new<u32>() }
-                    for li in 0u64..authored {
-                        if layer.links[li] is .Resolved { pair } {
-                            remove_edges_with_link(mut layer.spans[pair[0u64].to_u64()].edges, li.to_u16())
-                            remove_edges_with_link(mut layer.spans[pair[1u64].to_u64()].edges, li.to_u16())
-                            let _ = sorted_u32_insert(mut touched, pair[0u64])
-                            let _ = sorted_u32_insert(mut touched, pair[1u64])
-                        }
-                        layer.links[li] = layer.attach_link(ctx, base.config, li)
-                        if layer.links[li] is .Resolved { pair } {
-                            let _ = sorted_u32_insert(mut touched, pair[0u64])
-                            let _ = sorted_u32_insert(mut touched, pair[1u64])
-                        }
-                    }
-                    let _ = touched_by_prof.insert(pname.clone(), move touched)
-                    let _ = mesh.layers.insert(pname.clone(), move layer)
-                }
-            }
-        }
-    }
-    let any_changed = false
-    for pi in 0u64..pkeys.len() {
-        let pname = pkeys[pi]
-        if touched_by_prof.get_view(pname) is .Some(tv) {
-            if !tv.is_empty() { any_changed = true }
-        }
-        if mesh.layers.get_view(pname) is .Some(old_l) {
-            let layer = old_l.clone_layer()
-            layer.sort_edges()
-            layer.merge()
-            let _ = mesh.layers.insert(pname.clone(), move layer)
-        }
-    }
-    if any_changed {
-        a.rebake.epoch += 1u32
-        let h = pe_codec.Blake3Hasher.new()
-        h.update_str(base.revision)
-        h.update_u32_le(a.rebake.epoch)
-        mesh.revision = h.finish_hex()
-        mesh.version += 1u64
-        let (names, list) = std.mem.replace(mut a.followers, pe_codec.SortedMap.new<NavAgent>()).into_parts()
-        for i in 0u64..list.len() {
-            if touched_by_prof.get_view(list[i].goal.profile) is .Some(tv) { list[i].remesh(mesh.revision, mesh.version, tv.view_of()) }
-        }
-        a.followers = pe_codec.SortedMap.from_sorted<NavAgent>(move names, move list)
-        for i in 0u64..a.crowd.list.len() {
-            if touched_by_prof.get_view(a.crowd.list[i].goal.profile) is .Some(tv) { a.crowd.list[i].remesh(mesh.revision, mesh.version, tv.view_of()) }
-        }
-        a.walked = mesh.revision.clone()
-        a.walked_version = mesh.version
-    }
-    a.rebake.live_mesh = .Some(move mesh)
+    let moved = a.rebake.look(physics)
+    if moved.is_empty() && !(a.rebake.worked != a.tick && a.rebake.busy()) { return }
+    let mesh = match std.mem.take(mut a.live) { .Some(m) => m, .None => base.clone_mesh() }
+    let done = try a.rebake.step(mut mesh, terrain, physics, water, a.tick, moved)
+    a.live = .Some(move mesh)
+    done?
 }
 
 /// Steps all followers one fixed 60 Hz tick, including rebake sync, round-robin bounded A*,
@@ -1687,12 +1159,12 @@ pub fn NavAgents.travel(
 ) -> pe_codec.SortedMap<CharacterMove> fails { NavError } {
     a.begin(tick)
     a.sync_rebake(base, terrain, physics, water)?
-    let live = std.mem.take(mut a.rebake.live_mesh)
+    let live = std.mem.take(mut a.live)
     let moves = match live {
         .Some(m) => try a.walk_goals(m, terrain, physics, goals, frame)
         .None => try a.walk_goals(base, terrain, physics, goals, frame)
     }
-    a.rebake.live_mesh = move live
+    a.live = move live
     pe_codec.SortedMap.from_sorted<CharacterMove>(goals.keys_cloned(), moves?)
 }
 
@@ -1714,12 +1186,12 @@ pub fn NavAgents.travel_rows(
     out.clear()
     a.begin(tick)
     a.sync_rebake(base, terrain, physics, water)?
-    let live = std.mem.take(mut a.rebake.live_mesh)
+    let live = std.mem.take(mut a.live)
     let moves = match live {
         .Some(m) => try a.walk_wishes(m, terrain, physics, wishes)
         .None => try a.walk_wishes(base, terrain, physics, wishes)
     }
-    a.rebake.live_mesh = move live
+    a.live = move live
     let moves = moves?
     for i in 0u64..wishes.len() {
         let m = moves[i]
@@ -1733,7 +1205,7 @@ pub fn NavAgents.travel_rows(
 /// The mesh as it is after the walls that moved in play, or `base` while none has
 @deterministic
 pub fn NavAgents.mesh(a: NavAgents, base: NavMesh) -> view NavMesh {
-    match a.rebake.live_mesh { .Some(m) => m, .None => base }
+    match a.live { .Some(m) => m, .None => base }
 }
 
 /// What `travel_rows` knows of the agent of a body
@@ -1855,19 +1327,44 @@ struct Refused { row: u64, why: str }
 /// An agent whose route is still to be found, with what it sees
 struct OpenSearch { row: u64, view: LiveView }
 
-/// Agents know a mesh by its version alone, so a mesh that somebody else baked may not pass for the last one
+/// No version of a mesh
+const NO_MESH: u64 = 0xffff_ffff_ffff_ffffu64
+
+/// Takes the agents along to a mesh that changed since they last walked. On one that somebody baked anew they
+/// all begin again.
 @deterministic
 fn NavAgents.meet(mut a: NavAgents, mesh: NavMesh) {
     if a.walked == mesh.revision && a.walked_version == mesh.version { return }
-    a.crowd.profiles = Vec.filled<u32>(a.crowd.list.len(), NEAR_NONE)
-    if a.walked_version == mesh.version {
-        let (names, list) = std.mem.replace(mut a.followers, pe_codec.SortedMap.new<NavAgent>()).into_parts()
-        for i in 0u64..list.len() { list[i].on_mesh = 0xffff_ffff_ffff_ffffu64 }
-        a.followers = pe_codec.SortedMap.from_sorted<NavAgent>(move names, move list)
-        for i in 0u64..a.crowd.list.len() { a.crowd.list[i].on_mesh = 0xffff_ffff_ffff_ffffu64 }
+    let next = for i in 0u64..mesh.changes.len() { if mesh.changes[i].before == a.walked { break i } } else { mesh.changes.len() }
+    let (names, list) = std.mem.replace(mut a.followers, pe_codec.SortedMap.new<NavAgent>()).into_parts()
+    if next == mesh.changes.len() {
+        for i in 0u64..list.len() { list[i].lose_mesh() }
+        for i in 0u64..a.crowd.list.len() { a.crowd.list[i].lose_mesh() }
+        a.crowd.profiles = Vec.filled<u32>(a.crowd.list.len(), NEAR_NONE)
     }
+    while next < mesh.changes.len() {
+        let change = mesh.changes[next]
+        let marks: Vec<NumberSet> = []
+        for cells in change.cells { marks.push(NumberSet.of(cells)) }
+        for i in 0u64..list.len() {
+            let .Some(p) = mesh.profile_no(list[i].goal.profile) else { continue }
+            list[i].remesh(mesh.revision, change.version, change.cells[p.to_u64()], marks[p.to_u64()])
+        }
+        for i in 0u64..a.crowd.list.len() {
+            let p = a.crowd.profiles[i].to_u64()
+            if p < marks.len() { a.crowd.list[i].remesh(mesh.revision, change.version, change.cells[p], marks[p]) }
+        }
+        next += 1u64
+    }
+    a.followers = pe_codec.SortedMap.from_sorted<NavAgent>(move names, move list)
     a.walked = mesh.revision.clone()
     a.walked_version = mesh.version
+}
+
+@deterministic
+fn NavAgent.lose_mesh(mut a: NavAgent) {
+    a.on_mesh = NO_MESH
+    if a.search is .Some(_) { a.invalidate_with(Block.new("meshChanged", .None, .None)) }
 }
 
 /// The move of every goal, in the order of the goals

@@ -748,12 +748,18 @@ pub enum NavBodyAction {
     MoveAndSlide { mv: CharacterMove }
 }
 
+/// The world boxes of all that a version of a shape changed
+@derive(Eq)
+pub struct ShapeChange { pub version: u64, pub boxes: Vec<[[f32; 3]; 2]> }
+
 @derive(Eq)
 pub struct NavBodyEntry {
     pub id: str
     pub body: NavBody
     pub pose: NavPose
     pub shape_version: u64
+    /// What changed in its last versions, where that is known
+    pub shape_changes: Vec<ShapeChange>
     pub pending_move: Option<CharacterMove>
     pub pending_target: Option<([f32; 3], [f32; 4])>
 }
@@ -764,6 +770,7 @@ pub fn NavBodyEntry.clone_entry(e: NavBodyEntry) -> NavBodyEntry {
         body: e.body.clone_body()
         pose: e.pose.clone_pose()
         shape_version: e.shape_version
+        shape_changes: Vec.from_fn<ShapeChange>(e.shape_changes.len(), |i| ShapeChange { version: e.shape_changes[i].version, boxes: e.shape_changes[i].boxes.clone() })
         pending_move: e.pending_move
         pending_target: e.pending_target
     }
@@ -873,6 +880,7 @@ pub fn NavPhysics.insert(
         body: body.clone_body()
         pose: move pose
         shape_version: 0u64
+        shape_changes: Vec.new<ShapeChange>()
         pending_move: .None
         pending_target: .None
     })
@@ -894,7 +902,38 @@ pub fn NavPhysics.replace_shape(mut p: NavPhysics, id: str, shape: NavShape) fai
     let next = old.clone_entry()
     next.body.shape = shape.clone_shape()
     next.shape_version += 1u64
+    next.shape_changes.clear()
     let _ = p.entries.insert(id.clone(), move next)
+}
+
+/// So many versions of a shape `reshaped` remembers
+const SHAPES_KNOWN: u64 = 4u64
+
+/// `replace_shape` where only what lies in `boxes` changed, in the world: a wall that lost a stone, for example
+pub fn NavPhysics.replace_parts(mut p: NavPhysics, id: str, shape: NavShape, boxes: [[[f32; 3]; 2]]) fails { NavError } {
+    let .Some(old) = p.entries.get_view(id) else { fail nav_err("unknown body '${id}'") }
+    let next = old.clone_entry()
+    next.body.shape = shape.clone_shape()
+    next.shape_version += 1u64
+    if next.shape_changes.len() == SHAPES_KNOWN { let _ = next.shape_changes.try_remove(0u64) }
+    next.shape_changes.push(ShapeChange { version: next.shape_version, boxes: boxes.to_vec() })
+    let _ = p.entries.insert(id.clone(), move next)
+}
+
+/// The world boxes of all that changed about the shape of the body at `place` after its version `since`, or
+/// `.None` where that is not known and anything may have changed
+@deterministic
+fn NavPhysics.reshaped(p: NavPhysics, place: u64, since: u64) -> Option<Vec<[[f32; 3]; 2]>> {
+    let .Some(e) = p.entries.val_at_view(place) else { return .None }
+    let out: Vec<[[f32; 3]; 2]> = []
+    let later = 0u64
+    for c in e.shape_changes {
+        if c.version <= since { continue }
+        later += 1u64
+        for b in c.boxes { out.push(b) }
+    }
+    if since > e.shape_version || later != e.shape_version - since { return .None }
+    .Some(move out)
 }
 
 pub fn NavPhysics.apply(mut p: NavPhysics, id: str, action: NavBodyAction) fails { NavError } {
@@ -1574,6 +1613,18 @@ pub fn NavPhysics.tree_of(p: NavPhysics, ids: [str]) -> BodyTree {
     for i in 0u64..ids.len() {
         let .Some(e) = p.entries.get_view(ids[i]) else { continue }
         if e.pose.enabled { t.put(e, if e.body.shape.is_soup() { BODY_BAKED } else { BODY_BAKED | BODY_SIMPLE }) }
+    }
+    t.settle()
+    t
+}
+
+/// The bodies at these places of the list of the physics, which are in order, as the baked part of a tree
+@deterministic
+fn NavPhysics.tree_at(p: NavPhysics, places: [u32]) -> BodyTree {
+    let t = BodyTree.new(places.len(), p.terrain_layer)
+    for i in places {
+        let .Some(e) = p.entries.val_at_view(i.to_u64()) else { continue }
+        t.put(e, if e.body.shape.is_soup() { BODY_BAKED } else { BODY_BAKED | BODY_SIMPLE })
     }
     t.settle()
     t

@@ -128,6 +128,8 @@ pub struct LiveShared {
 
 @deterministic
 pub fn validate_static_bodies(mesh: NavMesh, physics: NavPhysics) fails { NavError } {
+    // Its keeper repairs in the next tick what changed since the last
+    if mesh.kept { return }
     // Both lists are in the order of their names
     let at = 0u64
     for i in 0u64..mesh.fixed.len() {
@@ -865,8 +867,10 @@ pub fn Ticket.funnel_path(t: Ticket, layer: NavLayer, start_pt: [f32; 3]) -> Vec
 @deterministic
 pub fn Ticket.polygons(t: Ticket, layer: NavLayer) -> Vec<u32> {
     let out = Vec.new<u32>()
+    let polys = if layer.unmerged() { layer.compute_merge().polys } else { Vec.new<u32>() }
     for i in 0u64..t.cells.len() {
-        let pid = layer.spans[t.cells[i].to_u64()].poly
+        let cell = t.cells[i].to_u64()
+        let pid = if polys.is_empty() { layer.spans[cell].poly } else { polys[cell] }
         if out.is_empty() || out[out.len() - 1u64] != pid {
             out.push(pid)
         }
@@ -1455,11 +1459,15 @@ pub fn NavSearch.waits(s: NavSearch, layer: NavLayer) -> bool {
 pub fn NavSearch.len(s: NavSearch) -> u64 { s.labels.items.len() }
 
 @deterministic
-pub fn NavSearch.touches(s: NavSearch, cells: [u32]) -> bool {
-    if sorted_u32_contains(cells, s.end) { return true }
-    for i in 0u64..s.labels.items.len() {
-        if sorted_u32_contains(cells, s.labels.items[i].cell) { return true }
+fn NavSearch.touches(s: NavSearch, cells: [u32], marks: NumberSet) -> bool {
+    if marks.is_empty() { return false }
+    if marks.has(s.end.to_u64()) { return true }
+    // The shorter of the two lists
+    if cells.len() < s.labels.items.len() {
+        for c in cells { if labels_find(s.labels, c).0 { return true } }
+        return false
     }
+    for l in s.labels.items { if marks.has(l.cell.to_u64()) { return true } }
     false
 }
 
@@ -1883,8 +1891,10 @@ pub fn NavMesh.overlay(
         rows.push(std.text.from_utf8_lossy(row_bytes.view_of()))
     }
     let polys_vis: u64 = 0u64
-    for pi in 0u64..layer.polygons.len() {
-        let p = layer.polygons[pi]
+    let merged = if layer.unmerged() { layer.compute_merge() } else { Merged.none() }
+    let polygons = if layer.unmerged() { merged.polygons.view_of() } else { layer.polygons.view_of() }
+    let portals = if layer.unmerged() { merged.portals.view_of() } else { layer.portals.view_of() }
+    for p in polygons {
         let drawn = for i in 0u64..4u64 {
             let a = p.corners[i]
             let b = p.corners[(i + 1u64) % 4u64]
@@ -1895,8 +1905,7 @@ pub fn NavMesh.overlay(
         if drawn { polys_vis += 1u64 }
     }
     let portals_vis: u64 = 0u64
-    for pi in 0u64..layer.portals.len() {
-        let pt = layer.portals[pi]
+    for pt in portals {
         let va = match q.ceiling { .Some(cy) => pt.points[0u64][1u64] <= cy, .None => true }
         let vb = match q.ceiling { .Some(cy) => pt.points[1u64][1u64] <= cy, .None => true }
         if va && vb { portals_vis += 1u64 }

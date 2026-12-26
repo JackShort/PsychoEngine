@@ -221,8 +221,9 @@ pub struct NavLayer {
     pub links: Vec<LinkResolution>
     pub hops: Vec<NavLink>
     pub stats: BakeStats
-    pub free_ids: Vec<u32>
-    pub spare_hops: Vec<u16>
+    /// The numbers of spans and of generated links that a repair has set free
+    pub free_ids: NumberSet
+    pub spare_hops: NumberSet
 }
 
 pub fn NavLayer.empty(grid: NavGrid, profile: Profile) -> NavLayer {
@@ -238,8 +239,8 @@ pub fn NavLayer.empty(grid: NavGrid, profile: Profile) -> NavLayer {
         links: Vec.new<LinkResolution>()
         hops: Vec.new<NavLink>()
         stats: BakeStats.zero()
-        free_ids: Vec.new<u32>()
-        spare_hops: Vec.new<u16>()
+        free_ids: NumberSet.new()
+        spare_hops: NumberSet.new()
     }
 }
 
@@ -260,10 +261,6 @@ pub fn NavLayer.clone_layer(l: NavLayer) -> NavLayer {
     for i in 0u64..l.links.len() { links.push(l.links[i].clone_res()) }
     let hops = Vec.with_capacity<NavLink>(l.hops.len())
     for i in 0u64..l.hops.len() { hops.push(l.hops[i].clone_link()) }
-    let free_ids = Vec.with_capacity<u32>(l.free_ids.len())
-    for i in 0u64..l.free_ids.len() { free_ids.push(l.free_ids[i]) }
-    let spare_hops = Vec.with_capacity<u16>(l.spare_hops.len())
-    for i in 0u64..l.spare_hops.len() { spare_hops.push(l.spare_hops[i]) }
     NavLayer {
         grid: l.grid
         profile: l.profile
@@ -274,8 +271,8 @@ pub fn NavLayer.clone_layer(l: NavLayer) -> NavLayer {
         links: move links
         hops: move hops
         stats: l.stats
-        free_ids: move free_ids
-        spare_hops: move spare_hops
+        free_ids: l.free_ids.clone_set()
+        spare_hops: l.spare_hops.clone_set()
     }
 }
 
@@ -376,64 +373,16 @@ pub fn sorted_u32_contains(xs: [u32], v: u32) -> bool {
     false
 }
 
-@deterministic
-pub fn sorted_u32_pop_first(mut xs: Vec<u32>) -> Option<u32> {
-    if xs.is_empty() { return .None }
-    let first = xs[0u64]
-    let n = xs.len()
-    for i in 1u64..n { xs[i - 1u64] = xs[i] }
-    xs.truncate(n - 1u64)
-    .Some(first)
-}
-
-@deterministic
-pub fn sorted_u16_insert(mut xs: Vec<u16>, v: u16) -> bool {
-    let lo: u64 = 0u64
-    let hi: u64 = xs.len()
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2u64
-        if xs[mid] < v { lo = mid + 1u64 }
-        else if xs[mid] > v { hi = mid }
-        else { return false }
-    }
-    xs.push(v)
-    let j = xs.len() - 1u64
-    while j > lo {
-        xs.swap(j, j - 1u64)
-        j -= 1u64
-    }
-    true
-}
-
-@deterministic
-pub fn sorted_u16_contains(xs: [u16], v: u16) -> bool {
-    let lo: u64 = 0u64
-    let hi: u64 = xs.len()
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2u64
-        if xs[mid] < v { lo = mid + 1u64 }
-        else if xs[mid] > v { hi = mid }
-        else { return true }
-    }
-    false
-}
-
-@deterministic
-pub fn sorted_u16_pop_first(mut xs: Vec<u16>) -> Option<u16> {
-    if xs.is_empty() { return .None }
-    let first = xs[0u64]
-    let n = xs.len()
-    for i in 1u64..n { xs[i - 1u64] = xs[i] }
-    xs.truncate(n - 1u64)
-    .Some(first)
-}
-
 /// Complete baked 3D navigation mesh (`plugins/navigation/src/walk/bake.rs::Mesh`).
 pub struct NavMesh {
     pub config: WalkConfig
     pub revision: str
     /// Goes up when the mesh changes in play, by a wall that breaks for example. A bake begins at 0.
     pub version: u64
+    /// The last changes, the newest at the end
+    pub changes: Vec<MeshChange>
+    /// Somebody repairs this mesh for all who walk on it
+    pub kept: bool
     pub water_y: f32
     pub layers: pe_codec.SortedMap<NavLayer>
     pub fixed: pe_codec.SortedMap<([f32; 3], [f32; 4])>
@@ -472,6 +421,8 @@ pub fn NavMesh.clone_mesh(m: NavMesh) -> NavMesh {
         config: m.config.clone_config()
         revision: m.revision.clone()
         version: m.version
+        changes: Vec.from_fn<MeshChange>(m.changes.len(), |i| m.changes[i].clone_change())
+        kept: m.kept
         water_y: m.water_y
         layers: move layers
         fixed: move fixed
@@ -502,13 +453,44 @@ pub struct BakeContext {
     pub vertical: [f32; 2]
 }
 
+/// Grows [minX, minZ, maxX, maxZ] over a shape at a pose (`rebake.rs::footprint`)
 @deterministic
 pub fn shape_footprint_xz(shape: NavShape, translation: [f32; 3], rotation: [f32; 4], mut out: [f32; 4]) {
-    let (lo, hi) = shape_world_aabb(shape, translation, rotation)
-    out[0u64] = pe_math.f32_min(out[0u64], lo[0u64])
-    out[1u64] = pe_math.f32_min(out[1u64], lo[2u64])
-    out[2u64] = pe_math.f32_max(out[2u64], hi[0u64])
-    out[3u64] = pe_math.f32_max(out[3u64], hi[2u64])
+    let q = safe_quat(rotation)
+    let o = pe_math.Vec3.from_array(translation)
+    match shape {
+        .Sphere { radius } => cover_xz(o, radius, mut out)
+        .Capsule { radius, half_height } => {
+            cover_xz(o.add(q.mul_vec3(pe_math.Vec3.new(0.0f32, half_height, 0.0f32))), radius, mut out)
+            cover_xz(o.add(q.mul_vec3(pe_math.Vec3.new(0.0f32, -half_height, 0.0f32))), radius, mut out)
+        }
+        .Box { half_extents } => {
+            for i in 0u32..8u32 {
+                let sign = |bit: u32| -> f32 { if (i & bit) == 0u32 { -1.0f32 } else { 1.0f32 } }
+                let corner = pe_math.Vec3.new(sign(1u32) * half_extents[0u64], sign(2u32) * half_extents[1u64], sign(4u32) * half_extents[2u64])
+                cover_xz(o.add(q.mul_vec3(corner)), 0.0f32, mut out)
+            }
+        }
+        .Convex { vertices, .. } | .Mesh { vertices, .. } => {
+            for v in vertices { cover_xz(o.add(q.mul_vec3(pe_math.Vec3.from_array(v))), 0.0f32, mut out) }
+        }
+        .Compound { parts } => { for part in parts { shape_footprint_xz(part, translation, rotation, mut out) } }
+        // An end disc lies within its radius of its centre, whatever its tilt
+        .Cylinder { radius, half_height, center, axis } | .Cone { radius, half_height, center, axis } => {
+            let c = pe_math.Vec3.from_array(center)
+            let along = pe_math.Vec3.from_array(axis).scale(half_height)
+            cover_xz(o.add(q.mul_vec3(c.sub(along))), radius, mut out)
+            cover_xz(o.add(q.mul_vec3(c.add(along))), radius, mut out)
+        }
+    }
+}
+
+@deterministic
+fn cover_xz(at: pe_math.Vec3, radius: f32, mut out: [f32; 4]) {
+    out[0u64] = pe_math.f32_min(out[0u64], at.x - radius)
+    out[1u64] = pe_math.f32_min(out[1u64], at.z - radius)
+    out[2u64] = pe_math.f32_max(out[2u64], at.x + radius)
+    out[3u64] = pe_math.f32_max(out[3u64], at.z + radius)
 }
 
 @deterministic
@@ -1045,8 +1027,8 @@ pub fn NavLayer.connect_lattice_cell(mut layer: NavLayer, ctx: BakeContext, m: u
             let b = if forward { n } else { m }
             if ctx.volume_passage(p, layer.spans[a.to_u64()].at, layer.spans[b.to_u64()].at) {
                 let _ = add_span_edges(a, b, mut layer, .None, [true, true])
-                let _ = sorted_u32_insert(mut touched, n)
-                let _ = sorted_u32_insert(mut touched, m)
+                touched.push(n)
+                touched.push(m)
             }
         }
     }
@@ -1174,6 +1156,7 @@ priv fn NavMesh.bake_inner(
             let touched = Vec.new<u32>()
             for ci in 0u64..layer.spans.len() {
                 layer.connect_lattice_cell(ctx, ci.to_u32(), mut touched)
+                touched.clear()
             }
             for _ in 0u64..config.links.len() {
                 layer.links.push(.Failed { reason: "walkOnly" })
@@ -1186,6 +1169,8 @@ priv fn NavMesh.bake_inner(
         config: config.clone_config()
         revision
         version: 0u64
+        changes: Vec.new<MeshChange>()
+        kept: false
         water_y
         layers: move layers
         fixed: move fixed
