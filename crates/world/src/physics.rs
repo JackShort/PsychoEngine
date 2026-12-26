@@ -1570,6 +1570,7 @@ impl Physics {
             solver::step(state, None, Some(watch), terrain, water_y, tick, &moves, &wheels, water)?
         {
             *groups = found;
+            self.0.part_broken();
         }
         Ok(())
     }
@@ -1598,11 +1599,10 @@ impl Physics {
             groups.refresh();
             let done = solver::step(state, Some(groups), Some(watch), terrain, water_y, tick, &moves, &wheels, water)?;
             if let solver::Done::Tick(found) = done {
-                if !self.0.broken_joints.is_empty() {
-                    self.0.forget();
-                } else if let Some(found) = found {
+                if let Some(found) = found {
                     *self.0.parts().1 = Some(found);
                 }
+                self.0.part_broken();
                 return Ok(());
             }
         }

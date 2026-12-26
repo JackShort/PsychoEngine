@@ -184,6 +184,12 @@ impl State {
         }
         (data.config.joints.remove(joint), data)
     }
+    /// Let the bodies take part that a joint held until it broke in this tick.
+    pub(super) fn part_broken(&mut self) {
+        for joint in 0..self.data.broken_joints.len() {
+            self.touch_joint(self.data.broken_joints[joint].index);
+        }
+    }
     /// Whether some bodies may be left out of this tick. Other ground or water
     /// under them ends that.
     pub(super) fn resume(&mut self, terrain: &Terrain, water_y: f32, field: bool) -> bool {

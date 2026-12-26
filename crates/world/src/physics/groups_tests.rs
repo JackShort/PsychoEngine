@@ -93,7 +93,8 @@ impl WaterField for Swell {
 fn no_result_shows_which_groups_are_left_out() {
     let _turn = thread_turn();
     let mut woken = BTreeMap::<&str, usize>::new();
-    let mut idle = 0;
+    let mut writes = BTreeMap::<&str, usize>::new();
+    let (mut idle, mut broken) = (0, 0);
     for (threads, seed) in [(1, 1u32), (3, 2), (8, 3), (16, 4), (1, 5), (8, 6), (1, 7), (3, 8), (1, 9), (3, 10), (8, 11), (16, 12)] {
         crate::physics::set_threads(threads);
         // In the last worlds joints come, go and switch all the time.
@@ -129,7 +130,7 @@ fn no_result_shows_which_groups_are_left_out() {
             let grouped = w.0.groups().is_some();
             let joints = w.config().joints.len();
             let what = if tick < 60 || tick % pause != 0 { "touch" } else {
-                match (if jointed && roll(2) == 0 { 25 + roll(7) } else { roll(25) }, kind) {
+                match (if jointed && roll(2) == 0 { 25 + roll(8) } else { roll(25) }, kind) {
                     (0, BodyKind::Dynamic) => {
                         w.apply(id, BodyAction::Force([small(roll(5)) * 30., 40., 0.])).unwrap();
                         "force"
@@ -269,6 +270,14 @@ fn no_result_shows_which_groups_are_left_out() {
                         w.tune(&id.unwrap(), &serde_json::json!({"contacts": !contacts})).unwrap();
                         "contacts of a joint"
                     }
+                    (32, _) if joints > 0 => {
+                        // Tight enough to break in this tick, if it is on.
+                        let j = roll(joints);
+                        let length = w.joint_reading(j).unwrap().separation.max(0.1) * 0.9;
+                        let id = w.config().joints[j].id.clone().unwrap();
+                        w.tune(&id, &serde_json::json!({"length": length, "breakForce": 0.001})).unwrap();
+                        "break a joint"
+                    }
                     _ => {
                         field = Some(&Swell);
                         "water field"
@@ -277,11 +286,15 @@ fn no_result_shows_which_groups_are_left_out() {
             };
             let whole = ["ground", "water level", "gravity", "jump back", "water field"];
             assert!(w.0.groups().is_some() || !grouped || whole.contains(&what), "{what} {id}, tick {tick}: forgot the groups");
+            if grouped && what.ends_with("a joint") {
+                *writes.entry(what).or_default() += 1;
+            }
             if tick % 97 == 0 {
                 past.push(w.clone());
             }
             let slept = out.iter().filter(|id| w.pose(id).is_some_and(|p| p.sleeping)).cloned().collect::<Vec<_>>();
             step_twin(&mut w, &t, level, tick, field, &format!("{what} {id}, seed {seed}, {threads} threads"));
+            broken += w.broken_joints().len();
             if slept.iter().any(|id| !w.pose(id).unwrap().sleeping) {
                 *woken.entry(what).or_default() += 1;
             }
@@ -289,9 +302,10 @@ fn no_result_shows_which_groups_are_left_out() {
         }
     }
     crate::physics::set_threads(0);
-    println!("{woken:?}, {idle} left out");
+    println!("{woken:?}, {idle} left out, {writes:?}, {broken} joints broke");
+    assert!(writes.len() == 5 && writes.values().all(|&n| n >= 5) && broken >= 5, "{writes:?}, {broken} joints broke");
     assert!(idle > 20_000, "only {idle} bodies left out");
-    let causes = ["touch", "joint", "force", "impulse", "teleport", "enable or disable", "remove a support", "ground", "water level", "move a platform", "wheel", "drop", "remove many", "replace", "take over", "filter", "add a joint", "remove a joint", "switch a joint", "contacts of a joint"];
+    let causes = ["touch", "joint", "force", "impulse", "teleport", "enable or disable", "remove a support", "ground", "water level", "move a platform", "wheel", "drop", "remove many", "replace", "take over", "filter"];
     assert!(causes.iter().all(|cause| woken.get(cause).is_some_and(|&n| n >= 1)), "{woken:?}");
     assert!(woken["touch"] >= 10, "{woken:?}");
 }
@@ -661,7 +675,7 @@ fn tied() -> Physics {
     w
 }
 /// Each write to a joint with the bodies that it concerns.
-const WRITES: [(&str, Write, &[&str]); 7] = [
+const WRITES: [(&str, Write, &[&str]); 8] = [
     ("switch on", |w| w.set_joint_enabled(1, true).unwrap(), &["box05", "box06"]),
     ("switch off", |w| w.set_joint_enabled(0, false).unwrap(), &["box02", "box03"]),
     ("off and on", |w| {
@@ -674,6 +688,10 @@ const WRITES: [(&str, Write, &[&str]); 7] = [
         put(w, "box07b", solid(cube(0.1, 0.1, 0.1)), [9., 1.5, 1.]);
         w.add_joint(link("box07b", "box09", JointKind::Rope { length: 1.7 })).unwrap();
     }, &["box09"]),
+    // Pulled tight, this one breaks in the next tick.
+    ("break", |w| {
+        w.tune("box02.box03", &serde_json::json!({"length": 0.9, "breakForce": 0.001})).unwrap();
+    }, &["box02", "box03"]),
     ("remove", |w| drop(w.remove_joint(0).unwrap()), &["box02", "box03"]),
 ];
 
@@ -686,6 +704,7 @@ fn a_joint_that_comes_goes_or_switches_wakes_only_its_ends() {
         let all = count_left_out(&w);
         write(&mut w);
         run(&mut w, 1, &format!("touch, {what}"));
+        assert_eq!(w.broken_joints().len(), usize::from(what == "break"), "{what}");
         for (id, _) in w.poses().filter(|(id, _)| id.starts_with("box")) {
             assert_eq!(left_out(&w, id), !ends.contains(&id) && id != "box07b", "{what}, {id}");
         }
@@ -722,8 +741,8 @@ fn a_saved_world_goes_on_after_a_joint_changed() {
             }
             assert!(count_left_out(&w) >= 20, "{what}");
             write(&mut w);
-            // Once before the change takes effect, and once a few ticks later.
-            for ticks in [0, 3] {
+            // Before the change takes effect, after its first tick, and a little later.
+            for ticks in [0, 1, 3] {
                 for _ in 0..ticks {
                     w.step(&t, 0.).unwrap();
                 }
@@ -746,7 +765,7 @@ fn a_saved_world_goes_on_after_a_joint_changed() {
             }
         }
         crate::physics::set_threads(0);
-        assert!(digests.chunks(2).all(|d| *d == digests[..2]), "{what}: {digests:?}");
+        assert!(digests.chunks(3).all(|d| *d == digests[..3]), "{what}: {digests:?}");
     }
 }
 

@@ -2309,7 +2309,6 @@ pub(super) fn step(
     }
     world.broken_joints = broken;
     if !world.broken_joints.is_empty() {
-        found = None;
         for brk in &world.broken_joints {
             world.config.joints[brk.index].enabled = false;
             if let Some(slot) = world.joint_impulses.get_mut(brk.index) {
