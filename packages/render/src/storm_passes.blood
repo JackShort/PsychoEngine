@@ -1,0 +1,419 @@
+/// The storm that a game places in its world: banks of cloud, rain, snow, hail, whirls and
+/// lightning, and the wet and the snow that they leave on the ground.
+///
+/// All of it follows from the rows that the storm's simulation keeps (`AtmosphereState.p` and
+/// `.travel` of the atmosphere plugin). The clouds here have a place and a size. Those that cover
+/// the whole planet are in `cloud_passes.blood`.
+namespace pe_render
+
+/// Bytes that the rows take at least, for the storm and for what has drifted since a drop was born.
+priv const STORM_LEAST: u64 = 4096u64
+priv const TRAVEL_LEAST: u64 = 2304u64
+/// One cloud takes 512 by 320 texels of an atlas, and eight of them stand in a column.
+priv const ATLAS_WIDE: u32 = 512u32
+priv const ATLAS_TALL: u32 = 2560u32
+/// Clouds, places on the ground and sprites that there is room for from the start
+priv const STORM_CLOUDS: u32 = 8u32
+priv const STORM_GROUNDS: u32 = 8u32
+priv const STORM_SPRITES: u32 = 17408u32
+priv const CLOUD_ROW: u64 = 80u64
+priv const GROUND_ROW: u64 = 64u64
+priv const SPRITE_ROW: u64 = 48u64
+/// Texels of the images that the clouds are gathered in, whatever the size of the picture
+priv const STORM_VIEW: [u32; 2] = [384u32, 216u32]
+
+/// How much of everything a storm holds in a frame.
+@derive(Copy, Eq, Show)
+pub struct StormCounts {
+    /// `AtmosphereState.n` of clouds and of surfaces
+    pub clouds: u32
+    pub grounds: u32
+    /// The last number of `AtmosphereState.sprite_partition`
+    pub sprites: u32
+    pub tick: u32
+}
+
+priv fn storm_part(code: [str], lighting: bool) -> str fails { ShaderError } { linked_text(join_text(code), TextOptions { lighting })? }
+
+/// The program of each pass by its name, as the card gets it.
+pub fn storm_texts() -> [(str, str); 10] fails { ShaderError } {
+    [
+        ("noise", join_text([WGSL_STORM_HASH, WGSL_STORM_NOISE]))
+        ("shape", storm_part([WGSL_STORM_COMMON, WGSL_STORM_HASH, WGSL_STORM_ATLAS, WGSL_STORM_NOISE3D, WGSL_STORM_CACHE, WGSL_STORM_SHAPE], false)?)
+        ("light", storm_part([WGSL_STORM_COMMON, WGSL_STORM_ATLAS, WGSL_STORM_CACHE, WGSL_STORM_LIGHT], false)?)
+        ("sky", storm_part([WGSL_STORM_COMMON, WGSL_STORM_SKY], false)?)
+        ("census", storm_part([WGSL_STORM_COMMON, WGSL_STORM_HASH, WGSL_STORM_ATLAS, WGSL_STORM_VOLUMES, WGSL_STORM_SURFACES, WGSL_STORM_FIELD, WGSL_STORM_CACHE, WGSL_STORM_CENSUS], false)?)
+        ("survey", storm_part([WGSL_STORM_COMMON, WGSL_STORM_ATLAS, WGSL_STORM_VOLUMES, WGSL_STORM_SURFACES, WGSL_STORM_SURVEY], false)?)
+        ("integrate", storm_part([WGSL_STORM_COMMON, WGSL_STORM_HASH, WGSL_STORM_ATLAS, WGSL_STORM_NOISE3D, WGSL_STORM_INTEGRATE], false)?)
+        ("motion", storm_part([WGSL_STORM_COMMON, WGSL_STORM_HASH, WGSL_STORM_SURFACES, WGSL_STORM_FIELD, WGSL_STORM_MOTION], false)?)
+        ("resolve", storm_part([WGSL_STORM_COMMON, WGSL_STORM_SURFACES, WGSL_STORM_NOISE3D, WGSL_STORM_RESOLVE], true)?)
+        ("draw", storm_part([WGSL_STORM_COMMON, WGSL_STORM_DRAW], true)?)
+    ]
+}
+
+/// A pass that calculates, with the layout of its own group.
+priv struct StormStep { run: pe_gpu_abi.ComputePipeline, own: pe_gpu_abi.BindGroupLayout }
+
+pub struct StormPrograms {
+    noise: StormStep
+    shape: StormStep
+    light: StormStep
+    sky: StormStep
+    census: StormStep
+    survey: StormStep
+    integrate: StormStep
+    motion: StormStep
+    resolve: (pe_gpu_abi.RenderPipeline, pe_gpu_abi.BindGroupLayout)
+    draw: (pe_gpu_abi.RenderPipeline, pe_gpu_abi.BindGroupLayout)
+}
+
+priv fn rows_in(binding: u32, stages: u32) -> pe_gpu_abi.Slot { pe_gpu_abi.Slot.buffer(binding, stages, pe_gpu_abi.BIND_READ_STORAGE) }
+priv fn rows_out(binding: u32) -> pe_gpu_abi.Slot { pe_gpu_abi.Slot.buffer(binding, pe_gpu_abi.STAGE_COMPUTE, pe_gpu_abi.BIND_STORAGE) }
+priv fn image_in(binding: u32, stages: u32) -> pe_gpu_abi.Slot { pe_gpu_abi.Slot.texture(binding, stages, pe_gpu_abi.SAMPLE_FLOAT, pe_gpu_abi.VIEW_2D) }
+priv fn depth_in(binding: u32, stages: u32) -> pe_gpu_abi.Slot { pe_gpu_abi.Slot.texture(binding, stages, pe_gpu_abi.SAMPLE_DEPTH, pe_gpu_abi.VIEW_2D) }
+priv fn sampler_in(binding: u32, stages: u32) -> pe_gpu_abi.Slot { pe_gpu_abi.Slot.sampler(binding, stages, pe_gpu_abi.SAMPLER_FILTERING) }
+priv fn image_out(binding: u32, format: u32) -> pe_gpu_abi.Slot {
+    pe_gpu_abi.Slot.storage_texture(binding, pe_gpu_abi.STAGE_COMPUTE, pe_gpu_abi.STORE_WRITE, pe_gpu_abi.VIEW_2D, format)
+}
+
+priv fn storm_step(mut d: pe_gpu_abi.GpuDevice, frame: Option<pe_gpu_abi.BindGroupLayout>, of: (str, str), slots: [pe_gpu_abi.Slot]) -> StormStep fails { pe_gpu_abi.AbiError } {
+    let own = d.create_layout(slots)?
+    let layout = if frame is .Some(f) { d.create_pipeline_layout([f, own])? } else { d.create_pipeline_layout([own])? }
+    let name = "storm ${of.0}"
+    let module = d.create_shader_module(name, of.1)?
+    StormStep { run: d.create_wide_compute(name, layout.id, module, "cs_main", [])?, own }
+}
+
+/// `frame` is what `plugin_frame_layout` gives.
+pub fn StormPrograms.new(mut d: pe_gpu_abi.GpuDevice, frame: pe_gpu_abi.BindGroupLayout) -> StormPrograms fails { pe_gpu_abi.AbiError, ShaderError } {
+    let (cs, fs, vs) = (pe_gpu_abi.STAGE_COMPUTE, pe_gpu_abi.STAGE_FRAGMENT, pe_gpu_abi.STAGE_VERTEX)
+    let (small, half) = (pe_gpu_abi.FMT_RGBA8UNORM, HDR)
+    let texts = storm_texts()?
+    let baked = [rows_in(0u32, cs), rows_in(1u32, cs), image_in(2u32, cs), sampler_in(3u32, cs), image_out(4u32, small)]
+    let resolve_own = d.create_layout([
+        rows_in(0u32, fs), image_in(1u32, fs), image_in(2u32, fs), image_in(3u32, fs), depth_in(4u32, fs), image_in(5u32, fs), image_in(6u32, fs)
+        sampler_in(7u32, fs), image_in(8u32, fs), sampler_in(9u32, fs)
+    ])?
+    let resolve_layout = d.create_pipeline_layout([frame, resolve_own])?
+    let resolve = d.create_shader_module("storm resolve", texts[8u64].1)?
+    let draw_own = d.create_layout([rows_in(0u32, vs | fs), image_in(1u32, vs), image_in(2u32, vs), rows_in(3u32, vs), image_in(4u32, fs), sampler_in(5u32, fs)])?
+    let draw_layout = d.create_pipeline_layout([frame, draw_own])?
+    let draw = d.create_shader_module("storm sprites", texts[9u64].1)?
+    let over = pe_gpu_abi.Blend {
+        color: pe_gpu_abi.BlendPart { src: pe_gpu_abi.FACTOR_SRC_ALPHA, dst: pe_gpu_abi.FACTOR_ONE_MINUS_SRC_ALPHA }
+        alpha: pe_gpu_abi.BlendPart { src: pe_gpu_abi.FACTOR_ONE, dst: pe_gpu_abi.FACTOR_ONE_MINUS_SRC_ALPHA }
+    }
+    StormPrograms {
+        noise: storm_step(mut d, .None, texts[0u64], [image_out(0u32, small)])?
+        shape: storm_step(mut d, .Some(frame), texts[1u64], baked)?
+        light: storm_step(mut d, .Some(frame), texts[2u64], baked)?
+        sky: storm_step(mut d, .Some(frame), texts[3u64], [rows_in(0u32, cs), image_out(1u32, half)])?
+        census: storm_step(mut d, .Some(frame), texts[4u64], [rows_in(0u32, cs), image_in(1u32, cs), sampler_in(2u32, cs), rows_out(3u32), rows_out(4u32), rows_out(5u32)])?
+        survey: storm_step(mut d, .Some(frame), texts[5u64], [
+            rows_in(0u32, cs), image_in(1u32, cs), sampler_in(2u32, cs), image_in(3u32, cs), depth_in(4u32, cs), image_out(5u32, half), image_out(6u32, half), image_out(7u32, half)
+        ])?
+        integrate: storm_step(mut d, .Some(frame), texts[6u64], [
+            rows_in(0u32, cs), image_in(1u32, cs), image_in(2u32, cs), image_in(3u32, cs), image_in(4u32, cs), sampler_in(5u32, cs), image_out(6u32, half), image_out(7u32, half)
+        ])?
+        motion: storm_step(mut d, .Some(frame), texts[7u64], [rows_in(0u32, cs), rows_in(1u32, cs), image_in(2u32, cs), depth_in(3u32, cs), rows_out(4u32), rows_out(5u32)])?
+        resolve: (d.create_wide_pipeline(pe_gpu_abi.PipelineDesc {
+            label: "storm resolve", layout: resolve_layout.id, vertex: resolve, vertex_entry: "vs_main", fragment: .Some(resolve), fragment_entry: "fs_main"
+            targets: [pe_gpu_abi.Target { format: half }]
+        })?, resolve_own)
+        // The second target is the motion of the picture, which drops and sparks leave as it is.
+        draw: (d.create_wide_pipeline(pe_gpu_abi.PipelineDesc {
+            label: "storm sprites", layout: draw_layout.id, vertex: draw, vertex_entry: "vs_main", fragment: .Some(draw), fragment_entry: "fs_main"
+            targets: [pe_gpu_abi.Target { format: half, write: pe_gpu_abi.WRITE_COLOR, blend: .Some(over) }, pe_gpu_abi.Target { format: half, write: 0u32 }]
+            depth: .Some(pe_gpu_abi.DepthState { write: false })
+        })?, draw_own)
+    }
+}
+
+/// The picture that a storm is drawn into.
+@derive(Copy, Eq)
+pub struct StormView {
+    pub width: u32
+    pub height: u32
+    pub depth: pe_gpu_abi.ImageView
+}
+
+priv struct StormGroups {
+    noise: pe_gpu_abi.BindGroup
+    shape: pe_gpu_abi.BindGroup
+    light: pe_gpu_abi.BindGroup
+    sky: pe_gpu_abi.BindGroup
+    census: pe_gpu_abi.BindGroup
+    survey: pe_gpu_abi.BindGroup
+    integrate: pe_gpu_abi.BindGroup
+    motion: pe_gpu_abi.BindGroup
+    resolve: pe_gpu_abi.BindGroup
+    draw: pe_gpu_abi.BindGroup
+}
+
+pub struct Storm {
+    rows: pe_gpu_abi.Buffer
+    travel: pe_gpu_abi.Buffer
+    /// What the shape and the light of each cloud were worked out for
+    cache: pe_gpu_abi.Buffer
+    /// Counts of drops and marks, for reports
+    pub stats: pe_gpu_abi.Buffer
+    /// The weather at each place on the ground, for reports
+    pub grounds: pe_gpu_abi.Buffer
+    sprites: pe_gpu_abi.Buffer
+    noise: pe_gpu_abi.ImageView
+    shape: (pe_gpu_abi.Image, pe_gpu_abi.ImageView)
+    light: (pe_gpu_abi.Image, pe_gpu_abi.ImageView)
+    /// Start and end of the clouds along each ray, what lies on the ground, how thick the clouds are
+    /// and the light that comes from them
+    pub gathered: [pe_gpu_abi.ImageView; 5]
+    dome: pe_gpu_abi.ImageView
+    /// The picture before the storm is laid over it
+    before: Option<(pe_gpu_abi.Image, pe_gpu_abi.ImageView)>
+    smooth: pe_gpu_abi.Sampler
+    tile: pe_gpu_abi.Sampler
+    seen: Option<StormView>
+    groups: Option<StormGroups>
+    bytes: Vec<u8>
+    /// Clouds that the atlas, and that the cache, have room for
+    clouds: u32
+    cached: u32
+    ground_room: u32
+    sprite_room: u32
+    drawn: u32
+    /// Columns of clouds that the card's widest image has room for
+    columns: u32
+    /// None before the first frame
+    tick: Option<u32>
+    baked: bool
+    clear: bool
+}
+
+priv fn storm_image(mut k: Keeper, name: str, size: [u32; 2], format: u32) -> (pe_gpu_abi.Image, pe_gpu_abi.ImageView) fails { KeepError, pe_gpu_abi.AbiError } {
+    k.seen(.Rest, name, pe_gpu_abi.ImageDesc { width: size[0u64], height: size[1u64], format, usage: gpu.TEX_STORAGE | gpu.TEX_SAMPLED }, pe_gpu_abi.VIEW_2D)?
+}
+
+/// `widest` is the side of the largest flat image that the card takes.
+pub fn Storm.new(mut k: Keeper, widest: u32) -> Storm fails { KeepError, pe_gpu_abi.AbiError } {
+    let (small, half) = (pe_gpu_abi.FMT_RGBA8UNORM, HDR)
+    let around = [pe_gpu_abi.WRAP_REPEAT, pe_gpu_abi.WRAP_REPEAT, pe_gpu_abi.WRAP_REPEAT]
+    Storm {
+        rows: k.buffer(.Rest, "storm rows", STORM_LEAST, gpu.BUF_STORAGE)?
+        travel: k.buffer(.Rest, "storm travel", TRAVEL_LEAST, gpu.BUF_STORAGE)?
+        cache: k.buffer(.Rest, "storm cloud cache", STORM_CLOUDS.to_u64() * CLOUD_ROW, gpu.BUF_STORAGE)?
+        stats: k.buffer(.Rest, "storm counts", 128u64, gpu.BUF_STORAGE | gpu.BUF_COPY_SRC)?
+        grounds: k.buffer(.Rest, "storm grounds", STORM_GROUNDS.to_u64() * GROUND_ROW, gpu.BUF_STORAGE | gpu.BUF_COPY_SRC)?
+        sprites: k.buffer(.Rest, "storm sprites", STORM_SPRITES.to_u64() * SPRITE_ROW, gpu.BUF_STORAGE)?
+        noise: storm_image(mut k, "storm noise", [512u32, 512u32], small)?.1
+        shape: storm_image(mut k, "storm cloud shapes", [ATLAS_WIDE, ATLAS_TALL], small)?
+        light: storm_image(mut k, "storm cloud light", [ATLAS_WIDE, ATLAS_TALL], small)?
+        gathered: [
+            storm_image(mut k, "storm plan", STORM_VIEW, half)?.1
+            storm_image(mut k, "storm layers", STORM_VIEW, half)?.1
+            storm_image(mut k, "storm mask", STORM_VIEW, half)?.1
+            storm_image(mut k, "storm metrics", STORM_VIEW, half)?.1
+            storm_image(mut k, "storm radiance", STORM_VIEW, half)?.1
+        ]
+        dome: storm_image(mut k, "storm sky", [128u32, 64u32], half)?.1
+        before: .None
+        smooth: k.dev.create_wide_sampler(pe_gpu_abi.SamplerWide { mag: pe_gpu_abi.LINEAR, min: pe_gpu_abi.LINEAR })?
+        tile: k.dev.create_wide_sampler(pe_gpu_abi.SamplerWide { wrap: around, mag: pe_gpu_abi.LINEAR, min: pe_gpu_abi.LINEAR })?
+        seen: .None, groups: .None, bytes: []
+        clouds: STORM_CLOUDS, cached: STORM_CLOUDS, ground_room: STORM_GROUNDS, sprite_room: STORM_SPRITES, drawn: STORM_SPRITES
+        columns: std.num.max(widest / ATLAS_WIDE, 1u32), tick: .None, baked: false, clear: true
+    }
+}
+
+/// For a frame with a storm (`AtmosphereState.initialized` and `.active`), before anything of it is
+/// recorded. `rows` and `travel` are `AtmosphereState.p` and `.travel`. `reset` says that the
+/// frame follows no other.
+pub fn Storm.prepare(
+    mut s: Storm, mut k: Keeper, p: StormPrograms, seen: StormView, rows: [[f32; 4]], travel: [[f32; 4]], n: StormCounts, reset: bool,
+) fails { KeepError, pe_gpu_abi.AbiError } {
+    if reset { s.clear = true }
+    if s.tick is .Some(last) { if n.tick < last { s.clear = true } }
+    s.tick = .Some(n.tick)
+    let stale = s.make_room(mut k, rows.len(), travel.len(), n)?
+    if s.seen != .Some(seen) {
+        s.look(mut k, seen)?
+        stale = true
+    }
+    if stale { s.bind(mut k, p, seen)? }
+    // The shaders ask row 8 how many clouds the atlas holds. The simulation leaves it empty.
+    let slots = [s.clouds.to_f32(), 0.0f32, 0.0f32, 0.0f32]
+    s.bytes.clear()
+    for i in 0u64..std.num.max(rows.len(), 9u64) { push_floats(mut s.bytes, if i == 8u64 { slots } else if i < rows.len() { rows[i] } else { [0.0f32; 4] }) }
+    k.dev.queue_write_buffer(s.rows, 0u32, s.bytes.view_of())?
+    s.bytes.clear()
+    for i in 0u64..travel.len() { push_floats(mut s.bytes, travel[i]) }
+    if !travel.is_empty() { k.dev.queue_write_buffer(s.travel, 0u32, s.bytes.view_of())? }
+}
+
+priv fn push_floats(mut out: Vec<u8>, row: [f32; 4]) { for v in row { push_word(mut out, std.f32.to_bits(v)) } }
+
+/// The copy of the picture has its size. Only a new size needs another copy.
+priv fn Storm.look(mut s: Storm, mut k: Keeper, seen: StormView) fails { KeepError, pe_gpu_abi.AbiError } {
+    let same = if s.seen is .Some(old) { old.width == seen.width && old.height == seen.height } else { false }
+    s.seen = .Some(seen)
+    if same { return }
+    if s.before is .Some(b) { k.release(.Rest, b.0) }
+    let desc = pe_gpu_abi.ImageDesc { width: std.num.max(seen.width, 1u32), height: std.num.max(seen.height, 1u32), format: HDR, usage: gpu.TEX_SAMPLED | gpu.TEX_COPY_DST }
+    s.before = .Some(k.seen(.Rest, "picture before the storm", desc, pe_gpu_abi.VIEW_2D)?)
+}
+
+/// A buffer for `size` bytes in place of `old`, with room up to the next power of two.
+priv fn grown(mut k: Keeper, name: str, old: pe_gpu_abi.Buffer, size: u64) -> pe_gpu_abi.Buffer fails { KeepError, pe_gpu_abi.AbiError } {
+    k.release_buffer(.Rest, old)
+    k.buffer(.Rest, name, size, gpu.BUF_STORAGE | gpu.BUF_COPY_SRC)?
+}
+
+priv fn doubled(n: u32) -> u32 { interface.next_power_of_two_u32(n) }
+
+/// Makes what is too small for the storm anew. Returns whether anything was.
+priv fn Storm.make_room(mut s: Storm, mut k: Keeper, rows: u64, travel: u64, n: StormCounts) -> bool fails { KeepError, pe_gpu_abi.AbiError } {
+    let changed = false
+    if rows * 16u64 > s.rows.size {
+        s.rows = grown(mut k, "storm rows", s.rows, doubled(rows.to_u32()).to_u64() * 16u64)?
+        changed = true
+    }
+    if travel * 16u64 > s.travel.size {
+        s.travel = grown(mut k, "storm travel", s.travel, doubled(travel.to_u32()).to_u64() * 16u64)?
+        changed = true
+    }
+    let columns = std.num.min((std.num.max(n.clouds, STORM_CLOUDS) + 7u32) / 8u32, s.columns)
+    let clouds = columns * 8u32
+    if clouds > s.clouds {
+        k.release(.Rest, s.shape.0)
+        k.release(.Rest, s.light.0)
+        let size = [columns * ATLAS_WIDE, ATLAS_TALL]
+        s.shape = storm_image(mut k, "storm cloud shapes", size, pe_gpu_abi.FMT_RGBA8UNORM)?
+        s.light = storm_image(mut k, "storm cloud light", size, pe_gpu_abi.FMT_RGBA8UNORM)?
+        s.clouds = clouds
+        s.clear = true
+        changed = true
+    }
+    if clouds > s.cached {
+        s.cached = doubled(clouds)
+        s.cache = grown(mut k, "storm cloud cache", s.cache, s.cached.to_u64() * CLOUD_ROW)?
+        s.clear = true
+        changed = true
+    }
+    if n.grounds > s.ground_room {
+        s.ground_room = doubled(n.grounds)
+        s.grounds = grown(mut k, "storm grounds", s.grounds, s.ground_room.to_u64() * GROUND_ROW)?
+        changed = true
+    }
+    s.drawn = std.num.max(n.sprites, STORM_SPRITES)
+    if s.drawn > s.sprite_room {
+        s.sprite_room = doubled(s.drawn)
+        s.sprites = grown(mut k, "storm sprites", s.sprites, s.sprite_room.to_u64() * SPRITE_ROW)?
+        changed = true
+    }
+    changed
+}
+
+priv fn storm_group(mut d: pe_gpu_abi.GpuDevice, layout: pe_gpu_abi.BindGroupLayout, at: u32, entries: [pe_gpu_abi.BindGroupEntry]) -> pe_gpu_abi.BindGroup fails { pe_gpu_abi.AbiError } {
+    d.create_bind_group(layout.id, pe_gpu_abi.BG_LAYOUT_EXPLICIT, at, entries)?
+}
+
+priv fn Storm.bind(mut s: Storm, mut k: Keeper, p: StormPrograms, seen: StormView) fails { pe_gpu_abi.AbiError } {
+    let .Some(before) = s.before else { return }
+    if s.groups is .Some(g) {
+        k.let_go([g.noise.lease, g.shape.lease, g.light.lease, g.sky.lease, g.census.lease, g.survey.lease, g.integrate.lease, g.motion.lease, g.resolve.lease, g.draw.lease])
+    }
+    let (plan, layers, mask, metrics, radiance) = (s.gathered[0u64], s.gathered[1u64], s.gathered[2u64], s.gathered[3u64], s.gathered[4u64])
+    let (rows, smooth) = (whole(0u32, s.rows), s.smooth)
+    s.groups = .Some(StormGroups {
+        noise: storm_group(mut k.dev, p.noise.own, 0u32, [view(0u32, s.noise)])?
+        shape: storm_group(mut k.dev, p.shape.own, 1u32, [rows, whole(1u32, s.cache), view(2u32, s.noise), sampler(3u32, smooth), view(4u32, s.shape.1)])?
+        light: storm_group(mut k.dev, p.light.own, 1u32, [rows, whole(1u32, s.cache), view(2u32, s.shape.1), sampler(3u32, smooth), view(4u32, s.light.1)])?
+        sky: storm_group(mut k.dev, p.sky.own, 1u32, [rows, view(1u32, s.dome)])?
+        census: storm_group(mut k.dev, p.census.own, 1u32, [rows, view(1u32, s.light.1), sampler(2u32, smooth), whole(3u32, s.stats), whole(4u32, s.grounds), whole(5u32, s.cache)])?
+        survey: storm_group(mut k.dev, p.survey.own, 1u32, [
+            rows, view(1u32, s.light.1), sampler(2u32, smooth), view(3u32, before.1), view(4u32, seen.depth), view(5u32, plan), view(6u32, mask), view(7u32, layers)
+        ])?
+        integrate: storm_group(mut k.dev, p.integrate.own, 1u32, [
+            rows, view(1u32, plan), view(2u32, layers), view(3u32, s.noise), view(4u32, s.light.1), sampler(5u32, smooth), view(6u32, metrics), view(7u32, radiance)
+        ])?
+        motion: storm_group(mut k.dev, p.motion.own, 1u32, [rows, whole(1u32, s.travel), view(2u32, before.1), view(3u32, seen.depth), whole(4u32, s.stats), whole(5u32, s.sprites)])?
+        resolve: storm_group(mut k.dev, p.resolve.1, 1u32, [
+            rows, view(1u32, metrics), view(2u32, radiance), view(3u32, before.1), view(4u32, seen.depth), view(5u32, mask), view(6u32, s.noise), sampler(7u32, smooth)
+            view(8u32, s.dome), sampler(9u32, s.tile)
+        ])?
+        draw: storm_group(mut k.dev, p.draw.1, 1u32, [rows, view(1u32, metrics), view(2u32, layers), whole(3u32, s.sprites), view(4u32, s.noise), sampler(5u32, s.tile)])?
+    })
+}
+
+priv fn storm_run(mut e: pe_gpu_abi.CommandEncoder, name: str, step: StormStep, frame: pe_gpu_abi.BindGroup, own: pe_gpu_abi.BindGroup, size: [u32; 3]) {
+    e.begin_compute_pass(name)
+    e.set_compute_pipeline(step.run)
+    e.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, frame, [])
+    e.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 1u32, own, [])
+    e.dispatch_workgroups(size[0u64], size[1u64], size[2u64])
+    e.end_compute_pass()
+}
+
+/// Works out the clouds that have changed and the sky for wet ground, before anything of the scene is
+/// drawn. `frame` is what `PluginFrame.bind` gives.
+pub fn Storm.record_clouds(mut s: Storm, mut e: pe_gpu_abi.CommandEncoder, p: StormPrograms, frame: pe_gpu_abi.BindGroup) {
+    let .Some(g) = s.groups else { return }
+    if s.clear {
+        for b in [s.cache, s.stats, s.grounds, s.sprites] { e.clear_buffer(b, 0u32, b.size.to_u32()) }
+        s.clear = false
+    }
+    if !s.baked {
+        e.begin_compute_pass("storm noise")
+        e.set_compute_pipeline(p.noise.run)
+        e.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, g.noise, [])
+        e.dispatch_workgroups(64u32, 64u32, 1u32)
+        e.end_compute_pass()
+        s.baked = true
+    }
+    storm_run(mut e, "storm shape", p.shape, frame, g.shape, [64u32, 40u32, s.clouds])
+    storm_run(mut e, "storm light", p.light, frame, g.light, [64u32, 40u32, s.clouds])
+    storm_run(mut e, "storm sky", p.sky, frame, g.sky, [16u32, 8u32, 1u32])
+    // It also marks the shapes and the light as done, so it comes after both.
+    let most = std.num.max(std.num.max(s.cached, s.ground_room), 32u32)
+    storm_run(mut e, "storm census", p.census, frame, g.census, [(most + 31u32) / 32u32, 1u32, 1u32])
+}
+
+priv fn Storm.keep_picture(s: Storm, mut e: pe_gpu_abi.CommandEncoder, color: pe_gpu_abi.Image) {
+    let .Some(before) = s.before else { return }
+    e.copy_image(
+        .Image { image: color.id, mip: 0u32, origin: [0u32, 0u32, 0u32] }, .Image { image: before.0.id, mip: 0u32, origin: [0u32, 0u32, 0u32] },
+        [before.0.width, before.0.height, 1u32],
+    )
+}
+
+/// Lays clouds, their shadows, wet ground, snow and flashes over the picture that was put together.
+/// `color` holds the way from the eye in its last channel, has the size of the `StormView`, and is
+/// used as a target and copied from.
+pub fn Storm.record_sky(s: Storm, mut e: pe_gpu_abi.CommandEncoder, p: StormPrograms, frame: pe_gpu_abi.BindGroup, color: (pe_gpu_abi.Image, pe_gpu_abi.ImageView)) {
+    let .Some(g) = s.groups else { return }
+    s.keep_picture(mut e, color.0)
+    storm_run(mut e, "storm survey", p.survey, frame, g.survey, [STORM_VIEW[0u64] / 8u32, STORM_VIEW[1u64] / 8u32, 1u32])
+    storm_run(mut e, "storm integrate", p.integrate, frame, g.integrate, [STORM_VIEW[0u64] / 2u32, STORM_VIEW[1u64], 1u32])
+    e.begin_wide_pass("storm resolve", [pe_gpu_abi.PassColor { view: color.1.id, load: pe_gpu_abi.LOAD_KEEP }], .None, pe_gpu_abi.PassExtra {})
+    e.set_render_pipeline(p.resolve.0)
+    e.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, frame, [])
+    e.set_bind_group(pe_gpu_abi.PASS_RENDER, 1u32, g.resolve, [])
+    e.draw(3u32, 1u32, 0u32, 0u32)
+    e.end_render_pass()
+}
+
+/// Draws rain, snow, splashes, whirls and lightning, after `record_sky` and the water.
+pub fn Storm.record_drops(
+    s: Storm, mut e: pe_gpu_abi.CommandEncoder, p: StormPrograms, frame: pe_gpu_abi.BindGroup, color: (pe_gpu_abi.Image, pe_gpu_abi.ImageView), motion: pe_gpu_abi.ImageView,
+) {
+    let .Some(g) = s.groups else { return }
+    let .Some(seen) = s.seen else { return }
+    s.keep_picture(mut e, color.0)
+    storm_run(mut e, "storm motion", p.motion, frame, g.motion, [(s.drawn + 63u32) / 64u32, 1u32, 1u32])
+    e.begin_wide_pass("storm sprites", [
+        pe_gpu_abi.PassColor { view: color.1.id, load: pe_gpu_abi.LOAD_KEEP }, pe_gpu_abi.PassColor { view: motion.id, load: pe_gpu_abi.LOAD_KEEP }
+    ], .Some(pe_gpu_abi.PassDepth { view: seen.depth.id, load: pe_gpu_abi.LOAD_KEEP }), pe_gpu_abi.PassExtra {})
+    e.set_render_pipeline(p.draw.0)
+    e.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, frame, [])
+    e.set_bind_group(pe_gpu_abi.PASS_RENDER, 1u32, g.draw, [])
+    e.draw(6u32, s.drawn, 0u32, 0u32)
+    e.end_render_pass()
+}

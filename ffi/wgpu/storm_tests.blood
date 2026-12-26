@@ -1,0 +1,168 @@
+/// A storm on the real card, with what the Rust renderer's passes gave for the same rows and frames
+/// at commit 01d63e8e.
+namespace pe.ffi.wgpu
+
+/// Ground that is seen from above, with the way from the eye in the last channel.
+priv const STORM_GROUND: str = """
+struct Seen { @location(0) color: vec4f, @location(1) motion: vec4f, @builtin(frag_depth) z: f32 }
+@fragment fn ground(@builtin(position) at: vec4f) -> Seen {
+  let ray = normalize(camera_ray(at.xy / f.screen.xy));
+  if ray.y > -0.01 { return Seen(vec4f(0.2, 0.3, 0.45, 0.0), vec4f(0.0), 0.0); }
+  let way = f.eye.y / -ray.y;
+  let p = f.eye.xyz + ray * way;
+  let clip = f.clip * vec4f(p, 1.0);
+  let tile = f32((i32(floor(p.x / 2.0)) + i32(floor(p.z / 2.0))) & 1);
+  return Seen(vec4f(vec3f(0.3, 0.26, 0.2) * (0.6 + 0.4 * tile), way), vec4f(0.25, 0.5, 0.75, 1.0), clip.z / clip.w);
+}
+"""
+
+/// The rows of a storm with one region of its own, three clouds, two places on the ground and a
+/// flash, laid out as `AtmosphereState.p` is.
+priv fn storm_rows(tick: u32) -> Vec<[f32; 4]> {
+    let rows = Vec.with_capacity<[f32; 4]>(256u64)
+    for _ in 0u32..256u32 { rows.push([0.0f32; 4]) }
+    let put = |mut to: Vec<[f32; 4]>, at: u64, of: [[f32; 4]]| { for i in 0u64..of.len() { to[at + i] = of[i] } }
+    let whole_turn = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+    put(mut rows, 0u64, [
+        [0.0f32, 0.0f32, 0.0f32, tick.to_f32()], [0.0f32, 0.0f32, 0.0f32, 4711.0f32], [1.0f32, 3.0f32, 2.0f32, 1.0f32], [63.0f32, 0.0f32, tick.to_f32() / 60.0f32, 2.0f32]
+        [0.7f32, 0.3f32, 0.1f32, 0.2f32], [0.0f32; 4], [12.0f32, 132.0f32, 180.0f32, 212.0f32], [12288.0f32, 14336.0f32, 16384.0f32, 17408.0f32]
+    ])
+    // The weather everywhere, then that of the region, which turns about its middle.
+    put(mut rows, 12u64, [
+        [0.0f32; 4], [0.0f32; 4], [0.0f32, 0.0f32, 0.0f32, 815.0f32], whole_turn, [3.0f32, 0.0f32, -1.0f32, 7.0f32], [1.0f32, 0.2f32, 0.5f32, 0.8f32], [14.0f32, 0.0f32, 0.0f32, 1.0f32]
+        [0.0f32, 1.0f32, 0.0f32, 1.0f32], [0.75f32, 0.5f32, 0.25f32, 0.0f32], [0.0f32, 0.01f32, 0.0f32, 0.0f32], [0.004f32, 0.012f32, 0.01f32, 0.8f32], [8.0f32, 1.4f32, 14.0f32, 0.7f32]
+        [0.5f32, 0.9f32, 0.3f32, 1.0f32]
+        [5.0f32, 1.0f32, 8191.0f32, 0.0f32], [0.0f32, 8.0f32, 0.0f32, 4.0f32], [26.0f32, 14.0f32, 24.0f32, 90210.0f32], [0.0f32, 0.2425356f32, 0.0f32, 0.9701425f32]
+        [6.0f32, 0.0f32, 2.0f32, 5.0f32], [2.0f32, 0.3f32, 1.0f32, 1.2f32], [9.0f32, -1.5f32, 11.0f32, 16.0f32], [0.0f32, 1.0f32, 0.0f32, 1.5f32], [0.95f32, 0.6f32, 0.4f32, 0.0f32]
+        [0.0f32, 0.02f32, 0.0f32, 0.0f32], [0.005f32, 0.014f32, 0.012f32, 0.9f32], [9.0f32, 1.6f32, 15.0f32, 0.8f32], [0.6f32, 0.95f32, 0.35f32, 1.0f32]
+    ])
+    put(mut rows, 132u64, [
+        // A tower that throws its shadow on the ground before the camera
+        [1.0f32, 4.0f32, 77001.0f32, 1.0f32], [36.0f32, 18.0f32, -38.0f32, 0.85f32], [15.0f32, 34.0f32, 15.0f32, 0.16f32], [0.7f32, 0.55f32, 0.2f32, 0.4f32], [0.0f32, 0.0f32, 0.0f32, 0.65f32], [1.0f32, 0.0f32, 0.0f32, 0.0f32]
+        // A layer far behind it, and mist at its foot
+        [2.0f32, 3.0f32, 31337.0f32, 2.0f32], [-40.0f32, 32.0f32, -160.0f32, 0.7f32], [70.0f32, 14.0f32, 40.0f32, 0.05f32], [0.1f32, 0.35f32, 0.3f32, 0.2f32], [0.0f32, 0.0f32, 0.0f32, 0.3f32], [0.0f32; 4]
+        [3.0f32, 1.0f32, 99.0f32, 1.0f32], [-22.0f32, 0.5f32, -18.0f32, 0.9f32], [12.0f32, 6.0f32, 10.0f32, 0.12f32], [0.0f32, 0.6f32, 0.4f32, 0.9f32], [0.0f32; 4], [0.0f32; 4]
+    ])
+    put(mut rows, 180u64, [
+        // Wet ground with puddles and snow, and a roof over a part of it
+        [0.0f32, 0.0f32, 8.0f32, 606.0f32], [22.0f32, 1.0f32, 16.0f32, 0.0f32], whole_turn, [0.6f32, 0.55f32, 0.45f32, 0.0f32]
+        [7.0f32, 1.5f32, 14.0f32, 909.0f32], [3.0f32, 2.0f32, 3.0f32, 1.0f32], [0.0f32, 0.2425356f32, 0.0f32, 0.9701425f32], [0.1f32, 0.0f32, 0.0f32, 0.0f32]
+    ])
+    put(mut rows, 212u64, [[-14.0f32, 0.0f32, -30.0f32, 0.0f32], [0.0f32, 0.0f32, 26.0f32, 0.7f32], [0.0f32; 4], [5150.0f32, 0.0f32, 0.0f32, 0.0f32], [2024.0f32, 0.0f32, 0.0f32, 0.0f32]])
+    rows
+}
+
+/// What has drifted since the drops in the air were born, laid out as `AtmosphereState.travel` is.
+priv fn storm_travel(tick: u32) -> Vec<[f32; 4]> {
+    let rows = Vec.with_capacity<[f32; 4]>(144u64)
+    for _ in 0u32..144u32 { rows.push([0.0f32; 4]) }
+    rows[0u64] = [0.0f32, tick.to_f32(), 0.0f32, 0.0f32]
+    for part in 0u64..2u64 {
+        let far = 1.0f32 + part.to_f32()
+        rows[part * 16u64][2u64] = 0.375f32 * far
+        rows[part * 16u64][3u64] = 0.5f32
+        for cohort in 0u64..3u64 {
+            let (at, age) = (part * 16u64 + 1u64 + cohort * 5u64, ((tick + 15u32 * cohort.to_u32()) % 45u32).to_f32() / 60.0f32)
+            for kind in 0u64..3u64 { rows[at + kind] = [2.0f32 * age * far, 0.0f32, -0.5f32 * age, [8.0f32, 1.4f32, 14.0f32][kind] * age] }
+            rows[at + 3u64] = if part == 1u64 { [0.0f32, 8.0f32, 0.0f32, 3.0f32 + cohort.to_f32()] } else { [0.0f32, 0.0f32, 0.0f32, 3.0f32 + cohort.to_f32()] }
+            rows[at + 4u64] = [-1.5f32 * age, 11.0f32 * age, 0.25f32 * cohort.to_f32(), 0.125f32]
+        }
+    }
+    rows
+}
+
+test "a storm is drawn as in the Rust renderer" {
+    provide { WgpuRaw } {
+        let ctx = { let .Some(c) = Card.open(0u32) else { return }; c.ctx }
+        defer { WgpuRaw.context_destroy(ctx) }
+        let (width, height) = (320u32, 200u32)
+        let k = pe_render.Keeper.new(width, height, 512u64 << 20u64)
+        let drawn = gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_SAMPLED
+        let target = pe_gpu_abi.ImageDesc { width, height, format: pe_gpu_abi.FMT_RGBA16FLOAT, usage: drawn | gpu.TEX_COPY_SRC }
+        let color = k.seen(.Rest, "color", target, pe_gpu_abi.VIEW_2D)?
+        let (_, motion) = k.seen(.Rest, "motion", target, pe_gpu_abi.VIEW_2D)?
+        let (_, depth) = k.seen(.Rest, "depth", pe_gpu_abi.ImageDesc { width, height, format: pe_gpu_abi.FMT_DEPTH32FLOAT, usage: drawn }, pe_gpu_abi.VIEW_2D)?
+        let maps = k.image(.Rest, "sun", pe_gpu_abi.ImageDesc { width: 64u32, height: 64u32, layers: 3u32, format: pe_gpu_abi.FMT_DEPTH32FLOAT, usage: drawn })?
+        let sun = k.dev.create_image_view(maps, pe_gpu_abi.ViewDesc { dimension: pe_gpu_abi.VIEW_2D_ARRAY })?
+        let layers = Vec.new<pe_gpu_abi.ImageView>()
+        for i in 0u32..3u32 { layers.push(k.dev.create_image_view(maps, pe_gpu_abi.ViewDesc { dimension: pe_gpu_abi.VIEW_2D, layer: i, layers: 1u32 })?) }
+        let (gray, plain) = k.seen(.Rest, "plain", pe_gpu_abi.ImageDesc { width: 1u32, height: 1u32, format: pe_gpu_abi.FMT_RGBA8UNORM, usage: gpu.TEX_SAMPLED | gpu.TEX_COPY_DST }, pe_gpu_abi.VIEW_2D)?
+        k.dev.write_image(gray, 0u32, [0u32, 0u32, 0u32], [1u32, 1u32, 1u32], 4u32, 1u32, [90u8, 120u8, 180u8, 255u8])?
+        let frame = k.buffer(.Rest, "frame", pe_render.GLOBAL_FRAME_BYTES, gpu.BUF_UNIFORM)?
+        let around = [pe_gpu_abi.WRAP_REPEAT, pe_gpu_abi.WRAP_REPEAT, pe_gpu_abi.WRAP_REPEAT]
+
+        let eye = pe_math.vec3(0.0f32, 5.0f32, 30.0f32)
+        let light = pe_math.vec3(0.6f32, 0.48f32, -0.64f32)
+        let rows: Vec<art.RadianceLight> = [art.RadianceLight.point(pe_math.vec3(-6.0f32, 3.0f32, 14.0f32), 18.0f32, pe_math.vec3(1.0f32, 0.6f32, 0.3f32), 4000.0f32, 0.8f32)]
+        let posts: Vec<pe_render.Lamp> = [pe_render.Lamp { id: "post", light: rows[0u64] }]
+        let lamps = pe_render.LampLight.new(mut k, posts.view_of(), [], .Standard, false)?
+        lamps.assign(mut k, rows.view_of(), pe_math.Vec3.zero())?
+        let lens = pe_render.Lens { eye, target: pe_math.vec3(0.0f32, 4.0f32, 0.0f32), near: 0.1f32, far: 900.0f32, width, height, seconds: 1.5f32 }
+        let sky = plain_sky(light)
+        sky.aerial = pe_math.vec4(0.002f32, 60.0f32, 0.0f32, 0.0004f32)
+        let earth = pe_math.vec4(0.3f32, 0.3f32, 0.3f32, 0.0f32)
+        let f = pe_render.still_frame(lens, sky, pe_render.Conditions {
+            exposure: 1.0f32, display: world.Grade.default().compile().params, weather: pe_math.vec4(3.0f32, 0.2f32, 0.4f32, -9.0f32), fog: 0.0f32, land: earth, trail: earth, lake: earth,
+        })
+        f.matrix(pe_render.OFF_FRAME_SUN_NEAR, pe_render.cascade_matrix(lens.target, light, 40.0f32, 64u32, 74.0f32))
+        f.matrix(pe_render.OFF_FRAME_SUN_FAR, pe_render.cascade_matrix(lens.target, light, 148.0f32, 64u32, 74.0f32))
+        lamps.enter(mut f)
+        k.dev.queue_write_buffer(frame, 0u32, f.bytes.view_of())?
+
+        let layout = pe_render.plugin_frame_layout(mut k.dev)?
+        let of = pe_render.PluginFrame {
+            frame, probes: k.buffer(.Rest, "no probes", 4096u64, gpu.BUF_STORAGE)?, nodes: k.buffer(.Rest, "no boxes", 48u64, gpu.BUF_STORAGE)?, sky: plain
+            lamps: lamps.rows, cells: lamps.cells, atlas: lamps.shadows.atlas, wide: sun, sun, book: lamps.shadows.book, profiles: lamps.shadows.profiles
+            tables: lamps.shadows.tables, clouds: plain
+            nearer: k.dev.create_wide_sampler(pe_gpu_abi.SamplerWide { mag: pe_gpu_abi.LINEAR, min: pe_gpu_abi.LINEAR, compare: pe_gpu_abi.CMP_LESS_EQUAL })?
+            tile: k.dev.create_wide_sampler(pe_gpu_abi.SamplerWide { wrap: around, mag: pe_gpu_abi.LINEAR, min: pe_gpu_abi.LINEAR, mip: pe_gpu_abi.LINEAR })?
+        }
+        let group = of.bind(mut k.dev, layout)?
+        let programs = pe_render.StormPrograms.new(mut k.dev, layout)?
+        let storm = pe_render.Storm.new(mut k, 8192u32)?
+        let module = k.dev.create_shader_module("ground", pe_render.linked_text(STORM_GROUND, pe_render.TextOptions {})?)?
+        let ground = k.dev.create_wide_pipeline(pe_gpu_abi.PipelineDesc {
+            label: "ground", vertex: module, vertex_entry: "fullscreen", fragment: .Some(module), fragment_entry: "ground"
+            targets: [pe_gpu_abi.Target { format: pe_gpu_abi.FMT_RGBA16FLOAT }, pe_gpu_abi.Target { format: pe_gpu_abi.FMT_RGBA16FLOAT }]
+            depth: .Some(pe_gpu_abi.DepthState { compare: pe_gpu_abi.CMP_ALWAYS })
+        })?
+        let seen_ground = k.dev.create_bind_group(ground.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 0u32, [whole(0u32, frame)])?
+        for i in 0u32..2u32 {
+            let tick = 90u32 + i * 7u32
+            let (here, there) = (storm_rows(tick), storm_travel(tick))
+            storm.prepare(mut k, programs, pe_render.StormView { width, height, depth }, here.view_of(), there.view_of(), pe_render.StormCounts { clouds: 3u32, grounds: 2u32, sprites: 17408u32, tick }, i == 0u32)?
+            let e = pe_gpu_abi.CommandEncoder.new()
+            if i == 0u32 { draw_depths(mut k, mut e, "blocks", layers.view_of())? }
+            storm.record_clouds(mut e, programs, group)
+            e.begin_wide_pass("ground", [pe_gpu_abi.PassColor { view: color.1.id }, pe_gpu_abi.PassColor { view: motion.id }], .Some(pe_gpu_abi.PassDepth { view: depth.id }), pe_gpu_abi.PassExtra {})
+            e.set_render_pipeline(ground)
+            e.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, seen_ground, [])
+            e.draw(3u32, 1u32, 0u32, 0u32)
+            e.end_render_pass()
+            storm.record_sky(mut e, programs, group, color)
+            for j in 0u32..5u32 { ask_texels(mut k, mut e, 2u32 + i * 8u32 + j, storm.gathered[j.to_u64()], 384u32, 216u32, 0u32)? }
+            ask_texels(mut k, mut e, 7u32 + i * 8u32, color.1, width, height, 0u32)?
+            storm.record_drops(mut e, programs, group, color, motion)
+            ask_texels(mut k, mut e, 8u32 + i * 8u32, color.1, width, height, 0u32)?
+            let _ = k.submit(e)?
+            send(ctx, mut k.dev)
+        }
+        // Means of what the clouds are gathered in, of the picture with the storm laid over it and with
+        // the drops, from the Rust renderer's passes at commit 01d63e8e. On the same card every
+        // texel agrees to the bit.
+        let expected: [(u32, [f32; 4]); 12] = [
+                (2u32, [14144.824f32, 38.144238f32, 28633.537f32, 0.10266809f32]), (3u32, [14144.824f32, 37.592907f32, 1.0260974f32, 1.1615292f32])
+                (4u32, [0.21624507f32, 0.19512022f32, 0.1596832f32, 0.034505207f32]), (5u32, [0.08110239f32, 0.9457746f32, 0.10266809f32, 28633.537f32])
+                (6u32, [0.031332925f32, 0.038387127f32, 0.05534065f32, 0.9457746f32]), (7u32, [0.38374177f32, 0.49243745f32, 0.7522921f32, 22.974375f32])
+                (8u32, [0.38147107f32, 0.4878669f32, 0.73986745f32, 22.974375f32]), (10u32, [14144.824f32, 38.144238f32, 28633.537f32, 0.10282012f32])
+                (13u32, [0.08104424f32, 0.94581753f32, 0.10282012f32, 28633.537f32]), (14u32, [0.03131262f32, 0.03836058f32, 0.05529882f32, 0.94581753f32])
+                (15u32, [0.38371223f32, 0.49240172f32, 0.75223863f32, 22.974375f32]), (16u32, [0.3815457f32, 0.48797464f32, 0.74006f32, 22.974375f32])
+        ]
+        for row in expected {
+            let (request, means) = row
+            let size = if request % 8u32 == 0u32 || request % 8u32 == 7u32 { 64000u64 } else { 384u64 * 216u64 }
+            let got = mean_of(floats(answer(ctx, request, size * 4u64)), 0u64, size)
+            for j in 0u64..4u64 { assert alike(got[j], means[j]) }
+        }
+    }
+}

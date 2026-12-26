@@ -1,0 +1,73 @@
+namespace pe_render
+
+test "the storm's shaders are those of the plugin" {
+    provide { std.sys.SystemFs } {
+        let at_root = std.sys.Fs.exists("packages/render/shaders") catch { std.sys.IoError { .. } => false }
+        for row in WGSL_STORM_FILES {
+            let (path, text) = row
+            let file = std.sys.Fs.read_text("${if at_root { "" } else { "../../" }}${path}")?
+            assert wgsl_bare(file) == text
+        }
+    }
+    // Lines of each program as the Rust plugin links it, at commit 01d63e8e. Comments leave their lines behind.
+    let lines = [72u64, 1044u64, 920u64, 785u64, 1125u64, 958u64, 978u64, 1249u64, 2768u64, 2692u64]
+    let texts = storm_texts()?
+    for i in 0u64..10u64 {
+        let n = 0u64
+        for b in std.bytes.of_str(texts[i].1) { if b == 10u8 { n += 1u64 } }
+        assert n == lines[i]
+    }
+}
+
+test "a storm takes more memory only when it outgrows what it has" {
+    let k = Keeper.new(640u32, 360u32, 512u64 << 20u64)
+    let layout = plugin_frame_layout(mut k.dev)?
+    let programs = StormPrograms.new(mut k.dev, layout)?
+    let (_, depth) = k.seen(.Rest, "depth", pe_gpu_abi.ImageDesc { width: 640u32, height: 360u32, format: pe_gpu_abi.FMT_DEPTH32FLOAT, usage: gpu.TEX_SAMPLED }, pe_gpu_abi.VIEW_2D)?
+    let before = k.total()
+    // This card takes images of 1,024 texels, so two columns of clouds.
+    let storm = Storm.new(mut k, 1024u32)?
+    let small = 512u64 * 512u64 * 4u64 + 2u64 * 512u64 * 2560u64 * 4u64 + 5u64 * 384u64 * 216u64 * 8u64 + 128u64 * 64u64 * 8u64
+    let start = small + 4096u64 + 2304u64 + 8u64 * 80u64 + 128u64 + 8u64 * 64u64 + 17408u64 * 48u64
+    assert k.total() - before == start
+    let rows = Vec.new<[f32; 4]>()
+    for _ in 0u32..300u32 { rows.push([1.0f32; 4]) }
+    let few = rows.view_of()[0u64..256u64]
+    let seen = StormView { width: 640u32, height: 360u32, depth }
+    let picture = 640u64 * 360u64 * 8u64
+    let n = StormCounts { clouds: 3u32, grounds: 1u32, sprites: 17408u32, tick: 10u32 }
+    storm.prepare(mut k, programs, seen, few, few[0u64..144u64], n, false)?
+    storm.prepare(mut k, programs, seen, few, few[0u64..144u64], n, false)?
+    let _ = k.submit(pe_gpu_abi.CommandEncoder.new())?
+    assert k.total() - before == start + picture
+    // Rows, travel, clouds, places on the ground and sprites go up to the next power of two, and
+    // clouds stop at what the image can hold.
+    n = StormCounts { clouds: 30u32, grounds: 9u32, sprites: 20000u32, tick: 11u32 }
+    storm.prepare(mut k, programs, seen, rows.view_of(), few, n, false)?
+    let _ = k.submit(pe_gpu_abi.CommandEncoder.new())?
+    let more = 2u64 * 512u64 * 2560u64 * 4u64 + 4096u64 + (4096u64 - 2304u64) + 8u64 * 80u64 + 8u64 * 64u64 + (32768u64 - 17408u64) * 48u64
+    assert k.total() - before == start + picture + more
+    assert storm.clouds == 16u32 && storm.drawn == 20000u32
+    // Another size of the picture gives the old copy back.
+    storm.prepare(mut k, programs, StormView { width: 320u32, height: 180u32, depth }, rows.view_of(), few, n, false)?
+    let _ = k.submit(pe_gpu_abi.CommandEncoder.new())?
+    assert k.total() - before == start + picture / 4u64 + more
+}
+
+test "a storm that goes back in time starts over" {
+    let k = Keeper.new(64u32, 64u32, 512u64 << 20u64)
+    let layout = plugin_frame_layout(mut k.dev)?
+    let programs = StormPrograms.new(mut k.dev, layout)?
+    let (_, depth) = k.seen(.Rest, "depth", pe_gpu_abi.ImageDesc { width: 64u32, height: 64u32, format: pe_gpu_abi.FMT_DEPTH32FLOAT, usage: gpu.TEX_SAMPLED }, pe_gpu_abi.VIEW_2D)?
+    let storm = Storm.new(mut k, 8192u32)?
+    let rows = [[0.0f32; 4]; 256]
+    // A tick, whether the frame follows no other, and whether the storm clears what it keeps.
+    for step in [(5u32, false, true), (6u32, false, false), (6u32, false, false), (4u32, false, true), (5u32, false, false), (6u32, true, true)] {
+        let (tick, reset, clears) = step
+        storm.prepare(mut k, programs, StormView { width: 64u32, height: 64u32, depth }, rows, rows[0u64..144u64], StormCounts { clouds: 1u32, grounds: 0u32, sprites: 17408u32, tick }, reset)?
+        assert storm.clear == clears
+        let e = pe_gpu_abi.CommandEncoder.new()
+        storm.record_clouds(mut e, programs, pe_gpu_abi.BindGroup { id: 1u32, lease: depth.lease })
+        assert !storm.clear
+    }
+}
