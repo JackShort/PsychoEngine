@@ -430,6 +430,8 @@ psychoengine-player [content] [options]
   --report FILE        Where --route writes its JSON report.
   --crash-test KIND    Fail on purpose once the game runs: panic, fault,
                        overflow, abort or device. See Crash reports.
+  --live               No window. Run a game for the service that started
+                       this player, until the connection to it ends.
   --version            Print the engine version.
 ```
 
