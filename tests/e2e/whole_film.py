@@ -176,6 +176,8 @@ def stills(name, backend):
 
 def interface(s):
     """The interface in a film, and what the renderers made in the parts before, side by side."""
+    if not (s.look / "still-browser.png").is_file():
+        PARTS["browser"](s)
     show = lambda name: pixels(s.look / f"{name}.png", SIZE)[0]
     for name in "vulkan", "dx12":
         if (s.look / f"still-{name}.png").is_file():
