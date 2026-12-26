@@ -51,21 +51,17 @@ test "a start state that cannot be kept is an issue" {
     assert faults("7") == "game.play: needs an object\n"
 }
 
-test "controls pass only if they want no input" {
-    assert faults("{\"controls\":null}") == ""
-    assert faults("{\"controls\":{\"move\":false,\"actions\":[]}}") == ""
-    assert faults("{\"controls\":{\"move\":false,\"look\":false,\"cursor\":\"visible\",\"axes\":[]}}") == ""
-
-    // Without a word on `move` the player walks
-    let walks = "game.play.controls.move: needs to be false, since this version has no input yet\n"
-    assert faults("{\"controls\":{}}") == walks
-    assert faults("{\"controls\":{\"move\":true}}") == walks
-    assert faults("{\"controls\":{\"move\":false,\"look\":true,\"cursor\":\"captured\",\"actions\":[{\"id\":\"use\"}],\"jump\":1}}")
-        == "game.play.controls.look: needs to be false, since this version has no input yet
-game.play.controls.cursor: this version can only show it
-game.play.controls.actions: this version cannot read it yet
-game.play.controls.jump: unknown field
-"
+test "a game knows its controls" {
+    let r = read_playing("{\"controls\":{\"move\":false,\"actions\":[{\"id\":\"use\",\"key\":\"KeyE\"}]}}")
+    assert r.issues.is_empty()
+    assert r.project.game.play is .Some(p) && p.controls.bindings.len() == 1u64 && !p.controls.walks
+    // Whoever says nothing about controls has none, and whoever only does not name `move` walks
+    for (play, count) in [("{}", 0u64), ("{\"controls\":null}", 0u64), ("{\"controls\":{}}", 4u64)] {
+        let quiet = read_playing(play)
+        assert quiet.issues.is_empty()
+        assert quiet.project.game.play is .Some(q) && q.controls.bindings.len() == count
+    }
+    assert faults("{\"controls\":{\"move\":false,\"actions\":[{\"key\":\"KeyE\"}]}}") == "game.play.controls.actions[0].id: is missing\n"
 }
 
 test "what a running game cannot have yet is an issue" {
@@ -83,14 +79,14 @@ game.play.gravity: unknown field
 
 test "a changed start state is a changed game" {
     let a = Game.default("t", "T")
-    a.play = .Some(Play { state_json: "{\"n\":0}", physics: PhysicsConfig.default(), levels: .None })
+    a.play = .Some(Play { state_json: "{\"n\":0}", physics: PhysicsConfig.default(), levels: .None, controls: ControlPlan.none() })
     let b = a.clone_game()
     assert b.play == a.play
-    b.play = .Some(Play { state_json: "{\"n\":1}", physics: PhysicsConfig.default(), levels: .None })
+    b.play = .Some(Play { state_json: "{\"n\":1}", physics: PhysicsConfig.default(), levels: .None, controls: ControlPlan.none() })
     let c = a.clone_game()
     let light = PhysicsConfig.default()
     light.gravity = [0.0f32, -1.62f32, 0.0f32]
-    c.play = .Some(Play { state_json: "{\"n\":0}", physics: move light, levels: .None })
+    c.play = .Some(Play { state_json: "{\"n\":0}", physics: move light, levels: .None, controls: ControlPlan.none() })
     let empty = SceneData.new("main")
     let old = Project.new(move a, empty.clone_scene())
     let new = Project.new(move b, empty.clone_scene())
