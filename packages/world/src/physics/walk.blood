@@ -25,6 +25,8 @@ priv struct Walker {
     /// The least upward part of a normal that can be stood on
     floor_y: f64
     up: pe_math.DVec3
+    /// Only a question: every body stays where it is, and nobody reads what was met
+    still: bool
 }
 
 /// Where the body that carries a walker as its frame is, and where this tick takes it.
@@ -69,7 +71,7 @@ priv fn Walker.first_of(
     a.mask = k.mask
     a.ground = k.ground && besides != GROUND_PLACE
     a.left_out = [k.place, besides]
-    a.led = led
+    a.led = led && !k.still
     a.keep = if dvec3_is_zero(d) { .Deep } else { .Against }
     x.first(w, terrain, a)
 }
@@ -331,8 +333,9 @@ priv fn Walker.plan(
     if ground is .Some(h) { hits.push(h) }
 
     let entries = w.entries.view_of()
-    let told = Vec.with_capacity<Hit>(hits.len())
-    for i in 0u64..hits.len() { told.push(hits[i].hit(entries, w.config.terrain_surface)) }
+    if hits.len() > MOST_HITS { return .Err("Invalid character movement report") }
+    let told = Vec.new<Hit>()
+    if !k.still { for i in 0u64..hits.len() { told.push(hits[i].hit(entries, w.config.terrain_surface)) } }
     let m = Movement {
         translation: arr_f32(p)
         rotation: .None
@@ -375,6 +378,12 @@ priv fn Physics.is_at(w: Physics, place: u64, id: str) -> bool {
     if place == GROUND_PLACE { id == GROUND_ID } else { w.entries[place].id == id }
 }
 
+/// The least upward part of a normal that can be stood on.
+priv fn CharacterMove.floor_y(m: CharacterMove) -> f64 {
+    let (_, floor_y) = pe_math.libm_sin_cos(m.max_slope_degrees.to_f64() * (pe_math.PI_F64 / 180.0))
+    floor_y
+}
+
 priv fn plan_walk(w: Physics, x: QueryIndex, terrain: Terrain, place: u64, request: CharacterMove) -> Result<Movement, str> {
     let e = w.entries[place]
     let frame: Option<CarrierStep> = .None
@@ -388,10 +397,9 @@ priv fn plan_walk(w: Physics, x: QueryIndex, terrain: Terrain, place: u64, reque
             up = end_q.mul_vec3(up).normalize()
         }
     }
-    let (_, floor_y) = pe_math.libm_sin_cos(request.max_slope_degrees.to_f64() * (pe_math.PI_F64 / 180.0))
     let k = Walker {
         place: place, shape: e.body.shape.clone_shape(), built: e.built.duplicate(), layer: e.body.layer, mask: e.body.mask, ground: e.body.terrain
-        request: request, floor_y: floor_y, up: up
+        request: request, floor_y: request.floor_y(), up: up, still: false
     }
     let facing = match e.target { .Some((_, q)) => q, .None => e.pose.rotation }
     let stepped_on: Option<str> = .None
@@ -399,6 +407,78 @@ priv fn plan_walk(w: Physics, x: QueryIndex, terrain: Terrain, place: u64, reque
         if m.stepped { if m.support is .Some(id) { stepped_on = .Some(id.clone()) } }
     }
     k.plan(w, x, terrain, vec3_d(e.pose.translation), quat_d(facing), frame, stepped_on)
+}
+
+/// Whether a kinematic body that is not in the world can walk straight from one point to another,
+/// `stride` metres in a tick, among the bodies of this index, which stand still. It goes through the
+/// body `ignore`.
+///
+/// The points tell where floors are. A rounded foot nearer to a step than its radius cannot stand on
+/// either of the two. So the walk starts in front of a step that lies ahead, and otherwise on its edge. It
+/// may also end in front of the step if the body does not get onto it.
+pub fn QueryIndex.walk(
+    x: QueryIndex, w: Physics, terrain: Terrain, body: Body, ends: [[f32; 3]; 2], stride: f32, request: CharacterMove, ignore: Option<str>,
+) -> Result<bool, str> {
+    x.check(w)?
+    body.validate()?
+    request.validate()?
+    check_transform(ends[0u64], IDENTITY_QUAT)?
+    check_transform(ends[1u64], IDENTITY_QUAT)?
+    if !physics_within(stride, 0.0001f32, MAX_POSITION) { return .Err("A walk needs a stride above 0 metres") }
+    let level = pe_math.DQuat.identity()
+    let k = Walker {
+        place: NO_PLACE, shape: body.shape.clone_shape(), built: Built.of(body.shape), layer: body.layer, mask: body.mask, ground: body.terrain
+        request: request, floor_y: request.floor_y(), up: pe_math.DVec3.unit_y(), still: true
+    }
+    if ignore is .Some(id) {
+        let (known, place) = w.find_body(id)
+        if known { k.place = place }
+        if id == GROUND_ID { k.ground = false }
+    }
+    let foot = match body.shape { .Capsule { radius, .. } => radius.to_f64(), _ => 0.0 }
+    let from = vec3_d(ends[0u64])
+    let to = vec3_d(ends[1u64])
+    let toward = k.level(to.sub(from)).normalize_or_zero()
+    let height = request.step_height.to_f64()
+    let p = from
+    if k.tread(w, x, terrain, p, level, height) is .Some(rise) {
+        let back = p.sub(toward.scale(foot))
+        let way = toward.scale(foot)
+        let front: Option<Found> = .None
+        if k.first(w, x, terrain, back, level, pe_math.DVec3.zero(), false, NO_PLACE) is .None {
+            front = k.first(w, x, terrain, back, level, way, false, NO_PLACE)
+        }
+        p = if front is .Some(_) { travel_to(back, way, front) } else { p.add(k.up.scale(rise)) }
+    }
+    let depth = request.snap_distance.to_f64() + 3.0 * SKIN
+    let .Some(ground) = k.first(w, x, terrain, p, level, k.up.neg().scale(depth), false, NO_PLACE) else { return .Ok(false) }
+    if k.first(w, x, terrain, p, level, pe_math.DVec3.zero(), false, ground.place) is .Some(_) { return .Ok(false) }
+
+    let at = arr_f32(p)
+    let stands = true
+    let stepped_on: Option<str> = .Some(if ground.place == GROUND_PLACE { GROUND_ID.clone() } else { w.entries[ground.place].id.clone() })
+    let idle = 0u32
+    while true {
+        // It heads for the goal like one that follows a way, since a slope can turn it aside. A drop
+        // off an edge can take it past the goal.
+        let left = to.sub(vec3_d(at))
+        let ahead = left.dot(toward)
+        let aside = k.level(left.sub(toward.scale(ahead))).length()
+        let flat = k.level(left)
+        let distance = flat.length()
+        if distance < 0.001 || (ahead <= 0.0 && aside < 0.05) { return .Ok(std.f64.abs(left.y) < height + 0.01) }
+        if idle > 3u32 { return .Ok(distance < foot && std.f64.abs(left.y) < 0.02) }
+        // Past an edge, without a floor, one that follows a way drops to the floor below
+        let step = pe_math.f64_min(distance, stride.to_f64())
+        k.request.displacement = arr_f32(if stands { flat.scale(step / distance) } else { pe_math.DVec3.new(0.0, -height, 0.0) })
+        let moved = k.plan(w, x, terrain, vec3_d(at), level, .None, move stepped_on)?
+        if distance - k.level(to.sub(vec3_d(moved.translation))).length() < 0.5 * step { idle += 1u32 }
+        at = moved.translation
+        stands = moved.grounded
+        stepped_on = .None
+        if moved.stepped { if moved.support is .Some(id) { stepped_on = .Some(id.clone()) } }
+    }
+    .Ok(false)
 }
 
 /// Where a body would walk in the next tick. Nothing changes.

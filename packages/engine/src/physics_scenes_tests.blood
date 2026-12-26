@@ -557,3 +557,55 @@ test "a small world that moves otherwise is found out" {
         assert scene_difference("no-such-scene").starts_with("no-such-scene\n")
     }
 }
+
+/// One digit for each walk of `ways.json`, 1 where the body gets there: what `QueryIndex::walk` of
+/// `main` says.
+priv const WALKED_WAYS: str = "1111111111111111111111111111111100111111001100111111111100000000000000001111111111111111000000001111111111111111001100110000000011111111111111111111111111111111000000001111111111110011111111111111111111101"
+
+test "a body can walk where it can in main" {
+    provide { std.sys.SystemFs } {
+        let issues = Vec.new<world.Issue>()
+        let text = read_scene_text("ways.json")
+        let .Some(f) = world.Fields.of_text(text, "ways", mut issues) else { assert false; return }
+        let w = world.Physics.default()
+        for part in move f.objects("bodies") {
+            if read_scene_body(mut part, "ways", mut issues) is .Some(b) {
+                if b.put(mut w) is .Err(why) { part.issue("body", why) }
+            }
+            part.end([], mut issues)
+        }
+        let terrain = match f.take("terrain") {
+            .Some(v) => read_scene_ground(v, mut issues)
+            .None => world.Terrain.default()
+        }
+        let index = w.query_index()
+        let none = [0.0f32, 0.0f32, 0.0f32]
+        let told = ""
+        let at = 0u64
+        for one in move f.objects("walks") {
+            let body = world.Body.default()
+            body.kind = .Kinematic
+            body.shape = .Capsule { radius: 0.3f32, half_height: 0.6f32 }
+            body.mask = one.count("mask", body.mask)
+            let way = world.CharacterMove.default()
+            way.step_height = one.number("stepHeight", way.step_height)
+            way.snap_distance = one.number("snapDistance", way.snap_distance)
+            way.max_slope_degrees = one.number("maxSlopeDegrees", way.max_slope_degrees)
+            let ends: [[f32; 3]; 2] = [one.triple("from", none), one.triple("to", none)]
+            let stride = one.number("stride", 0.0f32)
+            let ignore = one.maybe_text("ignore")
+            one.end([], mut issues)
+            let got = match index.walk(w, terrain, body, ends, stride, way, ignore) {
+                .Ok(there) => if there { "1".clone() } else { "0".clone() }
+                .Err(why) => move why
+            }
+            let wanted = if at < WALKED_WAYS.len() && WALKED_WAYS[at] == 49u8 { "1" } else { "0" }
+            if got != wanted { told = "${told}\n  walk ${at}: ${got}, in main ${wanted}" }
+            at += 1u64
+        }
+        assert told == "" && at == WALKED_WAYS.len()
+        assert scene_faults(issues) == ""
+        // It is a question: nothing in the world changed, and a stride of nothing would never end
+        assert index.walk(w, terrain, world.Body.default(), [none, none], 0.0f32, world.CharacterMove.default(), .None) is .Err(_)
+    }
+}
