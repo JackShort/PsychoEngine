@@ -1,5 +1,5 @@
 /// The check of web requests in the service itself: a refused command does nothing, and the token
-/// is in the start line and nowhere else. `web_guard_tests.blood` of the engine has the rules.
+/// is in the start line and in the page at `/`, nowhere else. `web_guard_tests.blood` of the engine has the rules.
 namespace pe
 
 priv const WEB_TEST_TOKEN: str = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
@@ -58,7 +58,7 @@ test "a service ends only for who has the token" {
     }
 }
 
-test "the token is in the start line and in no answer" {
+test "only the start line and the page at the root hold the token" {
     provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, pe.ffi.sqlite.SqliteRaw } {
         let host = "Host: 127.0.0.1:4178\r\n"
         let key = "Authorization: Bearer ${WEB_TEST_TOKEN}\r\n"
@@ -69,7 +69,14 @@ test "the token is in the start line and in no answer" {
         let (told, _) = ask_service("POST /api/rpc HTTP/1.1\r\n${host}${key}Content-Type: application/json\r\nContent-Length: ${asked.len()}\r\n\r\n${asked}")
         assert told.contains("\"ready\":true") && !told.contains(WEB_TEST_TOKEN)
         let (page, _) = ask_service("GET / HTTP/1.1\r\n${host}\r\n")
-        assert page.starts_with("HTTP/1.1 200 OK\r\n") && !page.contains(WEB_TEST_TOKEN)
+        assert page.starts_with("HTTP/1.1 200 OK\r\n")
+        assert page.contains("\r\n\r\n<!doctype html><meta name=\"pe-token\" content=\"${WEB_TEST_TOKEN}\"><html>")
+        assert page.contains("frame-ancestors 'self'")
+        let (head, _) = ask_service("HEAD / HTTP/1.1\r\n${host}\r\n")
+        assert head.starts_with("HTTP/1.1 200 OK\r\n") && !head.contains(WEB_TEST_TOKEN)
+        // A website whose name points here gets nothing
+        let (foreign, _) = ask_service("GET / HTTP/1.1\r\nHost: evil.example:4178\r\n\r\n")
+        assert foreign.starts_with("HTTP/1.1 403 Forbidden\r\n") && !foreign.contains(WEB_TEST_TOKEN)
     }
 
     let line = build_ready_line_json("{\"ok\":true,\"ready\":true}", .Some(4178u16), WEB_TEST_TOKEN)

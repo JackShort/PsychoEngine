@@ -230,8 +230,8 @@ priv fn new_web_token() -> Result<str, engine.EngineFault> needs { std.sys.Rando
     .Ok(pe_codec.hex_encode(raw.view_of()))
 }
 
-/// The line that tells whoever started the service that it is ready: its state and, only here, the
-/// token.
+/// The line that tells whoever started the service that it is ready: its state and the token,
+/// which otherwise only the page at `/` holds.
 priv fn build_ready_line_json(status_json: str, http_port: Option<u16>, web_token: str) -> str {
     if http_port is .None { return status_json.clone() }
     let sb: [u8] = status_json
@@ -484,6 +484,17 @@ priv fn dispatch_daemon_message(
     (.Some(reply), false)
 }
 
+/// The page at `/`, the only answer that holds the token.
+priv fn own_page_response(html: [u8], web_token: str, head_only: bool) -> std.bytes.Bytes {
+    engine.encode_http_binary_response(engine.HttpBinaryResponse {
+        status: 200u32
+        reason: "OK"
+        content_type: "text/html; charset=utf-8"
+        extra_headers: engine.TOKEN_PAGE_HEADERS.clone()
+        body: engine.page_with_token(html, web_token)
+    }, head_only)
+}
+
 /// Resolves a static HTTP preview path cleanly across `serve_dir`, `target/client`, and `repo_root`.
 priv fn resolve_static_preview_file(serve_dir: str, repo_root: str, clean_rel: str) -> Option<str> needs { std.sys.Fs } {
     let candidates: [str; 4] = [
@@ -594,8 +605,7 @@ priv fn dispatch_http_request(
     let .Some(full_path) = found_opt else {
         if clean_path == "/" {
             let html = "<!doctype html><html><head><meta charset=\"utf-8\"><title>PsychoEngine Preview</title></head><body><h1>PsychoEngine Venom Preview Server</h1><ul><li><a href=\"/api/status\">/api/status</a></li><li><a href=\"/player.js\">/player.js</a></li><li><a href=\"/player_bg.wasm\">/player_bg.wasm</a></li></ul></body></html>\n"
-            let resp = engine.http_text_response(200u32, "OK", "text/html; charset=utf-8", html)
-            return (engine.encode_http_binary_response(resp, head_only), false)
+            return (own_page_response(html, web_token, head_only), false)
         }
         let resp = engine.http_text_response(404u32, "Not Found", "text/plain", "not found: ${rel}")
         return (engine.encode_http_binary_response(resp, head_only), false)
@@ -607,6 +617,7 @@ priv fn dispatch_http_request(
             return (engine.encode_http_binary_response(resp, head_only), false)
         }
     }
+    if clean_path == "/" { return (own_page_response(raw_bytes.view_of(), web_token, head_only), false) }
     let mime = engine.mime_type_for_path(rel)
     let resp = engine.HttpBinaryResponse {
         status: 200u32
