@@ -11,7 +11,9 @@ pub struct EngineService {
     pub toolsets: ToolsetState
     pub jobs: JobQueue
     pub evidence: EvidenceStore
-    pub runner: RunnerHost
+    /// The open project as it is played. `.None` if its files are not known or not what is stored.
+    pub played: Option<PlayedProject>
+    pub runner: RunnerHost<world.StillModule>
     pub live: LiveSessionHost
     pub library: AssetLibrary
     pub fab_consent: Option<FabConsentRecord>
@@ -26,7 +28,8 @@ pub fn EngineService.local(root_label: str, initial: Project) -> EngineService {
         toolsets: ToolsetState.new()
         jobs: JobQueue.new("")
         evidence: EvidenceStore.new()
-        runner: RunnerHost.new()
+        played: .None
+        runner: RunnerHost.new<world.StillModule>()
         live: LiveSessionHost.new()
         library: AssetLibrary.new()
         fab_consent: .None
@@ -47,7 +50,8 @@ pub fn EngineService.with_actor_and_grants(
         toolsets: ToolsetState.new()
         jobs: JobQueue.new("")
         evidence: EvidenceStore.new()
-        runner: RunnerHost.new()
+        played: .None
+        runner: RunnerHost.new<world.StillModule>()
         live: LiveSessionHost.new()
         library: AssetLibrary.new()
         fab_consent: .None
@@ -569,9 +573,17 @@ pub fn EngineService.call(
         let key = extract_request_key(args)?
         let rhash = request_hash(args_json)
         if svc.store.check_receipt(svc.actor, op, key, rhash)? is .Some(prev) { return .Ok(prev) }
-        let seed = (j_opt_u64(args, "seed", 1u64)?).to_u32()
-        let seat = (j_opt_u64(args, "seat", 0u64)?).to_u8()
-        let (_rid, info) = svc.runner.start_echo_run(sid, selected_rev, seed, seat, 3600u32)?
+        let seed: Option<u32> = .None
+        if args.get_view("seed") is .Some(given) && !(given is .Null) {
+            let n = j_opt_u64(args, "seed", 0u64)?
+            if n > std.u32.MAX.to_u64() { return .Err(EngineFault.new("invalid_request", "seed needs a whole number from 0 to ${std.u32.MAX}")) }
+            seed = .Some(n.to_u32())
+        }
+        if j_opt_u64(args, "seat", 0u64)? != 0u64 {
+            return .Err(EngineFault.new("invalid_request", "this version can only start a run at seat 0"))
+        }
+        let run = svc.start_project(selected_rev, seed)?
+        let (_rid, info) = svc.runner.add_run(sid, selected_rev, move run)
         svc.store.save_receipt(svc.actor, op, key, rhash, info)
         return .Ok(info)
     }
@@ -622,13 +634,11 @@ pub fn EngineService.call(
         return svc.runner.inspect_run(sid, j_req_str(args, "run")?)
     }
     if op == "qa.check" {
-        let rep = run_echo_qa_checks(j_opt_str(args, "route"))?
-        return .Ok(rep.to_json())
+        return svc.check_project(selected_rev)
     }
     if op == "profile.triage" {
         let ticks = (j_opt_u64(args, "ticks", 60u64)?).to_u32()
-        let rep = run_profile_triage(ticks)?
-        return .Ok(rep.to_json())
+        return svc.triage_project(selected_rev, ticks)
     }
     if op == "render.capture" {
         let p = svc.store.read_revision(selected_rev)?

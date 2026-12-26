@@ -1,0 +1,240 @@
+/// The open project as a game: started for `run.start`, checked for `qa.check`, counted for
+/// `profile.triage`. It comes from its files. A stored revision does not hold all of a game yet, so
+/// one that is not in the files cannot be played, and that is an error.
+namespace engine
+
+/// What the files of the open project say, and the revision that they are.
+pub struct PlayedProject {
+    pub revision: str
+    pub reading: world.Reading
+}
+
+/// Starts it, or says everything that this version cannot play of it. Without a seed it is the
+/// project's own. Compiled scripts do not reach the world yet, so its rules run in a
+/// `world.StillModule`, and any script that does more is a reason to refuse.
+pub fn PlayedProject.start(p: PlayedProject, seed: Option<u32>) -> Result<world.Run<world.StillModule>, Vec<world.Issue>> {
+    let stops = Vec.new<world.Issue>()
+    for i in 0u64..p.reading.issues.len() {
+        let told = p.reading.issues[i]
+        stops.push(world.Issue { path: told.path.clone(), message: told.message.clone() })
+    }
+    let rules = p.reading.project.game.rules.clone()
+    let script = ""
+    if p.reading.project.scripts.get_view(rules) is .Some(text) {
+        script = text.clone()
+        if !keeps_its_state(script) {
+            stops.push(world.Issue {
+                path: "scripts/${rules}"
+                message: "this version can only play a script that gives its state back as it is"
+            })
+        }
+    }
+    if !stops.is_empty() { return .Err(move stops) }
+    let from = match seed { .Some(s) => s, .None => p.reading.project.game.seed }
+    match world.Run.start(p.reading.project, script, world.StillModule.new(), from) {
+        .Ok(run) => .Ok(move run)
+        .Err(why) => {
+            stops.push(world.Issue { path: "game", message: why })
+            .Err(move stops)
+        }
+    }
+}
+
+/// Hands over the files of the open project. They have to be what the newest revision of `main` holds,
+/// so whoever opens the project calls this when no notice says that files differ, and again after a save into them.
+pub fn EngineService.play_files(mut svc: EngineService, move reading: world.Reading) -> Result<(), EngineFault> {
+    let revision = svc.store.branch_head("main")?
+    svc.played = .Some(PlayedProject { revision, reading: move reading })
+    .Ok(())
+}
+
+/// Whether a script does nothing but give its state back. `world.StillModule` does the same.
+/// Comments and the space around a line do not count.
+fn keeps_its_state(script: str) -> bool {
+    let lines = script.split("\n")
+    let bare = ""
+    for i in 0u64..lines.len() {
+        let line = lines[i].trim()
+        if line.len() == 0u64 || line.starts_with("//") || line == "@deterministic" { continue }
+        bare = "${bare}${line}\n"
+    }
+    let dollar = "$"
+    let answer = ".Ok(\"{\\\"state\\\":${dollar}{state}}\")"
+    for name in ["_input", "input"] {
+        if bare == "pub fn step(state: str, ${name}: str) -> Result<str, str> {\n${answer}\n}\n" { return true }
+    }
+    false
+}
+
+/// The files of the open project, if they are what the revision holds.
+priv fn EngineService.played_at(svc: EngineService, revision: str) -> Result<(), EngineFault> {
+    let .Some(p) = svc.played else {
+        return .Err(EngineFault.new("no_project_files", "There is nothing to play: this service has no files that belong to the open project. Open its folder, and look for a notice about files that differ."))
+    }
+    if p.revision != revision {
+        return .Err(EngineFault.new("revision_not_playable", "Revision '${revision}' cannot be played. This version plays a project from its files, and those are revision '${p.revision}'."))
+    }
+    .Ok(())
+}
+
+/// Starts the project of a revision for a command, or fails with every reason.
+fn EngineService.start_project(svc: EngineService, revision: str, seed: Option<u32>) -> Result<world.Run<world.StillModule>, EngineFault> {
+    svc.played_at(revision)?
+    let .Some(p) = svc.played else { return .Err(EngineFault.new("no_project_files", "There is nothing to play.")) }
+    match p.start(seed) {
+        .Ok(run) => .Ok(move run)
+        .Err(stops) => .Err(not_playable(stops))
+    }
+}
+
+/// How many reasons the message of an error holds. Its detail has all of them.
+priv const TOLD_REASONS: u64 = 8u64
+
+priv fn not_playable(stops: Vec<world.Issue>) -> EngineFault {
+    let message = "This version cannot play the project:"
+    let jb = JsonOut.with_capacity(256u64)
+    jb.push_raw("{\"issues\":[")
+    for i in 0u64..stops.len() {
+        if i < TOLD_REASONS { message = "${message}\n${stops[i].path}: ${stops[i].message}" }
+        if i > 0u64 { jb.push_byte(44u8) }
+        jb.push_raw("{\"path\":")
+        jb.push_str(stops[i].path)
+        jb.push_raw(",\"message\":")
+        jb.push_str(stops[i].message)
+        jb.push_byte(125u8)
+    }
+    jb.push_raw("]}")
+    if stops.len() > TOLD_REASONS { message = "${message}\nand ${stops.len() - TOLD_REASONS} more" }
+    EngineFault.with_detail("project_not_playable", message, jb.into_str())
+}
+
+/// How long `qa.check` plays: one second.
+pub const CHECKED_TICKS: u32 = 60u32
+
+/// `qa.check`: reads, starts and plays the project for a second. The answer has the form of `main`,
+/// which checks more. The reader refuses the parts of `game.play` that it cannot read, so a project
+/// with paths or sounds fails here. Other scripts and the code of the interface are not looked at,
+/// and a project with those gets a warning for each, so it never passes in full.
+fn EngineService.check_project(svc: EngineService, revision: str) -> Result<str, EngineFault> {
+    svc.played_at(revision)?
+    // By severity, kind, place and message, as `main` sorts them. Each only once.
+    let faults = pe_codec.SortedMap.new<str>()
+    let ticks = 0u32
+    let digest = ""
+    if svc.played is .Some(p) {
+        match p.start(.None) {
+            .Ok(started) => {
+                let run = move started
+                if run.step_n(CHECKED_TICKS) is .Err(why) {
+                    add_fault(mut faults, "error", "script_fault", "tick ${run.state.tick + 1u32}", why, "Repair what this tick does. Every run stops here.")
+                }
+                ticks = run.state.tick
+                digest = run.digest()
+            }
+            .Err(stops) => {
+                for i in 0u64..stops.len() {
+                    add_fault(
+                        mut faults, "error", "schema_validation", stops[i].path, stops[i].message,
+                        "Repair the value. If this version cannot read it yet, the project cannot be played with it.",
+                    )
+                }
+            }
+        }
+        let scripts = p.reading.project.scripts.keys_view()
+        for i in 0u64..scripts.len() {
+            if scripts[i] == p.reading.project.game.rules { continue }
+            add_fault(
+                mut faults, "warning", "script_unchecked", "scripts/${scripts[i]}", "this version did not check this script",
+                "A mistake in it shows only when the game uses it.",
+            )
+        }
+        if !p.reading.project.ui.is_empty() {
+            add_fault(
+                mut faults, "warning", "interface_unchecked", "ui", "this version did not check the interface",
+                "Look at its screens in the running game.",
+            )
+        }
+    }
+
+    let kinds = pe_codec.SortedMap.new<u64>()
+    let errors = 0u64
+    let list = JsonOut.with_capacity(256u64)
+    for i in 0u64..faults.len() {
+        if faults.key_at(i) is .Some(key) && faults.val_at_view(i) is .Some(json) {
+            let parts = key.split("\n")
+            if parts[0u64] == "error" { errors += 1u64 }
+            let so_far = kinds.get_cloned(parts[1u64]) ?? 0u64
+            let _ = kinds.insert(parts[1u64].clone(), so_far + 1u64)
+            if i > 0u64 { list.push_byte(44u8) }
+            list.push_raw(json)
+        }
+    }
+    let jb = JsonOut.with_capacity(512u64)
+    jb.push_raw("{\"revision\":")
+    jb.push_str(revision)
+    jb.push_raw(",\"verdict\":")
+    jb.push_str(if errors > 0u64 { "fail" } else if !faults.is_empty() { "warn" } else { "pass" })
+    jb.push_raw(",\"summary\":{\"errors\":${errors},\"warnings\":${faults.len() - errors},\"info\":0,\"total\":${faults.len()},\"byKind\":{")
+    for i in 0u64..kinds.len() {
+        if kinds.key_at(i) is .Some(kind) && kinds.val_at_view(i) is .Some(n) {
+            if i > 0u64 { jb.push_byte(44u8) }
+            jb.push_str(kind)
+            jb.push_raw(":${n}")
+        }
+    }
+    jb.push_raw("}},\"checks\":{\"play\":{\"ticks\":${ticks},\"digest\":")
+    jb.push_str(digest)
+    jb.push_raw("}},\"issues\":[")
+    jb.push_raw(list.into_str())
+    jb.push_raw("]}")
+    .Ok(jb.into_str())
+}
+
+priv fn add_fault(
+    mut faults: pe_codec.SortedMap<str>,
+    severity: str,
+    kind: str,
+    target: str,
+    message: str,
+    hint: str,
+) {
+    let jb = JsonOut.with_capacity(192u64)
+    jb.push_raw("{\"severity\":")
+    jb.push_str(severity)
+    jb.push_raw(",\"kind\":")
+    jb.push_str(kind)
+    jb.push_raw(",\"target\":")
+    jb.push_str(target)
+    jb.push_raw(",\"message\":")
+    jb.push_str(message)
+    jb.push_raw(",\"hint\":")
+    jb.push_str(hint)
+    jb.push_byte(125u8)
+    let _ = faults.insert("${severity}\n${kind}\n${target}\n${message}", jb.into_str())
+}
+
+/// `profile.triage`: plays the project for some ticks and counts the work. It judges nothing yet.
+fn EngineService.triage_project(svc: EngineService, revision: str, ticks: u32) -> Result<str, EngineFault> {
+    let run = svc.start_project(revision, .None)?
+    let wanted = if ticks == 0u32 { 60u32 } else if ticks > 600u32 { 600u32 } else { ticks }
+    let played = std.fuel.run_metered<Result<u32, str>>(10_000_000u64, || -> Result<u32, str> {
+        for _ in 0u32..wanted {
+            std.fuel.charge(1u64)
+            if !(run.state.result is .None) { break }
+            run.step()?
+        }
+        .Ok(run.state.tick)
+    })
+    let end = match played {
+        .Ok(.Ok(tick)) => tick
+        .Ok(.Err(why)) => return .Err(EngineFault.new("sim_error", why))
+        .Err(_) => return .Err(EngineFault.new("fuel_exhausted", "triage exceeded fuel budget"))
+    }
+    let jb = JsonOut.with_capacity(256u64)
+    jb.push_raw("{\"revision\":")
+    jb.push_str(revision)
+    jb.push_raw(",\"ticks\":${end},\"finalDigest\":")
+    jb.push_str(run.digest())
+    jb.push_raw(",\"eventsEmitted\":${run.events.len()},\"fuelStepsCharged\":${std.fuel.consumed()}}")
+    .Ok(jb.into_str())
+}
