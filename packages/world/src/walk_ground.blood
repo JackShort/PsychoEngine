@@ -1,0 +1,200 @@
+/// Where people can walk in a level: the walking mesh that `game.play.navigation` asks for, and whoever
+/// follows goals on it (`stage.walk` in Rust). The mesh is of `pe_walk`. This file makes it from a level
+/// and carries bodies and goals over.
+///
+/// The mesh never changes in a game, so the run keeps one (`Run.walk`) and lends it to the plugins for
+/// each tick. They ask through `others`: `PluginServices.has_profile` and `travel`.
+namespace world
+
+struct WalkLevel {
+    mesh: pe_walk.NavMesh
+    terrain: pe_walk.NavTerrain
+    water: pe_walk.NavWaterSource
+}
+
+pub struct WalkGround {
+    level: Option<WalkLevel>
+}
+
+/// Where somebody wants to go. `actor` names a body that is an upright capsule.
+@derive(Eq, Show)
+pub struct WalkGoal {
+    pub actor: str
+    /// The size and the abilities of the walker, one of `navigation.profiles`
+    pub profile: str
+    /// A place on the floor
+    pub to: [f32; 3]
+    /// Metres in a second
+    pub speed: f32
+    /// How near is near enough
+    pub acceptance: f32 = 0.04f32
+    /// How far ahead a walker cuts corners
+    pub look_ahead: f32 = 0.0f32
+    /// Who is more important gives way less
+    pub priority: f32 = 1.0f32
+}
+
+/// Everybody who is on the way, for one group. Whoever asks keeps it in its state from tick to tick.
+pub struct Walkers {
+    agents: pe_walk.NavAgents
+}
+
+pub fn Walkers.new() -> Walkers { Walkers { agents: pe_walk.NavAgents.new() } }
+
+/// A level in which nobody finds ways
+pub fn WalkGround.none() -> WalkGround { WalkGround { level: .None } }
+
+pub fn WalkGround.is_there(w: WalkGround) -> bool { w.level is .Some(_) }
+
+pub fn WalkGround.has_profile(w: WalkGround, profile: str) -> bool {
+    match w.level { .Some(l) => l.mesh.layers.contains(profile), .None => false }
+}
+
+/// The mesh, for whoever needs more than ways
+pub fn WalkGround.mesh(w: WalkGround) -> Option<view pe_walk.NavMesh> {
+    let .Some(l) = w.level else { return .None }
+    .Some(l.mesh)
+}
+
+pub fn WalkGround.duplicate(w: WalkGround) -> WalkGround {
+    let .Some(l) = w.level else { return WalkGround.none() }
+    WalkGround { level: .Some(WalkLevel { mesh: l.mesh.clone_mesh(), terrain: l.terrain.clone_terrain(), water: l.water }) }
+}
+
+/// Makes the mesh of a level that opens. `physics` holds the bodies as they stand at the start.
+fn WalkGround.of_level(project: Project, terrain: Terrain, water_y: f32, physics: Physics, plugin_water: bool) -> Result<WalkGround, str> {
+    let .Some(play) = project.game.play else { return .Ok(WalkGround.none()) }
+    let .Some(text) = play.navigation_json else { return .Ok(WalkGround.none()) }
+    if plugin_water { return .Err("game.play.navigation: this version finds no ways in the water of a plugin yet") }
+    let ground = match walk_terrain(terrain) {
+        .Ok(found) => move found
+        .Err(why) => return .Err("game.play.navigation: ${why}")
+    }
+    let settings = std.json.Value.parse(text) catch { _ => return .Err("game.play.navigation: is no JSON") }
+    let config = match try pe_walk.WalkConfig.from_json_value(settings) {
+        .Ok(read) => move read
+        .Err(e) => return .Err("game.play.navigation: ${e.message}")
+    }
+    match try pe_walk.NavMesh.bake(config, ground, water_y, walk_bodies(physics)) {
+        .Ok(mesh) => {
+            let water = pe_walk.NavWaterSource.from_terrain(ground, water_y)
+            .Ok(WalkGround { level: .Some(WalkLevel { mesh: move mesh, terrain: move ground, water }) })
+        }
+        .Err(e) => .Err("game.play.navigation: ${e.message}")
+    }
+}
+
+/// Lets everybody of a group go on by one tick, in the order of `goals`, and avoid each other. The answer
+/// has an entry for each goal: how far its actor should move in this tick, or `.None` if nobody knows a
+/// way, and then it walks straight. Whoever had a goal in the tick before and has none now is forgotten.
+pub fn WalkGround.travel(
+    w: WalkGround, mut walkers: Walkers, physics: Physics, tick: u32, goals: [WalkGoal],
+) -> Vec<Option<[f32; 3]>> {
+    let out = Vec.filled<Option<[f32; 3]>>(goals.len(), .None)
+    let .Some(level) = w.level else { return out }
+    let wanted = pe_codec.SortedMap.with_capacity<pe_walk.Goal>(goals.len())
+    for i in 0u64..goals.len() {
+        let g = goals[i]
+        let goal = pe_walk.Goal.to_point(g.to)
+        goal.profile = g.profile.clone()
+        goal.speed = g.speed
+        goal.acceptance = g.acceptance
+        goal.look_ahead = g.look_ahead
+        goal.priority = g.priority
+        let _ = wanted.insert(g.actor.clone(), move goal)
+    }
+    let bodies = walk_bodies(physics)
+    let went = try walkers.agents.travel(
+        level.mesh, level.terrain, bodies, tick, wanted, pe_walk.LevelFrame.empty(), level.water,
+    )
+    if went is .Ok(moves) {
+        for i in 0u64..goals.len() {
+            if moves.get_view(goals[i].actor) is .Some(move_of) { out[i] = .Some(move_of.displacement) }
+        }
+    }
+    out
+}
+
+/// The ground as the mesh sees it. `pe_walk` has a ground of its own, with other hills, brushes and
+/// measured heights than the world's. A mesh on those would lie beside the ground.
+fn walk_terrain(t: Terrain) -> Result<pe_walk.NavTerrain, str> {
+    let out = pe_walk.NavTerrain.default()
+    out.wade_depth = t.wade_depth
+    out.max_grade = t.max_grade
+    out.water = match t.water { .Dry => .Dry, .Sea => .Sea, .River => .River }
+    if t.form is .Void {
+        out.form = .Void
+        return .Ok(move out)
+    }
+    if !t.is_flat_plane() || t.water is .River {
+        return .Err("this version finds ways on flat ground only, without hills, brushes and measured heights")
+    }
+    out.elevation = t.elevation
+    .Ok(move out)
+}
+
+/// All bodies as `pe_walk` wants them. It takes no others, so this copies each of them, for every group
+/// in every tick.
+fn walk_bodies(physics: Physics) -> pe_walk.NavPhysics {
+    let out = pe_walk.NavPhysics.new()
+    out.terrain_layer = physics.config.terrain_layer
+    out.entries = pe_codec.SortedMap.with_capacity<pe_walk.NavBodyEntry>(physics.entries.len())
+    for i in 0u64..physics.entries.len() {
+        let e = physics.entries[i]
+        let at = e.pose
+        let body = pe_walk.NavBody {
+            kind: match e.body.kind { .Static => .Static, .Dynamic => .Dynamic, .Kinematic => .Kinematic }
+            shape: walk_shape(e.body.shape)
+            sensor: e.body.sensor
+            enabled: at.enabled
+            terrain: e.body.terrain
+            layer: e.body.layer
+            mask: e.body.mask
+        }
+        // Of a movement the walkers read only how far it went
+        let moved: Option<pe_walk.NavMovement> = match at.movement {
+            .Some(m) => .Some(pe_walk.NavMovement {
+                displacement: m.displacement, grounded: m.grounded, stepped: m.stepped, blocked: m.blocked
+                support: .None, normal: m.normal, hits: Vec.new<pe_walk.NavHit>()
+            })
+            .None => .None
+        }
+        let pose = pe_walk.NavPose {
+            translation: at.translation
+            rotation: at.rotation
+            velocity: at.velocity
+            angular_velocity: at.angular_velocity
+            enabled: at.enabled
+            grounded: at.grounded
+            support: match at.support { .Some(s) => .Some(s.clone()), .None => .None }
+            movement: move moved
+        }
+        let _ = out.entries.insert(e.id.clone(), pe_walk.NavBodyEntry {
+            id: e.id.clone()
+            body: move body
+            pose: move pose
+            shape_version: physics.shape_version(e.id)
+            pending_move: .None
+            pending_target: .None
+        })
+    }
+    out
+}
+
+priv fn walk_shape(shape: Shape) -> pe_walk.NavShape {
+    match shape {
+        .Sphere { radius } => .Sphere { radius }
+        .Box { half_extents } => .Box { half_extents }
+        .Capsule { radius, half_height } => .Capsule { radius, half_height }
+        .Mesh { vertices, triangles } => {
+            let points = Vec.with_capacity<[f32; 3]>(vertices.len())
+            points.append_copy(vertices)
+            let faces = Vec.with_capacity<[u32; 3]>(triangles.len())
+            for i in 0u64..triangles.len() {
+                let t = triangles[i]
+                faces.push([t[0u64].to_u32(), t[1u64].to_u32(), t[2u64].to_u32()])
+            }
+            .Mesh { vertices: move points, triangles: move faces }
+        }
+    }
+}

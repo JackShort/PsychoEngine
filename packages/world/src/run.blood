@@ -138,6 +138,8 @@ pub struct Run<M, P> {
     pub initial_module: M
     pub plugins: P
     pub initial_plugins: P
+    /// Where people can walk. It is made when a level opens and lent to the plugins in each tick.
+    walk: WalkGround
     /// Whether its plugins were started (`Run.start`). A scene to look at has none, whatever its
     /// project names.
     is_game: bool
@@ -188,6 +190,7 @@ pub fn Run.with_plugins<M: GameplayModule, P: PluginSet>(
         initial_module: move mod_copy
         plugins: move plugins
         initial_plugins: move set_copy
+        walk: WalkGround.none()
         is_game: false
         template: .None
         script_code: Vec.new<u8>()
@@ -268,8 +271,11 @@ priv fn run_of<M: GameplayModule, P: PluginSet>(
 ) -> Result<Run<M, P>, str> {
     let arc = Arcade.from_project(project)?
     PluginSet.refresh(mut plugins, arc.terrain, arc.physics, arc.poses)?
+    let walk = WalkGround.of_level(project, arc.terrain, arc.water_y, arc.physics, PluginSet.has_own_water(plugins))?
+    if walk.is_there() { arc.walk_tick = .Some(0u32) }
     let sim = SimState.new(move arc, seed, project.game.tick_limit, 0u8)
     let r = Run.with_plugins(move sim, move module, move plugins, project.game.id)?
+    r.walk = move walk
     r.template = .Some(project.clone_project())
     let sb: [u8] = script_source
     let code = Vec.with_capacity<u8>(sb.len())
@@ -326,7 +332,7 @@ pub fn Run.step<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>) -> Result<(),
     let next_tick = r.state.tick + 1u32
     let cmds = r.inputs.at_tick(next_tick)
     let live = next_tick > r.horizon
-    let st = r.state.step(cmds.view_of(), mut r.module, mut r.plugins, r.step_budget)?
+    let st = r.state.step(cmds.view_of(), mut r.module, mut r.plugins, mut r.walk, r.step_budget)?
     for i in 0u64..st.events.len() {
         r.events.push(SimEvent.new(st.events[i].tick, st.events[i].kind, st.events[i].detail))
     }
@@ -494,6 +500,7 @@ pub fn Run.fork<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>, tick: u32) ->
     child.state.play.poses.jumped()
     child.plugins = PluginSet.duplicate(r.plugins)
     child.is_game = r.is_game
+    child.walk = r.walk.duplicate()
     child.module = move forked_mod
     child.inputs = move forked_tape
     child.template = r.template()
