@@ -1,0 +1,75 @@
+/// What a game needs to start, and what its first tick finds (`Run.start`).
+namespace world
+
+/// A camera on a turned mast.
+priv fn mast_project() -> Project {
+    let sc = SceneData.new("main")
+    let mast = Entity.new("mast", "Mast")
+    mast.transform.translation = [10.0f32, 2.0f32, 0.0f32]
+    // A quarter turn around the vertical axis, so what was in front is at the right.
+    mast.transform.rotation = [0.0f32, 0.70710677f32, 0.0f32, 0.70710677f32]
+    sc.entities.push(move mast)
+    let eye = Entity.new("eye", "Camera")
+    eye.parent = .Some("mast")
+    eye.transform.translation = [0.0f32, 3.0f32, 4.0f32]
+    eye.camera = .Some(CameraSpec { target: [10.0f32, 1.0f32, 0.0f32], fov: 40.0f32, near_meters: .None, far_meters: .None })
+    sc.entities.push(move eye)
+    let second = Entity.new("second", "Second camera")
+    second.camera = .Some(CameraSpec { target: [1.0f32, 1.0f32, 1.0f32], fov: 90.0f32, near_meters: .None, far_meters: .None })
+    sc.entities.push(move second)
+
+    let g = Game.default("mast", "Mast")
+    g.tick_limit = 600u32
+    g.seed = 5u32
+    g.play = .Some(Play { state_json: "{\"n\":3}" })
+    Project.new(move g, move sc)
+}
+
+priv fn refusal(p: Project) -> str {
+    match Run.start(p, "", StillModule.new(), 1u32) { .Ok(_) => "started", .Err(why) => why }
+}
+
+test "a_game_starts_with_its_camera_its_state_and_its_seed" {
+    let .Ok(run) = Run.start(mast_project(), "", StillModule.new(), 9u32) else { assert false; return }
+    assert run.state.seed == 9u32 && run.state.limit == 600u32 && run.state.player == 0u8
+    assert run.state.play.state_json == "{\"n\":3}"
+    // The first camera of the scene, where its parent puts it.
+    let lens = run.state.play.camera
+    let wanted: [f32; 3] = [14.0f32, 5.0f32, 0.0f32]
+    for i in 0u64..3u64 { assert std.f32.abs(lens.eye[i] - wanted[i]) < 0.00001f32 }
+    assert lens.target[0u64] == 10.0f32 && lens.fov == 40.0f32 && lens.cut
+    assert run.state.play.previous_camera == lens
+
+    // Going back to the start gives the same.
+    let at_0 = run.digest()
+    assert run.step_n(3u32) is .Ok(3u32)
+    assert run.state.play.state_json == "{\"n\":3}"
+    assert run.seek(0u32) is .Ok(_)
+    assert run.digest() == at_0
+    assert run.state.play.camera == lens
+}
+
+test "a_game_without_play_or_camera_does_not_start" {
+    assert refusal(mast_project()) == "started"
+
+    let scene_only = mast_project()
+    scene_only.game.play = .None
+    assert refusal(scene_only) == "project requires game.play"
+    // It can still be looked at.
+    assert Run.from_project(scene_only, "", StillModule.new()) is .Ok(_)
+
+    let blind = mast_project()
+    for i in 0u64..blind.scene.entities.len() { blind.scene.entities[i].camera = .None }
+    assert refusal(blind) == "a scripted world needs an opening Camera"
+
+    let inside = mast_project()
+    inside.scene.entities[1u64].camera = .Some(CameraSpec { target: [14.0f32, 5.0f32, 0.0f32], fov: 40.0f32, near_meters: .None, far_meters: .None })
+    assert refusal(inside).starts_with("camera requires")
+    let wide = mast_project()
+    wide.scene.entities[1u64].camera = .Some(CameraSpec { target: [0.0f32, 0.0f32, 0.0f32], fov: 170.0f32, near_meters: .None, far_meters: .None })
+    assert refusal(wide).starts_with("camera requires")
+
+    let broken = mast_project()
+    broken.game.play = .Some(Play { state_json: "{\"n\":" })
+    assert refusal(broken) != "started"
+}
