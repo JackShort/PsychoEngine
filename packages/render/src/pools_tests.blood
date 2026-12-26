@@ -77,3 +77,49 @@ test "each pool has its room, and a compact level one sum for all" {
     std.test.assert_eq("the small card", small.card / MIB_U64, 1945u64)
     std.test.assert_eq("a project's total", PoolLimits.of(level_with_total(.Standard, 512u32), .None).sum, 512u64 * MIB_U64)
 }
+
+test "cards pick a level by kind and size" {
+    let cards: [(GpuCardKind, f64, QualityTier); 11] = [
+        (.Discrete, 15.99f64, .Ultra), (.Discrete, 11.7f64, .Ultra), (.Discrete, 7.8f64, .High), (.Discrete, 5.8f64, .High),
+        (.Discrete, 3.9f64, .Standard), (.Discrete, 1.9f64, .Compact),
+        // One inside the processor stays at the browser's level, whatever it may borrow.
+        (.Integrated, 16.0f64, .Standard), (.Integrated, 0.5f64, .Compact),
+        (.Unified, 5.3f64, .Standard), (.Unified, 27.0f64, .High), (.Unified, 96.0f64, .Ultra),
+    ]
+    for (kind, gib, tier) in cards {
+        let card = card_of(kind, gib)
+        std.test.assert_eq("${kind} ${gib}", card.level(.None, BudgetOverrides.none(), 16384u32).tier, tier)
+    }
+    let silent: [(GpuCardKind, QualityTier); 3] = [(.Discrete, .Standard), (.Unknown, .Standard), (.Software, .Compact)]
+    for (kind, tier) in silent { std.test.assert_eq("${kind}", GpuCard.unknown(kind).level(.None, BudgetOverrides.none(), 16384u32).tier, tier) }
+    // A busy card keeps its level. Only the pools shrink.
+    let busy = card_of(.Discrete, 16.0f64)
+    busy.budget = .Some(2u64 * GIB_U64)
+    assert busy.level(.None, BudgetOverrides.none(), 16384u32).tier == .Ultra
+    assert PoolLimits.of(level(.Ultra), .Some(busy)).own[0u64] < 1000u64 * MIB_U64
+}
+
+test "every level fits the smallest card that gets it" {
+    let least: [(GpuCardKind, f64); 6] = [(.Discrete, 11.0f64), (.Discrete, 5.5f64), (.Discrete, 2.7f64), (.Unified, 40.0f64), (.Unified, 20.0f64), (.Integrated, 3.0f64)]
+    for (kind, gib) in least {
+        let card = card_of(kind, gib)
+        let asked = level(card.level(.None, BudgetOverrides.none(), 16384u32).tier)
+        std.test.assert_eq("${kind} ${gib}", fit_pool_budgets(asked, .Some(card)), asked)
+    }
+}
+
+test "a named level wins, and a total keeps the level that it was written for" {
+    let big = card_of(.Discrete, 16.0f64)
+    let named = big.level(.Some(.Standard), BudgetOverrides.none(), 16384u32)
+    assert named.tier == .Standard
+    std.test.assert_eq("by", named.by, "project")
+    let totals: [(u32, QualityTier); 4] = [(2048u32, .Standard), (4096u32, .High), (8192u32, .Ultra), (64u32, .Standard)]
+    for (mib, tier) in totals {
+        let own = BudgetOverrides.none()
+        own.gpu_budget_mib = .Some(mib)
+        std.test.assert_eq("${mib}", big.level(.None, own, 16384u32).tier, tier)
+    }
+    let tiles = BudgetOverrides.none()
+    tiles.virtual_cache_mib = .Some(256u32)
+    assert big.level(.None, tiles, 16384u32).tier == .Ultra
+}
