@@ -1,0 +1,308 @@
+/// Values of a game over many ticks (`run.measure`), and the way to a certain event or value
+/// (`run.until`, `run.subscribe`, `run.wait`).
+namespace engine
+
+/// What a session keeps of a subscription. The run knows nothing of it.
+pub struct RunWatch {
+    pub id: str
+    pub session_id: str
+    pub run_id: str
+    pub stream: u32
+    pub filter: Filter
+    /// Events up to this number came before.
+    pub after: u64
+    pub from_tick: u32
+}
+
+const MAX_WATCHES: u64 = 64u64
+
+// ---------------------------------------------------------------------------
+// Samples over many ticks
+// ---------------------------------------------------------------------------
+
+/// What one probe has seen
+priv struct Stats {
+    samples: u64
+    measured: u64
+    absent: u64
+    missing: u64
+    numbers: u64
+    mean: f64
+    first: str
+    last: str
+    least: (f64, u32)
+    most: (f64, u32)
+    first_match: Option<u32>
+}
+
+priv fn Stats.new() -> Stats {
+    Stats {
+        samples: 0u64, measured: 0u64, absent: 0u64, missing: 0u64, numbers: 0u64, mean: 0.0
+        first: "", last: "", least: (0.0, 0u32), most: (0.0, 0u32), first_match: .None
+    }
+}
+
+priv fn Stats.add(mut s: Stats, p: Probe, sample: Sample, tick: u32) {
+    let text = sample.to_json()
+    if s.samples == 0u64 { s.first = text.clone() }
+    s.samples += 1u64
+    s.last = move text
+    if s.first_match is .None && p.matches(sample) { s.first_match = .Some(tick) }
+    match sample {
+        .Measured { .. } => { s.measured += 1u64 }
+        .AbsentEntity => { s.absent += 1u64 }
+        .MissingField => { s.missing += 1u64 }
+    }
+    let .Some(x) = sample.number() else { return }
+    s.numbers += 1u64
+    s.mean += (x - s.mean) / s.numbers.to_f64()
+    if s.numbers == 1u64 || x < s.least.0 { s.least = (x, tick) }
+    if s.numbers == 1u64 || x > s.most.0 { s.most = (x, tick) }
+}
+
+priv fn Stats.to_json(s: Stats) -> str {
+    let jb = JsonOut.with_capacity(320u64)
+    jb.push_raw("{\"samples\":"); jb.push_u64(s.samples)
+    jb.push_raw(",\"measured\":"); jb.push_u64(s.measured)
+    jb.push_raw(",\"absentEntity\":"); jb.push_u64(s.absent)
+    jb.push_raw(",\"missingField\":"); jb.push_u64(s.missing)
+    jb.push_raw(",\"first\":"); jb.push_raw(if s.first.is_empty() { "null" } else { s.first.clone() })
+    jb.push_raw(",\"last\":"); jb.push_raw(if s.last.is_empty() { "null" } else { s.last.clone() })
+    jb.push_raw(",\"firstMatchTick\":")
+    match s.first_match { .Some(tick) => jb.push_u64(tick.to_u64()), .None => jb.push_raw("null") }
+    jb.push_raw(",\"numeric\":"); jb.push_u64(s.numbers)
+    if s.numbers == 0u64 {
+        jb.push_raw(",\"min\":null,\"max\":null,\"mean\":null}")
+        return jb.into_str()
+    }
+    jb.push_raw(",\"min\":{\"tick\":"); jb.push_u64(s.least.1.to_u64())
+    jb.push_raw(",\"value\":"); jb.push_f64(s.least.0)
+    jb.push_raw("},\"max\":{\"tick\":"); jb.push_u64(s.most.1.to_u64())
+    jb.push_raw(",\"value\":"); jb.push_f64(s.most.0)
+    jb.push_raw("},\"mean\":"); jb.push_f64(s.mean)
+    jb.push_byte(125u8)
+    jb.into_str()
+}
+
+/// Reads its probes at every tick that is due, while somebody plays a run past it.
+struct Sampler {
+    probes: Vec<Probe>
+    stats: Vec<Stats>
+    seen: Seen
+    from: u32
+    every: u32
+    count: u64
+    /// The samples from this one on come back one by one, so many of them.
+    start: u64
+    limit: u64
+    rows: Vec<str>
+}
+
+/// With a `limit` of 0 only the summary comes back.
+fn Sampler.new(move probes: Vec<Probe>, from: u32, every: u32, start: u64, limit: u64) -> Sampler {
+    let stats = Vec.with_capacity<Stats>(probes.len())
+    for _ in 0u64..probes.len() { stats.push(Stats.new()) }
+    Sampler { probes: move probes, stats: move stats, seen: Seen.new(), from, every, count: 0u64, start, limit, rows: Vec.new<str>() }
+}
+
+fn Sampler.look<M: world.GameplayModule>(mut s: Sampler, run: world.Run<M, world.NoPlugins>) -> Result<(), EngineFault> {
+    let tick = run.state.tick
+    if tick < s.from || (tick - s.from) % s.every != 0u32 { return .Ok(()) }
+    let told = s.count >= s.start && s.count - s.start < s.limit
+    let jb = JsonOut.with_capacity(if told { 128u64 } else { 16u64 })
+    for i in 0u64..s.probes.len() {
+        let sample = s.seen.read(run, s.probes[i])?
+        s.stats[i].add(s.probes[i], sample, tick)
+        if told {
+            if i > 0u64 { jb.push_byte(44u8) }
+            jb.push_str(s.probes[i].name)
+            jb.push_byte(58u8)
+            jb.push_raw(sample.to_json())
+        }
+    }
+    if told {
+        let samples = jb.into_str()
+        s.rows.push("{\"tick\":${tick},\"samples\":{${samples}}}")
+    }
+    s.count += 1u64
+    .Ok(())
+}
+
+fn Sampler.last_tick(s: Sampler) -> str {
+    if s.count == 0u64 { return "null" }
+    "${s.from.to_u64() + (s.count - 1u64) * s.every.to_u64()}"
+}
+
+fn Sampler.summary(s: Sampler) -> str {
+    let jb = JsonOut.with_capacity(16u64 + s.probes.len() * 384u64)
+    jb.push_byte(123u8)
+    for i in 0u64..s.probes.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        jb.push_str(s.probes[i].name)
+        jb.push_byte(58u8)
+        jb.push_raw(s.stats[i].to_json())
+    }
+    jb.push_byte(125u8)
+    jb.into_str()
+}
+
+/// `run.measure`: plays the ticks in a second run and reads the probes on the way.
+fn measure_run<M: world.GameplayModule>(mr: ManagedRun<M>, args: std.json.Value) -> Result<str, EngineFault> {
+    let failed = |why: str| EngineFault.new("sim_error", why)
+    let now = mr.run.state.tick
+    let from = tick_of(args, "from", 0u32)?
+    let to = tick_of(args, "to", now)?
+    let every = tick_of(args, "every", 1u32)?
+    if from > to || to > mr.run.horizon || every == 0u32 {
+        return .Err(bad_request("from and to need ticks that were played, up to ${mr.run.horizon}, and every a number above 0"))
+    }
+    let probes = read_probes(args)?
+    let raw = j_opt_bool(args, "raw", false)
+    let start = j_opt_u64(args, "start", 0u64)?
+    let limit = j_opt_u64(args, "limit", 120u64)?
+    let count = ((to - from) / every).to_u64() + 1u64
+    if limit == 0u64 || start > count { return .Err(bad_request("limit needs a number above 0, and start one of the ${count} samples")) }
+    let sampler = Sampler.new(move probes, from, every, start, if raw { limit } else { 0u64 })
+    if from == now && to == now {
+        sampler.look(mr.run)?
+    } else {
+        let again = match mr.run.at_start() { .Ok(r) => move r, .Err(why) => return .Err(failed(why)) }
+        sampler.look(again)?
+        while again.state.tick < to {
+            if again.step() is .Err(why) { return .Err(failed(why)) }
+            sampler.look(again)?
+        }
+    }
+    let next = start + sampler.rows.len()
+    let jb = JsonOut.with_capacity(1024u64)
+    jb.push_raw("{\"run\":"); jb.push_str(mr.id)
+    jb.push_raw(",\"revision\":"); jb.push_str(mr.revision)
+    jb.push_raw(",\"simulation\":"); jb.push_str(mr.run.simulation)
+    jb.push_raw(",\"tick\":${now},\"digest\":"); jb.push_str(mr.run.digest())
+    jb.push_raw(",\"source\":\"fixed-step reconstruction\",\"from\":${from},\"to\":${to},\"every\":${every}")
+    jb.push_raw(",\"lastSample\":"); jb.push_raw(sampler.last_tick())
+    jb.push_raw(",\"experiment\":"); jb.push_bool(mr.experiment)
+    jb.push_raw(",\"summary\":"); jb.push_raw(sampler.summary())
+    jb.push_raw(",\"rows\":"); jb.push_raw(json_rows(sampler.rows.view_of()))
+    jb.push_raw(",\"next\":")
+    if raw && next < count { jb.push_u64(next) } else { jb.push_raw("null") }
+    jb.push_byte(125u8)
+    .Ok(jb.into_str())
+}
+
+// ---------------------------------------------------------------------------
+// Until something happens
+// ---------------------------------------------------------------------------
+
+/// `run.until`: plays until the filter finds something, the game ends or the ticks are used up. Only
+/// events count that come on the way, but a value may be there already. Gives more members for the
+/// answer.
+fn play_until<M: world.GameplayModule>(mut run: world.Run<M, world.NoPlugins>, filter: Filter, most: u32) -> Result<str, EngineFault> {
+    let before = run.state.tick
+    let after = run.events.len()
+    let seen = Seen.new()
+    while true {
+        let found = filter.check(mut seen, run, after)?
+        let status = if found is .Some(_) { "matched" }
+            else if run.state.result is .Some(_) { "run_ended" }
+            else if run.state.tick - before >= most { "tick_limit" }
+            else { "" }
+        if !status.is_empty() {
+            let row = match found { .Some(m) => m.row.clone(), .None => "null" }
+            let advanced = run.state.tick - before
+            return .Ok(",\"status\":\"${status}\",\"match\":${row},\"advanced\":${advanced},\"sequence\":${run.events.len()}")
+        }
+        after = run.events.len()
+        if run.step() is .Err(why) { return .Err(EngineFault.new("sim_error", why)) }
+    }
+    .Err(EngineFault.new("sim_error", "a run stopped without an end"))
+}
+
+// ---------------------------------------------------------------------------
+// Subscriptions
+// ---------------------------------------------------------------------------
+
+/// `run.subscribe`
+fn RunnerHost.watch_run<M: world.GameplayModule>(mut host: RunnerHost<M>, mr: ManagedRun<M>, args: std.json.Value) -> Result<str, EngineFault> {
+    let filter = Filter.read_from(args)?
+    let now = mr.run.state.tick
+    let count = mr.run.events.len()
+    let after = j_opt_u64(args, "after", count)?
+    let from = tick_of(args, "fromTick", now)?
+    let fits = if filter.condition is .Some(_) { args.get_view("after") is .None && from <= now } else { args.get_view("fromTick") is .None && after <= count }
+    if !fits { return .Err(bad_request("a condition takes fromTick, up to the tick of the run, and an event filter takes after, up to the number of events")) }
+    let held = 0u64
+    for i in 0u64..host.watches.len() { if host.watches[i].session_id == mr.session_id { held += 1u64 } }
+    if held >= MAX_WATCHES { return .Err(EngineFault.new("subscription_limit", "a session has at most ${MAX_WATCHES} subscriptions. End one with run.cancel")) }
+    let id = host.mint("watch")
+    host.watches.push(RunWatch {
+        id: id.clone(), session_id: mr.session_id.clone(), run_id: mr.id.clone(), stream: mr.stream, filter: move filter, after, from_tick: from
+    })
+    .Ok("{\"subscription\":\"${id}\",\"run\":\"${mr.id}\",\"tick\":${now},\"stream\":${mr.stream},\"sequence\":${count},\"after\":${after},\"fromTick\":${from}}")
+}
+
+priv fn RunnerHost.place_of_watch<M: world.GameplayModule>(host: RunnerHost<M>, session_id: str, id: str) -> Result<u64, EngineFault> {
+    for i in 0u64..host.watches.len() {
+        if host.watches[i].id == id && host.watches[i].session_id == session_id { return .Ok(i) }
+    }
+    .Err(EngineFault.new("unknown_subscription", "subscription '${id}' is unknown, cancelled or belongs to another session"))
+}
+
+/// `run.cancel`
+fn RunnerHost.cancel_watch<M: world.GameplayModule>(mut host: RunnerHost<M>, session_id: str, id: str) -> Result<str, EngineFault> {
+    let at = host.place_of_watch(session_id, id)?
+    let _ = (try host.watches.remove(at)).ok()
+    .Ok("{\"id\":\"${id}\",\"status\":\"cancelled\"}")
+}
+
+/// `run.wait`: what the subscription has found until now. It never waits. A run of this service only
+/// moves when a client moves it, so whoever asks again gets a new answer only after that.
+fn RunnerHost.wait_for<M: world.GameplayModule>(host: RunnerHost<M>, session_id: str, args: std.json.Value) -> Result<str, EngineFault> {
+    let id = j_req_str(args, "subscription")?
+    let _ = j_opt_u64(args, "timeoutMs", 0u64)?
+    let w = host.watches[host.place_of_watch(session_id, id)?]
+    let after = j_opt_u64(args, "after", w.after)?
+    let from = tick_of(args, "fromTick", w.from_tick)?
+    if after < w.after || from < w.from_tick { return .Err(bad_request("after and fromTick cannot be before the start of the subscription")) }
+    let head = "{\"subscription\":\"${id}\",\"run\":\"${w.run_id}\",\"stream\":${w.stream}"
+    let .Some(mr) = host.run_of(session_id, w.run_id) else { return .Ok("${head},\"status\":\"run_ended\",\"after\":${after},\"fromTick\":${from}}") }
+    let now = mr.run.state.tick
+    let count = mr.run.events.len()
+    head = "${head},\"revision\":\"${mr.revision}\",\"tick\":${now},\"digest\":\"${mr.run.digest()}\",\"version\":${mr.version}"
+    if w.stream != mr.stream || after > count || from.to_u64() > now.to_u64() + 1u64 {
+        // What the caller has seen is not what happened any more
+        return .Ok("${head},\"status\":\"stream_gap\",\"currentStream\":${mr.stream},\"after\":${after},\"fromTick\":${from}}")
+    }
+    let found: Option<Match> = .None
+    if w.filter.condition is .Some(_) {
+        found = first_tick_of(mr.run, w.filter, from)?
+        let looked = match found { .Some(m) => m.sequence.to_u32(), .None => now }
+        from = looked + 1u32
+    } else {
+        found = w.filter.find_event(mr.run, after)
+        after = match found { .Some(m) => m.sequence, .None => count }
+    }
+    let status = if found is .Some(_) { "matched" } else if mr.run.state.result is .Some(_) { "run_ended" } else { "timed_out" }
+    let more = match found { .Some(m) => ",\"match\":${m.row}", .None => "" }
+    .Ok("${head},\"status\":\"${status}\"${more},\"after\":${after},\"fromTick\":${from}}")
+}
+
+/// The first tick from `from` on at which a condition holds. Here `sequence` is that tick.
+priv fn first_tick_of<M: world.GameplayModule>(run: world.Run<M, world.NoPlugins>, filter: Filter, from: u32) -> Result<Option<Match>, EngineFault> {
+    let now = run.state.tick
+    if from > now { return .Ok(.None) }
+    let seen = Seen.new()
+    if from == now {
+        return match filter.check(mut seen, run, 0u64)? { .Some(m) => .Ok(.Some(Match { sequence: now.to_u64(), row: m.row.clone() })), .None => .Ok(.None) }
+    }
+    let again = match run.at_start() { .Ok(r) => move r, .Err(why) => return .Err(EngineFault.new("sim_error", why)) }
+    while true {
+        let tick = again.state.tick
+        if tick >= from {
+            if filter.check(mut seen, again, 0u64)? is .Some(m) { return .Ok(.Some(Match { sequence: tick.to_u64(), row: m.row.clone() })) }
+        }
+        if tick >= now { break }
+        if again.step() is .Err(why) { return .Err(EngineFault.new("sim_error", why)) }
+    }
+    .Ok(.None)
+}

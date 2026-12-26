@@ -3,8 +3,9 @@
 /// that somebody else has moved meanwhile.
 namespace engine
 
-priv const RUN_CHANGES: [str; 8] = [
-    "run.input", "run.step", "run.seek", "run.fork", "run.stop", "run.snapshot", "run.restore", "run.forget"
+priv const RUN_CHANGES: [str; 12] = [
+    "run.input", "run.step", "run.until", "run.seek", "run.fork", "run.stop", "run.snapshot", "run.restore", "run.forget",
+    "run.subscribe", "run.cancel", "run.sweep"
 ]
 /// A snapshot holds a whole state, so a session that never forgets any would fill the memory.
 const MAX_SNAPSHOTS: u64 = 64u64
@@ -31,13 +32,14 @@ fn is_run_change(op: str) -> bool {
 /// A whole number that fits a tick
 fn tick_of(args: std.json.Value, key: str, default_val: u32) -> Result<u32, EngineFault> {
     let n = j_opt_u64(args, key, default_val.to_u64())?
-    if n > std.u32.MAX.to_u64() { return .Err(EngineFault.new("invalid_request", "${key} needs a whole number from 0 to ${std.u32.MAX}")) }
+    if n > std.u32.MAX.to_u64() { return .Err(bad_request("${key} needs a whole number from 0 to ${std.u32.MAX}")) }
     .Ok(n.to_u32())
 }
 
 /// Does one of `RUN_CHANGES`.
 fn RunnerHost.change<M: world.GameplayModule>(mut host: RunnerHost<M>, session_id: str, op: str, args: std.json.Value) -> Result<str, EngineFault> {
     if op == "run.forget" { return host.forget_snapshot(session_id, j_req_str(args, "snapshot")?) }
+    if op == "run.cancel" { return host.cancel_watch(session_id, j_req_str(args, "subscription")?) }
     let id = j_req_str(args, "run")?
     if host.run_of(session_id, id) is .None { return .Err(no_such_run(id)) }
     let .Some(mr) = host.runs.remove(id) else { return .Err(no_such_run(id)) }
@@ -69,10 +71,12 @@ priv fn RunnerHost.change_run<M: world.GameplayModule>(
     let failed = |why: str| EngineFault.new("sim_error", why)
     if op == "run.fork" { return host.branch_run(mut mr, args) }
     if op == "run.snapshot" { return host.keep_run(mut mr, args) }
+    if op == "run.subscribe" { return host.watch_run(mr, args) }
+    if op == "run.sweep" { return host.sweep(mr, args) }
     if op == "run.input" {
         let id = j_req_str(args, "id")?
         let seat = j_opt_u64(args, "seat", 0u64)?
-        if seat > 255u64 { return .Err(EngineFault.new("invalid_request", "seat needs a whole number from 0 to 255")) }
+        if seat > 255u64 { return .Err(bad_request("seat needs a whole number from 0 to 255")) }
         let input = match j_field_json(args, "input") { .Some(s) => s, .None => "{}" }
         let at = match mr.run.input(world.Command.input(id, tick_of(args, "tick", 0u32)?, seat.to_u8(), input)) {
             .Ok(tick) => tick
@@ -85,11 +89,19 @@ priv fn RunnerHost.change_run<M: world.GameplayModule>(
     let more = ""
     if op == "run.step" {
         let ticks = tick_of(args, "ticks", 1u32)?
-        if ticks == 0u32 || ticks > MAX_PLAY_TICKS { return .Err(EngineFault.new("invalid_request", "ticks needs a whole number from 1 to ${MAX_PLAY_TICKS}")) }
+        if ticks == 0u32 || ticks > MAX_PLAY_TICKS { return .Err(bad_request("ticks needs a whole number from 1 to ${MAX_PLAY_TICKS}")) }
         // The ticks before one that fails have been played
         mr.version += 1u32
         if mr.run.step_n(ticks) is .Err(why) { return .Err(failed(why)) }
         more = new_receipts(mr.run, receipts)
+    } else if op == "run.until" {
+        let most = tick_of(args, "maxTicks", 600u32)?
+        if most == 0u32 || most > MAX_PLAY_TICKS { return .Err(bad_request("maxTicks needs a whole number from 1 to ${MAX_PLAY_TICKS}")) }
+        let filter = Filter.read_from(args)?
+        mr.version += 1u32
+        let found = play_until(mut mr.run, filter, most)?
+        let taken = new_receipts(mr.run, receipts)
+        more = "${found}${taken}"
     } else if op == "run.seek" {
         let before = mr.run.state.tick
         let target = tick_of(args, "tick", 0u32)?

@@ -1,7 +1,7 @@
 /// The runs of a service without a window (`crates/engine/src/runner.rs`). They live in its memory and
 /// end with it. What is played comes from outside: the open project (`played_project.blood`), or a
 /// level of a test. `M` is what runs its rules. What can be asked about a run is in `run_reads.blood`,
-/// and what takes it further in `run_changes.blood`.
+/// what takes it further in `run_changes.blood`, and variants of it in `run_sweep.blood`.
 namespace engine
 
 pub struct ManagedRun<M> {
@@ -24,6 +24,8 @@ pub struct RunnerHost<M> {
     pub runs: pe_codec.SortedMap<ManagedRun<M>>
     /// What `run.snapshot` kept, the oldest first
     pub snapshots: Vec<KeptRun<M>>
+    /// What `run.subscribe` waits for
+    pub watches: Vec<RunWatch>
     pub next_id: u64
 }
 
@@ -31,6 +33,7 @@ pub fn RunnerHost.new<M: world.GameplayModule>() -> RunnerHost<M> {
     RunnerHost {
         runs: pe_codec.SortedMap.new<ManagedRun<M>>()
         snapshots: Vec.new<KeptRun<M>>()
+        watches: Vec.new<RunWatch>()
         next_id: 1u64
     }
 }
@@ -80,6 +83,11 @@ fn RunnerHost.close_session<M: world.GameplayModule>(mut host: RunnerHost<M>, se
         at -= 1u64
         if host.snapshots[at].session_id == session_id { let _ = (try host.snapshots.remove(at)).ok() }
     }
+    at = host.watches.len()
+    while at > 0u64 {
+        at -= 1u64
+        if host.watches[at].session_id == session_id { let _ = (try host.watches.remove(at)).ok() }
+    }
 }
 
 /// What `run.inspect` says, and every operation that changes a run
@@ -108,139 +116,4 @@ fn ManagedRun.info<M: world.GameplayModule>(mr: ManagedRun<M>) -> str {
     jb.push_raw(",\"result\":"); jb.push_raw(run.state.outcome_json())
     jb.push_byte(125u8)
     jb.into_str()
-}
-
-// ---------------------------------------------------------------------------
-// Counterfactual Sweep Engine (`runner/sweep.rs`)
-// ---------------------------------------------------------------------------
-
-pub struct SweepVariantSpec {
-    pub name: str
-    pub fork_tick: u32
-    pub advance_ticks: u32
-    pub seed_override: Option<u32>
-    pub extra_inputs: Vec<world.Command>
-}
-
-pub struct SweepVariantOutcome {
-    pub name: str
-    pub fork_tick: u32
-    pub end_tick: u32
-    pub digest: str
-    pub won: bool
-    pub ended: bool
-    pub events: u64
-    pub diverged_from_base: bool
-}
-
-pub struct SweepReport {
-    pub base_run_id: str
-    pub base_digest: str
-    pub variants: Vec<SweepVariantOutcome>
-    pub total_simulated_ticks: u64
-}
-
-pub fn SweepReport.to_json(r: SweepReport) -> str {
-    let jb = JsonOut.with_capacity(512u64)
-    jb.push_raw("{\"baseRun\":")
-    jb.push_str(r.base_run_id)
-    jb.push_raw(",\"baseDigest\":")
-    jb.push_str(r.base_digest)
-    jb.push_raw(",\"totalSimulatedTicks\":")
-    jb.push_u64(r.total_simulated_ticks)
-    jb.push_raw(",\"variants\":[")
-    for i in 0u64..r.variants.len() {
-        if i > 0u64 { jb.push_byte(44u8) }
-        let v = r.variants[i]
-        jb.push_raw("{\"name\":")
-        jb.push_str(v.name)
-        jb.push_raw(",\"forkTick\":")
-        jb.push_u64(v.fork_tick.to_u64())
-        jb.push_raw(",\"endTick\":")
-        jb.push_u64(v.end_tick.to_u64())
-        jb.push_raw(",\"digest\":")
-        jb.push_str(v.digest)
-        jb.push_raw(",\"won\":")
-        jb.push_bool(v.won)
-        jb.push_raw(",\"ended\":")
-        jb.push_bool(v.ended)
-        jb.push_raw(",\"events\":")
-        jb.push_u64(v.events)
-        jb.push_raw(",\"diverged\":")
-        jb.push_bool(v.diverged_from_base)
-        jb.push_byte(125u8)
-    }
-    jb.push_raw("]}")
-    jb.into_str()
-}
-
-/// Runs deterministic counterfactual sweep variants branched off `base_run_id` (`run.sweep`).
-pub fn RunnerHost.run_sweep<M: world.GameplayModule>(
-    mut host: RunnerHost<M>,
-    session_id: str,
-    base_run_id: str,
-    specs: [SweepVariantSpec],
-) -> Result<SweepReport, EngineFault> {
-    if specs.len() == 0u64 {
-        return .Err(EngineFault.new("invalid_request", "sweep requires at least 1 variant"))
-    }
-    let .Some(mr) = host.runs.remove(base_run_id) else {
-        return .Err(EngineFault.new("unknown_run", "unknown base run '${base_run_id}'"))
-    }
-    if mr.session_id != session_id {
-        let _ = host.runs.insert(base_run_id.clone(), move mr)
-        return .Err(EngineFault.new("unknown_run", "base run '${base_run_id}' is unavailable"))
-    }
-
-    let base_digest = mr.run.digest()
-    let outcomes = Vec.with_capacity<SweepVariantOutcome>(specs.len())
-    let total_ticks: u64 = 0u64
-
-    for i in 0u64..specs.len() {
-        let sp = specs[i]
-        let variant_run = match sp.seed_override {
-            .Some(new_seed) => {
-                // The same start with another seed
-                let st = mr.run.initial.clone_state()
-                st.seed = new_seed
-                match world.Run.new(move st, mr.run.initial_module.clone_module(), "sweep:${sp.name}") {
-                    .Ok(r) => move r
-                    .Err(e) => { let _ = host.runs.insert(base_run_id.clone(), move mr); return .Err(EngineFault.new("sim_error", e)) }
-                }
-            }
-            .None => match mr.run.fork(sp.fork_tick) {
-                .Ok(r) => move r
-                .Err(e) => { let _ = host.runs.insert(base_run_id.clone(), move mr); return .Err(EngineFault.new("sim_error", e)) }
-            }
-        }
-        for ci in 0u64..sp.extra_inputs.len() {
-            let _ = variant_run.input(sp.extra_inputs[ci].clone_cmd())
-        }
-        let end_tick = match variant_run.step_n(sp.advance_ticks) {
-            .Ok(t) => t
-            .Err(e) => { let _ = host.runs.insert(base_run_id.clone(), move mr); return .Err(EngineFault.new("sim_error", e)) }
-        }
-        let d = variant_run.digest()
-        let won = match variant_run.state.result { .Some(me) => me.winner == .Some(0u8), .None => false }
-        let ended = variant_run.state.result is .Some(_)
-        total_ticks += end_tick.to_u64()
-        outcomes.push(SweepVariantOutcome {
-            name: sp.name.clone()
-            fork_tick: sp.fork_tick
-            end_tick
-            digest: d.clone()
-            won
-            ended
-            events: variant_run.events.len()
-            diverged_from_base: d != base_digest
-        })
-    }
-
-    let _ = host.runs.insert(base_run_id.clone(), move mr)
-    .Ok(SweepReport {
-        base_run_id: base_run_id.clone()
-        base_digest
-        variants: move outcomes
-        total_simulated_ticks: total_ticks
-    })
 }
