@@ -301,6 +301,8 @@ where
         .ok_or("Preview worker directory must have a valid UTF-8 basename")?
         .to_string();
 
+    // Whoever asked keeps the answers.
+    render::broken_off::listen();
     let endpoint = Arc::new(ipc::Endpoint::bind(dir)?);
     let state = Arc::new(WorkerState::new());
 

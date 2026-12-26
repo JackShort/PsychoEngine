@@ -127,6 +127,10 @@ impl Trial {
 #[test]
 #[ignore = "keeps the graphics card from every other program"]
 fn provoked_losses_are_noticed_in_compute_and_in_render_passes() {
+    // Windows would reset the driver, and every program would lose its device.
+    if !cfg!(target_vendor = "apple") {
+        return;
+    }
     card_turn::take_all();
     // Nobody should run this test again for what it loses on purpose.
     world::broken_off::hear(|_| ());

@@ -130,6 +130,9 @@ fn computer() {
     HELD.get_or_init(|| {
         #[cfg(target_vendor = "apple")]
         again::listen();
+        // Elsewhere no work is lost, but what a test runs may ask, and only a program that listens may.
+        #[cfg(not(target_vendor = "apple"))]
+        world::broken_off::listen();
         if std::env::var_os(PARENT).is_some() {
             return None;
         }
