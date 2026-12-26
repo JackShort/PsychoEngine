@@ -1,0 +1,51 @@
+/// The saves of a project that was edited in between.
+namespace pe_player_desktop
+
+/// The first game with its crate `height` metres up, some ticks into it
+priv fn crate_game(height: f32, ticks: u32) -> pe_project.LiveGame needs { std.sys.Fs, std.test.Asserts } {
+    let read = read_folder("tests/fixtures/first-game")
+    let .Some(i) = read.project.find_entity("crate") else { assert false; return pe_project.LiveGame.new() }
+    read.project.scene.entities[i].transform.translation[1u64] = height
+    let g = pe_project.LiveGame.new()
+    assert g.start_read(read, .None) is .Ok(_)
+    for _ in 0u32..ticks { assert g.step() }
+    g
+}
+
+priv fn saves_of(data: str, g: pe_project.LiveGame) -> Saves { Saves.new("first-game", "build", g.simulation(), SaveFolder.new(data)) }
+
+priv fn saved_now(mut s: Saves, g: pe_project.LiveGame) -> bool needs { std.sys.Fs } {
+    s.commit("local", PlayedSave.of(g.tick().to_u64(), g.record())) is .Ok(_)
+}
+
+test "after an edit of the project both saves of a slot are still there" {
+    provide { std.sys.SystemFs } {
+        let data = fresh_saves("edited")
+        let before = crate_game(4.0f32, 20u32)
+        let old = saves_of(data, before)
+        assert saved_now(mut old, before)
+
+        let after = crate_game(6.0f32, 5u32)
+        assert after.simulation() != before.simulation()
+        let new = saves_of(data, after)
+        // It has none of its own yet and is offered the one from before the edit.
+        assert opened_at(mut new, "local") == (0u64, false)
+        assert new.openable("local") is .Some(offer) && offer.from == .Some(before.simulation())
+        // Two saves, since the second one of a slot is what overwrites the first.
+        assert saved_now(mut new, after) && after.step() && saved_now(mut new, after)
+
+        assert opened_at(mut new, "local") == (6u64, false) && opened_at(mut old, "local") == (20u64, false)
+        std.test.assert_eq("the new game knows of", rows_of(new), "local 20 build false")
+        std.test.assert_eq("the old game knows of", rows_of(old), "local 6 build false")
+
+        // Whoever takes the edit back goes on where the old save was.
+        let again = crate_game(4.0f32, 0u32)
+        assert again.simulation() == before.simulation()
+        let back = saves_of(data, again)
+        let .Some(found) = back.open("local") else { assert false; return }
+        assert again.reopen(found.played.record) is .Ok(_)
+        assert again.catch_up(1000u32) == Result<bool, str>.Ok(true)
+        assert again.tick() == 20u32 && again.digest() == before.digest()
+        let _ = try std.sys.Fs.remove_tree(data)
+    }
+}
