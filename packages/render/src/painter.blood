@@ -77,6 +77,12 @@ pub struct Painter {
     alone: (pe_gpu_abi.RenderPipeline, pe_gpu_abi.BindGroup)
     present: (pe_gpu_abi.RenderPipeline, [pe_gpu_abi.BindGroup; 2])
     pixels: Option<pe_gpu_abi.Buffer>
+    screen: pe_gpu_abi.ShaderModule
+    /// What the layer of particles reads, and the smoke in front of them, of which there is none yet
+    under: LayerReads
+    veil: pe_gpu_abi.ImageView
+    /// At most one. `bring` makes it.
+    pub particles: Vec<SceneParticles>
 }
 
 priv fn drawing(mut d: pe_gpu_abi.GpuDevice, p: pe_gpu_abi.RenderPipeline, at: u32, entries: [pe_gpu_abi.BindGroupEntry]) -> pe_gpu_abi.BindGroup fails { pe_gpu_abi.AbiError } {
@@ -213,12 +219,13 @@ pub fn Painter.new(mut k: Keeper, p: Picture, options: PainterOptions) -> Painte
             whole(15u32, exposure), view(19u32, blank.flat), view(20u32, blank.flat),
         ])?)
     }
+    let under = LayerReads { frame, history: canvas.history, motion: canvas.motion, sampler: samplers.smooth, bloom: [blank.flat, blank.flat], exposure }
     Painter {
         drawn: [width, height], shown, smooth: options.smooth, signals, last: move last, settled: 0u32, lit: 0u32, count: 0u32, frame
         light: move light, scenery: move scenery, crowd: move crowd, canvas: move canvas, module, reads: move reads, surfaces, casters: move casters
         coverage: (coverage, coverage_group), solid: (solid, solid_group), pierced, sky: (sky, sky_group), bounce, contact, near, glossy: move glossy
         compose: (compose, [compose_group, compose_more]), together: (together, [joins[0u64], joins[1u64]]), alone: (alone, alone_group)
-        present: (present, [ends[0u64], ends[1u64]]), pixels: .None
+        present: (present, [ends[0u64], ends[1u64]]), pixels: .None, screen, under, veil: blank.flat, particles: []
     }
 }
 
@@ -263,17 +270,32 @@ pub fn Painter.draw(mut t: Painter, mut k: Keeper, p: Picture, how: Onset) -> gp
     if glossy { if t.glossy is .Some(both) { both.1.record(mut e, both.0, turn, t.canvas.color) } }
     t.contact.record(mut e)
     if t.near is .Some(near) && frame_word_at(f, OFF_FRAME_SETTINGS + 12u64) != 3u32 { near.record(mut e, turn) }
+    // Those that bounce look for the ground in the depth of this picture.
+    let flies = !t.particles.is_empty()
+    if flies { t.particles[0u64].move_all(mut k, mut e)? }
+    let apart = t.smooth.is_temporal()
     let (compose, groups) = t.compose
-    cover(mut e, "compose", compose, groups, t.canvas.composed)
-    if t.smooth.is_temporal() {
+    e.begin_wide_pass("contact, atmosphere, water and particles", [pe_gpu_abi.PassColor { view: t.canvas.composed.id }], .None, pe_gpu_abi.PassExtra {})
+    e.set_render_pipeline(compose)
+    for i in 0u64..2u64 { e.set_bind_group(pe_gpu_abi.PASS_RENDER, i.to_u32(), groups[i], []) }
+    e.draw(3u32, 1u32, 0u32, 0u32)
+    if !apart && flies && t.particles[0u64].card.any() { t.particles[0u64].draw_within(mut e) }
+    e.end_render_pass()
+    let laid = false
+    if apart && flies { laid = t.particles[0u64].draw_apart(mut k, mut e, t.drawn, t.shown, t.under, turn)? }
+    if apart {
         let (together, history) = t.together
         cover(mut e, "motion reprojection and upscale", together, [history[turn]], t.canvas.history[turn])
     } else {
         let (alone, group) = t.alone
         cover(mut e, "spatial resolve", alone, [group], t.canvas.history[turn])
     }
-    let (present, ends) = t.present
-    cover(mut e, "present", present, [ends[turn]], t.canvas.shown)
+    if laid {
+        t.particles[0u64].present(mut e, t.canvas.shown.id, turn)
+    } else {
+        let (present, ends) = t.present
+        cover(mut e, "present", present, [ends[turn]], t.canvas.shown)
+    }
     if how.read { t.read(mut k, mut e)? }
     t.last = move f
     t.settled += 1u32

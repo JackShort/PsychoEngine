@@ -1,0 +1,151 @@
+/// The particles of a scene, from what its game tells about them to the finished picture.
+///
+/// `Painter.bring` makes them, once a game is known. Before each picture `Painter.fly` works out what
+/// is in the air then. The painter moves it on the card once it has the depth of the picture, and
+/// draws it over the finished one, so that nothing of it stays in what gathers over time.
+///
+/// Port of `Effects` in `plugins/vfx/src/particles/effects.rs`, and of `record_flights`,
+/// `particle_layer` and `lays_last` in `crates/render/src/render.rs`.
+namespace pe_render
+
+/// Bytes of records of water where nothing has any
+priv const NO_WATER: u64 = 4096u64
+
+/// What a scene's particles are made for.
+pub struct ParticlePlan {
+    pub sources: Vec<FlightSource>
+    pub air: Air
+    pub limits: FlightLimits
+    /// The surfaces have detail maps
+    pub detail: bool = false
+}
+
+/// `moves` tells which entities a game can move, by their names.
+pub fn ParticlePlan.of(p: world.Project, limits: FlightLimits, compact: bool, moves: |str| -> bool) -> ParticlePlan {
+    let emitters = p.emitters()
+    let sources = flight_sources(p, emitters, moves)
+    let others = Flights.new(sources, limits).capacity
+    ParticlePlan { air: Air.new(p, emitters, limits, others, compact), sources: move sources, limits }
+}
+
+/// The layer of a film among the surfaces of a project.
+pub fn film_layer(p: world.Project, surface: str) -> Option<u32> {
+    let .Some(a) = p.assets.get_view(surface) else { return .None }
+    let .Some(own) = a.surface else { return .None }
+    .Some(own.slot)
+}
+
+/// What a game tells about its particles for one picture.
+@derive(Copy, Eq, Show)
+pub struct Airborne {
+    /// The number of the game that runs, and whether it starts anew
+    pub world: u32 = 0u32
+    pub fresh: bool = false
+    /// Where a streamed world has its origin
+    pub origin: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    pub tick: u32 = 0u32
+    /// Share of the way from the tick before
+    pub alpha: f32 = 1.0f32
+    /// How much it snows
+    pub snow: f32 = 0.0f32
+    pub shown: bool = true
+}
+
+/// Everything about them that lasts from picture to picture.
+pub struct SceneParticles {
+    pub flights: Flights
+    pub air: Air
+    pub card: ParticleCard
+    programs: ParticlePrograms
+    layers: LayerPrograms
+    groups: SpriteGroups
+    /// At most one, made for the first picture that has something in the air
+    layer: Vec<ParticleLayer>
+}
+
+/// The entry of `from` at one binding, moved to another.
+priv fn moved_entry(from: [pe_gpu_abi.BindGroupEntry], at: u32, to: u32) -> pe_gpu_abi.BindGroupEntry {
+    for i in 0u64..from.len() {
+        if from[i].binding == at { return pe_gpu_abi.BindGroupEntry { binding: to, ..from[i] } }
+    }
+    pe_gpu_abi.BindGroupEntry { binding: to, res_kind: pe_gpu_abi.RES_BUFFER, res_id: 0u32, offset: 0u32, size: 0u32 }
+}
+
+/// `films` tells the layer of a film by the name of its surface.
+pub fn Painter.bring(mut t: Painter, mut k: Keeper, move plan: ParticlePlan, book: world.EmitterBook, films: |str| -> Option<u32>) fails { KeepError, ShaderError, pe_gpu_abi.AbiError } {
+    let ParticlePlan { sources, air, limits, detail } = move plan
+    let flights = Flights.new(sources, limits)
+    flights.follow(sources, book)
+    flights.place_films(films)
+    let look = SpriteLook { lamps: flights.scene_lit, films: flights.has_films(), detail }
+    let programs = ParticlePrograms.new(mut k)?
+    programs.prepare(mut k, look)?
+    let card = ParticleCard.new(mut k, flights, air, limits.binding)?
+    let water = k.buffer(.Rest, "water records fallback", NO_WATER, gpu.BUF_STORAGE)?
+    card.read_from(mut k, programs, FlightReads { frame: t.frame, water, boxes: t.light.bounced.card.rows, depth: t.canvas.depth })?
+    let own = t.reads.view_of()
+    let groups = card.sprite_groups(mut k, programs, look, SpriteReads {
+        scene: [
+            whole(0u32, t.frame), view(2u32, t.canvas.depth), moved_entry(own, 8u32, 3u32), moved_entry(own, 23u32, 4u32), view(6u32, t.veil)
+            moved_entry(own, 22u32, 22u32), moved_entry(own, 23u32, 23u32)
+        ]
+        water: view(5u32, t.canvas.composed)
+        surfaces: [moved_entry(own, n, n) for n in 10u32..13u32]
+        lamps: [moved_entry(own, n, n) for n in [13u32, 28u32, 29u32, 33u32, 34u32, 44u32, 45u32, 46u32]]
+    })?
+    let layers = LayerPrograms.new(mut k, t.screen, pe_gpu_abi.FMT_RGBA8UNORM)?
+    t.particles.clear()
+    t.particles.push(SceneParticles { flights: move flights, air: move air, card: move card, programs: move programs, layers, groups, layer: [] })
+}
+
+/// `Painter.bring` with its failure in words.
+pub fn Painter.brought(mut t: Painter, mut k: Keeper, move plan: ParticlePlan, book: world.EmitterBook, films: |str| -> Option<u32>) -> Result<(), str> {
+    t.bring(mut k, move plan, book, films) catch {
+        KeepError.Full { label, wanted, left } => return .Err("${label} needs ${wanted} bytes of graphics memory, and ${left} are left")
+        KeepError.Format { label, format } => return .Err("${label} has the format ${format}, whose size nobody entered")
+        ShaderError.Mark { mark, found } => return .Err("the shader holds the mark ${mark} ${found} times")
+        e => return .Err("the list of commands for the graphics card is full or wrong: ${e}")
+    }
+    .Ok(())
+}
+
+/// Works out what is in the air of `p`, for the next `draw`. `poses` are those of the sources, and
+/// `tops` those of `Air.roots`, where a game has them.
+pub fn Painter.fly(mut t: Painter, p: Picture, book: world.EmitterBook, poses: [Option<FlightPose>], tops: [Option<world.EmitterPose>], now: Airborne) {
+    if t.particles.is_empty() { return }
+    t.particles[0u64].prepare(p, book, poses, tops, now)
+}
+
+priv fn SceneParticles.prepare(mut s: SceneParticles, p: Picture, book: world.EmitterBook, poses: [Option<FlightPose>], tops: [Option<world.EmitterPose>], now: Airborne) {
+    let _ = s.flights.enter(now.world, now.fresh, now.origin)
+    let sight = p.lens.sight()
+    let view = AirView { eye: p.lens.eye, clip: sight.clip, px: sight.pixels, compact: p.tier.is_compact() }
+    s.air.prepare(tops, view, p.lens.seconds, AirWeather { wind: p.now.weather.x, rain: p.now.weather.z, snow: now.snow }, now.shown)
+    s.flights.prepare(book, poses, FlightMoment { tick: now.tick, alpha: now.alpha, seconds: p.lens.seconds, enabled: now.shown, offset: s.air.sprites.len().to_u32() })
+}
+
+/// Moves the particles, puts them in order, and leaves out the empty places.
+fn SceneParticles.move_all(mut s: SceneParticles, mut k: Keeper, mut e: pe_gpu_abi.CommandEncoder) fails { pe_gpu_abi.AbiError } {
+    s.card.send(mut k, s.flights, s.air)?
+    s.card.move_on(mut e, s.programs, mut s.flights, true)
+    s.card.sort(mut e, s.programs)
+}
+
+/// Draws them into the open pass, for a picture that nothing gathers from.
+fn SceneParticles.draw_within(s: SceneParticles, mut e: pe_gpu_abi.CommandEncoder) { s.card.draw(mut e, s.programs, s.groups, false) }
+
+/// Draws them into their layer. Whether there is any, which the last pass has to know.
+fn SceneParticles.draw_apart(mut s: SceneParticles, mut k: Keeper, mut e: pe_gpu_abi.CommandEncoder, drawn: [u32; 2], shown: [u32; 2], under: LayerReads, i: u64) -> bool fails { KeepError, pe_gpu_abi.AbiError } {
+    if !s.card.any() {
+        if !s.layer.is_empty() { s.layer[0u64].rest() }
+        return false
+    }
+    if s.layer.is_empty() { s.layer.push(ParticleLayer.new(mut k, s.layers, drawn, shown, under)?) }
+    s.layer[0u64].draw(mut e, s.card, s.programs, s.groups, i)
+    true
+}
+
+/// The last pass, with the layer over the picture.
+fn SceneParticles.present(mut s: SceneParticles, mut e: pe_gpu_abi.CommandEncoder, display: u32, i: u64) {
+    if !s.layer.is_empty() { s.layer[0u64].present(mut e, s.layers, display, i) }
+}
