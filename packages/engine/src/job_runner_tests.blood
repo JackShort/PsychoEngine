@@ -115,6 +115,30 @@ test "a job gets its input, and its result is kept" {
     }
 }
 
+test "how far a job has come is told while it runs, and stays when it fails" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, pe.ffi.sqlite.SqliteRaw } {
+        let q = JobQueue.new("a")
+        let r = JobRunner.new(work_root("progress"))
+        let id = build_job(mut q, "ada")
+        let script = Script {
+            posix: "echo '{\"progress\":{\"done\":1}}'; ${sleeps().posix}"
+            windows: "echo {\"progress\":{\"done\":1}}& ${sleeps().windows}"
+        }
+        q.now = 1000u64
+        let began = std.perf.now_ns()
+        while !how_it_stands(q, id).contains("\"done\":1") && std.perf.now_ns() - began < 20000000000u64 {
+            one_round(mut r, mut q, script, .Some(60u64))
+        }
+        let told = how_it_stands(q, id)
+        assert told.contains("\"state\":\"running\"") && told.contains("\"progress\":{\"done\":1}")
+        q.now = 1060u64
+        one_round(mut r, mut q, script, .Some(60u64))
+        let after = how_it_stands(q, id)
+        assert after.contains("\"state\":\"failed\"") && after.contains("\"progress\":{\"done\":1}")
+        r.stop_all(mut q)
+    }
+}
+
 test "the job runs until the service has taken the result over" {
     provide { std.sys.Env.Snapshot, std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, pe.ffi.sqlite.SqliteRaw } {
         let root = work_root("settle")
