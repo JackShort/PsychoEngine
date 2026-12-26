@@ -1,0 +1,463 @@
+/// The tests of `crates/render/src/traced.rs`, and digests of rows that Rust prints at commit
+/// 01d63e8e.
+namespace pe_render
+
+priv fn at3(x: f32, y: f32, z: f32) -> pe_math.Vec3 { pe_math.vec3(x, y, z) }
+
+/// A cube of one metre around the origin.
+priv fn traced_cube(albedo: pe_math.Vec3) -> Vec<art.RayTriangle> {
+    let out: Vec<art.RayTriangle> = []
+    for axis in 0u64..3u64 {
+        for sign in [-1.0f32, 1.0f32] {
+            let (to, along) = ([0.0f32; 3], [0.0f32; 3])
+            to[axis] = sign
+            along[(axis + 1u64) % 3u64] = 1.0f32
+            let n = pe_math.Vec3.from_array(to)
+            let v = n.cross(pe_math.Vec3.from_array(along)).scale(0.5f32)
+            let u = pe_math.Vec3.from_array(along).scale(0.5f32)
+            let c = n.scale(0.5f32)
+            let q = [c.sub(u).sub(v), c.add(u).sub(v), c.add(u).add(v), c.sub(u).add(v)]
+            for points in [[q[0u64], q[1u64], q[2u64]], [q[0u64], q[2u64], q[3u64]]] {
+                out.push(art.RayTriangle { points, albedo, emission: 0.0f32, two_sided: false }.facing(n))
+            }
+        }
+    }
+    out
+}
+
+priv fn moved_to(x: f32, y: f32, z: f32) -> pe_math.Mat4 { pe_math.Mat4.from_translation(at3(x, y, z)) }
+
+priv fn turned() -> pe_math.Mat4 {
+    pe_math.Mat4.from_scale_rotation_translation(at3(2.0f32, 1.0f32, 2.0f32), pe_math.Quat.from_rotation_y(0.4f32), at3(6.0f32, 0.5f32, 0.0f32))
+}
+
+/// The number of a model without surfaces. A test fails without one.
+priv fn kept_model(mut l: TraceLibrary, triangles: [art.RayTriangle]) -> u32 { l.model(triangles, [], .None) ?? 0xffff_ffffu32 }
+
+/// Rows behind `base` others, as the buffer on the card has them.
+priv fn behind(base: u32, rows: [art.RayRow]) -> Vec<art.RayRow> {
+    let out = Vec.filled<art.RayRow>(base.to_u64(), art.RayRow.zero())
+    for r in rows { out.push(r) }
+    out
+}
+
+/// What a ray from `o` along `d` meets in the rows at `base`.
+priv fn meets(m: TraceMesh, rows: [art.RayRow], base: u32, o: pe_math.Vec3, d: pe_math.Vec3) -> Option<art.RayHit> {
+    art.trace_rays(rows, base.to_u64(), (base + m.tree).to_u64(), o, d, 1e-3f32, 50.0f32)
+}
+
+/// A number in the report of a mesh.
+priv fn reported(m: TraceMesh, rows: u64, compact: bool, name: str) -> Option<u64> {
+    let v = std.json.decode<std.json.Value>(m.summary(rows, rows, compact, .None, 0u64)) catch { std.json.Bad { .. } => return .None }
+    let found = v.get_view(name)?
+    found.as_u64()
+}
+
+test "assembled rows trace every instance at its offset" {
+    let l = TraceLibrary.new(1000u64)
+    let red = kept_model(mut l, traced_cube(at3(0.8f32, 0.1f32, 0.1f32)))
+    assert !(l.place(TraceInstance.still(red, moved_to(0.0f32, 0.5f32, -4.0f32), pe_math.Vec3.one(), 0.0f32, 2001u32)) is .None)
+    assert !(l.place(TraceInstance.still(red, turned(), at3(0.5f32, 1.0f32, 1.0f32), 2.0f32, 2002u32)) is .None)
+    let base = 8192u32
+    let m = assemble_trace([l], base)
+    assert (m.placed.len(), m.shapes.len(), m.triangles, m.tree) == (2u64, 1u64, 12u64, 7u32)
+    let rows = behind(base, m.rows)
+    let o = at3(0.0f32, 0.5f32, 0.0f32)
+    let .Some(ahead) = meets(m, rows, base, o, at3(0.0f32, 0.0f32, -1.0f32)) else { assert false; return }
+    assert std.f32.abs(ahead.t - 3.5f32) < 1e-4f32 && ahead.front && ahead.tag == 2001u32
+    assert ahead.albedo.sub(at3(0.8f32, 0.1f32, 0.1f32)).abs().max_element() < 2e-3f32
+    let .Some(side) = meets(m, rows, base, o, pe_math.Vec3.unit_x()) else { assert false; return }
+    assert side.tag == 2002u32 && side.emission == 2.0f32 && std.f32.abs(side.albedo.x - 0.4f32) < 2e-3f32
+    assert meets(m, rows, base, o, pe_math.Vec3.unit_y()) is .None
+    assert reported(m, m.rows.len(), false, "bytes") == .Some(m.rows.len() * 48u64)
+}
+
+test "a refit moves, hides and colours instances and leaves the models" {
+    let l = TraceLibrary.new(1000u64)
+    let cube = kept_model(mut l, traced_cube(pe_math.Vec3.splat(0.8f32)))
+    let green = at3(0.2f32, 0.8f32, 0.2f32)
+    assert l.place(TraceInstance.still(cube, moved_to(-6.0f32, 0.5f32, -4.0f32), at3(1.0f32, 0.2f32, 0.2f32), 0.0f32, 2001u32)) == .Some(0u32)
+    let mover = TraceInstance.still(cube, moved_to(0.0f32, 0.5f32, -4.0f32), green, 0.0f32, 2002u32)
+    mover.dynamic = true
+    assert l.place(mover) == .Some(1u32)
+    let base = 8192u32
+    let m = assemble_trace([l], base)
+    let before = m.model_rows.clone()
+    assert m.dynamic_instances == 1u64
+    let update = TraceUpdate { slot: 1u32, world: moved_to(0.0f32, 0.5f32, -4.0f32), tint: green, emission: 0.0f32, active: true }
+    assert !m.refit_instances(base, [update])
+
+    update.world = moved_to(0.0f32, 0.5f32, -10.0f32)
+    update.tint = at3(0.1f32, 0.3f32, 0.9f32)
+    update.emission = 3.5f32
+    assert m.refit_instances(base, [update])
+    assert m.model_rows == before
+    let rows = behind(base, m.rows)
+    assert m.rows[0u64..m.tree.to_u64()] == m.tree_rows()
+    let (o, ahead) = (at3(0.0f32, 0.5f32, 0.0f32), at3(0.0f32, 0.0f32, -1.0f32))
+    let .Some(hit) = meets(m, rows, base, o, ahead) else { assert false; return }
+    assert std.f32.abs(hit.t - 9.5f32) < 1e-4f32 && hit.tag == 2002u32 && std.f32.abs(hit.emission - 3.5f32) < 1e-4f32
+    assert hit.albedo.z > hit.albedo.x
+
+    assert m.refit_instances(base, [TraceUpdate { slot: 1u32, world: pe_math.Mat4.identity(), tint: pe_math.Vec3.one(), emission: 0.0f32, active: false }])
+    let rows = behind(base, m.rows)
+    assert meets(m, rows, base, o, ahead) is .None
+    let .Some(still) = meets(m, rows, base, at3(-6.0f32, 0.5f32, 0.0f32), ahead) else { assert false; return }
+    assert still.tag == 2001u32
+}
+
+/// Half of a square of two metres, with a map in `slot`.
+priv fn half(slot: u32, right: bool) -> (art.RayTriangle, TraceSurface) {
+    let points = if right {
+        [at3(0.0f32, 0.0f32, -2.0f32), at3(1.0f32, 0.0f32, -2.0f32), at3(1.0f32, 1.0f32, -2.0f32)]
+    } else {
+        [at3(-1.0f32, 0.0f32, -2.0f32), at3(0.0f32, 0.0f32, -2.0f32), at3(-1.0f32, 1.0f32, -2.0f32)]
+    }
+    let uvs = if right { [[0.55f32, 0.2f32], [0.95f32, 0.2f32], [0.95f32, 0.8f32]] } else { [[0.05f32, 0.2f32], [0.45f32, 0.2f32], [0.05f32, 0.8f32]] }
+    let grey = pe_math.Vec3.splat(0.5f32)
+    let surface = TraceSurface {
+        row: 0u32, material_slot: .Some(slot), emissive_slot: .None, uvs, base_albedo: pe_math.Vec3.one(), fallback_average: grey
+        base_glow: pe_math.Vec3.zero(), fallback_emissive: pe_math.Vec3.one(), two_sided: true
+    }
+    (art.RayTriangle { points, albedo: grey, emission: 0.0f32, two_sided: true }, surface)
+}
+
+priv fn square_in(mut l: TraceLibrary, slot: u32) {
+    let (a, b) = (half(slot, false), half(slot, true))
+    let model = l.model([a.0, b.0], [a.1, b.1], .None) ?? 0xffff_ffffu32
+    assert !(l.place(TraceInstance.still(model, pe_math.Mat4.identity(), pe_math.Vec3.one(), 0.0f32, 2010u32)) is .None)
+}
+
+test "maps that arrive colour each triangle by its own part of them" {
+    let l = TraceLibrary.new(500u64)
+    square_in(mut l, 3u32)
+    let m = assemble_trace([l], 0u32)
+    let (left, right, ahead) = (at3(-0.7f32, 0.2f32, 0.0f32), at3(0.7f32, 0.2f32, 0.0f32), at3(0.0f32, 0.0f32, -1.0f32))
+    let none = art.RayHit { t: 0.0f32, normal: pe_math.Vec3.zero(), albedo: pe_math.Vec3.zero(), emission: 0.0f32, front: false, tag: 0u32 }
+    let (a, b) = (meets(m, m.rows, 0u32, left, ahead) ?? none, meets(m, m.rows, 0u32, right, ahead) ?? none)
+    assert a.t > 0.0f32 && b.t > 0.0f32 && a.albedo.sub(b.albedo).length() < 1e-3f32
+
+    // Red on the left, blue on the right.
+    let rgba: Vec<u8> = []
+    for _ in 0u64..16u64 { for x in 0u64..16u64 { for v in (if x < 8u64 { [240u8, 20u8, 20u8, 255u8] } else { [20u8, 20u8, 240u8, 255u8] }) { rgba.push(v) } } }
+    let cache = SurfaceAlbedoCache.new()
+    assert cache.insert_rgba(3u32, 16u32, rgba)
+    assert m.apply_albedo_cache(cache) == 2u64 && m.textured_triangles == 2u64
+    let (a, b) = (meets(m, m.rows, 0u32, left, ahead) ?? none, meets(m, m.rows, 0u32, right, ahead) ?? none)
+    assert a.albedo.x > 0.7f32 && a.albedo.z < 0.1f32
+    assert b.albedo.z > 0.7f32 && b.albedo.x < 0.1f32
+
+    // A map for one slot colours its own models alone, as all maps together would.
+    let l = TraceLibrary.new(500u64)
+    for slot in [3u32, 4u32, 3u32] { square_in(mut l, slot) }
+    let (part, whole) = (assemble_trace([l], 0u32), assemble_trace([l], 0u32))
+    assert part.apply_albedo_slots(cache, [4u32]).is_empty()
+    assert part.apply_albedo_slots(cache, [3u32]) == [0u32, 2u32]
+    assert whole.apply_albedo_cache(cache) == 4u64
+    assert part.rows == whole.rows && part.model_rows == whole.model_rows && part.textured_triangles == 4u64
+    assert trace_runs([0u32, 2u32, 3u32, 4u32, 7u32]) == [[0u32, 1u32], [2u32, 5u32], [7u32, 8u32]]
+
+    let glow = m.update_surface_radiance(|s| if s.uvs[0u64][0u64] < 0.5f32 { .Some((at3(0.9f32, 0.4f32, 0.1f32), 4.0f32)) } else { .None })
+    assert glow == 1u64
+    let lit = meets(m, m.rows, 0u32, left, ahead) ?? none
+    assert std.f32.abs(lit.emission - 4.0f32) < 1e-3f32
+}
+
+test "shapes and placements hold the same scene" {
+    let a = TraceLibrary.new(1000u64)
+    let red = kept_model(mut a, traced_cube(at3(0.8f32, 0.1f32, 0.1f32)))
+    let _ = a.place(TraceInstance.still(red, moved_to(0.0f32, 0.5f32, -4.0f32), pe_math.Vec3.one(), 0.0f32, 1u32))
+    let b = TraceLibrary.new(1000u64)
+    let blue = kept_model(mut b, traced_cube(at3(0.1f32, 0.1f32, 0.8f32)))
+    let _ = b.place(TraceInstance.still(blue, turned(), at3(0.5f32, 1.0f32, 1.0f32), 2.0f32, 2u32))
+    let _ = b.place(TraceInstance.still(blue, pe_math.Mat4.identity(), pe_math.Vec3.one(), 0.0f32, 3u32))
+    let m = assemble_trace([a, b], 8192u32)
+    assert m.shapes.len() == 2u64 && m.visual_offset == 1u64
+    let triangles = 0u64
+    for s in m.shapes {
+        let j = s.first.to_u64()
+        while j < s.end.to_u64() {
+            let count = m.rows[j].hi[3u64].to_u64()
+            triangles += count
+            j += 1u64 + count
+        }
+        assert j == s.end.to_u64()
+    }
+    assert triangles == m.triangles
+    let placed: Vec<(u32, f32)> = [(m.placed[i].model, m.placed[i].emission) for i in 0u64..m.placed.len()]
+    assert placed == [(0u32, 0.0f32), (1u32, 2.0f32), (1u32, 0.0f32)]
+    assert m.placed[1u64].world == turned() && m.placed[1u64].tint == at3(0.5f32, 1.0f32, 1.0f32)
+}
+
+test "a budget refuses models whole" {
+    let l = TraceLibrary.new(30u64)
+    let a = kept_model(mut l, traced_cube(pe_math.Vec3.one()))
+    assert !(l.place(TraceInstance.still(a, pe_math.Mat4.identity(), pe_math.Vec3.one(), 0.0f32, 1u32)) is .None)
+    assert l.model(traced_cube(pe_math.Vec3.one()), [], .None) is .None
+    assert l.refused == 12u64 && l.rows <= 30u64
+    assert assemble_trace([TraceLibrary.new(0u64)], 8192u32).rows.is_empty()
+}
+
+test "scenery replaces only entities that are solid all through" {
+    let g = art.Geometry.new()
+    for (id, class, flags, x) in [
+        (2000u32, art.MAT_STANDARD, art.SCENE_CAST, 0.0f32), (2001u32, art.MAT_LEAF, art.SCENE_CAST, 4.0f32)
+        (2002u32, art.MAT_STANDARD, art.SCENE_MOVEMENT, 8.0f32), (12u32, art.MAT_STANDARD, art.SCENE_CAST, 12.0f32)
+    ] {
+        let mesh = art.Mesh.new()
+        mesh.set_xf(moved_to(x, 0.0f32, 0.0f32))
+        mesh.cuboid(pe_math.Vec3.zero(), pe_math.Vec3.one(), art.surface_mat(0xc0_4040u32, class))
+        g.add(mesh, id, 0u32, flags, 0u32)
+    }
+    let l = scenery_library(g, art.RayCooked.none(), art.RAY_SCENERY_ROWS)
+    assert l.covered == [2000u32]
+    assert (l.models.len(), l.instances.len(), l.cooked) == (1u64, 1u64, 0u64)
+    let cooked = art.RayCooked.none()
+    cooked.scenery = art.RayModel.plan(art.scenery_rays(g, art.RAY_SCENERY_ROWS).triangles)
+    let fitted = scenery_library(g, cooked, art.RAY_SCENERY_ROWS)
+    assert fitted.cooked == 1u64 && fitted.models[0u64].rows == l.models[0u64].rows
+    let m = assemble_trace([l], 0u32)
+    let ahead = at3(0.0f32, 0.0f32, -1.0f32)
+    let .Some(hit) = meets(m, m.rows, 0u32, at3(0.0f32, 0.0f32, 5.0f32), ahead) else { assert false; return }
+    assert hit.front && hit.albedo.x > hit.albedo.y
+    assert meets(m, m.rows, 0u32, at3(4.0f32, 0.0f32, 5.0f32), ahead) is .None
+    assert scenery_library(g, cooked, 0u64).models.is_empty()
+}
+
+test "a model of more than 65536 triangles is traced to its last" {
+    assert art.RAY_MODEL_ROWS == 1_572_864u64
+    let none = assemble_trace([TraceLibrary.new(art.RAY_MODEL_ROWS)], 8192u32)
+    assert none.rows.is_empty() && none.model_rows.is_empty()
+    assert reported(none, 0u64, true, "rowBudget") == .Some(0u64)
+    assert reported(none, 0u64, false, "rowBudget") == .Some(art.RAY_MODEL_ROWS + art.RAY_SCENERY_ROWS)
+    let count = 70_000u64
+    let all = Vec.with_capacity<art.RayTriangle>(count)
+    for i in 0u64..count {
+        let a = at3((i % 280u64).to_f32() * 0.5f32, 0.0f32, (i / 280u64).to_f32() * 0.5f32)
+        let points = [a, a.add(at3(0.4f32, 0.0f32, 0.0f32)), a.add(at3(0.0f32, 0.0f32, 0.4f32))]
+        all.push(art.RayTriangle { points, albedo: at3(0.25f32, 0.75f32, 0.35f32), emission: 0.0f32, two_sided: true })
+    }
+    let l = TraceLibrary.new(art.RAY_MODEL_ROWS)
+    let model = kept_model(mut l, all)
+    assert !(l.place(TraceInstance.still(model, pe_math.Mat4.identity(), pe_math.Vec3.one(), 0.0f32, 4001u32)) is .None)
+    assert l.refused == 0u64
+    let base = 8192u32
+    let m = assemble_trace([l], base)
+    assert (m.shapes.len(), m.placed.len(), m.triangles) == (1u64, 1u64, count)
+    assert m.rows.len() < art.RAY_MODEL_ROWS && base.to_u64() + m.rows.len() < 1u64 << 24u64
+    let above = at3((68_500u64 % 280u64).to_f32() * 0.5f32 + 0.1f32, 4.0f32, (68_500u64 / 280u64).to_f32() * 0.5f32 + 0.1f32)
+    let .Some(hit) = meets(m, behind(base, m.rows), base, above, at3(0.0f32, -1.0f32, 0.0f32)) else { assert false; return }
+    assert std.f32.abs(hit.t - 4.0f32) < 1e-4f32 && hit.tag == 4001u32
+}
+
+test "maps of prepared streams are those that Rust takes" {
+    let d = pe_math.Dice.new(404u32)
+    let uvs = [[0.1f32, 0.2f32], [0.7f32, -0.3f32], [1.4f32, 0.9f32]]
+    for (letter, format, slot, edge, want) in [
+        (86u8, art.BlockFormat.Rgba8, 9u32, 256u32, [0x3eb0_68d3u32, 0x3f08_3f6cu32, 0x3eb1_572cu32])
+        (66u8, art.BlockFormat.Bc7, 11u32, 256u32, [0x3ee2_30bfu32, 0x3df5_8a3au32, 0x3ef9_2977u32])
+        (86u8, art.BlockFormat.Rgba8, 12u32, 64u32, [0x3e6c_97a8u32, 0x3e04_8d87u32, 0x3dbd_f06cu32])
+    ] {
+        let packed = format.compressed()
+        let size = (if packed { 20u64 + 4096u64 } else { 16u64 }) + 2u64 * art.pyramid_bytes(format, edge)
+        let raw = Vec.with_capacity<u8>(size)
+        for _ in 0u64..size { raw.push((d.next_u32() & 255u32).to_u8()) }
+        for (at, b) in [(0u64, 77u8), (1u64, 76u8), (2u64, letter), (3u64, 49u8)] { raw[at] = b }
+        for (k, word) in [(1u64, slot), (2u64, edge), (3u64, 0u32), (4u64, format.code())] {
+            if k == 4u64 && !packed { continue }
+            for b in 0u64..4u64 { raw[4u64 * k + b] = ((word >> (8u64 * b).to_u32()) & 255u32).to_u8() }
+        }
+        let cache = SurfaceAlbedoCache.new()
+        assert cache.ingest_stream(raw) == [slot] && cache.len() == 1u64 && cache.has(slot)
+        let c = cache.sample_triangle(slot, uvs) ?? pe_math.Vec3.zero()
+        assert [std.f32.to_bits(c.x), std.f32.to_bits(c.y), std.f32.to_bits(c.z)] == want
+        raw.truncate(size - 1u64)
+        assert cache.left_out is .None && cache.ingest_stream(raw).is_empty() && !(cache.left_out is .None)
+    }
+}
+
+test "maps of packed streams come decoded" {
+    let edge = 64u32
+    let (color, response, rest): (Vec<u8>, Vec<u8>, Vec<u8>) = ([], [], [])
+    for y in 0u32..edge {
+        for x in 0u32..edge {
+            for v in [32u32 + x * 3u32, 48u32 + y * 3u32, 120u32 + x + y] { color.push(v.to_u8()) }
+            for v in [128u8, 128u8, 200u8] { response.push(v) }
+            for v in [255u8, 16u8] { rest.push(v) }
+        }
+    }
+    let color = art.jpeg_encode_baseline(color, edge, edge, 3u8, 92u32)?
+    let response = art.jpeg_encode_baseline(response, edge, edge, 3u8, 92u32)?
+    let packet = art.write_mat1_packet(5u32, edge, art.MAT_FLAG_MODEL, color, response, std.compress.deflate.deflate_level(rest, 1u8))
+    let tile = art.decode_material_tile(packet, art.parse_material_stream(packet)?[0u64])?
+    let (cache, plain) = (SurfaceAlbedoCache.new(), SurfaceAlbedoCache.new())
+    assert cache.ingest_stream(packet) == [5u32] && plain.insert_rgba(5u32, edge, tile.color)
+    let uvs = [[0.1f32, 0.2f32], [0.7f32, -0.3f32], [1.4f32, 0.9f32]]
+    assert cache.sample_triangle(5u32, uvs) == plain.sample_triangle(5u32, uvs) && !(cache.sample_triangle(5u32, uvs) is .None)
+    // A small map stays when a large one of the same slot arrives.
+    assert cache.ingest_stream(packet).is_empty()
+}
+
+priv fn spun(i: u64, t: f32) -> pe_math.Mat4 {
+    let k = i.to_f32() + t
+    let to = at3((i % 20u64).to_f32() * 3.0f32 + std.f32.sin(t), (i / 20u64).to_f32() * 3.0f32, std.f32.cos(k))
+    pe_math.Mat4.from_scale_rotation_translation(pe_math.Vec3.one(), pe_math.Quat.from_rotation_y(k), to)
+}
+
+test "a refitted tree of instances answers like a new one" {
+    let l = TraceLibrary.new(100_000u64)
+    let points = [at3(-1.0f32, -1.0f32, 0.0f32), at3(1.0f32, -1.0f32, 0.0f32), at3(0.0f32, 1.0f32, 0.0f32)]
+    let model = kept_model(mut l, [art.RayTriangle { points, albedo: pe_math.Vec3.splat(0.5f32), emission: 0.0f32, two_sided: true }])
+    for i in 0u64..400u64 {
+        let one = TraceInstance.still(model, spun(i, 0.0f32), pe_math.Vec3.one(), 0.0f32, 2000u32 + i.to_u32())
+        one.dynamic = true
+        assert l.place(one) == .Some(i.to_u32())
+    }
+    let m = assemble_trace([l], 0u32)
+    let met = 0u64
+    let along = art.vec3_normalize_or(at3(0.02f32, 0.01f32, -1.0f32), pe_math.Vec3.unit_x())
+    for step in 1u64..6u64 {
+        let t = step.to_f32() * 0.3f32
+        // Every other one moves, and in the end one hides.
+        let updates: Vec<TraceUpdate> = [
+            TraceUpdate {
+                slot: 2u32 * i.to_u32(), world: spun(2u64 * i, t), tint: pe_math.Vec3.one(), emission: 0.0f32
+                active: step < 5u64 || i != 21u64
+            }
+            for i in 0u64..200u64
+        ]
+        assert m.refit_instances(0u32, updates)
+        let all: Vec<TraceUpdate> = [
+            TraceUpdate { slot: i.to_u32(), world: m.placed[i].world, tint: m.placed[i].tint, emission: m.placed[i].emission, active: m.placed[i].active }
+            for i in 0u64..m.placed.len()
+        ]
+        let fresh = assemble_trace([l], 0u32)
+        let _ = fresh.refit_instances(0u32, all)
+        for i in 0u64..400u64 {
+            let from = at3((i % 20u64).to_f32() * 3.0f32 + 0.1f32, (i / 20u64).to_f32() * 3.0f32, 9.0f32)
+            let (a, b) = (meets(m, m.rows, 0u32, from, along), meets(fresh, fresh.rows, 0u32, from, along))
+            if a is .Some(a) {
+                let .Some(b) = b else { assert false; return }
+                assert a.tag == b.tag && a.t == b.t
+                met += 1u64
+            } else { assert b is .None }
+        }
+    }
+    assert met > 500u64
+}
+
+/// The middle and the least of some times.
+priv fn middle_of(mut times: Vec<u64>) -> (u64, u64) {
+    times.sort_u64()
+    (times[times.len() / 2u64], times[0u64])
+}
+
+/// 2,000 boxes of 40 models, and eight frames in which all of them move.
+priv fn crowd_of_boxes(mut d: pe_math.Dice, mut g: art.VisualStream) -> (TraceLibrary, Vec<Vec<TraceUpdate>>) {
+    let l = TraceLibrary.new(2_000_000u64)
+    for _ in 0u64..40u64 {
+        let i = art.test_box(mut d, mut g, 1.0f32)
+        let _ = kept_model(mut l, grey_rays(g, i))
+    }
+    for k in 0u32..2000u32 {
+        let one = TraceInstance.still(k % 40u32, art.test_stood(mut d, 200.0f32), pe_math.Vec3.one(), 0.0f32, 2001u32 + k)
+        one.dynamic = true
+        assert l.place(one) == .Some(k)
+    }
+    let frames: Vec<Vec<TraceUpdate>> = []
+    for _ in 0u64..8u64 {
+        let updates: Vec<TraceUpdate> = []
+        for i in 0u64..2000u64 {
+            let world = l.instances[i].world
+            world.w_axis.x += d.f(-2.0f32, 2.0f32)
+            world.w_axis.y += d.f(-2.0f32, 2.0f32)
+            world.w_axis.z += d.f(-2.0f32, 2.0f32)
+            updates.push(TraceUpdate { slot: i.to_u32(), world, tint: pe_math.Vec3.one(), emission: 0.0f32, active: true })
+        }
+        frames.push(updates)
+    }
+    (l, frames)
+}
+
+/// The triangles of some indices, all of one grey.
+priv fn grey_rays(g: art.VisualStream, i: [u32]) -> Vec<art.RayTriangle> {
+    let at = |k: u64| -> pe_math.Vec3 { pe_math.Vec3.from_array(g.vertices[i[k].to_u64()].pos) }
+    [
+        art.RayTriangle {
+            points: [at(3u64 * n), at(3u64 * n + 1u64), at(3u64 * n + 2u64)], albedo: pe_math.Vec3.splat(0.5f32), emission: 0.0f32, two_sided: false
+        }
+        for n in 0u64..i.len() / 3u64
+    ]
+}
+
+test "2000 instances move in one pass over their tree" {
+    let (d, g) = (pe_math.Dice.new(2u32), art.VisualStream.new())
+    let (l, frames) = crowd_of_boxes(mut d, mut g)
+    let m = assemble_trace([l], 8192u32)
+    let times: Vec<u64> = []
+    times.reserve(400u64)
+    let (heap, copies) = (std.perf.heap_allocs(), std.perf.buffer_copies())
+    for n in 0u64..400u64 {
+        let start = std.perf.now_ns()
+        let changed = m.refit_instances(8192u32, frames[n % 8u64])
+        times.push(std.perf.now_ns() - start)
+        assert changed
+    }
+    // A frame needs no memory of its own.
+    assert (std.perf.heap_allocs() - heap, std.perf.buffer_copies() - copies) == (0u64, 0u64)
+    assert art.test_rows_digest(m.rows) == 0xdc3d_45c3_622d_f997u64
+    let (middle, least) = middle_of(mut times)
+    let _ = dbg("2000 instances move: ${middle} ns, at best ${least} ns")
+
+    // One that hides or shows needs a new tree.
+    let times: Vec<u64> = []
+    for n in 0u64..200u64 {
+        frames[n % 8u64][n].active = n % 2u64 == 0u64
+        frames[n % 8u64][(n + 1u64) % 2000u64].active = false
+        let start = std.perf.now_ns()
+        let changed = m.refit_instances(8192u32, frames[n % 8u64])
+        times.push(std.perf.now_ns() - start)
+        assert changed
+        frames[n % 8u64][n].active = true
+        frames[n % 8u64][(n + 1u64) % 2000u64].active = true
+    }
+    assert art.test_rows_digest(m.rows) == 0x9e06_53f2_3703_8c13u64
+    let (middle, least) = middle_of(mut times)
+    let _ = dbg("a new tree of 2000 instances: ${middle} ns, at best ${least} ns")
+}
+
+test "a model of 100000 triangles and its maps match Rust's" {
+    let (d, g) = (pe_math.Dice.new(2u32), art.VisualStream.new())
+    let _ = crowd_of_boxes(mut d, mut g)
+    let i = art.test_leaves(mut d, mut g, 100_000u64, 60.0f32)
+    let t = grey_rays(g, i)
+    let s: Vec<TraceSurface> = [
+        TraceSurface {
+            row: k.to_u32(), material_slot: .Some(k.to_u32() % 3u32), emissive_slot: .None
+            uvs: [[0.1f32, 0.2f32], [0.7f32, -0.3f32], [1.4f32, k.to_f32() * 0.001f32]], base_albedo: pe_math.Vec3.one()
+            fallback_average: pe_math.Vec3.splat(0.5f32), base_glow: pe_math.Vec3.zero(), fallback_emissive: pe_math.Vec3.one(), two_sided: false
+        }
+        for k in 0u64..t.len()
+    ]
+    let start = std.perf.now_ns()
+    let l = TraceLibrary.new(2_000_000u64)
+    let model = l.model(t, s, .None) ?? 0xffff_ffffu32
+    let built = std.perf.now_ns()
+    assert art.test_rows_digest(l.models[0u64].rows) == 0x914a_1254_9f21_5b4fu64
+    let _ = l.place(TraceInstance.still(model, pe_math.Mat4.identity(), pe_math.Vec3.one(), 0.0f32, 1u32))
+    let laid = std.perf.now_ns()
+    let m = assemble_trace([l], 0u32)
+    let assembled = std.perf.now_ns()
+    let cache = SurfaceAlbedoCache.new()
+    let d = pe_math.Dice.new(3u32)
+    for slot in 0u32..3u32 {
+        let rgba: Vec<u8> = []
+        for _ in 0u64..4096u64 { rgba.push((d.next_u32() & 255u32).to_u8()) }
+        assert cache.insert_rgba(slot, 32u32, rgba)
+    }
+    let ready = std.perf.now_ns()
+    assert m.apply_albedo_cache(cache) == 100_000u64
+    let painted = std.perf.now_ns()
+    assert art.test_rows_digest(m.rows) == 0x4d1a_d2fc_fdce_17dcu64
+    let _ = dbg("100000 triangles: model ${(built - start) / 1000u64} us, of that the tree ${l.millis} ms, laid out ${(assembled - laid) / 1000u64} us, maps ${(painted - ready) / 1000u64} us")
+}

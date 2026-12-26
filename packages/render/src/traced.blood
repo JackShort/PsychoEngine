@@ -1,0 +1,692 @@
+/// Opaque geometry for the traced rays of probes, reflections and lamps. Port of
+/// `crates/render/src/traced.rs`.
+///
+/// The coarse geometry of a level that is always there becomes one tree of triangles for each model,
+/// placed by a tree of instances (`art.RayModel`, `art.RayInstances`). Still parts and moving rigid
+/// ones share the tree of their model. When some move, only the tree of instances changes. Fixed
+/// scenery lies in the world already and is one more model. All else keeps its boxes. Textured
+/// models also keep where each triangle lies on its map, so that it reflects its own colour and not
+/// the mean of its piece.
+///
+/// Pure Venom (`caps: []`, zero `std.Unsafe`, zero FFI, Wasm32-clean).
+namespace pe_render
+
+// The colours of maps
+
+/// The colour map of one material as linear light, 32 texels wide or less.
+pub struct SurfaceAlbedoMap {
+    pub edge: u32
+    priv texels: Vec<pe_math.Vec3>
+}
+
+@inline priv fn linear_byte(b: u8) -> f32 {
+    let v = b.to_f32() * (1.0f32 / 255.0f32)
+    v * v
+}
+
+/// From texels of four bytes. Larger maps are averaged down. None if there are too few bytes.
+pub fn SurfaceAlbedoMap.from_rgba(edge: u32, rgba: [u8]) -> Option<SurfaceAlbedoMap> {
+    let n = edge.to_u64()
+    if n == 0u64 || rgba.len() < n * n * 4u64 { return .None }
+    let most = art.ALBEDO_EDGE.to_u64()
+    let wide = std.num.min(n, most)
+    let stride = std.num.max(n / most, 1u64)
+    let texels = Vec.with_capacity<pe_math.Vec3>(wide * wide)
+    if n <= most {
+        for i in 0u64..n * n {
+            texels.push(pe_math.vec3(linear_byte(rgba[4u64 * i]), linear_byte(rgba[4u64 * i + 1u64]), linear_byte(rgba[4u64 * i + 2u64])))
+        }
+        return .Some(SurfaceAlbedoMap { edge, texels })
+    }
+    let inv = 1.0f32 / (stride * stride).to_f32()
+    for oy in 0u64..most {
+        for ox in 0u64..most {
+            let sum = pe_math.Vec3.zero()
+            for dy in 0u64..stride {
+                let sy = std.num.min(oy * stride + dy, n - 1u64)
+                for dx in 0u64..stride {
+                    let i = (sy * n + std.num.min(ox * stride + dx, n - 1u64)) * 4u64
+                    sum = sum.add(pe_math.vec3(linear_byte(rgba[i]), linear_byte(rgba[i + 1u64]), linear_byte(rgba[i + 2u64])))
+                }
+            }
+            texels.push(sum.scale(inv))
+        }
+    }
+    .Some(SurfaceAlbedoMap { edge: art.ALBEDO_EDGE, texels })
+}
+
+/// Between two colours, in the order of steps of the Rust renderer. `pe_math.Vec3.lerp` rounds
+/// otherwise.
+@inline priv fn mixed(a: pe_math.Vec3, b: pe_math.Vec3, t: f32) -> pe_math.Vec3 { a.scale(1.0f32 - t).add(b.scale(t)) }
+
+/// The four texels around a point of the map, which goes on without end.
+pub fn SurfaceAlbedoMap.sample_uv(m: SurfaceAlbedoMap, u: f32, v: f32) -> pe_math.Vec3 {
+    let e = m.edge.to_i32()
+    let x = std.f32.rem_euclid(u, 1.0f32) * m.edge.to_f32() - 0.5f32
+    let y = std.f32.rem_euclid(v, 1.0f32) * m.edge.to_f32() - 0.5f32
+    let (x0, y0) = (std.f32.floor(x).to_i32(), std.f32.floor(y).to_i32())
+    let (fx, fy) = (x - x0.to_f32(), y - y0.to_f32())
+    let left = ((x0 % e + e) % e).to_u64()
+    let right = (((x0 + 1) % e + e) % e).to_u64()
+    let top = ((y0 % e + e) % e).to_u64() * m.edge.to_u64()
+    let bottom = (((y0 + 1) % e + e) % e).to_u64() * m.edge.to_u64()
+    let a = mixed(m.texels[top + left], m.texels[top + right], fx)
+    let b = mixed(m.texels[bottom + left], m.texels[bottom + right], fx)
+    mixed(a, b, fy)
+}
+
+/// The mean of four points of a triangle on the map: its middle, and those halfway to its corners.
+pub fn SurfaceAlbedoMap.sample_triangle(m: SurfaceAlbedoMap, uvs: [[f32; 2]; 3]) -> pe_math.Vec3 {
+    let u = (uvs[0u64][0u64] + uvs[1u64][0u64] + uvs[2u64][0u64]) / 3.0f32
+    let v = (uvs[0u64][1u64] + uvs[1u64][1u64] + uvs[2u64][1u64]) / 3.0f32
+    let sum = m.sample_uv(u, v)
+    for uv in uvs { sum = sum.add(m.sample_uv((u + uv[0u64]) * 0.5f32, (v + uv[1u64]) * 0.5f32)) }
+    sum.scale(0.25f32)
+}
+
+/// The colour maps that have arrived, by the slot of their material.
+pub struct SurfaceAlbedoCache {
+    priv maps: std.Map<u32, SurfaceAlbedoMap>
+    /// Why the last stream or map that could not be read was left out
+    pub left_out: Option<art.ArtError>
+}
+
+pub fn SurfaceAlbedoCache.new() -> SurfaceAlbedoCache { SurfaceAlbedoCache { maps: std.Map.new<u32, SurfaceAlbedoMap>(), left_out: .None } }
+
+pub fn SurfaceAlbedoCache.is_empty(c: SurfaceAlbedoCache) -> bool { c.maps.is_empty() }
+
+pub fn SurfaceAlbedoCache.len(c: SurfaceAlbedoCache) -> u64 { c.maps.len() }
+
+pub fn SurfaceAlbedoCache.has(c: SurfaceAlbedoCache, slot: u32) -> bool { c.maps.contains(slot) }
+
+pub fn SurfaceAlbedoCache.insert_rgba(mut c: SurfaceAlbedoCache, slot: u32, edge: u32, rgba: [u8]) -> bool {
+    let .Some(map) = SurfaceAlbedoMap.from_rgba(edge, rgba) else { return false }
+    let _ = c.maps.put(slot, map)
+    true
+}
+
+/// Reads the colour maps of a stream of materials, packed or prepared for the card. Returns the
+/// slots that got a new map. What cannot be read is left out, see `left_out`.
+pub fn SurfaceAlbedoCache.ingest_stream(mut c: SurfaceAlbedoCache, stream: [u8]) -> Vec<u32> {
+    let updated: Vec<u32> = []
+    if art.is_prepared_material(stream) {
+        let head = art.prepared_material_header(stream, stream.len()) catch {
+            e => {
+                c.left_out = .Some(e)
+                return updated
+            }
+        }
+        let side = std.num.min(head.edge, art.ALBEDO_EDGE)
+        let bytes = 4u64 * side.to_u64() * side.to_u64()
+        // Encoded maps carry small colours behind their levels. In plain ones a level is as small.
+        let at = head.end
+        if !head.format.compressed() {
+            at = head.start
+            let n = head.edge.to_u64()
+            while n > side.to_u64() {
+                at += 4u64 * n * n
+                n /= 2u64
+            }
+        }
+        if c.insert_rgba(head.slot, side, stream[at..at + bytes]) { updated.push(head.slot) }
+        return updated
+    }
+    let layers = art.parse_material_stream(stream) catch {
+        e => {
+            c.left_out = .Some(e)
+            return updated
+        }
+    }
+    for layer in layers {
+        if layer.edge > art.ALBEDO_EDGE && c.maps.contains(layer.slot) { continue }
+        let tile = art.decode_material_tile(stream, layer) catch {
+            e => {
+                c.left_out = .Some(e)
+                continue
+            }
+        }
+        if c.insert_rgba(tile.slot, tile.edge, tile.color) { updated.push(tile.slot) }
+    }
+    updated
+}
+
+pub fn SurfaceAlbedoCache.sample_triangle(c: SurfaceAlbedoCache, slot: u32, uvs: [[f32; 2]; 3]) -> Option<pe_math.Vec3> {
+    let .Some(at) = c.maps.index_of_opt(slot) else { return .None }
+    .Some(c.maps.values_view()[at].sample_triangle(uvs))
+}
+
+/// What a triangle looks like beyond its row, so that a map which arrives later can colour it
+/// without a new tree.
+@derive(Copy, Eq, Show)
+pub struct TraceSurface {
+    /// Counts from the first row of its model in a `TraceLibrary`, and in `model_rows` in a
+    /// `TraceMesh`.
+    pub row: u32
+    pub material_slot: Option<u32>
+    pub emissive_slot: Option<u32>
+    pub uvs: [[f32; 2]; 3]
+    /// The colour of its vertices and its material, without the mean of the map
+    pub base_albedo: pe_math.Vec3
+    pub fallback_average: pe_math.Vec3
+    /// Its light, without the mean of the emissive map
+    pub base_glow: pe_math.Vec3
+    pub fallback_emissive: pe_math.Vec3
+    pub two_sided: bool
+}
+
+/// The albedo and the glow as a multiple of it, by its maps where they have arrived and else by
+/// their means.
+pub fn TraceSurface.resolve(s: TraceSurface, cache: SurfaceAlbedoCache) -> (pe_math.Vec3, f32) {
+    let color: Option<pe_math.Vec3> = if s.material_slot is .Some(slot) { cache.sample_triangle(slot, s.uvs) } else { .None }
+    let albedo = s.base_albedo.mul(color ?? s.fallback_average)
+    let light: Option<pe_math.Vec3> = if s.emissive_slot is .Some(slot) { cache.sample_triangle(slot, s.uvs) } else { .None }
+    (albedo, art.ray_emission(s.base_glow.mul(light ?? s.fallback_emissive), albedo))
+}
+
+// Models and placements
+
+/// The bits of a triangle as a row holds them, by which a row finds its triangle again.
+@derive(Copy, Eq, Hash)
+priv struct TriangleBits { a: u64, b: u64, c: u64, d: u64, e: u32 }
+
+@inline priv fn bits_of_row(r: art.RayRow) -> TriangleBits {
+    let pair = |x: f32, y: f32| -> u64 { std.f32.to_bits(x).to_u64() << 32u64 | std.f32.to_bits(y).to_u64() }
+    TriangleBits {
+        a: pair(r.lo[0u64], r.lo[1u64]), b: pair(r.lo[2u64], r.hi[0u64]), c: pair(r.hi[1u64], r.hi[2u64])
+        d: pair(r.last[0u64], r.last[1u64]), e: std.f32.to_bits(r.last[2u64])
+    }
+}
+
+/// The surfaces of a model in the order of its rows, without those that no map colours. Of equal
+/// triangles the last goes to the first row.
+priv fn surfaces_by_row(model: art.RayModel, triangles: [art.RayTriangle], surfaces: [TraceSurface]) -> Vec<TraceSurface> {
+    let n = surfaces.len()
+    if n != triangles.len() { return [] }
+    let mapped = 0u64
+    for s in surfaces { if !(s.material_slot is .None && s.emissive_slot is .None) { mapped += 1u64 } }
+    if mapped == 0u64 { return [] }
+    // The last triangle with some bits, and for each triangle the one before it with the same.
+    let last: std.Map<TriangleBits, u32> = std.Map.with_capacity<TriangleBits, u32>(n)
+    let before = Vec.with_capacity<u32>(n)
+    for i in 0u64..n {
+        let key = bits_of_row(triangles[i].row())
+        let at = last.ensure(key, NO_SURFACE)
+        let tails = last.values_view_mut()
+        before.push(tails[at])
+        tails[at] = i.to_u32()
+    }
+    let out = Vec.with_capacity<TraceSurface>(mapped)
+    let j = 0u64
+    while j < model.rows.len() {
+        let count = model.rows[j].hi[3u64].to_u64()
+        for row in j + 1u64..j + 1u64 + count {
+            let .Some(at) = last.index_of_opt(bits_of_row(model.rows[row])) else { continue }
+            let tails = last.values_view_mut()
+            let from = tails[at]
+            if from == NO_SURFACE { continue }
+            tails[at] = before[from.to_u64()]
+            let s = surfaces[from.to_u64()]
+            if s.material_slot is .None && s.emissive_slot is .None { continue }
+            s.row = row.to_u32()
+            out.push(s)
+        }
+        j += 1u64 + count
+    }
+    out
+}
+
+priv const NO_SURFACE: u32 = 0xffff_ffffu32
+
+/// A model placed in the world.
+@derive(Copy, Eq, Show)
+pub struct TraceInstance {
+    /// Counts from the first model of its library, and in a `TraceMesh` in `shapes`
+    pub model: u32
+    pub world: pe_math.Mat4
+    pub tint: pe_math.Vec3
+    pub emission: f32
+    pub tag: u32
+    /// Whether it may move, hide or change its tint
+    pub dynamic: bool
+    /// Whether rays meet it
+    pub active: bool
+}
+
+/// Where an instance of the models is in a frame.
+@derive(Copy, Eq, Show)
+pub struct TraceUpdate {
+    pub slot: u32
+    pub world: pe_math.Mat4
+    pub tint: pe_math.Vec3
+    pub emission: f32
+    pub active: bool
+}
+
+/// Trees of models and their placements, within a number of rows.
+pub struct TraceLibrary {
+    pub models: Vec<art.RayModel>
+    /// For each model the surfaces that a map colours
+    pub model_surfaces: Vec<Vec<TraceSurface>>
+    pub instances: Vec<TraceInstance>
+    pub rows: u64
+    pub budget: u64
+    /// Triangles that stay with their boxes for lack of room
+    pub refused: u64
+    /// Entities of the scenery whose boxes the rows replace, in order
+    pub covered: Vec<u32>
+    /// Time spent on trees, and how many came from cooked shapes
+    pub millis: f64
+    pub cooked: u64
+}
+
+pub fn TraceLibrary.new(budget: u64) -> TraceLibrary {
+    TraceLibrary { models: [], model_surfaces: [], instances: [], rows: 0u64, budget, refused: 0u64, covered: [], millis: 0.0, cooked: 0u64 }
+}
+
+/// Keeps the tree of a model if it fits with one placement, by a cooked shape if one describes it.
+/// `surfaces` has one for each triangle, or is empty. Returns the number of the model.
+pub fn TraceLibrary.model(
+    mut l: TraceLibrary, triangles: [art.RayTriangle], surfaces: [TraceSurface], plan: Option<view art.RayPlan>,
+) -> Option<u32> {
+    l.model_within(triangles, surfaces, art.RAY_MODEL_TRIANGLES, plan)
+}
+
+priv fn TraceLibrary.model_within(
+    mut l: TraceLibrary, triangles: [art.RayTriangle], surfaces: [TraceSurface], limit: u64, plan: Option<view art.RayPlan>,
+) -> Option<u32> {
+    let n = triangles.len()
+    if n == 0u64 { return .None }
+    if n > limit || l.rows + n + art.RAY_INSTANCE_ROWS > l.budget {
+        l.refused += n
+        return .None
+    }
+    let start = std.perf.now_ns()
+    let fitted: Option<art.RayModel> = if plan is .Some(p) { art.RayModel.with_plan(triangles, p) } else { .None }
+    if !(fitted is .None) { l.cooked += 1u64 }
+    let model = match fitted { .Some(m) => m, .None => art.RayModel.build(triangles) }
+    l.millis += (std.perf.now_ns() - start).to_f64() / 1e6
+    if l.rows + model.rows.len() + art.RAY_INSTANCE_ROWS > l.budget {
+        l.refused += n
+        return .None
+    }
+    l.rows += model.rows.len()
+    l.model_surfaces.push(surfaces_by_row(model, triangles, surfaces))
+    l.models.push(model)
+    .Some((l.models.len() - 1u64).to_u32())
+}
+
+/// Places a model. Returns the number of the instance, which stays. None if there is no room or the
+/// matrix is flat.
+pub fn TraceLibrary.place(mut l: TraceLibrary, i: TraceInstance) -> Option<u32> {
+    if l.rows + art.RAY_INSTANCE_ROWS > l.budget || !mat4_finite(i.world) || std.f32.abs(mat4_determinant(i.world)) < 1e-12f32 {
+        l.refused += l.models[i.model.to_u64()].triangles
+        return .None
+    }
+    l.rows += art.RAY_INSTANCE_ROWS
+    l.instances.push(i)
+    .Some((l.instances.len() - 1u64).to_u32())
+}
+
+/// An instance that holds still and shows.
+pub fn TraceInstance.still(model: u32, world: pe_math.Mat4, tint: pe_math.Vec3, emission: f32, tag: u32) -> TraceInstance {
+    TraceInstance { model, world, tint, emission, tag, dynamic: false, active: true }
+}
+
+@inline priv fn vec4_finite(v: pe_math.Vec4) -> bool {
+    std.f32.is_finite(v.x) && std.f32.is_finite(v.y) && std.f32.is_finite(v.z) && std.f32.is_finite(v.w)
+}
+
+@inline priv fn mat4_finite(m: pe_math.Mat4) -> bool { vec4_finite(m.x_axis) && vec4_finite(m.y_axis) && vec4_finite(m.z_axis) && vec4_finite(m.w_axis) }
+
+/// In the order of steps of the Rust renderer, as a limit is compared with it.
+priv fn mat4_determinant(m: pe_math.Mat4) -> f32 {
+    let (a, b, c, d) = (m.x_axis, m.y_axis, m.z_axis, m.w_axis)
+    let a2323 = c.z * d.w - c.w * d.z
+    let a1323 = c.y * d.w - c.w * d.y
+    let a1223 = c.y * d.z - c.z * d.y
+    let a0323 = c.x * d.w - c.w * d.x
+    let a0223 = c.x * d.z - c.z * d.x
+    let a0123 = c.x * d.y - c.y * d.x
+    a.x * (b.y * a2323 - b.z * a1323 + b.w * a1223) - a.y * (b.x * a2323 - b.z * a0323 + b.w * a0223)
+        + a.z * (b.x * a1323 - b.y * a0323 + b.w * a0123) - a.w * (b.x * a1223 - b.y * a0223 + b.z * a0123)
+}
+
+// The rows of a level
+
+/// The surfaces that use a material slot, and how many of them it colours. The others only glow by
+/// it.
+priv struct SlotUse { surfaces: Vec<u32>, coloured: u64 }
+
+/// One model of a `TraceMesh`. Its rows go from `first` up to `end` in `rows`, and in the buffer on
+/// the card from `at` up to `until`.
+@derive(Copy, Eq, Show)
+pub struct TraceShape {
+    pub first: u32
+    pub end: u32
+    pub bounds: art.RayBox
+    pub at: u32
+    pub until: u32
+}
+
+/// Rows for the buffer of the boxes, with the tree of instances first.
+pub struct TraceMesh {
+    /// All rows for the first upload. The owner may empty it then.
+    pub rows: Vec<art.RayRow>
+    /// The rows of the models, kept so that a map that arrives can colour them
+    pub model_rows: Vec<art.RayRow>
+    /// Rows of the tree of instances that a ray walks
+    pub tree: u32
+    /// Rows kept free for that tree. The models begin behind them, so that they never shift.
+    pub tree_capacity: u32
+    /// The place in `placed` of the first instance of the last library, whose slots updates name
+    pub visual_offset: u64
+    pub dynamic_instances: u64
+    pub triangles: u64
+    pub textured_triangles: u64
+    pub refused: u64
+    pub millis: f64
+    pub cooked: u64
+    /// Entities of the scenery whose boxes the rows replace, in order
+    pub covered: Vec<u32>
+    pub shapes: Vec<TraceShape>
+    pub placed: Vec<TraceInstance>
+    /// The tree of instances, the number of each placement in it if it shows, and the placements
+    /// that the last updates changed
+    priv top: art.RayInstances
+    priv rank: Vec<u32>
+    priv moved: Vec<u32>
+    priv planted: Vec<art.RayPlacement>
+    /// What maps colour, with rows of `model_rows`
+    pub surfaces: Vec<TraceSurface>
+    priv uses: std.Map<u32, SlotUse>
+}
+
+/// A mesh that no ray meets.
+pub fn TraceMesh.empty() -> TraceMesh {
+    TraceMesh {
+        rows: [], model_rows: [], tree: 0u32, tree_capacity: 0u32, visual_offset: 0u64, dynamic_instances: 0u64
+        triangles: 0u64, textured_triangles: 0u64, refused: 0u64, millis: 0.0, cooked: 0u64, covered: []
+        shapes: [], placed: [], top: art.RayInstances.new(), rank: [], moved: [], planted: [], surfaces: []
+        uses: std.Map.new<u32, SlotUse>()
+    }
+}
+
+@inline priv fn TraceInstance.placement(p: TraceInstance, shape: TraceShape) -> art.RayPlacement {
+    art.RayPlacement {
+        world: p.world, bounds: shape.bounds.transform(p.world), model: shape.at, end: shape.until
+        tint: p.tint, emission: p.emission, tag: p.tag
+    }
+}
+
+@inline priv fn vec4_near(a: pe_math.Vec4, b: pe_math.Vec4) -> bool {
+    !(std.f32.abs(a.x - b.x) > 1e-5f32) && !(std.f32.abs(a.y - b.y) > 1e-5f32) && !(std.f32.abs(a.z - b.z) > 1e-5f32) && !(std.f32.abs(a.w - b.w) > 1e-5f32)
+}
+
+/// Whether an instance that shows looks as an update says.
+@inline priv fn TraceInstance.stays(p: TraceInstance, u: TraceUpdate) -> bool {
+    vec4_near(p.world.w_axis, u.world.w_axis) && vec4_near(p.world.x_axis, u.world.x_axis)
+        && vec4_near(p.world.y_axis, u.world.y_axis) && vec4_near(p.world.z_axis, u.world.z_axis)
+        && p.tint.sub(u.tint).abs().max_element() <= 1e-4f32 && std.f32.abs(p.emission - u.emission) <= 1e-4f32
+}
+
+/// Whether rays can meet something with this matrix.
+@inline priv fn stands_up(m: pe_math.Mat4) -> bool {
+    let (x, y, z) = (m.x_axis, m.y_axis, m.z_axis)
+    let axes = pe_math.Mat3.from_cols(pe_math.vec3(x.x, x.y, x.z), pe_math.vec3(y.x, y.y, y.z), pe_math.vec3(z.x, z.y, z.z))
+    mat4_finite(m) && std.f32.abs(axes.determinant()) >= 1e-12f32
+}
+
+/// Brings the tree of instances up to date with those that moved, hid, showed or changed their
+/// tint. The models keep their rows. Returns whether the tree changed, so that `tree_rows` have to
+/// go to the buffer at `base`.
+pub fn TraceMesh.refit_instances(mut m: TraceMesh, base: u32, updates: [TraceUpdate]) -> bool {
+    if updates.is_empty() || m.placed.is_empty() { return false }
+    m.moved.clear()
+    // What shows or hides needs a new tree, what moves only new boxes.
+    let anew = m.top.base != base || m.rank.len() != m.placed.len()
+    for i in 0u64..updates.len() {
+        let at = m.visual_offset + updates[i].slot.to_u64()
+        if at >= m.placed.len() { continue }
+        let valid = updates[i].active && stands_up(updates[i].world)
+        if m.placed[at].active == valid && (!valid || m.placed[at].stays(updates[i])) { continue }
+        anew = anew || m.placed[at].active != valid
+        m.placed[at].active = valid
+        if valid {
+            m.placed[at].world = updates[i].world
+            m.placed[at].tint = updates[i].tint
+            m.placed[at].emission = updates[i].emission
+        }
+        m.moved.push(at.to_u32())
+    }
+    if m.moved.is_empty() { return false }
+    if !anew {
+        for i in 0u64..m.moved.len() {
+            let at = m.moved[i].to_u64()
+            let p = m.placed[at].placement(m.shapes[m.placed[at].model.to_u64()])
+            m.top.put(m.rank[at].to_u64(), p)
+        }
+        anew = !m.top.fit()
+    }
+    if anew { m.plant(base) }
+    m.tree = m.top.rows.len().to_u32()
+    if !m.rows.is_empty() { for i in 0u64..m.top.rows.len() { m.rows[i] = m.top.rows[i] } }
+    true
+}
+
+/// The rows of the tree of instances.
+pub fn TraceMesh.tree_rows(m: TraceMesh) -> [art.RayRow] { m.top.rows.view_of() }
+
+/// Builds the tree over the placements that show.
+priv fn TraceMesh.plant(mut m: TraceMesh, base: u32) {
+    m.planted.clear()
+    m.planted.reserve(m.placed.len())
+    m.rank.clear()
+    m.rank.reserve(m.placed.len())
+    for i in 0u64..m.placed.len() {
+        m.rank.push(m.planted.len().to_u32())
+        if m.placed[i].active { m.planted.push(m.placed[i].placement(m.shapes[m.placed[i].model.to_u64()])) }
+    }
+    m.top.plant(m.planted, base)
+}
+
+/// Paints a triangle anew. Returns whether its row changed.
+priv fn TraceMesh.paint(mut m: TraceMesh, row: u64, albedo: pe_math.Vec3, emission: f32, two_sided: bool) -> bool {
+    if row >= m.model_rows.len() { return false }
+    let old = m.model_rows[row]
+    let new = old
+    new.paint(albedo, emission, two_sided)
+    if new.lo[3u64] == old.lo[3u64] && new.hi[3u64] == old.hi[3u64] && new.last[3u64] == old.last[3u64] { return false }
+    m.model_rows[row] = new
+    let at = m.tree_capacity.to_u64() + row
+    if at < m.rows.len() { m.rows[at] = new }
+    true
+}
+
+/// Colours the triangles by the maps that have arrived. Returns how many changed in `model_rows`.
+pub fn TraceMesh.apply_albedo_cache(mut m: TraceMesh, cache: SurfaceAlbedoCache) -> u64 {
+    if m.surfaces.is_empty() || m.model_rows.is_empty() || cache.is_empty() { return 0u64 }
+    let updated = 0u64
+    for i in 0u64..m.surfaces.len() {
+        let s = m.surfaces[i]
+        let (albedo, emission) = s.resolve(cache)
+        if m.paint(s.row.to_u64(), albedo, emission, s.two_sided) { updated += 1u64 }
+    }
+    m.count_textured(cache)
+    updated
+}
+
+/// The same after maps arrived for `slots` alone. Returns the places in `shapes` of the models with
+/// a changed row, in order.
+pub fn TraceMesh.apply_albedo_slots(mut m: TraceMesh, cache: SurfaceAlbedoCache, slots: [u32]) -> Vec<u32> {
+    let changed: Vec<u32> = []
+    if m.surfaces.is_empty() || m.model_rows.is_empty() || cache.is_empty() { return changed }
+    for slot in slots {
+        let .Some(use) = m.uses.index_of_opt(slot) else { continue }
+        for k in 0u64..m.uses.values_view()[use].surfaces.len() {
+            let s = m.surfaces[m.uses.values_view()[use].surfaces[k].to_u64()]
+            let (albedo, emission) = s.resolve(cache)
+            if !m.paint(s.row.to_u64(), albedo, emission, s.two_sided) { continue }
+            let shape = m.shape_at(m.tree_capacity + s.row)
+            if changed.is_empty() || changed[changed.len() - 1u64] != shape { changed.push(shape) }
+        }
+    }
+    changed.sort_unstable()
+    changed.dedup()
+    m.count_textured(cache)
+    changed
+}
+
+/// The model that a row belongs to.
+priv fn TraceMesh.shape_at(m: TraceMesh, row: u32) -> u32 {
+    let (low, high) = (0u64, m.shapes.len())
+    while low < high {
+        let middle = (low + high) / 2u64
+        if m.shapes[middle].first <= row { low = middle + 1u64 } else { high = middle }
+    }
+    (low - 1u64).to_u32()
+}
+
+priv fn TraceMesh.count_textured(mut m: TraceMesh, cache: SurfaceAlbedoCache) {
+    let n = 0u64
+    let (slots, uses) = (m.uses.keys_view(), m.uses.values_view())
+    for i in 0u64..slots.len() { if cache.has(slots[i]) { n += uses[i].coloured } }
+    m.textured_triangles = n
+}
+
+/// Paints the triangles for which `hook` has an albedo and a glow. Returns how many changed.
+pub fn TraceMesh.update_surface_radiance(mut m: TraceMesh, hook: |TraceSurface| -> Option<(pe_math.Vec3, f32)>) -> u64 {
+    let updated = 0u64
+    for i in 0u64..m.surfaces.len() {
+        let s = m.surfaces[i]
+        let .Some(look) = hook(s) else { continue }
+        if m.paint(s.row.to_u64(), look.0, look.1, s.two_sided) { updated += 1u64 }
+    }
+    updated
+}
+
+/// Neighbours in an ordered list of shapes, joined from the first up to the one after the last, so
+/// that each run is one write.
+pub fn trace_runs(shapes: [u32]) -> Vec<[u32; 2]> {
+    let out: Vec<[u32; 2]> = []
+    for s in shapes {
+        let n = out.len()
+        if n > 0u64 && out[n - 1u64][1u64] == s { out[n - 1u64][1u64] = s + 1u32 } else { out.push([s, s + 1u32]) }
+    }
+    out
+}
+
+/// Lays out libraries from the row `base` of the buffer: the tree of instances, then every model
+/// with its escapes counted from there.
+pub fn assemble_trace(parts: [view TraceLibrary], base: u32) -> TraceMesh {
+    let m = TraceMesh.empty()
+    let (count, models, rows, mapped) = (0u64, 0u64, 0u64, 0u64)
+    for p in 0u64..parts.len() {
+        if p + 1u64 == parts.len() { m.visual_offset = count }
+        count += parts[p].instances.len()
+        models += parts[p].models.len()
+        for i in 0u64..parts[p].models.len() {
+            rows += parts[p].models[i].rows.len()
+            mapped += parts[p].model_surfaces[i].len()
+        }
+        m.refused += parts[p].refused
+        m.millis += parts[p].millis
+        m.cooked += parts[p].cooked
+        m.covered.append_copy(parts[p].covered)
+    }
+    m.covered.sort_unstable()
+    m.covered.dedup()
+    if count == 0u64 { return m }
+    m.tree_capacity = (4u64 * count - 1u64).to_u32()
+    m.model_rows.reserve(rows)
+    m.shapes.reserve(models)
+    m.placed.reserve(count)
+    m.moved.reserve(count)
+    m.surfaces.reserve(mapped)
+    for p in 0u64..parts.len() {
+        let before = m.shapes.len().to_u32()
+        for i in 0u64..parts[p].models.len() {
+            let from = m.model_rows.len()
+            let first = m.tree_capacity + from.to_u32()
+            m.model_rows.append_copy(parts[p].models[i].rows)
+            art.rebase_rays(mut m.model_rows, from, base + first)
+            let end = m.tree_capacity + m.model_rows.len().to_u32()
+            m.shapes.push(TraceShape { first, end, bounds: parts[p].models[i].bounds(), at: base + first, until: base + end })
+            for k in 0u64..parts[p].model_surfaces[i].len() {
+                let s = parts[p].model_surfaces[i][k]
+                s.row += from.to_u32()
+                m.surfaces.push(s)
+            }
+            m.triangles += parts[p].models[i].triangles
+        }
+        for i in 0u64..parts[p].instances.len() {
+            let placed = parts[p].instances[i]
+            placed.model += before
+            if placed.dynamic { m.dynamic_instances += 1u64 }
+            m.placed.push(placed)
+        }
+    }
+    m.plant(base)
+    m.tree = m.top.rows.len().to_u32()
+    m.rows.reserve(m.tree_capacity.to_u64() + rows)
+    m.rows.append_copy(m.top.rows)
+    while m.rows.len() < m.tree_capacity.to_u64() { m.rows.push(art.RayRow.zero()) }
+    m.rows.append_copy(m.model_rows)
+    m.find_uses()
+    m
+}
+
+priv fn TraceMesh.find_uses(mut m: TraceMesh) {
+    for i in 0u64..m.surfaces.len() {
+        let (color, light) = (m.surfaces[i].material_slot, m.surfaces[i].emissive_slot)
+        if color is .Some(slot) { note_use(mut m.uses, slot, i, true) }
+        if light is .Some(slot) { if light != color { note_use(mut m.uses, slot, i, false) } }
+    }
+}
+
+priv fn note_use(mut uses: std.Map<u32, SlotUse>, slot: u32, surface: u64, colours: bool) {
+    let at = if uses.index_of_opt(slot) is .Some(at) { at } else { uses.ensure(slot, SlotUse { surfaces: [], coloured: 0u64 }) }
+    let found = uses.values_view_mut()
+    found[at].surfaces.push(surface.to_u32())
+    if colours { found[at].coloured += 1u64 }
+}
+
+/// Fixed scenery of the page that is always there as one model in the world. The boxes of the
+/// entities in it are covered.
+pub fn scenery_library(g: art.Geometry, cooked: art.RayCooked, budget: u64) -> TraceLibrary {
+    let l = TraceLibrary.new(budget)
+    if budget == 0u64 { return l }
+    let found = art.scenery_rays(g, budget)
+    l.refused = found.refused
+    let plan: Option<view art.RayPlan> = if cooked.scenery is .Some(p) { .Some(p) } else { .None }
+    let .Some(model) = l.model_within(found.triangles, [], std.u64.MAX, plan) else { return l }
+    let whole = TraceInstance.still(model, pe_math.Mat4.identity(), pe_math.Vec3.one(), 0.0f32, 0u32)
+    if !(l.place(whole) is .None) { l.covered = std.mem.take(mut found.tags) }
+    l
+}
+
+/// What stands in the report of a frame about the rows in the buffer, as JSON. `rows` are those that
+/// went there, and `reason` says why there are none.
+pub fn TraceMesh.summary(m: TraceMesh, rows: u64, capacity: u64, compact: bool, reason: Option<str>, refits: u64) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("available", rows > 0u64 && m.tree > 0u32)
+    w.field_f64("buildMs", std.f64.round(m.millis * 100.0) / 100.0)
+    w.field_u64("bytes", rows * art.RAY_ROW_BYTES)
+    w.field_u64("capacityRows", capacity)
+    w.field_u64("cookedTrees", m.cooked)
+    w.field_u64("coveredScenery", m.covered.len())
+    w.field_u64("dynamicInstances", m.dynamic_instances)
+    w.field_u64("instances", m.placed.len())
+    w.field_u64("models", m.shapes.len())
+    w.field_u64("refusedTriangles", m.refused)
+    w.field_str("representation", "two-level triangle hierarchy with dynamic TLAS refit")
+    w.field_u64("rowBudget", if compact { 0u64 } else { art.RAY_MODEL_ROWS + art.RAY_SCENERY_ROWS })
+    w.field_u64("rows", rows)
+    w.field_str("source", "resident coarse geometry of static, static-body, and rigid moving opaque model parts and scenery")
+    w.field_u64("texturedTriangles", m.textured_triangles)
+    w.field_u64("tlasRefits", refits)
+    w.field_u64("triangles", m.triangles)
+    if reason is .Some(r) { w.field_str("unavailable", r) } else if compact { w.field_str("unavailable", "The compact profile traces box proxies.") }
+    w.end_object()
+    w.finish()
+}
