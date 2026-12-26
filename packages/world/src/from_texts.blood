@@ -25,8 +25,6 @@ pub fn ProjectTexts.new(game: str) -> ProjectTexts {
 pub struct Reading {
     pub project: Project
     pub issues: Vec<Issue>
-    /// `components.Body` of each entity as it stands in the scene, by ID.
-    pub bodies: pe_codec.SortedMap<str>
     /// The materials that the project writes itself
     pub library: MaterialLibrary
 }
@@ -39,17 +37,16 @@ pub fn Project.from_texts(texts: ProjectTexts) -> Result<Project, Vec<Issue>> {
 
 pub fn read_project(texts: ProjectTexts) -> Reading {
     let issues = Vec.new<Issue>()
-    let bodies = pe_codec.SortedMap.new<str>()
     let .Some(f) = Fields.of_text(texts.game, "game", mut issues) else {
         // Nothing else means anything without it
-        return Reading { project: Project.new(Game.default("", ""), SceneData.new("")), issues: move issues, bodies: move bodies, library: MaterialLibrary {} }
+        return Reading { project: Project.new(Game.default("", ""), SceneData.new("")), issues: move issues, library: MaterialLibrary {} }
     }
     let g = read_game(move f, mut issues)
     let scene = match texts.scenes.get_view(g.scene) {
         .Some(text) => {
             let path = "scenes/${g.scene}"
             match move Fields.of_text(text, path, mut issues) {
-                .Some(f) => read_scene(move f, mut bodies, mut issues)
+                .Some(f) => read_scene(move f, mut issues)
                 .None => SceneData.new(g.scene)
             }
         }
@@ -69,28 +66,27 @@ pub fn read_project(texts: ProjectTexts) -> Reading {
     project.ui = texts.ui.clone()
     read_assets(texts.assets, false, mut project.assets, mut issues)
     project.checked(MaterialLibrary {}, mut issues)
-    Reading { project: move project, issues: move issues, bodies: move bodies, library: MaterialLibrary {} }
+    Reading { project: move project, issues: move issues, library: MaterialLibrary {} }
 }
 
 /// The project of an export from its `world.json`, one text with all that takes part in a run. Its
 /// surfaces have `surface` only if the settings are there too.
 pub fn read_world(text: str) -> Reading {
     let issues = Vec.new<Issue>()
-    let bodies = pe_codec.SortedMap.new<str>()
     let project = Project.new(Game.default("", ""), SceneData.new(""))
     let .Some(f) = Fields.of_text(text, "world", mut issues) else {
-        return Reading { project: move project, issues: move issues, bodies: move bodies, library: MaterialLibrary {} }
+        return Reading { project: move project, issues: move issues, library: MaterialLibrary {} }
     }
     f.needs(["game", "scene"])
     if f.object("game") is .Some(g) { project.game = read_game(move g, mut issues) }
-    if f.object("scene") is .Some(s) { project.scene = read_scene(move s, mut bodies, mut issues) }
+    if f.object("scene") is .Some(s) { project.scene = read_scene(move s, mut issues) }
     project.scripts = f.named_texts("scripts")
     read_assets(f.raw_texts("assets"), true, mut project.assets, mut issues)
     let library = MaterialLibrary.from_texts(f.raw_texts("materialFunctions"), f.raw_texts("materials"), f.raw_texts("materialInstances"), mut issues)
     project.checked(library, mut issues)
     // The interface has a file of its own there.
     f.end(["routes", "kits", "ui"], mut issues)
-    Reading { project: move project, issues: move issues, bodies: move bodies, library: move library }
+    Reading { project: move project, issues: move issues, library: move library }
 }
 
 /// What concerns the scene as a whole, and what it takes from elsewhere.
@@ -399,7 +395,7 @@ priv fn read_terrain(move f: Fields, mut issues: Vec<Issue>) -> Terrain {
     t
 }
 
-priv fn read_scene(move f: Fields, mut bodies: pe_codec.SortedMap<str>, mut issues: Vec<Issue>) -> SceneData {
+priv fn read_scene(move f: Fields, mut issues: Vec<Issue>) -> SceneData {
     f.needs(["schema", "scene", "entities"])
     let s = SceneData.new(f.text("scene", ""))
     s.schema = f.count("schema", ENGINE_API)
@@ -410,16 +406,17 @@ priv fn read_scene(move f: Fields, mut bodies: pe_codec.SortedMap<str>, mut issu
     for i in 0u64..items.len() {
         let v = std.mem.replace(mut items[i], std.json.Value.Null)
         if Fields.of(move v, "${f.path}[${i}]", mut f.found) is .Some(e) {
-            s.entities.push(read_entity(move e, f.path, mut bodies, mut f.found))
+            s.entities.push(read_entity(move e, f.path, mut f.found))
         }
     }
     check_parents(s, f.path, mut f.found)
+    check_bodies(s, f.path, mut f.found)
     f.path = move base
     f.end(["prefabs", "recipes", "instances"], mut issues)
     s
 }
 
-priv fn read_entity(move f: Fields, list: str, mut bodies: pe_codec.SortedMap<str>, mut issues: Vec<Issue>) -> Entity {
+priv fn read_entity(move f: Fields, list: str, mut issues: Vec<Issue>) -> Entity {
     f.needs(["id", "name", "components"])
     let named = f.has("id")
     let id = f.text("id", "")
@@ -428,12 +425,12 @@ priv fn read_entity(move f: Fields, list: str, mut bodies: pe_codec.SortedMap<st
     let e = Entity.new(id, f.text("name", ""))
     e.parent = f.maybe_text("parent")
     e.tags = f.texts("tags")
-    if f.object("components") is .Some(c) { read_components(move c, mut e, mut bodies, mut f.found) }
+    if f.object("components") is .Some(c) { read_components(move c, mut e, mut f.found) }
     f.end([], mut issues)
     e
 }
 
-priv fn read_components(move c: Fields, mut e: Entity, mut bodies: pe_codec.SortedMap<str>, mut issues: Vec<Issue>) {
+priv fn read_components(move c: Fields, mut e: Entity, mut issues: Vec<Issue>) {
     if c.object("Transform") is .Some(t) {
         e.transform.translation = t.triple("translation", e.transform.translation)
         e.transform.rotation = t.unit("rotation", e.transform.rotation, 0.001f32)
@@ -451,8 +448,7 @@ priv fn read_components(move c: Fields, mut e: Entity, mut bodies: pe_codec.Sort
     if c.object("Light") is .Some(l) { e.light = .Some(read_light(move l, mut c.found)) }
     if c.object("Camera") is .Some(v) { e.camera = .Some(read_camera(move v, mut c.found)) }
     if c.maybe("Body") is .Some(v) {
-        let _ = bodies.insert(e.id.clone(), std.json.encode<std.json.Value>(v))
-        c.issue("Body", "this version cannot read it yet")
+        e.body = Body.from_json(move v, "${c.path}.Body", mut c.found)
     }
     e.plugin_data = c.raw_texts("PluginData")
     e.custom_json = c.raw_texts("Custom")
@@ -700,6 +696,24 @@ priv fn read_camera(move f: Fields, mut issues: Vec<Issue>) -> CameraSpec {
     if f.object("optics") is .Some(o) { c.optics = .Some(read_lens(move o, c.fov, mut f.found)) }
     f.end(["viewmodelFov", "viewmodelNearMeters", "viewmodel"], mut issues)
     c
+}
+
+/// What the bodies of a scene need from each other: nothing moves a child but its parent, and `ccd`
+/// is not there yet.
+priv fn check_bodies(s: SceneData, path: str, mut issues: Vec<Issue>) {
+    let felt = false
+    for i in 0u64..s.entities.len() {
+        if s.entities[i].body is .Some(b) { if b.feels_contacts() { felt = true } }
+    }
+    for i in 0u64..s.entities.len() {
+        let e = s.entities[i]
+        if e.body is .Some(b) {
+            if !(e.parent is .None) && !(b.kind is .Static) {
+                issues.push(Issue { path: "${path}.${e.id}.components.Body", message: "Body belongs on scene roots" })
+            }
+            if b.ccd && felt { issues.push(Issue { path: "${path}.${e.id}.components.Body.ccd", message: CCD_LATER.clone() }) }
+        }
+    }
 }
 
 /// Every ID once, every parent there and of unit scale, and no way up that comes back to itself.
