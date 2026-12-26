@@ -1,0 +1,370 @@
+/// The ocean as a plugin of a game's world: what it reads from the project, what it does in a tick and
+/// what others can ask it (`impl SimPlugin for OceanPlugin` in Rust). The sea itself is `OceanState`.
+namespace pe_ocean
+
+pub struct SimState {
+    pub ocean: OceanState
+}
+
+@derive(Copy)
+pub struct Sim<O> {}
+
+// --- The bodies of the game, as the calculations see them
+
+priv fn part_of_mesh(vertices: [[f32; 3]], triangles: [[u16; 3]]) -> ConvexPart {
+    let vs = Vec.with_capacity<[f32; 3]>(vertices.len())
+    for i in 0u64..vertices.len() { vs.push(vertices[i]) }
+    let ts = Vec.with_capacity<[u32; 3]>(triangles.len())
+    for i in 0u64..triangles.len() {
+        let t = triangles[i]
+        ts.push([t[0u64].to_u32(), t[1u64].to_u32(), t[2u64].to_u32()])
+    }
+    ConvexPart { vertices: move vs, triangles: move ts }
+}
+
+/// `floats` is for a hull or a piece. Only for those the triangles are copied: a wake needs the corners of
+/// a solid and nothing of a mesh, a dry box neither.
+priv fn shape_in_water(shape: world.Shape, floats: bool) -> HydroShape {
+    match shape {
+        .Sphere { radius } => .Sphere { radius }
+        .Box { half_extents } => .Box { half_extents }
+        .Capsule { radius, half_height } => .Capsule { radius, half_height }
+        .Mesh { vertices, triangles } => {
+            let part = if floats { part_of_mesh(vertices.view_of(), triangles.view_of()) }
+                else { ConvexPart { vertices: Vec.new<[f32; 3]>(), triangles: Vec.new<[u32; 3]>() } }
+            .Mesh { part: move part }
+        }
+        .Convex { vertices, triangles } => .Convex { part: solid_part(vertices.view_of(), triangles.view_of(), floats) }
+        .Compound { parts } => {
+            let all = Vec.with_capacity<ConvexPart>(parts.len())
+            for i in 0u64..parts.len() {
+                // Its parts are convex solids and nothing else
+                if parts[i] is .Convex { vertices, triangles } { all.push(solid_part(vertices.view_of(), triangles.view_of(), floats)) }
+            }
+            .Compound { parts: move all }
+        }
+    }
+}
+
+priv fn solid_part(vertices: [[f32; 3]], triangles: [[u16; 3]], floats: bool) -> ConvexPart {
+    if floats { part_of_mesh(vertices, triangles) } else { part_of_mesh(vertices, []) }
+}
+
+priv fn HydroWorld.take(mut w: HydroWorld, e: world.BodyEntry, floats: bool) {
+    let leaves_wake = !e.pose.sleeping && !e.body.sensor
+    let mass = e.body.mass
+    let moments: [f32; 3] = [e.moments.x.to_f32(), e.moments.y.to_f32(), e.moments.z.to_f32()]
+    w.insert(HydroBody {
+        id: e.id.clone()
+        kind: match e.body.kind { .Static => .Static, .Dynamic => .Dynamic, .Kinematic => .Kinematic }
+        enabled: e.pose.enabled
+        mass
+        inv_mass: if mass > 0.0f32 { 1.0f32 / mass } else { 0.0f32 }
+        inertia_diag: moments
+        // Only the bodies of the tests are pushed here. Those of a game are the matter of its physics.
+        inv_inertia_diag: [0.0f32, 0.0f32, 0.0f32]
+        translation: e.pose.translation
+        rotation: e.pose.rotation
+        linear_velocity: e.pose.velocity
+        angular_velocity: e.pose.angular_velocity
+        gravity_scale: e.body.gravity_scale
+        center_of_mass: e.body.center_of_mass
+        inertia_orientation: match e.principal { .Some(q) => q, .None => [0.0f32, 0.0f32, 0.0f32, 1.0f32] }
+        buoyancy: if leaves_wake { e.body.buoyancy } else { 0.0f32 }
+        linear_damping: e.body.linear_damping
+        angular_damping: e.body.angular_damping
+        can_sleep: e.body.can_sleep
+        shape: shape_in_water(e.body.shape, floats)
+        pending_impulse: [0.0f32, 0.0f32, 0.0f32]
+        pending_ang_impulse: [0.0f32, 0.0f32, 0.0f32]
+    })
+}
+
+priv fn HydroWorld.take_named(mut w: HydroWorld, physics: world.Physics, id: str, floats: bool) {
+    let .Some(number) = physics.body_ref(id) else { return }
+    let .Some(entry) = physics.body_at(number) else { return }
+    w.take(entry, floats)
+}
+
+/// The bodies that matter to the ocean now: hulls and pieces, those that a dry box follows, and in a
+/// lake or a river all that float and move, for their wakes.
+pub fn OceanState.bodies_of(s: OceanState, physics: world.Physics) -> HydroWorld {
+    let out = HydroWorld.new()
+    if s.spectral_active {
+        for i in 0u64..s.hulls.len() {
+            if s.hulls.key_at(i) is .Some(id) { out.take_named(physics, id, true) }
+        }
+        for i in 0u64..s.pieces.len() {
+            if s.pieces.key_at(i) is .Some(id) { out.take_named(physics, id, true) }
+        }
+    }
+    for i in 0u64..s.config.dry.len() {
+        if s.config.dry[i].follow is .Some(id) && !out.has(id) { out.take_named(physics, id, false) }
+    }
+    if s.compiled_hydrology.configured {
+        for i in 0u64..physics.ref_count() {
+            let .Some(number) = physics.ref_at(i) else { continue }
+            let .Some(entry) = physics.body_at(number) else { continue }
+            if entry.body.buoyancy <= 0.0f32 || !entry.pose.enabled || entry.pose.sleeping || entry.body.sensor { continue }
+            if (entry.body.kind is .Static) || out.has(entry.id) { continue }
+            out.take(entry, false)
+        }
+    }
+    out
+}
+
+/// Puts the rocks where their bodies are, or their pictures if they have none.
+priv fn OceanState.place_rocks(mut s: OceanState, physics: world.Physics, poses: world.Poses) {
+    let ids = s.rocks.keys_cloned()
+    for i in 0u64..ids.len() {
+        let id = ids[i]
+        let place: Option<[f32; 3]> = match physics.pose(id) {
+            .Some(p) => .Some(p.translation)
+            .None => match poses.get_view(id) { .Some(p) => .Some(p.at.translation), .None => .None }
+        }
+        let .Some(at) = place else { continue }
+        let .Some(rock) = s.rocks.get_cloned(id) else { continue }
+        rock.position = at
+        let _ = s.rocks.insert(id.clone(), rock)
+    }
+}
+
+/// Takes the dry boxes, the wakes and the hulls from the bodies as they are now, and answers with the
+/// numbers of the hulls' names.
+priv fn OceanState.read_bodies(mut s: OceanState, physics: world.Physics, tick: u32) -> Vec<u64> {
+    let bodies = s.bodies_of(physics)
+    s.watch_bodies(bodies, tick)
+    if !s.spectral_active { return Vec.new<u64>() }
+    let (keys, owners) = hydro_refresh(mut s.hull_packet, bodies, s.hulls)
+    s.hull_owners = move owners
+    move keys
+}
+
+// --- What the project says
+
+priv fn component_text(e: world.Entity, name: str) -> Option<str> { e.plugin_data.get_cloned("ocean.${name}") }
+
+/// Whether the settings are there and not `false`
+priv fn ocean_wanted(project: world.Project) -> bool {
+    match project.game.plugin_configs.get_view("ocean") { .Some(text) => text.trim() != "false", .None => false }
+}
+
+priv fn OceanConfig.check_owners(c: OceanConfig, project: world.Project) fails { OceanError } {
+    for i in 0u64..c.dry.len() {
+        let .Some(id) = c.dry[i].follow else { continue }
+        let has_body = match project.find_entity(id) { .Some(k) => project.scene.entities[k].body is .Some(_), .None => false }
+        if !has_body { fail ocean_err("hydrology deck requires Body ${id}") }
+    }
+}
+
+priv fn tell_issue(mut issues: Vec<world.Issue>, path: str, message: str) {
+    issues.push(world.Issue { path: path.clone(), message: message.clone() })
+}
+
+priv fn ocean_issues(project: world.Project) -> Vec<world.Issue> {
+    let out = Vec.new<world.Issue>()
+    if ocean_wanted(project) {
+        let text = match project.game.plugin_configs.get_cloned("ocean") { .Some(t) => t, .None => "null" }
+        match try OceanConfig.from_json_str(text) {
+            .Ok(config) => {
+                if (try config.validate()) is .Err(e) { tell_issue(mut out, "game.pluginConfigs.ocean", e.message) }
+                if (try config.check_owners(project)) is .Err(e) { tell_issue(mut out, "game.pluginConfigs.ocean.dry", e.message) }
+            }
+            .Err(e) => tell_issue(mut out, "game.pluginConfigs.ocean", e.message)
+        }
+    }
+    let hulls = 0u64
+    let pieces = 0u64
+    let rocks = 0u64
+    for i in 0u64..project.scene.entities.len() {
+        let e = project.scene.entities[i]
+        let at = "scene.entities.${e.id}.components"
+        let hull = component_text(e, "Hull")
+        let piece = component_text(e, "Piece")
+        if (hull is .Some(_)) && (piece is .Some(_)) {
+            tell_issue(mut out, at, "entity ${e.id} cannot have both ocean.Hull and ocean.Piece")
+        }
+        if hull is .Some(text) {
+            hulls += 1u64
+            if (try HullComponent.from_json(text)) is .Err(why) { tell_issue(mut out, "${at}.PluginData.ocean.Hull", why.message) }
+        }
+        if piece is .Some(text) {
+            pieces += 1u64
+            if (try PieceComponent.from_json(text)) is .Err(why) { tell_issue(mut out, "${at}.PluginData.ocean.Piece", why.message) }
+        }
+        if component_text(e, "PieceParts") is .Some(text) {
+            if (try PiecePartsComponent.from_json(text)) is .Err(why) { tell_issue(mut out, "${at}.PluginData.ocean.PieceParts", why.message) }
+        }
+        if component_text(e, "Rock") is .Some(text) {
+            rocks += 1u64
+            if (try RockComponent.from_json(text)) is .Err(why) { tell_issue(mut out, "${at}.PluginData.ocean.Rock", why.message) }
+        }
+    }
+    for (name, n) in [("Hull", hulls), ("Piece", pieces), ("Rock", rocks)] {
+        if n > MAX_SAFE_COUNT {
+            tell_issue(mut out, "scene.entities", "ocean supports at most ${MAX_SAFE_COUNT} ${name} entities (found ${n})")
+        }
+    }
+    out
+}
+
+pub fn OceanState.from_project(
+    project: world.Project, config: OceanConfig, seed: u32, terrain: world.Terrain,
+) -> OceanState fails { OceanError } {
+    config.check_owners(project)?
+    let s = OceanState.new(TerrainSurface.of_land(terrain), config, seed, project.game.environment.water_y, .None)?
+    for i in 0u64..project.scene.entities.len() {
+        let e = project.scene.entities[i]
+        if component_text(e, "Hull") is .Some(text) { s.add_hull(e.id, HullComponent.from_json(text)?)? }
+        if component_text(e, "Piece") is .Some(text) { s.add_piece(e.id, PieceComponent.from_json(text)?, .None)? }
+        // Its own component, also where there is no piece
+        if component_text(e, "PieceParts") is .Some(text) {
+            let _ = s.piece_parts.insert(e.id.clone(), PiecePartsComponent.from_json(text)?)
+        }
+        if component_text(e, "Rock") is .Some(text) {
+            let rock = RockEntry { config: RockComponent.from_json(text)?, position: project.position_on_ground(e, terrain) }
+            let _ = s.rocks.insert(e.id.clone(), rock)
+        }
+    }
+    s.rebuild_derived(.None)
+    s
+}
+
+// --- The plugin
+
+impl pe_plugin.PluginState for SimState {
+    fn snapshot(s: SimState) -> Vec<u8> { pe_plugin.PluginState.snapshot(s.ocean) }
+
+    fn restore(mut s: SimState, bytes: [u8]) fails { pe_plugin.PluginError } {
+        pe_plugin.PluginState.restore(mut s.ocean, bytes)?
+    }
+}
+
+impl world.PluginServices for SimState {
+    fn has_water(_s: SimState) -> bool { true }
+
+    fn water(s: SimState, point: pe_math.Vec3, seconds: f32) -> Option<pe_plugin.WaterSurfaceSample> {
+        s.ocean.water_for(point, seconds, "", [])
+    }
+
+    fn water_decks(s: SimState) -> Vec<str> { pe_plugin.WaterField.decks(s.ocean) }
+
+    fn water_for_body(
+        s: SimState, point: pe_math.Vec3, seconds: f32, body: str, places: [Option<pe_plugin.DeckPlace>],
+    ) -> Option<pe_plugin.WaterSurfaceSample> {
+        s.ocean.water_for(point, seconds, body, places)
+    }
+
+    fn water_is_clipped(s: SimState, point: pe_math.Vec3, body: str, places: [Option<pe_plugin.DeckPlace>]) -> bool {
+        pe_plugin.WaterField.is_clipped_for_body(s.ocean, point, body, places)
+    }
+
+    fn waterfall(
+        s: SimState, point: pe_math.Vec3, body: str, places: [Option<pe_plugin.DeckPlace>],
+    ) -> Option<pe_plugin.WaterSurfaceSample> {
+        pe_plugin.WaterField.waterfall_for_body(s.ocean, point, body, places)
+    }
+}
+
+priv fn refused(e: OceanError) -> pe_plugin.PluginError { .ValidationFailed { reason: e.message.clone() } }
+
+impl<O: world.PluginServices> world.WorldPlugin<SimState, O> for Sim<O> {
+    fn id(_p: Sim<O>) -> str { OCEAN_PLUGIN_ID.clone() }
+
+    fn optional_dependencies(_p: Sim<O>) -> Vec<str> { ["atmosphere"] }
+
+    /// Without settings too, if the ground has a sea or a river: that is water that a script can ask for.
+    fn is_active(_p: Sim<O>, project: world.Project) -> bool {
+        if ocean_wanted(project) { return true }
+        let ground = project.game.terrain_or_default()
+        !(ground.water is .Dry)
+    }
+
+    fn methods(_p: Sim<O>) -> Vec<world.PluginMethod> { ocean_methods() }
+
+    fn validate_project(_p: Sim<O>, project: world.Project) -> Vec<world.Issue> { ocean_issues(project) }
+
+    fn start(
+        _p: Sim<O>, project: world.Project, config_json: str, seed: u32, terrain: world.Terrain,
+    ) -> SimState fails { pe_plugin.PluginError } {
+        let config = OceanConfig.from_json_str(config_json) catch { e => fail refused(e) }
+        let ocean = OceanState.from_project(project, config, seed, terrain) catch { e => fail refused(e) }
+        SimState { ocean: move ocean }
+    }
+
+    fn pre_physics(
+        _p: Sim<O>, mut state: SimState, at: world.PluginTick, _terrain: world.Terrain, others: O,
+        mut physics: world.Physics, mut poses: world.Poses,
+    ) fails { pe_plugin.PluginError } {
+        state.ocean.tick = at.tick
+        state.ocean.water_y = at.water_y
+        let bodies = state.ocean.bodies_of(physics)
+        state.ocean.watch_bodies(bodies, at.tick)
+        if !state.ocean.spectral_active { return }
+
+        state.ocean.update_shores(bodies, .None)
+        state.ocean.place_rocks(physics, poses)
+        state.ocean.drop_old_ripples(at.tick)
+        state.ocean.start_ripples(at.tick)
+        state.ocean.rebuild_sea_packet()
+        state.ocean.resolve_weather(at.tick, at.weather, |p, seconds| world.PluginServices.air(others, p, seconds))
+        state.ocean.wind_to_waves()
+
+        let frame = StepFrame { dt: at.dt, gravity: physics.gravity() }
+        let wrenches = state.ocean.push_hulls(frame, bodies) catch { e => fail refused(e) }
+        for i in 0u64..wrenches.len() {
+            let push = wrenches[i]
+            // A push that the physics refuses, such as one without end, is left out
+            let _ = physics.apply(push.id, .Force { v: push.wrench.force })
+            let _ = physics.apply(push.id, .Torque { w: push.wrench.torque })
+        }
+        // The physics asks for the water of this tick, with the hulls in it
+        state.ocean.rebuild_sea_packet()
+    }
+
+    fn post_physics(
+        _p: Sim<O>, mut state: SimState, at: world.PluginTick, _terrain: world.Terrain, _others: O,
+        mut physics: world.Physics, mut poses: world.Poses,
+    ) fails { pe_plugin.PluginError } {
+        let keys = state.ocean.read_bodies(physics, at.tick)
+        if !state.ocean.spectral_active { return }
+        state.ocean.place_rocks(physics, poses)
+        state.ocean.rebuild_sea_packet()
+        state.ocean.trail.step(state.ocean.sea_packet.view_of(), state.ocean.tick, keys.view_of())
+    }
+
+    fn shift_frame(_p: Sim<O>, mut state: SimState, delta: [f32; 3]) fails { pe_plugin.PluginError } {
+        state.ocean.shift(delta)
+    }
+
+    fn refresh(_p: Sim<O>, mut state: SimState, terrain: world.Terrain, physics: world.Physics, _poses: world.Poses) fails { pe_plugin.PluginError } {
+        state.ocean.terrain_snapshot = TerrainSurface.of_land(terrain)
+        state.ocean.terrain_digest = state.ocean.terrain_snapshot.digest()
+        let _ = state.ocean.read_bodies(physics, state.ocean.tick)
+        state.ocean.rebuild_sea_packet()
+    }
+
+    fn query(
+        _p: Sim<O>, state: SimState, method: str, args_json: str, at: world.PluginTick, _terrain: world.Terrain, _others: O,
+        _physics: world.Physics, _poses: world.Poses,
+    ) -> str fails { pe_plugin.PluginError } {
+        state.ocean.script_query(method, args_json, at.tick) catch {
+            e => fail pe_plugin.PluginError.InvalidCommand { reason: e.message }
+        }
+    }
+
+    fn command(
+        _p: Sim<O>, mut state: SimState, method: str, args_json: str, at: world.PluginTick, _terrain: world.Terrain, others: O,
+        mut physics: world.Physics, mut _poses: world.Poses,
+    ) -> str fails { pe_plugin.PluginError } {
+        let answer = state.ocean.script_command(
+            method, args_json, at.tick, at.weather,
+            |p, seconds| world.PluginServices.air(others, p, seconds),
+        ) catch { e => fail pe_plugin.PluginError.InvalidCommand { reason: e.message } }
+        if method == "configure" {
+            let bodies = state.ocean.bodies_of(physics)
+            state.ocean.compile_hydrology(.Some(move bodies))
+        }
+        answer
+    }
+}

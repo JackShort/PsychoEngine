@@ -193,7 +193,7 @@ pub fn OceanState.new(
         hull_packet: Vec.new<[f32; 4]>()
         hull_owners: Vec.new<str>()
         compiled_hydrology: move compiled
-        terrain_snapshot: terrain
+        terrain_snapshot: terrain.duplicate()
         terrain_digest: t_digest
     }
     st.rebuild_derived(world)
@@ -202,13 +202,13 @@ pub fn OceanState.new(
 
 pub fn OceanState.add_hull(mut s: OceanState, id: str, cfg: HullComponent) fails { OceanError } {
     cfg.validate()?
-    if s.pieces.contains(id) { fail ocean_err("entity cannot have both ocean.Hull and ocean.Piece") }
+    if s.pieces.contains(id) { fail ocean_err("entity ${id} cannot have both ocean.Hull and ocean.Piece") }
     let _ = s.hulls.insert(id.clone(), HullEntry.new(cfg))
 }
 
 pub fn OceanState.add_piece(mut s: OceanState, id: str, cfg: PieceComponent, parts: Option<PiecePartsComponent>) fails { OceanError } {
     cfg.validate()?
-    if s.hulls.contains(id) { fail ocean_err("entity cannot have both ocean.Hull and ocean.Piece") }
+    if s.hulls.contains(id) { fail ocean_err("entity ${id} cannot have both ocean.Hull and ocean.Piece") }
     let _ = s.pieces.insert(id.clone(), PieceEntry.new(cfg))
     if parts is .Some(pp) {
         pp.validate()?
@@ -649,32 +649,32 @@ priv fn bounded_to_water_sample(b: BoundedSurface) -> pe_plugin.WaterSurfaceSamp
     }
 }
 
-/// Owner- and live-pose-aware water query matching `WaterField::sample_for_body`.
-pub fn OceanState.sample_for_body(
+/// The water at a place for the body with this ID, or for anybody if it is empty (`pe_plugin.WaterField`).
+pub fn OceanState.water_for(
     s: OceanState,
     point: pe_math.Vec3,
     seconds: f32,
-    owner: Option<str>,
-    world: Option<HydroWorld>,
+    body: str,
+    places: [Option<pe_plugin.DeckPlace>],
 ) -> Option<pe_plugin.WaterSurfaceSample> {
     if !point.is_finite() || !std.f32.is_finite(seconds) { return .None }
-    if s.compiled_hydrology.clipped_with_world(point, owner, world) { return .None }
+    if s.compiled_hydrology.clipped_for(point, body, places) { return .None }
 
     let xz = pe_math.Vec2.new(point.x, point.z)
     let bounded_pool: Option<pe_plugin.WaterSurfaceSample> =
-        match s.compiled_hydrology.for_body_bounded(xz, seconds, owner, world) {
+        match s.compiled_hydrology.for_body_bounded(xz, seconds, body, places) {
             .Some(bs) => .Some(bounded_to_water_sample(bs))
             .None => .None
         }
     let fall: Option<pe_plugin.WaterSurfaceSample> =
-        match s.compiled_hydrology.fall(point, owner, world) {
+        match s.compiled_hydrology.fall(point, body, places) {
             .Some(fs) => .Some(bounded_to_water_sample(fs))
             .None => .None
         }
 
     let spectral: Option<pe_plugin.WaterSurfaceSample> = if s.spectral_active {
         let (ws, _, wet, foam) = s.sample_spectral_raw(point.to_array())
-        if wet && !s.compiled_hydrology.clipped_with_world(pe_math.Vec3.new(point.x, ws.height, point.z), owner, world) {
+        if wet && !s.compiled_hydrology.clipped_for(pe_math.Vec3.new(point.x, ws.height, point.z), body, places) {
             .Some(pe_plugin.WaterSurfaceSample {
                 height: ws.height
                 normal: pe_math.Vec3.from_array(ws.normal)
@@ -714,16 +714,16 @@ pub fn OceanState.sample_for_body(
     if pool is .Some(_) { return pool }
 
     if !s.spectral_active && !s.compiled_hydrology.configured {
-        if s.compiled_hydrology.for_body(s.terrain_snapshot, xz, seconds, owner, world) is .Some(leg) {
+        if s.compiled_hydrology.for_body(s.terrain_snapshot, xz, seconds, body, places) is .Some(leg) {
             return .Some(bounded_to_water_sample(leg))
         }
     }
     .None
 }
 
-priv fn run_ocean_hydro_step(
+fn run_ocean_hydro_step(
     step_frame: StepFrame,
-    mut world: HydroWorld,
+    world: HydroWorld,
     mut hulls: pe_codec.SortedMap<HullEntry>,
     mut pieces: pe_codec.SortedMap<PieceEntry>,
     piece_parts: pe_codec.SortedMap<PiecePartsComponent>,
@@ -732,7 +732,7 @@ priv fn run_ocean_hydro_step(
     trail: TrailState,
     terrain: TerrainSurface,
     hydro: CompiledHydrology,
-) -> (Vec<[f32; 4]>, Vec<str>) fails { OceanError } {
+) -> (Vec<[f32; 4]>, Vec<str>, Vec<NamedWrench>) fails { OceanError } {
     // Skip allocating & computing `trail.prepare()` when no active dipole can affect any hull/piece
     // (e.g. single-hull ocean or zero active dipoles), preserving bit-identical behavior!
     let need_pressure = false
@@ -757,9 +757,9 @@ priv fn run_ocean_hydro_step(
     }
     let pressure = if need_pressure { trail.prepare() } else { Vec.new<DipoleFactors>() }
     let has_dry = !hydro.dry.is_empty()
-    hydro_step(
+    hydro_solve(
         step_frame,
-        mut world,
+        world,
         mut hulls,
         mut pieces,
         piece_parts,
@@ -773,7 +773,7 @@ priv fn run_ocean_hydro_step(
         |mask, p| {
             let contact = shelf_contact_at(sea_v, basis, terrain, p)
             let surf = contact.sample
-            if contact.wet && (!has_dry || !hydro.clipped(pe_math.Vec3.new(p[0u64], surf.height, p[2u64]), .None)) {
+            if contact.wet && (!has_dry || !hydro.clipped(pe_math.Vec3.new(p[0u64], surf.height, p[2u64]))) {
                 if !mask.is_empty() {
                     trail.incoming(sea_v, mask, p[0u64], p[2u64], mut surf, contact.bottom, pressure.view_of())
                 }
@@ -789,6 +789,87 @@ priv fn run_ocean_hydro_step(
     )?
 }
 
+/// Solves the hulls and the pieces in the sea as it stands, keeps their rows for it, and answers with
+/// the force and the torque for each of their bodies. The bodies stay as they are.
+pub fn OceanState.push_hulls(mut s: OceanState, frame: StepFrame, bodies: HydroWorld) -> Vec<NamedWrench> fails { OceanError } {
+    let (rows, owners, wrenches) = run_ocean_hydro_step(
+        frame,
+        bodies,
+        mut s.hulls,
+        mut s.pieces,
+        s.piece_parts,
+        s.sea_packet.view_of(),
+        s.basis,
+        s.trail,
+        s.terrain_snapshot,
+        s.compiled_hydrology,
+    )?
+    s.hull_packet = move rows
+    s.hull_owners = move owners
+    move wrenches
+}
+
+/// Puts the decks and the wakes where the bodies are now.
+pub fn OceanState.watch_bodies(mut s: OceanState, world: HydroWorld, tick: u32) {
+    let seconds = tick.to_f32() / SIM_HZ
+    s.compiled_hydrology.level = s.water_y
+    if !s.compiled_hydrology.dry_defs.is_empty() || !s.compiled_hydrology.dry.is_empty() {
+        s.compiled_hydrology.update_decks_ref(world)
+    }
+    if s.compiled_hydrology.configured || !s.compiled_hydrology.wakes.is_empty() {
+        s.compiled_hydrology.update_wakes_ref(s.terrain_snapshot, world, seconds)
+    }
+}
+
+/// Forgets the ripples that are over: they last 20 ticks.
+pub fn OceanState.drop_old_ripples(mut s: OceanState, tick: u32) {
+    let n_imp = s.impulses.len()
+    if n_imp == 0u64 { return }
+    let w_idx: u64 = 0u64
+    let imp_m = s.impulses.items.slice_mut(0u64, n_imp)
+    for i in 0u64..n_imp {
+        let imp = imp_m[i]
+        let age = if tick >= imp.born_tick { tick - imp.born_tick } else { 0u32 }
+        if age < 20u32 {
+            if w_idx != i { imp_m[w_idx] = imp }
+            w_idx += 1u64
+        }
+    }
+    if w_idx != n_imp { s.impulses.truncate(w_idx) }
+}
+
+/// Starts the ripples that the settings name for this tick.
+pub fn OceanState.start_ripples(mut s: OceanState, tick: u32) {
+    let fxz = s.frame_xz()
+    for i in 0u64..s.config.ripples.len() {
+        let r = s.config.ripples[i]
+        if r.tick == tick && s.impulses.len() < MAX_SAFE_COUNT {
+            s.impulses.push(RippleImpulse {
+                point: [r.point[0u64] + fxz[0u64], r.point[1u64] + fxz[1u64]]
+                amplitude: r.amplitude
+                radius: r.radius
+                born_tick: tick
+            })
+        }
+    }
+}
+
+/// Lets the air of a script into the sea's rows, and makes the waves of the wind that comes out.
+pub fn OceanState.wind_to_waves(mut s: OceanState) {
+    let sea_len = s.sea_packet.len()
+    s.air.update(mut s.sea_packet.items.slice_mut(0u64, sea_len))
+    s.spectral.wind_dir = [s.sea_packet[1u64][0u64], s.sea_packet[1u64][1u64]]
+    s.spectral.wind_speed = s.sea_packet[0u64][2u64]
+    s.spectral.rain = s.sea_packet[5u64][3u64]
+    s.make_waves()
+}
+
+/// Rebuilds the waves and their rows in place. The spectrum is kept while its numbers are the same.
+pub fn OceanState.make_waves(mut s: OceanState) {
+    waves_prepare_into(s.sea_packet.view_of(), s.frame_xz(), mut s.basis)
+    waves_pack_modes_into(mut s.basis, mut s.modes_packet)
+}
+
 /// Full physics + ocean simulation tick (`pre_physics` -> `world.step_all` -> `post_physics`).
 pub fn OceanState.step_world(
     mut s: OceanState,
@@ -798,14 +879,7 @@ pub fn OceanState.step_world(
     focus_xz: Option<[f32; 2]>,
 ) fails { OceanError } {
     s.tick = tick
-    let seconds = tick.to_f32() / SIM_HZ
-    s.compiled_hydrology.level = s.water_y
-    if !s.compiled_hydrology.dry_defs.is_empty() || !s.compiled_hydrology.dry.is_empty() {
-        s.compiled_hydrology.update_decks_ref(world)
-    }
-    if s.compiled_hydrology.configured || !s.compiled_hydrology.wakes.is_empty() {
-        s.compiled_hydrology.update_wakes_ref(s.terrain_snapshot, world, seconds)
-    }
+    s.watch_bodies(world, tick)
 
     if s.spectral_active {
         s.update_shores(world, focus_xz)
@@ -825,77 +899,22 @@ pub fn OceanState.step_world(
             }
         }
 
-        // Prune expired impulses (> 20 ticks old) in-place and inject scheduled ripples
-        let n_imp = s.impulses.len()
-        if n_imp > 0u64 {
-            let w_idx: u64 = 0u64
-            let imp_m = s.impulses.items.slice_mut(0u64, n_imp)
-            for i in 0u64..n_imp {
-                let imp = imp_m[i]
-                let age = if tick >= imp.born_tick { tick - imp.born_tick } else { 0u32 }
-                if age < 20u32 {
-                    if w_idx != i { imp_m[w_idx] = imp }
-                    w_idx += 1u64
-                }
-            }
-            if w_idx != n_imp { s.impulses.truncate(w_idx) }
-        }
-        let n_rip = s.config.ripples.len()
-        if n_rip > 0u64 {
-            let fxz = s.frame_xz()
-            for i in 0u64..n_rip {
-                let r = s.config.ripples[i]
-                if r.tick == tick {
-                    s.impulses.push(RippleImpulse {
-                        point: [r.point[0u64] + fxz[0u64], r.point[1u64] + fxz[1u64]]
-                        amplitude: r.amplitude
-                        radius: r.radius
-                        born_tick: tick
-                    })
-                }
-            }
-        }
+        s.drop_old_ripples(tick)
+        s.start_ripples(tick)
         s.rebuild_sea_packet()
-
-        // Airflow coupling
-        let sea_len = s.sea_packet.len()
-        s.air.update(mut s.sea_packet.items.slice_mut(0u64, sea_len))
-        s.spectral.wind_dir = [s.sea_packet[1u64][0u64], s.sea_packet[1u64][1u64]]
-        s.spectral.wind_speed = s.sea_packet[0u64][2u64]
-        s.spectral.rain = s.sea_packet[5u64][3u64]
-
-        // Rebuild spectral basis & modes packet (in-place, spectrum cached, zero 13 KB alloc or memset!)
-        waves_prepare_into(s.sea_packet.view_of(), s.frame_xz(), mut s.basis)
-        waves_pack_modes_into(mut s.basis, mut s.modes_packet)
+        s.wind_to_waves()
 
         // Pre-physics hydrodynamic forces on hulls & pieces (zero clones!)
         let step_frame = StepFrame { dt, gravity: [0.0f32, -GRAVITY, 0.0f32] }
-        let (hulls_pkt, owners) = run_ocean_hydro_step(
-            step_frame,
-            mut world,
-            mut s.hulls,
-            mut s.pieces,
-            s.piece_parts,
-            s.sea_packet.view_of(),
-            s.basis,
-            s.trail,
-            s.terrain_snapshot,
-            s.compiled_hydrology,
-        )?
-        s.hull_packet = move hulls_pkt
-        s.hull_owners = move owners
+        let wrenches = s.push_hulls(step_frame, world)?
+        world.push_wrenches(wrenches.view_of(), dt)
     }
 
     // Integrate physics bodies
     world.step_all(dt)
 
     // Post-physics refresh & dipole trail emission
-    if !s.compiled_hydrology.dry_defs.is_empty() || !s.compiled_hydrology.dry.is_empty() {
-        s.compiled_hydrology.update_decks_ref(world)
-    }
-    if s.compiled_hydrology.configured || !s.compiled_hydrology.wakes.is_empty() {
-        s.compiled_hydrology.update_wakes_ref(s.terrain_snapshot, world, seconds)
-    }
+    s.watch_bodies(world, tick)
     if s.spectral_active {
         let (owner_keys, owners) = hydro_refresh(mut s.hull_packet, world, s.hulls)
         s.hull_owners = move owners
@@ -919,15 +938,33 @@ pub fn OceanState.step_world(
 
 pub impl pe_plugin.WaterField for OceanState {
     fn sample(f: OceanState, point: pe_math.Vec3, seconds: f32) -> Option<pe_plugin.WaterSurfaceSample> {
-        f.sample_for_body(point, seconds, .None, .None)
+        f.water_for(point, seconds, "", [])
+    }
+
+    fn decks(f: OceanState) -> Vec<str> { f.compiled_hydrology.followed() }
+
+    fn sample_for_body(
+        f: OceanState, point: pe_math.Vec3, seconds: f32, body: str, places: [Option<pe_plugin.DeckPlace>],
+    ) -> Option<pe_plugin.WaterSurfaceSample> {
+        f.water_for(point, seconds, body, places)
     }
 
     fn is_clipped(f: OceanState, point: pe_math.Vec3) -> bool {
-        f.compiled_hydrology.clipped(point, .None)
+        f.compiled_hydrology.clipped(point)
+    }
+
+    fn is_clipped_for_body(f: OceanState, point: pe_math.Vec3, body: str, places: [Option<pe_plugin.DeckPlace>]) -> bool {
+        f.compiled_hydrology.clipped_for(point, body, places)
     }
 
     fn waterfall(f: OceanState, point: pe_math.Vec3) -> Option<pe_plugin.WaterSurfaceSample> {
-        match f.compiled_hydrology.fall(point, .None, .None) {
+        pe_plugin.WaterField.waterfall_for_body(f, point, "", [])
+    }
+
+    fn waterfall_for_body(
+        f: OceanState, point: pe_math.Vec3, body: str, places: [Option<pe_plugin.DeckPlace>],
+    ) -> Option<pe_plugin.WaterSurfaceSample> {
+        match f.compiled_hydrology.fall(point, body, places) {
             .Some(fs) => .Some(bounded_to_water_sample(fs))
             .None => .None
         }
@@ -944,7 +981,7 @@ pub impl pe_plugin.WaterField for OceanState {
                 .Some(g) => g < h
                 .None => true
             }
-            if !f.compiled_hydrology.clipped(pe_math.Vec3.new(x, h, z), .None) && ground_ok {
+            if !f.compiled_hydrology.clipped(pe_math.Vec3.new(x, h, z)) && ground_ok {
                 best = match best {
                     .Some(prev) => .Some(std.f32.max(prev, h))
                     .None => .Some(h)
@@ -967,8 +1004,8 @@ pub impl pe_plugin.WaterField for OceanState {
         }
         if f.spectral_active {
             let h = f.spectral.level
-            if !f.compiled_hydrology.clipped(pe_math.Vec3.new(x, h, z), .None) {
-                let floor_v = match f.terrain_snapshot.ground(x, z) { .Some(g) => g, .None => -10000.0f32 }
+            if !f.compiled_hydrology.clipped(pe_math.Vec3.new(x, h, z)) {
+                let floor_v = f.terrain_snapshot.height(x, z)
                 best = std.f32.min(best, (floor_v - h - 0.06f32) * 2.8f32)
             }
         }
@@ -985,7 +1022,7 @@ pub impl pe_plugin.WaterField for OceanState {
         }
         if f.spectral_active {
             let h = f.spectral.level
-            if !f.compiled_hydrology.clipped(pe_math.Vec3.new(x, h, z), .None) {
+            if !f.compiled_hydrology.clipped(pe_math.Vec3.new(x, h, z)) {
                 let tint = 1.0f32 - shelf_smooth(h + 0.04f32, h + 0.55f32, height + (noise - 0.48f32) * 0.28f32)
                 best = std.f32.max(best, tint)
             }
@@ -1067,6 +1104,16 @@ priv fn snap_read_f32_4(data: [u8], mut pos: u64) -> [f32; 4] fails { pe_plugin.
     [snap_read_f32(data, mut pos)?, snap_read_f32(data, mut pos)?, snap_read_f32(data, mut pos)?, snap_read_f32(data, mut pos)?]
 }
 
+/// How many of something follow, each of at least `size` bytes. A wrong number would otherwise ask for
+/// more memory than there is.
+priv fn snap_read_count(data: [u8], mut pos: u64, size: u64, what: str) -> u64 fails { pe_plugin.PluginError } {
+    let n = snap_read_u32(data, mut pos)?.to_u64()
+    if n > MAX_SAFE_COUNT || n * size > data.len() - pos {
+        fail pe_plugin.PluginError.RestoreFailed { reason: "pe-ocean snapshot ${what} count out of bounds" }
+    }
+    n
+}
+
 priv fn snap_read_str(data: [u8], mut pos: u64, max_len: u64) -> str fails { pe_plugin.PluginError } {
     let len = snap_read_u32(data, mut pos)?.to_u64()
     if len > max_len || pos + len > data.len() {
@@ -1088,8 +1135,8 @@ pub impl pe_plugin.PluginState for OceanState {
         w.push_u32_le(s.tick)
         w.push_u32_le(s.world_seed)
         snap_push_f32(mut w, s.water_y)
+        snap_push_str(mut w, s.config.to_saved_json())
         snap_push_bool(mut w, s.spectral_active)
-        snap_push_str(mut w, s.config.to_canonical_json())
 
         // SpectralRuntime
         snap_push_f32(mut w, s.spectral.level)
@@ -1148,8 +1195,8 @@ pub impl pe_plugin.PluginState for OceanState {
             snap_push_f32(mut w, p.age)
             snap_push_f32(mut w, p.variance)
             snap_push_u64(mut w, p.owner)
-            w.push_byte(s.trail.oldest[i])
         }
+        for i in 0u64..s.trail.packets.len() { w.push_byte(s.trail.oldest[i]) }
 
         // Hulls (lexicographical key order via SortedMap)
         let hkeys = s.hulls.keys_cloned()
@@ -1251,12 +1298,19 @@ pub impl pe_plugin.PluginState for OceanState {
             }
         }
 
-        // Floating-origin frames, coast, and shores
+        // Floating-origin frames and coast, only where one of them is not 0, and shores, only if there are any
+        let has_shores = false
+        for i in 0u64..SHORES { if s.shores[i] is .Some(_) { has_shores = true } }
+        let zero: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+        let has_moved = s.frame != zero || s.bodies_frame != zero || s.dry_frame != zero
+            || s.coast[0u64] != 0.0f32 || s.coast[1u64] != 0.0f32
+        if !has_moved && !has_shores { return std.bytes.Bytes.into_vec(move w) }
         for j in 0u64..3u64 { snap_push_f32(mut w, s.frame[j]) }
         for j in 0u64..3u64 { snap_push_f32(mut w, s.bodies_frame[j]) }
         for j in 0u64..3u64 { snap_push_f32(mut w, s.dry_frame[j]) }
         snap_push_f32(mut w, s.coast[0u64])
         snap_push_f32(mut w, s.coast[1u64])
+        if !has_shores { return std.bytes.Bytes.into_vec(move w) }
         for i in 0u64..SHORES {
             match s.shores[i] {
                 .Some(sh) => {
@@ -1286,11 +1340,12 @@ pub impl pe_plugin.PluginState for OceanState {
         let tick = snap_read_u32(bytes, mut pos)?
         let world_seed = snap_read_u32(bytes, mut pos)?
         let water_y = snap_read_f32(bytes, mut pos)?
-        let spectral_active = snap_read_bool(bytes, mut pos)?
         let cfg_str = snap_read_str(bytes, mut pos, 67108864u64)?
         let config = OceanConfig.from_json_str(cfg_str) catch {
             e => fail pe_plugin.PluginError.RestoreFailed { reason: e.message }
         }
+        config.validate() catch { e => fail pe_plugin.PluginError.RestoreFailed { reason: e.message } }
+        let spectral_active = snap_read_bool(bytes, mut pos)?
 
         let spectral = SpectralRuntime {
             level: snap_read_f32(bytes, mut pos)?
@@ -1321,7 +1376,7 @@ pub impl pe_plugin.PluginState for OceanState {
             rain: snap_read_f32(bytes, mut pos)?
         }
 
-        let imp_len = snap_read_u32(bytes, mut pos)?.to_u64()
+        let imp_len = snap_read_count(bytes, mut pos, 20u64, "impulse")?
         let impulses = Vec.with_capacity<RippleImpulse>(imp_len)
         for _ in 0u64..imp_len {
             impulses.push(RippleImpulse {
@@ -1333,7 +1388,10 @@ pub impl pe_plugin.PluginState for OceanState {
         }
 
         let active_count = snap_read_u32(bytes, mut pos)?.to_u64()
-        let trail_len = snap_read_u32(bytes, mut pos)?.to_u64()
+        let trail_len = snap_read_count(bytes, mut pos, 45u64, "trail")?
+        if active_count > trail_len {
+            fail pe_plugin.PluginError.RestoreFailed { reason: "pe-ocean snapshot trail count out of bounds" }
+        }
         let trail_pkts = Vec.with_capacity<Dipole>(trail_len)
         let trail_old = Vec.with_capacity<u8>(trail_len)
         for _ in 0u64..trail_len {
@@ -1349,14 +1407,14 @@ pub impl pe_plugin.PluginState for OceanState {
                 variance: snap_read_f32(bytes, mut pos)?
                 owner: snap_read_u64(bytes, mut pos)?
             })
-            trail_old.push(snap_read_u8(bytes, mut pos)?)
         }
+        for _ in 0u64..trail_len { trail_old.push(snap_read_u8(bytes, mut pos)?) }
         let trail = TrailState { packets: move trail_pkts, oldest: move trail_old, active_count }
 
-        let hull_len = snap_read_u32(bytes, mut pos)?.to_u64()
+        let hull_len = snap_read_count(bytes, mut pos, 5u64, "hull")?
         let hulls = pe_codec.SortedMap.new<HullEntry>()
         for _ in 0u64..hull_len {
-            let id = snap_read_str(bytes, mut pos, 256u64)?
+            let id = snap_read_str(bytes, mut pos, 128u64)?
             let bow_minus_z = snap_read_bool(bytes, mut pos)?
             let cols: [[f32; 4]; 12] = [[0.0f32, 0.0f32, 0.0f32, 0.0f32]; 12]
             for c in 0u64..12u64 { cols[c] = snap_read_f32_4(bytes, mut pos)? }
@@ -1404,10 +1462,10 @@ pub impl pe_plugin.PluginState for OceanState {
             let _ = hulls.insert(move id, HullEntry { config: hcfg, diag: hdiag })
         }
 
-        let piece_len = snap_read_u32(bytes, mut pos)?.to_u64()
+        let piece_len = snap_read_count(bytes, mut pos, 5u64, "piece")?
         let pieces = pe_codec.SortedMap.new<PieceEntry>()
         for _ in 0u64..piece_len {
-            let id = snap_read_str(bytes, mut pos, 256u64)?
+            let id = snap_read_str(bytes, mut pos, 128u64)?
             let pcfg = PieceComponent {
                 model: snap_read_u32(bytes, mut pos)?
                 column: snap_read_f32_4(bytes, mut pos)?
@@ -1431,27 +1489,27 @@ pub impl pe_plugin.PluginState for OceanState {
             let _ = pieces.insert(move id, PieceEntry { config: pcfg, diag: pdiag })
         }
 
-        let pp_len = snap_read_u32(bytes, mut pos)?.to_u64()
+        let pp_len = snap_read_count(bytes, mut pos, 20u64, "piece_parts")?
         let piece_parts = pe_codec.SortedMap.new<PiecePartsComponent>()
         for _ in 0u64..pp_len {
-            let id = snap_read_str(bytes, mut pos, 256u64)?
+            let id = snap_read_str(bytes, mut pos, 128u64)?
             let count = snap_read_u32(bytes, mut pos)?
-            let olen = snap_read_u32(bytes, mut pos)?.to_u64()
+            let olen = snap_read_count(bytes, mut pos, 16u64, "piece_parts orientation")?
             let orients = Vec.with_capacity<[f32; 4]>(olen)
             for _ in 0u64..olen { orients.push(snap_read_f32_4(bytes, mut pos)?) }
-            let clen = snap_read_u32(bytes, mut pos)?.to_u64()
+            let clen = snap_read_count(bytes, mut pos, 16u64, "piece_parts column")?
             let cols = Vec.with_capacity<[f32; 4]>(clen)
             for _ in 0u64..clen { cols.push(snap_read_f32_4(bytes, mut pos)?) }
-            let elen = snap_read_u32(bytes, mut pos)?.to_u64()
+            let elen = snap_read_count(bytes, mut pos, 12u64, "piece_parts extent")?
             let exts = Vec.with_capacity<[f32; 3]>(elen)
             for _ in 0u64..elen { exts.push(snap_read_f32_3(bytes, mut pos)?) }
             let _ = piece_parts.insert(move id, PiecePartsComponent { count, orientations: move orients, columns: move cols, half_extents: move exts })
         }
 
-        let rock_len = snap_read_u32(bytes, mut pos)?.to_u64()
+        let rock_len = snap_read_count(bytes, mut pos, 24u64, "rock")?
         let rocks = pe_codec.SortedMap.new<RockEntry>()
         for _ in 0u64..rock_len {
-            let id = snap_read_str(bytes, mut pos, 256u64)?
+            let id = snap_read_str(bytes, mut pos, 128u64)?
             let radius = snap_read_f32(bytes, mut pos)?
             let top = snap_read_f32(bytes, mut pos)?
             let position = snap_read_f32_3(bytes, mut pos)?
@@ -1500,209 +1558,6 @@ pub impl pe_plugin.PluginState for OceanState {
 }
 
 // ---------------------------------------------------------------------------
-// Psychoscript Runtime Commands & Queries (All 8 Methods)
-// ---------------------------------------------------------------------------
-
-pub const SCRIPT_METHODS: [str; 8] = [
-    "configure", "sources", "airflow", "ripple",
-    "flow", "status", "surface", "sample",
-]
-
-pub fn OceanState.script_command(mut s: OceanState, method: str, args_json: str) -> str fails { OceanError } {
-    let val = std.json.Value.parse(args_json) catch {
-        std.json.Bad { .. } => fail ocean_err("malformed script command JSON")
-    }
-    if method == "configure" {
-        match val {
-            .Object { keys, values } => {
-                let sp = match s.config.spectral {
-                    .Some(existing) => existing
-                    .None => SpectralConfig.default()
-                }
-                let touched_spec = false
-                for i in 0u64..keys.len() {
-                    let k = keys[i]
-                    let v = values[i]
-                    if k == "level" {
-                        if json_as_f32(v) is .Some(lv) { sp.level = lv; s.spectral.level = sp.level; touched_spec = true }
-                    } else if k == "wind" {
-                        if json_as_f32_2(v) is .Some(w2) {
-                            sp.wind = w2
-                            s.spectral.authored_wind = sp.wind
-                            let br = bearing(sp.wind[0u64], sp.wind[1u64])
-                            s.spectral.wind_dir = [br[0u64], br[1u64]]
-                            s.spectral.wind_speed = std.f32.min(br[2u64], 50.0f32)
-                            touched_spec = true
-                        }
-                    } else if k == "fetch" {
-                        if json_as_f32(v) is .Some(fv) { sp.fetch = fv; s.spectral.fetch = sp.fetch; touched_spec = true }
-                    } else if k == "sources" {
-                        if json_as_u32(v) is .Some(src) {
-                            if src > SRC_ALL { fail ocean_err("sources must be in 0..=511") }
-                            sp.sources = src; s.spectral.sources = src; touched_spec = true
-                        }
-                    } else if k == "bodies" {
-                        let ob = std.json.object()
-                        ob.push("bodies", v)
-                        let tmp_cfg = OceanConfig.from_json_value(ob.finish())?
-                        tmp_cfg.validate_bodies_and_dry()?
-                        s.config.bodies = move tmp_cfg.bodies
-                        s.bodies_frame = [0.0f32, 0.0f32, 0.0f32]
-                    } else if k == "dry" {
-                        let ob = std.json.object()
-                        ob.push("dry", v)
-                        let tmp_cfg = OceanConfig.from_json_value(ob.finish())?
-                        s.config.dry = move tmp_cfg.dry
-                        s.dry_frame = [0.0f32, 0.0f32, 0.0f32]
-                    }
-                }
-                if touched_spec {
-                    sp.validate()?
-                    s.config.spectral = .Some(sp)
-                    s.spectral_active = true
-                }
-                s.rebuild_derived(.None)
-                return "{\"accepted\":true}"
-            }
-            _ => fail ocean_err("configure args must be a JSON object")
-        }
-    }
-    if method == "sources" {
-        match val {
-            .Object { keys, values } => {
-                for i in 0u64..keys.len() {
-                    if keys[i] == "enabled" {
-                        if json_as_f64(values[i]) is .Some(value) {
-                            if value < 0.0 || value > 511.0 { fail ocean_err("ocean.sources.enabled must be in [0, 511]") }
-                            let mask = value.to_u32()
-                            s.spectral.sources = mask
-                            if s.config.spectral is .Some(sp) {
-                                let sp2 = sp
-                                sp2.sources = mask
-                                s.config.spectral = .Some(sp2)
-                            }
-                            s.rebuild_derived(.None)
-                            return "{\"accepted\":true}"
-                        }
-                    }
-                }
-                fail ocean_err("sources requires integer `enabled`")
-            }
-            _ => fail ocean_err("sources args must be a JSON object")
-        }
-    }
-    if method == "airflow" {
-        let enabled = false
-        let mean: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
-        let gust: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
-        let rain: f32 = -1.0f32
-        let source_tick: u32 = s.tick
-        let response_ticks: u32 = 0u32
-        match val {
-            .Object { keys, values } => {
-                for i in 0u64..keys.len() {
-                    let k = keys[i]
-                    let v = values[i]
-                    if k == "enabled" {
-                        if v is .Bool { value } { enabled = value }
-                    } else if k == "rain" {
-                        if json_as_f32(v) is .Some(rv) { rain = rv }
-                    } else if k == "sourceTick" {
-                        if json_as_u32(v) is .Some(st) { source_tick = st }
-                    } else if k == "responseTicks" {
-                        if json_as_u32(v) is .Some(rt) { response_ticks = rt }
-                    } else if k == "mean" {
-                        if json_as_f32_3(v) is .Some(m3) { mean = m3 }
-                    } else if k == "gust" {
-                        if json_as_f32_3(v) is .Some(g3) { gust = g3 }
-                    }
-                }
-            }
-            _ => fail ocean_err("airflow args must be a JSON object")
-        }
-        let ok = s.air.bind(s.tick, s.sea_packet.view_of(), enabled, source_tick, mean, gust, rain, response_ticks)
-        if !ok { fail ocean_err("airflow sourceTick out of monotonic range") }
-        let sl = s.sea_packet.len()
-        s.air.update(mut s.sea_packet.items.slice_mut(0u64, sl))
-        return "{\"accepted\":true}"
-    }
-    if method == "ripple" {
-        let pt: [f32; 2] = [0.0f32, 0.0f32]
-        let amp: f32 = 0.25f32
-        let rad: f32 = 1.0f32
-        match val {
-            .Object { keys, values } => {
-                for i in 0u64..keys.len() {
-                    let k = keys[i]
-                    let v = values[i]
-                    if k == "point" {
-                        if json_as_f32_2(v) is .Some(p2) { pt = p2 }
-                    } else if k == "amplitude" {
-                        if json_as_f32(v) is .Some(av) { amp = av }
-                    } else if k == "radius" {
-                        if json_as_f32(v) is .Some(rv) { rad = rv }
-                    }
-                }
-            }
-            _ => fail ocean_err("ripple args must be a JSON object")
-        }
-        if !valid_xy(pt) || rad < 0.05f32 || rad > 100.0f32 { fail ocean_err("invalid ripple parameters") }
-        s.impulses.push(RippleImpulse { point: pt, amplitude: amp, radius: rad, born_tick: s.tick })
-        s.rebuild_sea_packet()
-        return "{\"accepted\":true}"
-    }
-    fail ocean_err("unknown ocean script command: ${method}")
-}
-
-pub fn OceanState.script_query(s: OceanState, method: str, args_json: str) -> str fails { OceanError } {
-    if method == "flow" {
-        return s.air.inspect_json(s.tick, s.sea_packet.view_of())
-    }
-    if method == "status" {
-        let sa = if s.spectral_active { "true" } else { "false" }
-        return "{\"hulls\":${s.hulls.len()},\"impulses\":${s.impulses.len()},\"pieces\":${s.pieces.len()},\"rocks\":${s.rocks.len()},\"sources\":${s.spectral.sources},\"spectralActive\":${sa},\"tick\":${s.tick}}"
-    }
-    if method == "surface" || method == "sample" {
-        let val = std.json.Value.parse(args_json) catch {
-            std.json.Bad { .. } => fail ocean_err("malformed query JSON")
-        }
-        let pt: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
-        let found_pt = false
-        if val is .Object { keys, values } {
-            for i in 0u64..keys.len() {
-                if keys[i] == "point" {
-                    if json_as_f32_3(values[i]) is .Some(p3) {
-                        pt = p3
-                        found_pt = true
-                    }
-                }
-            }
-        }
-        if !found_pt { fail ocean_err("${method} requires `point: [x, y, z]`") }
-        validate_point(pt)?
-        let seconds = s.tick.to_f32() / SIM_HZ
-        let samp_opt = pe_plugin.WaterField.sample(s, pe_math.Vec3.from_array(pt), seconds)
-        match samp_opt {
-            .None => return "{\"wet\":false}"
-            .Some(ws) => {
-                let depth = std.f32.max(ws.height - pt[1u64], 0.0f32)
-                let h_s = pe_codec.fmt_f32_shortest(ws.height)
-                let d_s = pe_codec.fmt_f32_shortest(depth)
-                let f_s = pe_codec.fmt_f32_shortest(ws.foam)
-                let nx = pe_codec.fmt_f32_shortest(ws.normal.x)
-                let ny = pe_codec.fmt_f32_shortest(ws.normal.y)
-                let nz = pe_codec.fmt_f32_shortest(ws.normal.z)
-                let vx = pe_codec.fmt_f32_shortest(ws.velocity.x)
-                let vy = pe_codec.fmt_f32_shortest(ws.velocity.y)
-                let vz = pe_codec.fmt_f32_shortest(ws.velocity.z)
-                return "{\"depth\":${d_s},\"foam\":${f_s},\"height\":${h_s},\"normal\":[${nx},${ny},${nz}],\"velocity\":[${vx},${vy},${vz}],\"wet\":true}"
-            }
-        }
-    }
-    fail ocean_err("unknown ocean script query: ${method}")
-}
-
-// ---------------------------------------------------------------------------
 // SimPlugin Implementation (`OceanSimPlugin`)
 // ---------------------------------------------------------------------------
 
@@ -1738,33 +1593,10 @@ pub impl pe_plugin.SimPlugin<OceanState> for OceanSimPlugin {
     fn pre_physics(_p: OceanSimPlugin, mut state: OceanState, ctx: pe_plugin.SimTickCtx) fails { pe_plugin.PluginError } {
         state.tick = ctx.tick
         if !state.spectral_active { return }
-        let kept = Vec.new<RippleImpulse>()
-        for i in 0u64..state.impulses.len() {
-            let imp = state.impulses[i]
-            let age = if ctx.tick >= imp.born_tick { ctx.tick - imp.born_tick } else { 0u32 }
-            if age < 20u32 { kept.push(imp) }
-        }
-        state.impulses = move kept
-        let fxz = state.frame_xz()
-        for i in 0u64..state.config.ripples.len() {
-            let r = state.config.ripples[i]
-            if r.tick == ctx.tick {
-                state.impulses.push(RippleImpulse {
-                    point: [r.point[0u64] + fxz[0u64], r.point[1u64] + fxz[1u64]]
-                    amplitude: r.amplitude
-                    radius: r.radius
-                    born_tick: ctx.tick
-                })
-            }
-        }
+        state.drop_old_ripples(ctx.tick)
+        state.start_ripples(ctx.tick)
         state.rebuild_sea_packet()
-        let sl = state.sea_packet.len()
-        state.air.update(mut state.sea_packet.items.slice_mut(0u64, sl))
-        state.spectral.wind_dir = [state.sea_packet[1u64][0u64], state.sea_packet[1u64][1u64]]
-        state.spectral.wind_speed = state.sea_packet[0u64][2u64]
-        state.spectral.rain = state.sea_packet[5u64][3u64]
-        state.basis = waves_prepare(state.sea_packet.view_of(), state.frame_xz())
-        state.modes_packet = waves_pack_modes(state.basis)
+        state.wind_to_waves()
     }
 
     fn post_physics(_p: OceanSimPlugin, mut state: OceanState, _ctx: pe_plugin.SimTickCtx) fails { pe_plugin.PluginError } {

@@ -434,82 +434,61 @@ pub fn CompiledHydrology.update_decks_ref(mut c: CompiledHydrology, world: Hydro
     }
 }
 
+/// Without bodies the rooms that go with one are missing.
 pub fn CompiledHydrology.update_decks(mut c: CompiledHydrology, world: Option<HydroWorld>) {
-    if c.dry_defs.is_empty() {
-        if !c.dry.is_empty() { c.dry.clear() }
-        return
+    match world {
+        .Some(w) => c.update_decks_ref(w)
+        .None => c.update_decks_ref(HydroWorld.new())
     }
-    c.dry.clear()
+}
+
+/// The bodies that dry rooms go with, one for each such room, in their order
+pub fn CompiledHydrology.followed(c: CompiledHydrology) -> Vec<str> {
+    let out = Vec.new<str>()
+    for i in 0u64..c.dry_defs.len() {
+        if c.dry_defs[i].follow is .Some(id) { out.push(id.clone()) }
+    }
+    out
+}
+
+/// Whether the point lies in a dry room, except one of `body` itself. `places` says where those of
+/// `followed` are now. If it is empty, the rooms are where they were last (`update_decks`).
+pub fn CompiledHydrology.clipped_for(
+    c: CompiledHydrology, p: pe_math.Vec3, body: str, places: [Option<pe_plugin.DeckPlace>],
+) -> bool {
+    if places.is_empty() {
+        for i in 0u64..c.dry.len() {
+            let room = c.dry[i]
+            if room.owner is .Some(id) && id == body { continue }
+            if room.contains(p) { return true }
+        }
+        return false
+    }
+    let k = 0u64
     for i in 0u64..c.dry_defs.len() {
         let deck = c.dry_defs[i]
         let center = pe_math.Vec3.from_array(deck.center)
         let orientation = pe_math.Quat.from_rotation_y(deck.yaw)
-        let owner_opt: Option<str> = match deck.follow {
-            .Some(ref_id) => {
-                let .Some(w) = world else { continue }
-                let .Some((dp, dq)) = w.pose(ref_id) else { continue }
-                center = dp.add(dq.mul_vec3(center))
-                orientation = dq.mul_quat(orientation)
-                .Some(ref_id.clone())
-            }
-            .None => .None
+        if deck.follow is .Some(id) {
+            let place: Option<pe_plugin.DeckPlace> = if k < places.len() { places[k] } else { .None }
+            k += 1u64
+            if id == body { continue }
+            let .Some(now) = place else { continue }
+            center = now.at.add(now.turn.mul_vec3(center))
+            orientation = now.turn.mul_quat(orientation)
         }
-        c.dry.push(Exclusion {
-            owner: move owner_opt
-            center
-            half: pe_math.Vec3.from_array(deck.size).scale(0.5f32)
-            inverse: orientation.conjugate()
-        })
-    }
-}
-
-priv fn str_opt_eq(a: Option<str>, b: Option<str>) -> bool {
-    match a {
-        .Some(sa) => match b { .Some(sb) => sa == sb, .None => false }
-        .None => false
-    }
-}
-
-pub fn CompiledHydrology.clipped_with_world(
-    c: CompiledHydrology,
-    p: pe_math.Vec3,
-    owner: Option<str>,
-    world: Option<HydroWorld>,
-) -> bool {
-    if world is .Some(w) {
-        for i in 0u64..c.dry_defs.len() {
-            let deck = c.dry_defs[i]
-            if str_opt_eq(owner, deck.follow) { continue }
-            let center = pe_math.Vec3.from_array(deck.center)
-            let orientation = pe_math.Quat.from_rotation_y(deck.yaw)
-            if deck.follow is .Some(ref_id) {
-                let .Some((dp, dq)) = w.pose(ref_id) else { continue }
-                center = dp.add(dq.mul_vec3(center))
-                orientation = dq.mul_quat(orientation)
-            }
-            let half = pe_math.Vec3.from_array(deck.size).scale(0.5f32)
-            let local = orientation.conjugate().mul_vec3(p.sub(center)).abs()
-            if local.x <= half.x && local.y <= half.y && local.z <= half.z {
-                return true
-            }
-        }
-        return false
-    }
-    for i in 0u64..c.dry.len() {
-        let ex = c.dry[i]
-        if !str_opt_eq(owner, ex.owner) && ex.contains(p) {
-            return true
-        }
+        let half = pe_math.Vec3.from_array(deck.size).scale(0.5f32)
+        let local = orientation.conjugate().mul_vec3(p.sub(center)).abs()
+        if local.x <= half.x && local.y <= half.y && local.z <= half.z { return true }
     }
     false
 }
 
-pub fn CompiledHydrology.clipped(c: CompiledHydrology, p: pe_math.Vec3, owner: Option<str>) -> bool {
-    c.clipped_with_world(p, owner, .None)
-}
+pub fn CompiledHydrology.clipped(c: CompiledHydrology, p: pe_math.Vec3) -> bool { c.clipped_for(p, "", []) }
 
 @deterministic
 pub fn legacy_water_at(terrain: TerrainSurface, x: f32, z: f32) -> bool {
+    if terrain.land is .Some(land) { return land.water_at(x, z) }
     match terrain.water {
         .Dry => false
         .Sea => true
@@ -521,8 +500,8 @@ pub fn CompiledHydrology.for_body_bounded(
     c: CompiledHydrology,
     xz: pe_math.Vec2,
     seconds: f32,
-    owner: Option<str>,
-    world: Option<HydroWorld>,
+    body: str,
+    places: [Option<pe_plugin.DeckPlace>],
 ) -> Option<BoundedSurface> {
     if !c.configured { return .None }
     let best: Option<BoundedSurface> = .None
@@ -530,7 +509,7 @@ pub fn CompiledHydrology.for_body_bounded(
     for i in 0u64..c.patches.len() {
         let tile = c.patches[i]
         let .Some(surf) = tile.evaluate(xz, seconds, c.waves.view_of()) else { continue }
-        if surf.height > high && !c.clipped_with_world(pe_math.Vec3.new(xz.x, surf.height, xz.y), owner, world) {
+        if surf.height > high && !c.clipped_for(pe_math.Vec3.new(xz.x, surf.height, xz.y), body, places) {
             high = surf.height
             best = .Some(move surf)
         }
@@ -557,14 +536,14 @@ pub fn CompiledHydrology.for_body(
     terrain: TerrainSurface,
     xz: pe_math.Vec2,
     seconds: f32,
-    owner: Option<str>,
-    world: Option<HydroWorld>,
+    body: str,
+    places: [Option<pe_plugin.DeckPlace>],
 ) -> Option<BoundedSurface> {
     if c.configured {
-        return c.for_body_bounded(xz, seconds, owner, world)
+        return c.for_body_bounded(xz, seconds, body, places)
     }
     if !legacy_water_at(terrain, xz.x, xz.y) { return .None }
-    if c.clipped_with_world(pe_math.Vec3.new(xz.x, c.level, xz.y), owner, world) { return .None }
+    if c.clipped_for(pe_math.Vec3.new(xz.x, c.level, xz.y), body, places) { return .None }
     let (id, kind) = if terrain.water is .Sea { ("sea", WaterKind.Ocean) } else { ("river", WaterKind.River) }
     .Some(BoundedSurface {
         id: id.clone()
@@ -584,8 +563,8 @@ pub fn CompiledHydrology.for_body(
 pub fn CompiledHydrology.fall(
     c: CompiledHydrology,
     p: pe_math.Vec3,
-    owner: Option<str>,
-    world: Option<HydroWorld>,
+    body: str,
+    places: [Option<pe_plugin.DeckPlace>],
 ) -> Option<BoundedSurface> {
     let xz = pe_math.Vec2.new(p.x, p.z)
     for i in 0u64..c.patches.len() {
@@ -594,7 +573,7 @@ pub fn CompiledHydrology.fall(
         let v = xz.sub(t.a)
         let f = t.d.dot(v) * t.aux.y
         if f < 0.0f32 || f > 1.0f32 || v.sub(t.d.scale(f)).length() > t.aux.x
-            || c.clipped_with_world(p, owner, world)
+            || c.clipped_for(p, body, places)
         {
             continue
         }
@@ -623,11 +602,11 @@ pub fn CompiledHydrology.liquid(
     terrain: TerrainSurface,
     p: pe_math.Vec3,
     seconds: f32,
-    owner: Option<str>,
-    world: Option<HydroWorld>,
+    body: str,
+    places: [Option<pe_plugin.DeckPlace>],
 ) -> Option<BoundedSurface> {
-    let pool = c.for_body(terrain, pe_math.Vec2.new(p.x, p.z), seconds, owner, world)
-    let .Some(sheet) = c.fall(p, owner, world) else { return move pool }
+    let pool = c.for_body(terrain, pe_math.Vec2.new(p.x, p.z), seconds, body, places)
+    let .Some(sheet) = c.fall(p, body, places) else { return move pool }
     if pool is .Some(pooled) {
         if p.y < pooled.height && pooled.height < sheet.height {
             return .Some(move pooled)
@@ -638,7 +617,7 @@ pub fn CompiledHydrology.liquid(
 
 pub fn CompiledHydrology.rest_height(c: CompiledHydrology, terrain: TerrainSurface, x: f32, z: f32) -> Option<f32> {
     if !c.configured {
-        if legacy_water_at(terrain, x, z) && !c.clipped(pe_math.Vec3.new(x, c.level, z), .None) {
+        if legacy_water_at(terrain, x, z) && !c.clipped(pe_math.Vec3.new(x, c.level, z)) {
             return .Some(c.level)
         }
         return .None
@@ -649,7 +628,7 @@ pub fn CompiledHydrology.rest_height(c: CompiledHydrology, terrain: TerrainSurfa
         let tile = c.patches[i]
         if tile.plane(q) is .Some((h, _, _)) {
             let better = match best { .None => true, .Some(prev) => h > prev }
-            if better && !c.clipped(pe_math.Vec3.new(x, h, z), .None) {
+            if better && !c.clipped(pe_math.Vec3.new(x, h, z)) {
                 best = .Some(h)
             }
         }
@@ -658,8 +637,9 @@ pub fn CompiledHydrology.rest_height(c: CompiledHydrology, terrain: TerrainSurfa
 }
 
 pub fn CompiledHydrology.bank(c: CompiledHydrology, terrain: TerrainSurface, x: f32, z: f32) -> f32 {
-    let g_val = match terrain.ground(x, z) { .Some(v) => v, .None => -10000.0f32 }
+    let g_val = terrain.height(x, z)
     if !c.configured {
+        if terrain.land is .Some(land) { return land.bank(x, z, c.level) }
         return match terrain.water {
             .Dry => 1000.0f32
             .River => std.f32.abs(x) - 4.67f32
@@ -671,7 +651,7 @@ pub fn CompiledHydrology.bank(c: CompiledHydrology, terrain: TerrainSurface, x: 
     for i in 0u64..c.patches.len() {
         let tile = c.patches[i]
         if tile.near_plane(q, 1.5f32) is .Some((h, _, edge)) {
-            if !c.clipped(pe_math.Vec3.new(x, h, z), .None) {
+            if !c.clipped(pe_math.Vec3.new(x, h, z)) {
                 let d = std.f32.max((g_val - h - 0.06f32) * 2.8f32, -edge)
                 if d < best { best = d }
             }
@@ -699,7 +679,7 @@ pub fn CompiledHydrology.sand_fraction(
     for i in 0u64..c.patches.len() {
         let tile = c.patches[i]
         if tile.near_plane(q, 1.2f32) is .Some((h, _, edge)) {
-            if !c.clipped(pe_math.Vec3.new(x, h, z), .None) {
+            if !c.clipped(pe_math.Vec3.new(x, h, z)) {
                 let tint = 1.0f32 - shelf_smooth(h + 0.04f32, h + 0.55f32, height + (noise - 0.48f32) * 0.28f32)
                 best = std.f32.max(best, tint * shelf_smooth(-1.2f32, 0.0f32, edge))
             }
@@ -710,14 +690,14 @@ pub fn CompiledHydrology.sand_fraction(
 
 pub fn CompiledHydrology.sample(c: CompiledHydrology, terrain: TerrainSurface, point: [f32; 3], seconds: f32) -> Option<HydroSample> {
     let p = pe_math.Vec3.from_array(point)
-    if !p.is_finite() || !std.f32.is_finite(seconds) || c.clipped(p, .None) {
+    if !p.is_finite() || !std.f32.is_finite(seconds) || c.clipped(p) {
         return .None
     }
     let floor_opt = terrain.ground(p.x, p.z)
     if floor_opt is .Some(fh) {
         if p.y < fh { return .None }
     }
-    let .Some(s) = c.liquid(terrain, p, seconds, .None, .None) else { return .None }
+    let .Some(s) = c.liquid(terrain, p, seconds, "", []) else { return .None }
     if floor_opt is .Some(fh) {
         if fh >= s.height { return .None }
     }
@@ -747,13 +727,15 @@ pub fn CompiledHydrology.sample(c: CompiledHydrology, terrain: TerrainSurface, p
 }
 
 priv fn body_span_along(body: HydroBody, axis: pe_math.Vec3) -> f32 {
-    let rot = body.rotation_quat().conjugate()
+    let rot = pe_math.Quat.from_array(body.rotation).conjugate()
     let d = rot.mul_vec3(axis)
     let local = d.abs()
     match body.shape {
         .Box { half_extents } => local.x * half_extents[0u64] + local.y * half_extents[1u64] + local.z * half_extents[2u64]
         .Capsule { radius, half_height } => radius + half_height * local.y
         .Sphere { radius } => radius
+        // Triangles without an inside displace nothing.
+        .Mesh { .. } => 0.0f32
         .Convex { part } => {
             let best = 0.0f32
             for i in 0u64..part.vertices.len() {
@@ -785,7 +767,7 @@ pub fn CompiledHydrology.update_wakes_ref(mut c: CompiledHydrology, terrain: Ter
         let .Some(body) = w.bodies.val_at_view(i) else { continue }
         if !body.enabled || body.buoyancy <= 0.0f32 || (body.kind is .Static) { continue }
         let center = pe_math.Vec3.from_array(body.translation)
-        let .Some(s) = c.for_body_bounded(pe_math.Vec2.new(center.x, center.z), seconds, .Some(id.to_owned()), .None) else { continue }
+        let .Some(s) = c.for_body_bounded(pe_math.Vec2.new(center.x, center.z), seconds, id.to_owned(), []) else { continue }
         let diff = pe_math.Vec3.from_array(body.linear_velocity).sub(s.velocity)
         let diff_xz = pe_math.Vec2.new(diff.x, diff.z)
         let speed = diff_xz.length()
