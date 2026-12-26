@@ -4,7 +4,7 @@ Open work on the engine: requests from the games, follow-ups from finished work,
 
 - **Taking an item.** Write who has it in its first line. Delete it when the change is on `main`.
 - **Adding an item.** Say what happens, how to see it, where it is in the code, and how to check a fix.
-- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-115. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
+- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-116. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
 - **Paths.** `forest/…` is in the game project (Stillwater and Dreadnaught), not in this repository. Its `work/` folder holds generated evidence that may exist on one machine only, so each item says how to see the problem again.
 - **Size.** Small is about one file, medium is one subsystem with tests, large needs a design first.
 
@@ -93,6 +93,10 @@ Items marked *optional* have a workaround or an accepted limit.
 ### ER-114 · Transparent model cards have to chase the camera · Owner: Codex (Meridian)
 
 *Blocking smooth turns.* At ef6b32087, turn the camera for five seconds in the Washington stress case. Roughly 2,000 pieces of filmed dust plus 300 explosions use lit transparent mesh cards. Turning them through actor edits in `crates/world/src/arcade.rs` can cost an extra 8 ms per tick in V8. Updating subsets leaves some facing a stale view. The flight orientation and particle sprites lack a fixed ground anchor with compensated depth and independent sorting. Add an opt-in presentation transform in `crates/render/src/visual.rs` computed from the interpolated view. Until then refresh every visible card on a turn. Check off-axis ground contact, perspective size, cuts, alpha order, clearing the setting and no change to saved transforms. Re-run the browser and desktop route.
+
+### ER-115 · Building flashes out at the first fracture · Owner: Codex (Meridian)
+
+*Reproduced, cause under investigation.* At 3ebafbff and again with 6960b40e5 plus the camera-facing card work, run the 50-Bastion Washington march at 60 Hz. Capture 13 frames at 1280×720 from tick 270 with 12 warmup frames. At frame index 5, the snow-covered roof near (600, 672) is absent for one picture. The first damage events for `t25` occur at tick 276. Compare the intact `ribbon-0` model, the pose from `plugins/destruction/src/wreck/mod.rs`, and the selection of `ribbon-0.broken` in `crates/render/src/visual.rs`. No confirmed workaround. Check adjacent frames for continuous coverage without delaying actual destruction, both while turning and at rest.
 
 ## Streaming and materials
 
