@@ -176,9 +176,9 @@ async function seek(sample,compare){
   active={level,levelSince,sky,...await finish(graph,prefix,sky)}
   return true
 }
-export async function send(bytes){
+export async function send(bytes,at){
   // As a blob, or the browser copies every stripe to its automation as text.
-  const req=await fetch('readback',{method:'POST',body:new Blob([bytes]),mode:'same-origin',redirect:'error'})
+  const req=await fetch('readback'+(at===undefined?'':'?at='+at),{method:'POST',body:new Blob([bytes]),mode:'same-origin',redirect:'error'})
   if(!req.ok)throw Error('readback failed: '+await req.text())
 }
 // Load the build. The caller does so while it still replays the take.
@@ -481,12 +481,18 @@ export async function plane(message){
   if(report.geometry.requested?.length)throw Error('unresolved geometry during capture')
   const visibility=await r.gpuVisibility()
   if(JSON.parse(visibility).requestedMask)throw Error('unresolved fine geometry')
+  // Two stripes are on their way while the next is read back.
+  const sent=[]
   for(let row=0;row<height;row+=tileSize){
     const rows=Math.min(tileSize,height-row)
     const bytes=await r.filmPixels(row,rows)
     if(bytes.byteLength!==width*rows*16)throw Error('incomplete stripe')
-    await send(bytes)
+    if(sent.length===2)await sent.shift()
+    sent.push(send(bytes,row*width*16))
+    // Whoever waits for it hears of a failure.
+    sent.at(-1).catch(()=>{})
   }
+  await Promise.all(sent)
   return {samples:n,draws,...(levels?{visits}:{}),seconds:(performance.now()-start)/1000,
     ...(run||past?{simulation}:{}),
     ...(virtualTiles.length?{virtualTiles}:{}),
