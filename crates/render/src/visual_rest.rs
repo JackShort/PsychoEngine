@@ -16,7 +16,7 @@ use super::*;
 /// themselves. Equal looks give equal pieces.
 #[derive(Clone, PartialEq)]
 pub(super) struct Look {
-    parent: Mat4,
+    pub parent: Mat4,
     tag: u32,
     tint: [f32; 3],
     emission: f32,

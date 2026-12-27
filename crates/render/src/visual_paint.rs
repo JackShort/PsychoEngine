@@ -196,7 +196,11 @@ impl Paint {
                 })
             {
                 slot = row;
-                params = cm.slot_hash(row[0], row[1]);
+                // Only vertex displacement and masks read this hash when
+                // computing the shadow stamp (bulges and custom_masked).
+                if row[2] & (16 | 2) != 0 {
+                    params = cm.slot_hash(row[0], row[1]);
+                }
             } else if pm.fallback_master_id != 0 {
                 slot = [pm.fallback_master_id, FALLBACK_ZERO_SLOT, pm.flags, pm.max_displacement.to_bits()];
             }
@@ -343,6 +347,7 @@ fn lay_sheen(shading: &mut world::shading::Shading, over: &world::MaterialOverri
 /// The paints of a part's pieces, as far as they are known.
 #[derive(Default)]
 pub(super) struct Paints {
+    pub moving: Option<Box<lists::Moving>>,
     /// The level of detail they were made for.
     level: (bool, u8),
     rows: Vec<Option<(Paint, rest::Stamp)>>,
@@ -370,9 +375,9 @@ impl Paints {
     pub fn known(&self) -> usize {
         self.rows.iter().flatten().count()
     }
-    pub fn keep(&mut self, i: usize, paint: &Paint, stamp: rest::Stamp) {
+    pub fn keep(&mut self, i: usize, paint: &Paint, stamp: impl FnOnce() -> rest::Stamp) {
         if let Some(row) = self.rows.get_mut(i) {
-            *row = Some((*paint, stamp));
+            *row = Some((*paint, stamp()));
         }
     }
 }

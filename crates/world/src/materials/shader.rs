@@ -172,61 +172,95 @@ pub fn pack_instance_params_into<'a>(
     rows.clear();
     rows.resize(layout.vec4_count as usize, [0.; 4]);
     for slot in &layout.entries {
-        let Some(row) = rows.get_mut(slot.vec4_index as usize) else {
-            continue;
-        };
-        let lane = slot.lane as usize;
-        let val = value(&slot.name);
-        match (slot.kind, val) {
-            (ParamKind::Scalar, Some(ParamValue::Scalar(v))) => {
-                if lane < 4 {
-                    row[lane] = *v;
-                }
-            }
-            (ParamKind::Vec2, Some(ParamValue::Vec2(v))) => {
-                if lane + 1 < 4 {
-                    row[lane] = v[0];
-                    row[lane + 1] = v[1];
-                }
-            }
-            (ParamKind::Vec3, Some(ParamValue::Vec3(v))) => {
-                if lane + 2 < 4 {
-                    row[lane] = v[0];
-                    row[lane + 1] = v[1];
-                    row[lane + 2] = v[2];
-                }
-            }
-            (ParamKind::Vec4, Some(ParamValue::Vec4(v))) => {
-                if lane == 0 {
-                    *row = *v;
-                }
-            }
-            (ParamKind::Color, Some(v)) => {
-                if lane + 2 < 4
-                    && let Ok(rgb) = v.as_linear_rgb()
-                {
-                    row[lane] = rgb[0];
-                    row[lane + 1] = rgb[1];
-                    row[lane + 2] = rgb[2];
-                }
-            }
-            (ParamKind::Surface, Some(ParamValue::Text(s))) => {
-                if lane < 4 {
-                    let idx = if s.is_empty() {
-                        UNBOUND_SURFACE_SLOT
-                    } else {
-                        surface_slot(s)
-                    };
-                    row[lane] = f32::from_bits(idx);
-                }
-            }
-            (ParamKind::Surface, _) => {
-                if lane < 4 {
-                    row[lane] = f32::from_bits(UNBOUND_SURFACE_SLOT);
-                }
-            }
-            _ => {}
+        if let Some(row) = rows.get_mut(slot.vec4_index as usize) {
+            pack_slot(row, slot, value(&slot.name), &surface_slot);
         }
+    }
+}
+
+/// Apply actor overrides to a copy of the packed material. Surface slots are
+/// resolved again, even when inherited, as their bindings may have changed.
+/// The caller supplies rows packed with the same layout and defaults.
+pub fn patch_instance_params(
+    layout: &ParamLayout,
+    rows: &mut [[f32; 4]],
+    defaults: &BTreeMap<String, ParamValue>,
+    overrides: &BTreeMap<String, ParamValue>,
+    surface_slot: impl Fn(&str) -> u32,
+) {
+    for slot in &layout.entries {
+        let val = match overrides.get(&slot.name) {
+            Some(v) => Some(v),
+            None if slot.kind == ParamKind::Surface => defaults.get(&slot.name),
+            None => continue,
+        };
+        let Some(row) = rows.get_mut(slot.vec4_index as usize) else { continue };
+        // A malformed override must read zero, just as when packing afresh.
+        let lane = slot.lane as usize;
+        if let Some(lanes) = row.get_mut(lane..).and_then(|tail| tail.get_mut(..slot.kind.lane_width())) {
+            lanes.fill(0.);
+            pack_slot(row, slot, val, &surface_slot);
+        }
+    }
+}
+
+#[inline]
+fn pack_slot(
+    row: &mut [f32; 4],
+    slot: &ParamSlot,
+    val: Option<&ParamValue>,
+    surface_slot: &impl Fn(&str) -> u32,
+) {
+    let lane = slot.lane as usize;
+    match (slot.kind, val) {
+        (ParamKind::Scalar, Some(ParamValue::Scalar(v))) => {
+            if lane < 4 {
+                row[lane] = *v;
+            }
+        }
+        (ParamKind::Vec2, Some(ParamValue::Vec2(v))) => {
+            if lane + 1 < 4 {
+                row[lane] = v[0];
+                row[lane + 1] = v[1];
+            }
+        }
+        (ParamKind::Vec3, Some(ParamValue::Vec3(v))) => {
+            if lane + 2 < 4 {
+                row[lane] = v[0];
+                row[lane + 1] = v[1];
+                row[lane + 2] = v[2];
+            }
+        }
+        (ParamKind::Vec4, Some(ParamValue::Vec4(v))) => {
+            if lane == 0 {
+                *row = *v;
+            }
+        }
+        (ParamKind::Color, Some(v)) => {
+            if lane + 2 < 4
+                && let Ok(rgb) = v.as_linear_rgb()
+            {
+                row[lane] = rgb[0];
+                row[lane + 1] = rgb[1];
+                row[lane + 2] = rgb[2];
+            }
+        }
+        (ParamKind::Surface, Some(ParamValue::Text(s))) => {
+            if lane < 4 {
+                let idx = if s.is_empty() {
+                    UNBOUND_SURFACE_SLOT
+                } else {
+                    surface_slot(s)
+                };
+                row[lane] = f32::from_bits(idx);
+            }
+        }
+        (ParamKind::Surface, _) => {
+            if lane < 4 {
+                row[lane] = f32::from_bits(UNBOUND_SURFACE_SLOT);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -2985,6 +3019,27 @@ mod tests {
         let expected_rgb = ParamValue::Text("#ff8000".into()).as_linear_rgb().unwrap();
         assert_eq!(&packed[2][0..3], &expected_rgb);
         assert_eq!(packed[3], [7.0, 8.0, 9.0, 10.0]);
+
+        // Starting from the packed material must produce exactly the same
+        // lane bits as a fresh pack, including remaps and wrong-typed inputs.
+        let mut changed = BTreeMap::new();
+        for (name, value) in [
+            ("a_scalar", ParamValue::Scalar(-0.)),
+            ("b_vec3", ParamValue::Scalar(1.)),
+            ("e_color", ParamValue::Text("#010203".into())),
+            ("d_surface", ParamValue::Text(String::new())),
+            ("f_vec4", ParamValue::Vec4([0., 9., 8., 7.])),
+        ] {
+            changed.insert(name.to_owned(), value);
+            let mut patched = packed.clone();
+            patch_instance_params(&layout, &mut patched, &values, &changed, |_| 42);
+            let mut fresh = Vec::new();
+            pack_instance_params_into(&layout, &mut fresh, |k| changed.get(k).or_else(|| values.get(k)), |_| 42);
+            assert_eq!(
+                patched.iter().map(|r| r.map(f32::to_bits)).collect::<Vec<_>>(),
+                fresh.iter().map(|r| r.map(f32::to_bits)).collect::<Vec<_>>(),
+            );
+        }
 
         // Empty surface string packs sentinel 2016u32.
         let mut empty_surf = values.clone();

@@ -116,6 +116,8 @@ struct StaticSlot {
     max_displacement_m: f32,
     has_surface: bool,
     evaluated_params: BTreeMap<String, ParamValue>,
+    /// Always the actual material, even if the GPU table overflowed.
+    packed: Vec<[f32; 4]>,
     /// Of all that a piece with this material takes from the slot.
     stamp: u64,
 }
@@ -189,7 +191,10 @@ struct Own {
 }
 struct Set {
     start: u32,
-    key: Vec<[u32; 4]>,
+    count: usize,
+    /// When live, the key is in Own::known and the same bits are in Own::rows.
+    /// While free, keep its allocation for the next set of this length.
+    spare: Vec<[u32; 4]>,
     serial: u64,
     /// The last frame that asked for it.
     seen: AtomicU64,
@@ -208,10 +213,11 @@ impl Own {
         self.frame += 1;
         for (i, set) in self.sets.iter_mut().enumerate() {
             // The one before the last can have been the last to show it.
-            if !set.key.is_empty() && *set.seen.get_mut() + 2 < self.frame {
-                let key = std::mem::take(&mut set.key);
-                self.free.entry(key.len()).or_default().push(i as u32);
-                self.known.remove(&key);
+            if set.serial != 0 && *set.seen.get_mut() + 2 < self.frame {
+                let at = set.start as usize - self.from;
+                let key: &[[u32; 4]] = bytemuck::cast_slice(&self.rows[at..at + set.count]);
+                self.free.entry(set.count).or_default().push(i as u32);
+                set.spare = self.known.remove_entry(key).expect("live set has a key").0;
                 set.serial = 0;
             }
         }
@@ -237,15 +243,15 @@ impl Own {
             self.rows.extend_from_slice(rows);
             let i = self.sets.len() as u32;
             self.starts.insert(start as u32, i);
-            self.sets.push(Set { start: start as u32, key: vec![], serial: 0, seen: AtomicU64::new(0) });
+            self.sets.push(Set { start: start as u32, count: rows.len(), spare: vec![], serial: 0, seen: AtomicU64::new(0) });
             i
         };
         let set = &mut self.sets[i as usize];
         let at = set.start as usize - self.from;
         self.rows[at..at + rows.len()].copy_from_slice(rows);
         (set.serial, *set.seen.get_mut()) = (self.serial, self.frame);
-        key.clone_into(&mut set.key);
-        self.known.insert(key.to_vec(), i);
+        key.clone_into(&mut set.spare);
+        self.known.insert(std::mem::take(&mut set.spare), i);
         Some(set.start)
     }
 }
@@ -621,35 +627,11 @@ impl Parameters {
                     max_displacement_m,
                     has_surface: resolved.master.surface.is_some(),
                     evaluated_params: values,
+                    packed: rows,
                     stamp: 0,
                 },
             );
         }
-    }
-
-    /// Packs (or hash-cons reuses) a dynamic parameter slice for a per-actor
-    /// `MaterialOverride.params` override when at least one overridden key
-    /// matches `master_name`'s parameter layout. Returns `Some(param_base)`
-    /// (guaranteed `FIRST_SLOT` or more, never slot 0) if a slice was
-    /// allocated or deduplicated, or `None` if no keys matched or the table is full.
-    fn alloc_override(
-        &mut self,
-        mat_id: &str,
-        override_params: &BTreeMap<String, ParamValue>,
-        surface_slot: impl Fn(&str) -> u32,
-    ) -> Option<u32> {
-        let slot = self.static_slots.get(mat_id)?;
-        let layout = self.layouts.get(&slot.master_name)?;
-        if !layout.entries.iter().any(|p| override_params.contains_key(&p.name)) {
-            return None;
-        }
-        world::materials::shader::pack_instance_params_into(
-            layout,
-            &mut self.override_rows,
-            |name| override_params.get(name).or_else(|| slot.evaluated_params.get(name)),
-            surface_slot,
-        );
-        self.own.alloc(&self.override_rows, self.packer.limit)
     }
 
     /// Resolves `custom_mat = [master_id, param_base, flags, max_displacement_m.to_bits()]`
@@ -671,8 +653,15 @@ impl Parameters {
         let mut param_base = slot.param_base;
         if let Some(ov) = override_params
             && !ov.is_empty()
+            && let Some(layout) = self.layouts.get(&slot.master_name)
+            && layout.entries.iter().any(|p| ov.contains_key(&p.name))
         {
-            param_base = self.alloc_override(mat_id, ov, surface_slot).unwrap_or(param_base);
+            self.override_rows.clear();
+            self.override_rows.extend_from_slice(&slot.packed);
+            world::materials::shader::patch_instance_params(
+                layout, &mut self.override_rows, &slot.evaluated_params, ov, surface_slot,
+            );
+            param_base = self.own.alloc(&self.override_rows, self.packer.limit).unwrap_or(param_base);
         }
         debug_assert_ne!(param_base, 0);
         Some([master_id, param_base, flags, max_disp_bits])
@@ -777,6 +766,20 @@ mod tests {
         assert_eq!(own.alloc(&scratch, 1024), Some(first));
         assert_eq!(own.known.len(), 2);
         assert_eq!(own.rows[1][0].to_bits(), (-0.0_f32).to_bits());
+
+        let original = own.known.keys().find(|key| key[0][0] == (-0.0_f32).to_bits()).unwrap().as_ptr();
+        let serial = own.sets[1].serial;
+        for _ in 0..3 {
+            own.begin(4);
+            assert_eq!(own.alloc(&scratch, 1024), Some(first));
+        }
+        assert_eq!(own.known.len(), 1);
+        assert_eq!(own.sets[1].spare.as_ptr(), original);
+        scratch[0][0] = f32::from_bits(0x7fc0_1234);
+        assert_eq!(own.alloc(&scratch, 1024), Some(second));
+        assert_ne!(own.sets[1].serial, serial);
+        assert_eq!(own.known.keys().find(|k| k[0][0] == 0x7fc0_1234).unwrap().as_ptr(), original);
+        assert_eq!(own.alloc(&scratch, 1024), Some(second));
     }
 
     #[test]

@@ -2570,7 +2570,7 @@ impl Planner {
         let mut turns = if alone || direct_lists {
             lists::Turns::alone(self.roots.len())
         } else {
-            lists::gather(&mut groups, &mut self.roots, &mut self.props, has_keys, &env, &self.models, &self.ahead, custom.as_deref().map(|m| &m.parameters), &lookup);
+            lists::gather(&mut groups, &mut self.roots, &mut self.props, &self.ready, has_keys, &env, &self.models, &self.ahead, custom.as_deref().map(|m| &m.parameters), &lookup);
             lists::Turns::of(&mut groups)
         };
         let tables = paint::Tables {
@@ -2582,10 +2582,11 @@ impl Planner {
             second: &self.second_layer,
             lightmapped: &self.lightmapped,
         };
+        let mut poses = self.ready.walk();
         loop {
-            let (root_index, known) = if direct_lists {
+            let (root_index, known, skinned) = if direct_lists {
                 let Some(index) = turns.simple(&mut out, &mut self.roots, &mut self.props, &env, &self.models, custom.as_deref().map(|m| &m.parameters)) else { break };
-                (index, None)
+                (index, None, &[][..])
             } else {
                 let Some(next) = turns.next(&mut out, &self.roots, split_limit) else { break };
                 next
@@ -2595,8 +2596,15 @@ impl Planner {
             if advancing && !self.sim_obstacles && !self.pres_sim.needs_pose(root_index) {
                 continue;
             }
-            let stand = known.or_else(|| self.ready.stand(root_index)).unwrap_or_else(|| lookup(root));
-            if root.absent(&stand) {
+            let local;
+            let stand = match known.or_else(|| poses.stand(root_index)) {
+                Some(stand) => stand,
+                None => {
+                    local = lookup(root);
+                    &local
+                }
+            };
+            if root.absent(stand) {
                 root.withdraw(stand.parent, self.traced_sent, &mut out);
                 if audit {
                     self.marks
@@ -2604,21 +2612,22 @@ impl Planner {
                 }
                 continue;
             }
-            if direct_lists && !root.rigged && saved.draw(&mut out, root_index, root, &stand, &env, &self.models, &self.ahead, custom.as_deref().map(|m| &m.parameters), None) {
+            if direct_lists && !root.rigged && saved.draw(&mut out, root_index, root, stand, &env, &self.models, &self.ahead, custom.as_deref().map(|m| &m.parameters), None) {
                 continue;
             }
             out.flush(&env);
             root.last_parent = stand.parent;
             (root.hidden, root.gone) = (false, false);
             let ready::Stand { state, parent, driven } = stand;
+            let (parent, driven) = (*parent, *driven);
             let direct = root.direct();
             let beyond = root.home.as_ref().is_some_and(|h| h.far);
             // What rested in the last frame as well is drawn as it was then.
             let vm_pivoted = self.viewmodel_preview.is_some() && root.parts.iter().any(|p| p.viewmodel);
-            let look = if advancing || vm_pivoted { None } else { rest::Look::new(root, &state, parent, driven) };
+            let look = if advancing || vm_pivoted { None } else { rest::Look::new(root, state, parent, driven) };
             let rests = look.is_some() && root.look == look;
             root.look = look;
-            let worn = !advancing && paint::Dress::worn(&mut root.dress, &state);
+            let worn = !advancing && paint::Dress::worn(&mut root.dress, state);
             let simulated = has_any_pres_sim && simulated[root_index];
             let before = out.stats.submitted;
             let mut clips = vec![];
@@ -2641,10 +2650,13 @@ impl Planner {
                 animated: false,
                 sort_offset: state.sort_offset,
             };
+            let single = !alone && driven && root.parts.len() == 1 && !simulated && root.look.is_some();
             for part_index in 0..root.parts.len() {
                 let (earlier_parts, rest_parts) = root.parts.split_at_mut(part_index);
                 let part = &mut rest_parts[0];
-                if !part.stands(&state) {
+                // Only a completed, ordinary draw may replace a moving template.
+                let mut prior = part.paints.moving.take();
+                if !part.stands(state) {
                     if part.form == Some(Form::Broken) && !advancing {
                         self.ahead.ask(part.slot, parent * part.local, sight, &mut out.ahead);
                     }
@@ -2658,7 +2670,7 @@ impl Planner {
                 let gpu = &mut self.models[part.slot];
                 let Some(base) = gpu.base else { continue };
                 let (selected,animation,looping,missing) = placement::select(
-                    &model.rig,&state,direct,driven,part.primary,part.clip,part.looping
+                    &model.rig,state,direct,driven,part.primary,part.clip,part.looping
                 );
                 (who.part, who.animated) = (part_index, root.movable || selected.is_some());
                 out.stats.missing_clips += usize::from(missing);
@@ -2679,7 +2691,7 @@ impl Planner {
                 };
                 part.stamped &= rests;
                 let mut kept = part.rest.take().filter(|_| rests && !simulated);
-                let made = self.ready.made(root_index, part_index);
+                let made = poses.made(root_index, part_index);
                 // The pieces of a broken model lie still most of the time. Then their boxes,
                 // hundreds in a large one, are those of the last picture.
                 let lies = broken.is_some() && rests && !advancing;
@@ -2722,7 +2734,7 @@ impl Planner {
                             speed: part.speed,
                             looping,
                         };
-                        let layers = ready::Names::new(joints, &root.id, part, model).blend(joints, &state);
+                        let layers = ready::Names::new(joints, &root.id, part, model).blend(joints, state);
                         let source = gpu.samples.clips.plan(&model.rig, &controls, layers);
                         let stats = if source.evaluates() {
                             model.rig.controlled_staged(&self.keys, controls, &mut part.pose, layers)
@@ -2735,7 +2747,7 @@ impl Planner {
                             gpu.samples.clips.settle(source, &mut part.pose)
                         };
                         if !reused {
-                            self.ready.weight += ready::weight(&model.rig, animation);
+                            *poses.weight += ready::weight(&model.rig, animation);
                         }
                         ready::Made { stats, clock, reused }
                     });
@@ -2798,7 +2810,7 @@ impl Planner {
                 let mut skin_prefix = None;
                 // Where each joint moves things in the world. One of no size hides them.
                 placed.clear();
-                if moved.is_none() {
+                if moved.is_none() && (skinned.is_empty() || cfg!(test)) {
                     placed.extend(part.pose.joints.iter().map(|&joint| (joint != Mat4::ZERO).then(|| world * joint)));
                 }
                 let mut bounds = Bounds::default();
@@ -2825,7 +2837,13 @@ impl Planner {
                         .shapes
                         .as_ref()
                         .map(|s| s.offset(part.pose.weights(piece.node)));
-                    let mut aabb = gpu.volume[i].in_world(matrix, piece.skin.map(|skin| &placed[part.pose.starts[skin]..]), offset);
+                    let mut aabb = if let Some(&prepared) = skinned.get(i) {
+                        #[cfg(test)]
+                        assert_eq!(prepared, gpu.volume[i].in_world(matrix, piece.skin.map(|skin| &placed[part.pose.starts[skin]..]), offset));
+                        prepared
+                    } else {
+                        gpu.volume[i].in_world(matrix, piece.skin.map(|skin| &placed[part.pose.starts[skin]..]), offset)
+                    };
                     // What a surface may do next widens the box for culling.
                     // In bounce light that room would count as filled.
                     let mut solid = aabb;
@@ -2907,7 +2925,7 @@ impl Planner {
                     }
                 }
                 let drawn = (part.high, part.step, part.tress);
-                let now = out.choose(&env, &who, part, model, gpu.loaded, &state, world, [bounds, seen], &current, rests, driven);
+                let now = out.choose(&env, &who, part, model, gpu.loaded, state, world, [bounds, seen], &current, rests, driven);
                 let (view, visible, section_mask) = (now.view, now.visible, now.section_mask);
                 let mut across = 0.;
                 let simulated = simulated && {
@@ -2930,10 +2948,10 @@ impl Planner {
                 fresh.clear();
                 // With no retained rows, pieces already arrive in submission
                 // order. Avoid staging a large Sent and its leaves for each
-                // mesh and walking them again. Programmable materials still
-                // finish preparing their parameter tables before submission.
+                // mesh and walking them again. A single programmable piece
+                // has already prepared its entire table when it is submitted.
                 let immediate = kept.is_none() && !advancing && !simulated && !audit && !gathers
-                    && !part.piece_materials.iter().flatten().any(|m| m.programmable);
+                    && (model.pieces.len() == 1 || !part.piece_materials.iter().flatten().any(|m| m.programmable));
                 if let Some(k) = &mut kept {
                     k.fit(base, if part.high { gpu.loaded.map(|page| (page, part.step)) } else { None }, now.traced_active);
                 }
@@ -2968,8 +2986,8 @@ impl Planner {
                     let paint = match paints.get(i, custom.as_deref().map(|m| &m.parameters), program) {
                         Some(paint) => paint,
                         None => {
-                            made = paint::Paint::of(part, i, piece, &gpu.volume[i], &state, tint, tables, custom.as_deref_mut());
-                            paints.keep(i, &made, rest::Stamp::of(custom.as_deref().map(|m| &m.parameters), program, made.custom[1]));
+                            made = paint::Paint::of(part, i, piece, &gpu.volume[i], state, tint, tables, custom.as_deref_mut());
+                            paints.keep(i, &made, || rest::Stamp::of(custom.as_deref().map(|m| &m.parameters), program, made.custom[1]));
                             &made
                         }
                     };
@@ -3084,10 +3102,18 @@ impl Planner {
                         let split = if !divides || full && row.is_none() && !saves {
                             vec![]
                         } else if let Some(skin) = piece.skin {
-                            let joints = &placed[part.pose.starts[skin]..];
+                            let start = part.pose.starts[skin];
                             let mut all = Vec::with_capacity(proxies);
                             all.extend(bones.iter().filter_map(|&(bone, bounds, fill)| {
-                                leaf(bounds.displaced(offset).transform(joints[bone]?), fill * coverage, None, None, false)
+                                // Only a split proxy still needs a world-space
+                                // joint after the workers have fitted its piece.
+                                let matrix = if skinned.is_empty() {
+                                    placed[start + bone]?
+                                } else {
+                                    let joint = part.pose.joints[start + bone];
+                                    (joint != Mat4::ZERO).then(|| world * joint)?
+                                };
+                                leaf(bounds.displaced(offset).transform(matrix), fill * coverage, None, None, false)
                             }));
                             all
                         } else {
@@ -3403,6 +3429,18 @@ impl Planner {
                     if let Some(row) = &mut row {
                         (row.ready, row.prepared) = (true, Some(std::sync::Arc::new(rest::Prepared { made, leaves })));
                     } else {
+                        if single && immediate && made.clear && !part.casts && !part.gi
+                            && lists::Moving::accepts(part, model, &made, paint)
+                        {
+                            let stamp = rest::Stamp::of(custom.as_deref().map(|m| &m.parameters), part.program(i), made.object.custom_mat[1]);
+                            let cached = lists::Moving { made, base, stamp };
+                            if let Some(mut slot) = prior.take() {
+                                *slot = cached;
+                                paints.moving = Some(slot);
+                            } else {
+                                paints.moving = Some(Box::new(cached));
+                            }
+                        }
                         let sent = rest::Sent { made, hits, matrix, old, bounds: b, reach, joints, morph, sim: has_pres_sim };
                         if immediate {
                             out.piece(&env, &who, &now, custom.as_deref().map(|m| &m.parameters), part, model, gpu, i, sent);
@@ -3466,6 +3504,7 @@ impl Planner {
             }
         }
         drop(turns);
+        self.ready.finish();
         out.flush(&env);
         out.close(self);
         (self.lists, self.groups) = (out, groups);
@@ -5197,7 +5236,10 @@ pub(crate) fn resolve_material_override<'a>(
         None => out = Some(Cow::Borrowed(slot)),
     };
     let mut idx_buf = [0u8; 20];
-    let idx_str = {
+    let idx_str = if piece_index < 10 {
+        const SINGLE: [&str; 10] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"];
+        SINGLE[piece_index]
+    } else {
         use std::io::Write;
         let mut cursor = std::io::Cursor::new(&mut idx_buf[..]);
         let _ = write!(cursor, "{piece_index}");

@@ -108,7 +108,7 @@ pub(super) struct Made {
 }
 struct Actor {
     root: usize,
-    stand: Option<Stand>,
+    stand: Stand,
 }
 struct Work {
     root: usize,
@@ -153,8 +153,6 @@ pub(super) struct Ready {
     pub weight: usize,
     actors: Vec<Actor>,
     work: Vec<Work>,
-    next_actor: usize,
-    next_work: usize,
     /// Set by tests and measurements in place of `LEAST`.
     #[cfg(test)]
     pub least: Option<usize>,
@@ -205,7 +203,6 @@ impl Ready {
     ) {
         self.actors.clear();
         self.work.clear();
-        (self.next_actor, self.next_work) = (0, 0);
         #[cfg(test)]
         {
             self.ahead = 0;
@@ -259,12 +256,12 @@ impl Ready {
                     self.work.push(work);
                 }
             }
-            self.actors.push(Actor { root: index, stand: Some(stand) });
+            self.actors.push(Actor { root: index, stand });
         }
         let actors = &self.actors;
         let evaluate = |_: usize, work: &mut Work| {
             if work.source.evaluates() {
-                let state = &actors[work.actor].stand.as_ref().expect("nobody has read it yet").state;
+                let state = &actors[work.actor].stand.state;
                 work.made.stats = catalog.models[work.slot].rig.controlled_staged(
                     keys, work.playback(state), &mut work.pose, work.names.blend(joints, state),
                 );
@@ -284,16 +281,35 @@ impl Ready {
     pub fn inline(&self) -> bool {
         self.work.is_empty()
     }
-    /// What is known of the actor that the loop has reached.
-    pub fn stand(&mut self, root: usize) -> Option<Stand> {
-        let actor = self.actors.get_mut(self.next_actor).filter(|a| a.root == root)?;
-        self.next_actor += 1;
-        actor.stand.take()
+    /// World transforms of the poses already evaluated, in root/part order.
+    /// A preparation group can start here without looking up a controller.
+    pub fn worlds(&self, first: usize) -> impl Iterator<Item = (usize, Mat4)> + '_ {
+        let begin = self.work.partition_point(|w| w.root < first);
+        self.work[begin..].iter().map(|w| (w.root, w.model))
     }
-    /// The outcome for the part that the loop has reached, whose pose is made.
+    pub fn walk(&mut self) -> Walk<'_> {
+        Walk { actors: &self.actors, work: &self.work, weight: &mut self.weight }
+    }
+    pub fn finish(&mut self) {
+        self.actors.clear();
+    }
+}
+/// Borrow the placements in preparation order. A placement lives until the
+/// walk is over, so a part may still read the pose while using its actor.
+pub(super) struct Walk<'a> {
+    actors: &'a [Actor],
+    work: &'a [Work],
+    pub weight: &'a mut usize,
+}
+impl<'a> Walk<'a> {
+    pub fn stand(&mut self, root: usize) -> Option<&'a Stand> {
+        let (actor, rest) = self.actors.split_first().filter(|(a, _)| a.root == root)?;
+        self.actors = rest;
+        Some(&actor.stand)
+    }
     pub fn made(&mut self, root: usize, part: usize) -> Option<Made> {
-        let work = self.work.get(self.next_work).filter(|w| (w.root, w.part) == (root, part))?;
-        self.next_work += 1;
+        let (work, rest) = self.work.split_first().filter(|(w, _)| (w.root, w.part) == (root, part))?;
+        self.work = rest;
         Some(work.made)
     }
 }
@@ -365,16 +381,17 @@ mod tests {
             m.visuals.models[0].pieces.push(piece);
         }
         let keys = g.keys.clone();
-        let mut run = |audit| {
+        let mut run = |audit, threads| {
             g.keys.clone_from(&keys);
             let mut plan = Planner::new(&p, &m, &mut g).unwrap();
             plan.shadow_keys = Some(vec![]);
+            plan.ready.least = Some(0);
             let mut frames = vec![];
             for (frame, budget) in [0, 5, 40, 2, 0, 10].into_iter().enumerate() {
                 let seconds = frame as f32 / 60.;
                 let mut view = camera();
                 view.compact = frame % 2 == 0;
-                with_threads(1, || plan.extract(&m.visuals, &view, seconds, frame == 0, audit, budget, None, |id| {
+                with_threads(threads, || plan.extract(&m.visuals, &view, seconds, frame == 0, audit, budget, None, |id| {
                     let first = id == "one";
                     Some(Presentation {
                         translation: [if first { seconds } else { 1. + seconds }, 0., 0.],
@@ -386,11 +403,16 @@ mod tests {
                     })
                 }));
                 assert!(plan.stats.skinned > 0);
+                if plan.ready.ahead > 0 && !audit && frame == 0 {
+                    assert_eq!(plan.groups.iter().map(|g| g.skin_len()).sum::<usize>(), 8);
+                }
                 frames.push((bytemuck::cast_slice::<_, u32>(&plan.joints).to_vec(), handed_on(&plan)));
             }
             frames
         };
-        assert_eq!(run(false), run(true));
+        let serial = run(true, 1);
+        assert_eq!(run(false, 1), serial);
+        assert_eq!(run(false, 3), serial);
     }
 
     const KINDS: usize = 9;
