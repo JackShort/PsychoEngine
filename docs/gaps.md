@@ -18,12 +18,6 @@ Items marked *optional* have a workaround or an accepted limit.
 
 ## Rendering
 
-### ER-148 · Codex (Heralds of Destruction) · Light transport and surface marks exceed the city frame budget
-
-PsychoEngine 0.2.2 at 8d8194c87 on M3 Max, Chrome 150 on WebGPU. Run the Capital 1,000-unit flythrough at 1280 × 800 for 33s with 1,028 lamps, 2,048 live decals, opaque debris, and changing ordnance. CPU preparation for lighting alone is 3.4 ms median and 4.8 ms p95. In a focused profile of the same scene the wake step in `crates/render/src/lighting.rs` takes 1.19 ms, `decals.rs` 0.79 ms, and the separate source sampling loop in `lamps.rs` 0.64 ms. Identical vacant slots in the lamp list and repeated local decal projections amplify this work.
-
-Test equivalent wake order with a smaller nearby candidate search, parallelize pose sampling in a threaded player and cache local projections against exact pose bits. Validate moving attachments, restoration, freshly fired lamps, and unchanged light and mark lists. Do not reduce GI or mark counts as a workaround.
-
 ### Glossy reflections
 
 *What is left of the [pass for glossy surfaces](mesh-tracing.md#a-pass-for-glossy-surfaces), `glossy.rs`.*
