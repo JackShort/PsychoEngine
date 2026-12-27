@@ -1694,9 +1694,28 @@ fn oe_sample(slot: u32, uv: vec2f) -> OETexSample {
 
     fn compile_naga(source: &str) -> crate::Result<naga::Module> {
         let module = naga::front::wgsl::parse_str(source).map_err(|e| e.emit_to_string(source))?;
-        Validator::new(ValidationFlags::all(), Capabilities::CUBE_ARRAY_TEXTURES)
+        let info = Validator::new(ValidationFlags::all(), Capabilities::CUBE_ARRAY_TEXTURES)
             .validate(&module)
             .map_err(|e| e.emit_to_string(source))?;
+        // Native pipelines specialize global.wgsl overrides after ordinary validation.
+        // Keep the original module for sandbox, cost and source analysis.
+        if !module.overrides.is_empty() {
+            use naga::back::pipeline_constants::{PipelineConstantError, process_overrides};
+            use naga::valid::{FunctionError, ValidationError};
+            process_overrides(&module, &info, None, &Default::default()).map_err(|err| {
+                let detail = match err {
+                    PipelineConstantError::ValidationError(e) => {
+                        let mut text = e.emit_to_string(source);
+                        if matches!(e.as_inner(), ValidationError::Function { source: FunctionError::ExpressionAlreadyInScope(_), .. }) {
+                            text.push_str("For the highlighted `let` initializer, use `const` for a constant expression or `var` for a runtime value.");
+                        }
+                        text
+                    }
+                    other => other.to_string(),
+                };
+                format!("native pipeline specialization failed: {detail}")
+            })?;
+        }
         Ok(module)
     }
 
@@ -2375,37 +2394,24 @@ fn oe_sample(slot: u32, uv: vec2f) -> OETexSample {
     ) -> crate::Result<(BTreeMap<String, u32>, naga::Module)> {
         let module = compile_naga(source)?;
 
-        if !module.global_variables.is_empty() || !module.overrides.is_empty() {
+        let probe = match stage {
+            ValidationStage::Vertex { synthetic_entry: true } => Some((naga::ShaderStage::Vertex, "_oe_validate_vs")),
+            ValidationStage::Fragment if allowed_user_fns.contains("oe_custom_surface_0") || allowed_user_fns.contains("oe_custom_mask_0") => {
+                Some((naga::ShaderStage::Fragment, "oe_custom_validate_fs"))
+            }
+            _ => None,
+        };
+        let valid_probe = match (probe, module.entry_points.as_slice()) {
+            (None, []) => module.overrides.is_empty(),
+            (Some((stage, name)), [ep]) => ep.stage == stage && ep.name == name && module.overrides.len() == 1
+                && module.overrides.iter().all(|(_, o)| o.name.as_deref() == Some("oe_custom_override")),
+            _ => false,
+        };
+        if !module.global_variables.is_empty() || !valid_probe {
             return Err(
                 "material shader bodies must not declare global variables, bindings, overrides, or entry points"
                     .into(),
             );
-        }
-        match stage {
-            ValidationStage::Vertex {
-                synthetic_entry: true,
-            } => {
-                if module.entry_points.len() != 1
-                    || module.entry_points[0].stage != naga::ShaderStage::Vertex
-                    || module.entry_points[0].name != "_oe_validate_vs"
-                {
-                    return Err(
-                        "material shader bodies must not declare global variables, bindings, overrides, or entry points"
-                            .into(),
-                    );
-                }
-            }
-            ValidationStage::Fragment
-            | ValidationStage::Vertex {
-                synthetic_entry: false,
-            } => {
-                if !module.entry_points.is_empty() {
-                    return Err(
-                        "material shader bodies must not declare global variables, bindings, overrides, or entry points"
-                            .into(),
-                    );
-                }
-            }
         }
         if !module.constants.is_empty() {
             return Err(
@@ -2670,6 +2676,15 @@ fn oe_sample(slot: u32, uv: vec2f) -> OETexSample {
                 allowed.insert("oe_custom_mask_0".to_string());
             }
 
+            // Keep both hooks and an override live through Naga's entry-point compaction.
+            let base = if m.surface.is_some() { "oe_custom_surface_0(MaterialInput(), OEParams_0()).base" } else { "vec3f(0.)" };
+            let mask = if m.mask.is_some() { "oe_custom_mask_0(MaterialInput(), OEParams_0())" } else { "1." };
+            src.push_str(&format!(
+                "override oe_custom_override: f32 = 1.;\n\
+                 @fragment fn oe_custom_validate_fs() -> @location(0) vec4f {{\n\
+                 return vec4f({base}, {mask}) * oe_custom_override;\n}}\n"
+            ));
+
             let (costs, module) = validate_isolated_module(&src, &allowed, ValidationStage::Fragment)
                 .map_err(|e| format!("material {id}: {e}"))?;
             for (hook, body) in [("surface", &m.surface), ("mask", &m.mask)] {
@@ -2719,11 +2734,12 @@ fn oe_sample(slot: u32, uv: vec2f) -> OETexSample {
             v_allowed.insert("oe_custom_vertex_0".to_string());
 
             vsrc.push_str(
-                r#"@vertex fn _oe_validate_vs() -> @builtin(position) vec4f {
+                r#"override oe_custom_override: f32 = 1.;
+@vertex fn _oe_validate_vs() -> @builtin(position) vec4f {
     let _v = VertexInput(vec3f(0.0), vec3f(0.0), vec3f(0.0, 1.0, 0.0), vec2f(0.0), vec4f(1.0), vec3f(0.0), 0.0, 0.0, 0u);
     let _p = OEParams_0();
     let _o = oe_custom_vertex_0(_v, _p);
-    return vec4f(_o.offset + _o.normal_world, 1.0);
+    return vec4f(_o.offset + _o.normal_world, oe_custom_override);
 }
 "#,
             );
@@ -2896,6 +2912,32 @@ mod tests {
     #[cfg(feature = "compiler")]
     use crate::materials::presets::{starter_functions, starter_materials};
     use crate::materials::{BlendMode, FnParam, MaterialInstance, WgslType};
+
+    #[cfg(feature = "compiler")]
+    #[test]
+    fn native_specialization_reports_a_folded_let_and_accepts_const_or_var() {
+        let mut mat = MaterialAsset::default();
+        let functions = BTreeMap::new();
+        for binding in ["let", "const", "var"] {
+            mat.surface = Some(format!(
+                "{binding} foot = vec2f(0.5, 1.0 - 0.267);\n\
+                 let q = foot + (p.uv - foot) * 0.4;\n\
+                 let alpha = foot.y - q.y;\n\
+                 var o = oe_surface(p);\n\
+                 o.opacity = alpha;\n\
+                 return o;"
+            ));
+            let result = validate_material("apron", &mat, &functions);
+            if binding == "let" {
+                let error = result.unwrap_err();
+                for part in ["apron", "specialization", "vec2f(0.5, 1.0 - 0.267)", "const", "var"] {
+                    assert!(error.contains(part), "{error}");
+                }
+            } else {
+                result.unwrap();
+            }
+        }
+    }
 
     #[cfg(feature = "compiler")]
     #[test]
