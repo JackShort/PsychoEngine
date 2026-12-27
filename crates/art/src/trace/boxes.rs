@@ -271,10 +271,12 @@ impl BoxTree {
             }
             for k in 0..old.min(new) {
                 let at = self.rows[i + k] as usize;
-                if (out[at].albedo[3] < 0.) != (boxes[j + k].max[3] < 0.) {
+                let changed = prev[i + k].iter().zip(&now_words[j + k]).fold(0, |t, (a, b)| t | (a ^ b)) != 0;
+                // leaf() copies glow into albedo.w. Read the sequential inputs
+                // here instead of probing every old leaf in tree order.
+                if changed && (self.boxes[i + k].max[3] < 0.) != (boxes[j + k].max[3] < 0.) {
                     return false;
                 }
-                let changed = prev[i + k].iter().zip(now_words[j + k]).fold(0, |t, (&a, b)| t | (a ^ b)) != 0;
                 if changed && (prev[i + k][..3] != now_words[j + k][..3] || prev[i + k][4..7] != now_words[j + k][4..7]) {
                     displaced += 1;
                     if displaced > boxes.len() / 4 {
@@ -971,6 +973,23 @@ mod tests {
         }
         tree.seat(&rows);
         assert_eq!(tree.rows, expected);
+    }
+
+    #[test]
+    fn a_coverage_change_during_sparse_removal_recuts_the_root() {
+        let mut boxes = cloud(&mut Dice::new(49), 4120);
+        let mut models: Vec<_> = (0..boxes.len()).map(|k| Model { key: k as u32, boxes: 1 }).collect();
+        let (mut tree, mut nodes) = (BoxTree::default(), vec![]);
+        tree.follow(&mut nodes, &[], false, &boxes, 0, &models);
+        boxes.remove(1);
+        models.remove(1);
+        boxes[4].max[3] = -1.;
+        tree.follow(&mut nodes, &[], false, &boxes, 0, &models);
+        assert!(!tree.seated);
+        let covered = nodes[1].min[3] as usize;
+        assert_eq!(nodes[covered].albedo[3], -1.);
+        assert_eq!(covered + 1, nodes.len());
+        sound(&nodes, 0, &boxes);
     }
 
     #[test]

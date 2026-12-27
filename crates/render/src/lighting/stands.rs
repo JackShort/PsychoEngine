@@ -78,7 +78,7 @@ impl Stands {
     }
     /// Look at the next rows, or at all if the square around `middle` is new or
     /// the frame wants it. Answers with the words to upload and their place.
-    pub fn follow<'a>(&mut self, middle: [f32; 2], eye: f32, boxes: impl Iterator<Item = &'a BoxProxy>, all: bool) -> Vec<(usize, Vec<u32>)> {
+    pub fn follow<'a>(&mut self, middle: [f32; 2], eye: f32, boxes: impl Iterator<Item = &'a BoxProxy>, all: bool, still: impl Fn(usize, &BoxProxy) -> bool) -> Vec<(usize, Vec<u32>)> {
         // Sixteen bits reach 512 m up and down from here.
         let level = if (eye - self.origin.y).abs() < 96. { self.origin.y } else { (eye / 64.).round() * 64. };
         let origin = Vec3::new(middle[0], level, middle[1]);
@@ -92,8 +92,16 @@ impl Stands {
             let at = |v: f32| (v - from + half).clamp(0., SIDE as f32);
             at(lo).floor() as usize..at(hi).ceil() as usize
         };
-        // Rigs move, and leaves let the light through.
-        for b in boxes.filter(|b| b.albedo[0] >= 0. && b.albedo[1] >= 0.) {
+        for (i, b) in boxes.enumerate() {
+            // Reject boxes outside this strip before reading their history or
+            // rounding to map coordinates. The strip is usually only 8 m deep.
+            if b.min[2] - origin.z + half >= rows.end as f32 || b.max[2] - origin.z + half <= rows.start as f32 {
+                continue;
+            }
+            // Rigs move, and leaves let the light through.
+            if !(b.albedo[0] >= 0. && b.albedo[1] >= 0.) || !still(i, b) {
+                continue;
+            }
             let deep = span(b.min[2], b.max[2], origin.z);
             let deep = deep.start.max(rows.start)..deep.end.min(rows.end);
             if deep.is_empty() {
@@ -151,13 +159,26 @@ mod tests {
         }
     }
     #[test]
+    fn only_candidates_touching_the_active_strip_need_motion_history() {
+        let boxes = [-65., -64., -56.5, -56.].map(|z| solid(vec3(0., 0., z), vec3(1., 2., z + 1.)));
+        let mut s = Stands::new();
+        s.follow([0., 0.], 0., boxes.iter(), true, |_, _| true);
+        s.follow([0., 0.], 0., boxes.iter(), false, |i, _| {
+            assert!(i == 1 || i == 2);
+            i == 2
+        });
+        assert_eq!(heights(&s, 64), [None; 4]);
+        assert_eq!(heights(&s, 7 * SIDE + 64)[0], Some(2.));
+    }
+
+    #[test]
     fn a_square_knows_what_stands_there_its_lowest_floor_and_its_highest_roof() {
         let floor = solid(vec3(-4., -0.25, -4.), vec3(4., 0.125, 4.));
         let ball = solid(vec3(0.2, 0.125, 0.2), vec3(1.4, 1.375, 1.4));
         let roof = solid(vec3(-4., 3., -4.), vec3(1., 3.25, 4.));
         let person = solid(vec3(8.1, 0., 0.1), vec3(8.9, 2., 0.9)).envelope(3);
         let mut s = Stands::new();
-        let mut look = |boxes: &[&BoxProxy], x: f32, all: bool| s.follow([x, 0.], 1.7, boxes.iter().copied(), all).len();
+        let mut look = |boxes: &[&BoxProxy], x: f32, all: bool| s.follow([x, 0.], 1.7, boxes.iter().copied(), all, |_, _| true).len();
         assert_eq!(look(&[&floor, &ball, &roof, &person], 0., false), 3);
         // Nothing new is nothing to upload. What goes is gone within 16 frames.
         assert_eq!((0..16).map(|_| look(&[&floor, &ball, &roof], 0., false)).sum::<usize>(), 0);
@@ -166,7 +187,7 @@ mod tests {
         assert_eq!(at(&s, 65, 65), [Some(1.375), Some(0.125), Some(0.125), Some(0.125)]);
         assert_eq!((at(&s, 59, 64), at(&s, 72, 64)), ([None; 4], [None; 4]));
         assert_eq!(heights(&s, CELLS + 16 * 32 + 16), at(&s, 64, 65));
-        let mut look = |boxes: &[&BoxProxy], x: f32| s.follow([x, 0.], 1.7, boxes.iter().copied(), false).len();
+        let mut look = |boxes: &[&BoxProxy], x: f32| s.follow([x, 0.], 1.7, boxes.iter().copied(), false, |_, _| true).len();
         assert_eq!((0..16).map(|_| look(&[&floor, &roof], 0.)).sum::<usize>(), 2);
         // The map moves with the ground's. A tall block is no roof, but a floor.
         let tower = solid(vec3(0., 0., 0.), vec3(4., 6., 4.));

@@ -521,9 +521,7 @@ fn came_or_went(old:&[BoxProxy],now:&[BoxProxy])->Vec<BoxProxy>{
         let mut b=now.chunk_by(together).peekable();
         while let (Some(x),Some(y))=(a.peek(),b.peek()){
             let order=owner(&x[0]).cmp(&owner(&y[0]));
-            let same=order.is_eq()&&x.len()==y.len()&&x.iter().zip(*y).all(|(a,b)|{
-                key(a).iter().zip(key(b)).fold(0,|d,(&a,b)|d|(a^b))==0
-            });
+            let same=order.is_eq()&&x.len()==y.len()&&x.iter().zip(*y).all(|(a,b)|rigid::identical(a,b));
             if !order.is_gt(){if !same{before.extend_from_slice(x)}a.next();}
             if !order.is_lt(){if !same{after.extend_from_slice(y)}b.next();}
         }
@@ -957,8 +955,8 @@ impl Transport{
     // A box names its owner until the planes take that place.
     let models=owners(&dynamic);
     let had=[self.nodes.len(),self.nodes.len()+self.rigid.rows.len()];
-    self.rigid.prepare(self.statics.len(),&mut dynamic,plane_offset,plane_slice);
-    let slots=!film&&self.chosen.all&&self.rigid.retain_slots(&self.last,&self.seen,raw,&mut dynamic,plane_offset,plane_slice);
+    let prior=(!film&&self.chosen.all).then_some((&self.last[..],&self.seen[..],raw));
+    let slots=self.rigid.prepare(self.statics.len(),&mut dynamic,plane_offset,plane_slice,prior);
     // Boxes that are the same as in the last frame are not looked at again.
     let news=std::mem::take(&mut self.news);
     let follows=news.turn==self.heard.0.wrapping_add(1)&&self.heard.1==actors.len()&&self.seen.len()==raw.len();
@@ -970,8 +968,12 @@ impl Transport{
     // What moves is left out, or it would jump from square to square.
     let alike=self.seen.len()==raw.len();
     if let Some(s)=self.stands.as_mut().filter(|_|alike||film||f.counts[3]==0){
-        let still=raw.iter().enumerate().filter(|(i,b)|!alike||(self.seen[*i].min,self.seen[*i].max)==(b.min,b.max)).map(|(_,b)|b);
-        for (at,words) in s.follow(self.relief.near,focus.y,self.statics.iter().chain(still),film||f.counts[3]==0){
+        let still=|i:usize,b:&BoxProxy|{
+            if !alike||i<self.statics.len(){return true}
+            let was=&self.seen[i-self.statics.len()];
+            (was.min,was.max)==(b.min,b.max)
+        };
+        for (at,words) in s.follow(self.relief.near,focus.y,self.statics.iter().chain(raw),film||f.counts[3]==0,still){
             q.write_buffer(&self.cluster_words,(stands::FIRST+at)as u64*4,bytemuck::cast_slice(&words));
         }
     }
@@ -1197,6 +1199,9 @@ impl Transport{
     for i in if old==now{fresh}else{&every[..]}.iter().cloned().flatten(){
         let k=if i<head{i}else{(i as isize-offset)as usize};
         let (a,b)=(&self.seen[k],&raw[i]);
+        // The prefix and suffix already matched by owner and colour.
+        // After an insertion a steady box needs no distance or plane test.
+        if old!=now&&rigid::identical(a,b){continue}
         let far=|x:&[f32;4],y:&[f32;4]|Vec3::from_slice(x).distance_squared(Vec3::from_slice(y))>=0.00036;
         // A plane that turned keeps its box. Its rows compare with last frame's.
         let turned=old==now&&match self.chosen.both(i){

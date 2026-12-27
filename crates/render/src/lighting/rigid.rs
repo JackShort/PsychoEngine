@@ -18,21 +18,47 @@ pub(super) struct Records {
     pub fallbacks: usize,
 }
 
+/// A complete proxy occupies three 16-byte vectors. Compare its bits directly
+/// without a libc memcmp call per row on WebAssembly.
+#[inline]
+pub(super) fn identical(a: &BoxProxy, b: &BoxProxy) -> bool {
+    let words = bytemuck::cast_ref::<BoxProxy, [u32; 12]>;
+    words(a).iter().zip(words(b)).fold(0, |d, (a, b)| d | (a ^ b)) == 0
+}
+
 impl Records {
+    /// Return whether previously packed slots still index the same boxes.
     pub fn prepare(
         &mut self,
         static_len: usize,
         dynamic: &mut [BoxProxy],
         offset: usize,
         source: &[(usize, BoxProxy)],
-    ) {
+        prior: Option<(&[BoxProxy], &[BoxProxy], &[BoxProxy])>,
+    ) -> bool {
         std::mem::swap(&mut self.previous, &mut self.rows);
-        self.rows.clear();
         let tree = dynamic.len().saturating_mul(2).saturating_sub(1);
         let room = ROWS.saturating_sub(static_len).saturating_sub(tree);
         for leaf in &mut *dynamic {
             leaf.min[3] = 0.;
         }
+        // Write straight into the final slots when every plane fits. If the
+        // source isn't one-to-one, discard all tentative tags and pack only
+        // the valid entries in source order as on the first frame.
+        if let Some((last, seen, raw)) = prior
+            && !last.is_empty() && last.len() == seen.len() && raw.len() == dynamic.len()
+            && source.len() <= room
+        {
+            self.rows.resize(source.len(), BoxProxy::default());
+            if let Some(kept) = self.retain_slots(last, seen, raw, dynamic, offset, source) {
+                self.fallbacks = 0;
+                return kept;
+            }
+            for leaf in &mut *dynamic {
+                leaf.min[3] = 0.;
+            }
+        }
+        self.rows.clear();
         for &(index, row) in source {
             if self.rows.len() >= room {
                 break;
@@ -47,12 +73,13 @@ impl Records {
             self.rows.push(row)
         }
         self.fallbacks = source.len() - self.rows.len();
+        false
     }
     /// A plane's row number is part of its BVH leaf. Removing one early plane
     /// would otherwise invalidate every later leaf, often forcing a full cut.
     /// Reuse the previous slots where possible and put new planes in the holes.
     /// Returns whether comparing just the known changed places is still safe.
-    pub fn retain_slots(
+    fn retain_slots(
         &mut self,
         last: &[BoxProxy],
         seen: &[BoxProxy],
@@ -60,12 +87,7 @@ impl Records {
         dynamic: &mut [BoxProxy],
         offset: usize,
         source: &[(usize, BoxProxy)],
-    ) -> bool {
-        // Only use a complete one-to-one packing. In particular, never trust
-        // the author tags in raw/seen as plane references.
-        if self.fallbacks != 0 || last.is_empty() || last.len() != seen.len() {
-            return false;
-        }
+    ) -> Option<bool> {
         // A replacement at one end and a removal at the other keep the count
         // but shift all the owners in between. Match by owner in that case too.
         let aligned = last.len() == dynamic.len()
@@ -74,7 +96,11 @@ impl Records {
         let mut taken = vec![false; self.rows.len()];
         let mut pending = Vec::new();
         for (packed, &(index, row)) in source.iter().enumerate() {
-            let i = offset + index;
+            let i = offset.checked_add(index)?;
+            let leaf = dynamic.get_mut(i)?;
+            if leaf.min[3] != 0. || leaf.albedo[3] < 0. {
+                return None;
+            }
             let tag = if aligned {
                 last[i].min[3]
             } else {
@@ -87,15 +113,15 @@ impl Records {
                 old.next_if(|(b, _)| b.min[3] == owner).map_or(0., |(_, b)| b.min[3])
             };
             let Some(slot) = ((-tag) as usize).checked_sub(2).filter(|&k| k < taken.len()) else {
+                // Reserved until holes are assigned. A duplicate must still fail.
+                leaf.min[3] = -1.;
                 pending.push(packed);
                 continue;
             };
             debug_assert!(!taken[slot]);
             taken[slot] = true;
-            if slot != packed {
-                dynamic[i].min[3] = tag;
-                self.rows[slot] = row;
-            }
+            leaf.min[3] = tag;
+            self.rows[slot] = row;
         }
         let kept = aligned && pending.is_empty();
         let holes = taken.iter().enumerate().filter_map(|(k, used)| (!used).then_some(k));
@@ -104,7 +130,7 @@ impl Records {
             dynamic[offset + index].min[3] = -((slot + 2) as f32);
             self.rows[slot] = row;
         }
-        kept
+        Some(kept)
     }
     /// Whether these are other rows than those of the last frame.
     pub fn renewed(&self) -> bool {
@@ -113,14 +139,15 @@ impl Records {
     /// Find that out after `prepare`. When it is known which leaves can differ and the others have
     /// the planes they had, only the rows of those are compared.
     pub fn compare(&mut self, dynamic: &[BoxProxy], fresh: Option<&[std::ops::Range<usize>]>) {
-        let same = |a: &BoxProxy, b: &BoxProxy| bytemuck::bytes_of(a) == bytemuck::bytes_of(b);
         self.renewed = self.rows.len() != self.previous.len()
             || match fresh {
                 Some(fresh) => fresh.iter().cloned().flatten().any(|at| {
                     let row = dynamic[at].min[3];
-                    row != 0. && !same(&self.rows[(-row) as usize - 2], &self.previous[(-row) as usize - 2])
+                    row != 0. && !identical(&self.rows[(-row) as usize - 2], &self.previous[(-row) as usize - 2])
                 }),
-                None => bytemuck::cast_slice::<_, u8>(&self.rows) != bytemuck::cast_slice::<_, u8>(&self.previous),
+                // Moving actors often follow the scenery. A changed tail
+                // suffices to request the upload for the whole set.
+                None => self.rows.iter().zip(&self.previous).rev().any(|(a, b)| !identical(a, b)),
             };
         debug_assert!(self.renewed || bytemuck::cast_slice::<_, u8>(&self.rows) == bytemuck::cast_slice::<_, u8>(&self.previous));
     }
@@ -134,7 +161,7 @@ impl Records {
         }
         let l = &self.previous[(-a) as usize - 2];
         let r = &self.rows[(-b) as usize - 2];
-        if l.min == r.min && l.max == r.max && l.albedo == r.albedo {
+        if identical(l, r) {
             return false;
         }
         let radius2 =
@@ -176,14 +203,51 @@ mod tests {
             &mut input,
             1,
             &[(0, plane()), (1, plane()), (usize::MAX, plane())],
+            None,
         );
         assert_eq!(side.rows.len(), 1);
         assert_eq!(input.map(|p| p.min[3]), [0., -2., 0., 0.]);
         let old = input;
-        side.prepare(0, &mut input, 1, &[]);
+        side.prepare(0, &mut input, 1, &[], None);
         assert_eq!(input.map(|p| p.min[3]), [0.; 4]);
         assert!(side.changed(&old[1], &input[1]));
     }
+    #[test]
+    fn invalid_reuse_restarts_dense_packing_and_clears_tentative_tags() {
+        let mut raw = [BoxProxy::default(); 5];
+        raw[4].albedo[3] = -0.5;
+        let (mut last, mut now) = (raw, raw);
+        let mut side = Records::default();
+        side.prepare(0, &mut last, 1, &[(2, plane()), (0, plane())], None);
+        // Index 1 has no previous slot. Duplicating it must reject reuse even
+        // though the first copy hasn't yet been assigned its final position.
+        let mut other = plane();
+        other.min[3] = 81.;
+        let input = [(0, other), (1, plane()), (1, other), (3, plane()), (usize::MAX, plane())];
+        assert!(!side.prepare(0, &mut now, 1, &input, Some((&last, &raw, &raw))));
+        assert_eq!(now.map(|b| b.min[3]), [0., -2., -3., 0., 0.]);
+        assert_eq!(side.fallbacks, 3);
+        assert!(identical(&side.rows[0], &other) && identical(&side.rows[1], &plane()));
+    }
+
+    #[test]
+    fn upload_comparison_checks_every_word_even_when_only_its_sign_differs() {
+        let mut side = Records::default();
+        let mut input = [BoxProxy::default(); 64];
+        let mut source: Vec<_> = (0..input.len()).map(|k| (k, BoxProxy::default())).collect();
+        side.prepare(0, &mut input, 0, &source, None);
+        side.prepare(0, &mut input, 0, &source, None);
+        side.compare(&input, None);
+        assert!(!side.renewed());
+        for i in 0..12 {
+            let index = if i % 2 == 0 { 0 } else { input.len() - 1 };
+            bytemuck::cast_mut::<_, [u32; 12]>(&mut source[index].1)[i] ^= 1 << 31;
+            side.prepare(0, &mut input, 0, &source, None);
+            side.compare(&input, None);
+            assert!(side.renewed());
+        }
+    }
+
     #[test]
     fn never_remove_base_leaves_under_pressure() {
         let mut side = Records::default();
@@ -191,7 +255,7 @@ mod tests {
         let planes = [(0, plane()), (2, plane()), (3, plane())];
         // ROWS - ((ROWS - 9) static + 7 dynamic nodes) = 2 plane rows.
         let static_len = ROWS - 9;
-        side.prepare(static_len, &mut input, 0, &planes);
+        side.prepare(static_len, &mut input, 0, &planes, None);
         let mut nodes = vec![BoxProxy::default(); static_len];
         flatten(&mut nodes, &input, side.rows.len());
         assert_eq!((nodes.len() + side.rows.len(), side.fallbacks), (ROWS, 1));
@@ -209,7 +273,7 @@ mod tests {
         let static_bvh_rows = 2 * 32_768 - 1;
         let mut dynamic = vec![BoxProxy::default(); 512];
         let planes: Vec<_> = (0..128).map(|i| (i, plane())).collect();
-        side.prepare(static_bvh_rows, &mut dynamic, 0, &planes);
+        side.prepare(static_bvh_rows, &mut dynamic, 0, &planes, None);
         let dyn_bvh_rows = 2 * dynamic.len() - 1;
         assert_eq!(side.rows.len(), 128);
         assert_eq!(side.fallbacks, 0);
@@ -219,16 +283,16 @@ mod tests {
     fn turned_in_place_refreshes_history_and_shifted_row_number_does_not() {
         let mut side = Records::default();
         let mut input = [BoxProxy::bounds(-Vec3::ONE, Vec3::ONE, Vec3::ONE, 1, 0.); 2];
-        side.prepare(1, &mut input, 0, &[(0, plane()), (1, plane())]);
+        side.prepare(1, &mut input, 0, &[(0, plane()), (1, plane())], None);
         let a = input;
-        side.prepare(1, &mut input, 0, &[(1, plane())]);
+        side.prepare(1, &mut input, 0, &[(1, plane())], None);
         assert!(side.changed(&a[0], &input[0]));
         assert!(!side.changed(&a[1], &input[1]));
         let mut rotated = plane();
         rotated.min = [0., 1., 0., 3.];
         rotated.max = [1., 0., 0., 0.07];
         let a = input;
-        side.prepare(1, &mut input, 0, &[(1, rotated)]);
+        side.prepare(1, &mut input, 0, &[(1, rotated)], None);
         assert!(side.changed(&a[1], &input[1]));
     }
 
@@ -238,11 +302,10 @@ mod tests {
         let mut source: Vec<_> = (0..raw.len()).map(|i| (i, plane())).collect();
         let mut side = Records::default();
         let mut last = raw;
-        side.prepare(0, &mut last, 0, &source);
+        side.prepare(0, &mut last, 0, &source, None);
         source.remove(3);
         let mut now = raw;
-        side.prepare(0, &mut now, 0, &source);
-        assert!(!side.retain_slots(&last, &raw, &raw, &mut now, 0, &source));
+        assert!(!side.prepare(0, &mut now, 0, &source, Some((&last, &raw, &raw))));
         assert_eq!(now[3].min[3], 0.);
         assert_eq!(now[511].min[3], last[3].min[3]);
         for i in 4..511 {
@@ -251,8 +314,7 @@ mod tests {
         // On the next frame only the leaf in the relocated slot turns.
         source.last_mut().unwrap().1.max[3] += 1.;
         last = now;
-        side.prepare(0, &mut now, 0, &source);
-        assert!(side.retain_slots(&last, &raw, &raw, &mut now, 0, &source));
+        assert!(side.prepare(0, &mut now, 0, &source, Some((&last, &raw, &raw))));
         side.compare(&now, Some(&[511..512]));
         assert!(side.renewed() && side.changed(&last[511], &now[511]));
     }
@@ -276,8 +338,7 @@ mod tests {
                 raw.push(BoxProxy::bounds(lo, lo + Vec3::ONE, Vec3::ONE, owner, 0.));
             }
             let mut now = raw.clone();
-            side.prepare(0, &mut now, 1, &source);
-            side.retain_slots(&last, &seen, &raw, &mut now, 1, &source);
+            side.prepare(0, &mut now, 1, &source, Some((&last, &seen, &raw)));
             tree.follow(&mut nodes, &[], false, &now, side.rows.len(), &[]);
             let mut used = vec![false; source.len()];
             for b in nodes.iter().filter(|b| b.max[3] >= 2.) {
