@@ -18,18 +18,6 @@ Items marked *optional* have a workaround or an accepted limit.
 
 ## Rendering
 
-### ER-145 · Codex (Heralds of Destruction) · A worn-out tower still reports moving rubble after 900 ticks
-
-PsychoEngine 0.2.2 at 39b7b1ba8. Run `cargo test -p pe-destruction --lib -- what_loses_its_support` on main. The second 96-piece house in `plugins/destruction/src/wreck/tests.rs` has zero standing parts but still reports 12 moving and falling true after 900 ticks. This blocks reliable collapse regression checks for The Capital. Verified on clean main and with ER-144's optional release split disabled. Both runs fail at the same assertion.
-
-Investigating the debris lifetime and contact path in `plugins/destruction/src/wreck`. No confirmed root cause yet. Keep the full 900-tick assertion and verify settlement and landing events with the original fixture and the live building. No game workaround applied.
-
-### ER-144 · Codex (Heralds of Destruction) · Large unsupported floor stacks drop as one block
-
-PsychoEngine 0.2.2 at 69260bf43. In the Washington siege, observe the 58.5 m, 177-part building t444 from the west. A lower-storey hit leaves a hole, then the number of standing parts drops from 93 to 1 over four ticks. Upper floors can move together almost vertically until ground contact. The contact dust in the game now follows actual landings, but the intact moving block is still visible.
-
-In `plugins/destruction/src/wreck/fall.rs`, `settle` and `settle_unions` release connected unsupported components with a small seeded lean. Reserve, propagation and strain can weaken standing connections. None gives a detached stack an initial turn from the support it lost or separates large unsupported spans at a stressed joint before collision. Investigating an opt-in bounded split with off-centre rotation. Check an asymmetric support failure, determinism, legacy behavior, landing contacts and both players. No fix on main yet.
-
 ### Glossy reflections
 
 *What is left of the [pass for glossy surfaces](mesh-tracing.md#a-pass-for-glossy-surfaces), `glossy.rs`.*
