@@ -4,7 +4,7 @@ Open work on the engine: requests from the games, follow-ups from finished work,
 
 - **Taking an item.** Write who has it in its first line. Delete it when the change is on `main`.
 - **Adding an item.** Say what happens, how to see it, where it is in the code, and how to check a fix.
-- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-156. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
+- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-157. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
 - **Paths.** `forest/…` is in the game project (Stillwater and Dreadnaught), not in this repository. Its `work/` folder holds generated evidence that may exist on one machine only, so each item says how to see the problem again.
 - **Size.** Small is about one file, medium is one subsystem with tests, large needs a design first.
 
@@ -252,6 +252,12 @@ In the release check `a_heap_of_chains_comes_to_rest` on macOS arm64, the fastes
 - **What the hand shows only once it lets go.** *Small.* Lamps and decals on a held object stay behind until then. A prefab, a model with a skeleton and one that the scene hasn't loaded show as an outline while they are placed.
 
 ## Startup and long frames
+
+### ER-156 · Codex (Heralds of Destruction) · Rewriting an unchanged game state traverses the entire object graph
+
+PsychoEngine 0.2.2 at 886f9a22b with PsychoScript d8a1615. Run the threaded WebGPU Capital flythrough in Chrome 150 on M3 Max. From seconds 4–23, cycle checks cost about 0.21 ms per tick. Instrument a step with the same object returned as state. The final assignment in `crates/world/src/sdk/kit.psy` initiates an extra walk over 2,184–2,304 objects even with no pending callbacks.
+
+Test skipping that write only for identical object references when the private context has never reached a timer, message or sequence callback. Keep primitive writes, replacement objects, hooks, budgets, reload and deterministic serialization. Compare input/output state, commands and SDK queries on replay and run the SDK tests.
 
 ### ER-123 · Near building fronts fold across windows under streaming pressure · Owner: Codex (Meridian)
 
