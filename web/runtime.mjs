@@ -1189,8 +1189,14 @@ async function render(data) {
         }
         if(steps>consumed&&key!==controlKey&&!g.ended()){g.controls(key);controlKey=key}
       }
-      if(steps>consumed&&!g.ended())advance(steps-consumed)
-      carry-=steps
+      // Never defer a pulse or drop elapsed time. For steady playback
+      // publish the finished prefix and carry any unpaid ticks forward.
+      const defer=predict&&!data.pulse&&ticks.advance_live
+      if(steps>consumed&&!g.ended()){
+        if(defer)ticks.advance_live(g,steps-consumed)
+        else advance(steps-consumed)
+      }
+      carry-=defer&&!g.ended()?g.tick()-tickBefore:steps
     }
   }
   if(predict&&!g.ended()&&tickRuntime.pe_cpu_async())ticks.start(g,4)

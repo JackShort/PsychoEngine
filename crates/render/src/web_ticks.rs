@@ -21,6 +21,7 @@ pub struct PendingTick {
     epoch: u32,
     tick: u32,
     pending: Option<world::Ahead>,
+    blocked_since: Option<f64>,
 }
 
 #[wasm_bindgen]
@@ -34,6 +35,7 @@ impl PendingTick {
     /// The scratch data belongs to the worker, with no renderer dependencies.
     pub fn stop(&mut self) {
         self.pending = None;
+        self.blocked_since = None;
     }
 
     pub fn start(&mut self, game: &mut Game, count: u32) -> bool {
@@ -60,6 +62,45 @@ impl PendingTick {
         self.tick = game.tick();
         self.pending = game.begin_ahead(count);
         self.pending.is_some()
+    }
+
+    /// Interactive playback can keep elapsed time due until the next frame.
+    /// Discarding valid work whenever it is a few ms late otherwise makes
+    /// the renderer do both jobs and causes a self-sustaining backlog.
+    /// Queued input, seeks and exact advances still run synchronously.
+    pub fn advance_live(&mut self, game: &mut Game, n: u32) -> JsResult<u32> {
+        let mut left = n.min(30);
+        if self.epoch == game.renderer_epoch && self.tick == game.tick() {
+            while left > 0 && !game.ended() {
+                let Some(ahead) = self.pending.as_mut() else { break };
+                if ahead.until == game.tick() && !game.extend_ahead(ahead) {
+                    break;
+                }
+                if !game.run.can_take_ahead(ahead) {
+                    break;
+                }
+                if !ahead.ready() {
+                    // Bound the stall if the worker has disappeared. A
+                    // successful publication starts a fresh timeout.
+                    let now = super::timestamp();
+                    if now - *self.blocked_since.get_or_insert(now) < 100.0 {
+                        return Ok(game.tick());
+                    }
+                    break;
+                }
+                if !game.take_ahead(ahead)? {
+                    break;
+                }
+                self.tick = game.tick();
+                self.blocked_since = None;
+                left -= 1;
+            }
+        }
+        if left == 0 || game.ended() {
+            return Ok(game.tick());
+        }
+        self.stop();
+        game.advance_profiled(left)
     }
 
     /// Only take completed ticks, and only as many as the host actually asked
@@ -89,6 +130,7 @@ impl PendingTick {
                 }
                 left -= 1;
                 self.tick = game.tick();
+                self.blocked_since = None;
             }
         }
         if left > 0 {
