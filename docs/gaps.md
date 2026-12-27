@@ -24,24 +24,6 @@ PsychoEngine 0.2.2, observed in the District player built with 04ce32d5e plus th
 
 Meridian currently packs selected rows to reduce VM crossings. An isolated WebAssembly fixture suggests reusing destination storage and applying cheaper conservative size bounds before falling through to the exact check. Compare the real player with the same game script and run malformed and near-limit cases. No fix on main yet.
 
-### ER-142 · Codex (Meridian) · Keep a billboard on a weapon axis as the camera turns
-
-PsychoEngine 0.2.2 at c57b62c98. Attach a translucent muzzle sprite at a gun barrel, then orbit the camera and advance its animation. A regular billboard keeps both axes in the screen plane. A fixed quad goes edge-on. Keeping local Y on the barrel and rotating X toward the viewer currently requires a new pose from the game on each tick, which also misses intervening rendered camera angles. See `Billboard` in `world/src/arcade.rs` and `Facing::place` in `render/src/visual_billboard.rs`.
-
-Meridian currently computes a basis, perspective clearance and sort distance in PsychoScript. A 1,400-tick offline replay with retained axial poses reduced muzzle patches from 122,799 to 22,028. This measures submissions only. Add an optional world axis with a stable end-on fallback, validate attachment and sort distance across camera turns, and check in the native and web players. No fix on main yet.
-
-### ER-141 · Codex (Meridian) · Avoid rebuilding spent emitter trails and their render data
-
-PsychoEngine 0.2.2 on main at bfd47878a. Run the Capital District thousand-unit flight with the particle pool enabled, then profile the browser after the first salvos. With 1,647 sites including 243 unmounted emitters, record_emitter_trails alone takes about 1.25 ms per simulation tick in the sampled run. A spent trail still takes part in the unsorted lookup and the VFX plugin prepares appearance data with no births. This contributes to the missed 60 Hz deadline. Its share of the total deficit is under investigation.
-
-Check crates/world/src/arcade.rs, crates/world/src/particles.rs and plugins/vfx/src/particles/emission.rs. There is no game workaround that preserves the pool and burst capacity. Reuse adjacent lookups and skip redundant work only for empty spans and consumed uploads. Verify trail history, changes in colour, restarts, restores, live particles after a rate drops to zero, actor order and retried transfers. Compare the active scene on WebGPU and desktop. No fix upstream yet.
-
-### ER-140 · Codex (Meridian) · Match indirect albedo to the surface of a custom material
-
-PsychoEngine 0.2.2 at ce104e336. On the snowy Washington terrain under a low winter sky, place a neutral object over snow then over exposed soil. The light field's terrain proxies see warm gray base colors on both. In the shipped ground mesh, an offline estimate weighted by triangle area gives snow-covered linear RGB about (0.35, 0.42, 0.50) against a proxy estimate of (0.30, 0.29, 0.24). The same proxy also overstates the brightness of bare, sooty patches. These are model estimates, not measured pixel intensities.
-
-The proxy construction used by `crates/render/src/lighting.rs` and `crates/art/src/trace/boxes.rs` cannot know what the custom surface program adds to the vertex base. A scene-wide boost also brightens the soot. Investigating a bounded linear diffuse color override on the material or part for ray hits only. Verify the fallback for unmodified materials, direct vs bounced light, occlusion, and native and WebGPU frame comparisons.
-
 ### Glossy reflections
 
 *What is left of the [pass for glossy surfaces](mesh-tracing.md#a-pass-for-glossy-surfaces), `glossy.rs`.*
