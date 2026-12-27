@@ -4,7 +4,7 @@ Open work on the engine: requests from the games, follow-ups from finished work,
 
 - **Taking an item.** Write who has it in its first line. Delete it when the change is on `main`.
 - **Adding an item.** Say what happens, how to see it, where it is in the code, and how to check a fix.
-- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-130. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
+- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-131. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
 - **Paths.** `forest/…` is in the game project (Stillwater and Dreadnaught), not in this repository. Its `work/` folder holds generated evidence that may exist on one machine only, so each item says how to see the problem again.
 - **Size.** Small is about one file, medium is one subsystem with tests, large needs a design first.
 
@@ -52,6 +52,14 @@ Items marked *optional* have a workaround or an accepted limit.
 - **Whether a loose shutter lets daylight in.** The rays of a probe start outside small things that stand free (`husk_around` in `probes.wgsl`). A closed board under 0.6 m wide with more than 2 cm of air on every side would count as one. Nobody has tried it. **Check:** a dark room whose only opening holds such a board. *Small.*
 - **Bounce light beside a small bright opening swings after a cut.** On a dark wall next to a narrow window or door in the sun, the light goes up and down during the first 2.5 s, until the probes have gathered enough rays. Measured on 25 December in a room 6 m wide with a window of 0.5 × 1.5 m, on Standard, as the light over that of the reference: the wall opposite the sun patch goes from 0.3 up to 2.5 after 105 frames and is at 1.06 after 900, the wall 0.5 m beside the window goes 0.6, 1.2, 0.9, 1.5 and ends at 1.23. All of it is dim, 0.001 to 0.01. Some places stay wrong for good: 0.3 of the reference on the other side of the window and below it, 2.2 to 2.9 a metre away, because the light there changes within less than one step of the grid (1.2 m).
   - The cause of the swing: all light in the room comes from one small patch of sun on the floor, which a few rays of a probe meet. The directions already fill the sphere evenly from one update to the next (`probe_ray` in `probes.wgsl`). But `4/(held+4)` weights the later updates more, so that light of several bounces arrives sooner, and 40 updates then count like 17. An even mean would swing less and settle more slowly. *Small, low priority.*
+
+### ER-130 · Avoid periodic replay snapshot stalls in large live worlds · Owner: Codex (Meridian)
+
+*Medium, active.* In PsychoEngine 0.2.2 (3ebafbff with renderer fixes through ER-129, snapshot path also on c3dcf88ba), keeping copies for faster backwards seeks can stall an otherwise smooth live game. The recording, saves and deterministic seeking must still work.
+
+- **Reproduce.** Play a 20,660-entity city with 100 walkers and 300 defenders under bombardment on M3 Max, Chrome 150 WebGPU, threaded Wasm, 1280×800. Compare ticks 30–3599. In two runs, the 95th percentile of worker time in the first eight ticks of each 120 was 35.8 and 32.3 ms versus 19.5 and 19.6 ms outside. Wasm grew from about 835 to 1,608 MiB.
+- **Cause and scope.** `Run::publish` in `crates/world/src/run.rs` retains a state snapshot every 120 ticks. Copy-on-write pages then stay live as large parts of the world change. A local trial postponing just those snapshots beyond the measurement kept the invariant checks, reached 940 MiB, and measured 18.6 and 18.8 ms in the two bands. Some slow frames are unrelated.
+- **Fix and check.** Let an author opt out of these optional seek accelerators for a live scene. Preserve the default, saved-game anchors and input history. Test the same digests across rewind, restore and threaded play, then measure the full scene on web and native.
 
 ### ER-129 · Match distant sunlight caster detail to shadow texels · Owner: Codex (Meridian)
 
