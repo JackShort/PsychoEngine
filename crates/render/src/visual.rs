@@ -1890,7 +1890,7 @@ struct Planner {
     lists: lists::Lists,
     groups: Vec<lists::Group>,
     /// The compact traversal only applies to fixed scene slots on a single worker.
-    props: Vec<Option<lists::Prop>>,
+    props: lists::Props,
     joints: Vec<Joint>,
     stamps: samples::Stamps,
     morphs: MorphRows,
@@ -2240,7 +2240,7 @@ impl Planner {
             instances: vec![],
             objects: vec![],
             lists: Default::default(),
-            props: vec![],
+            props: lists::Props::default(),
             groups: vec![],
             joints: vec![],
             stamps: Default::default(),
@@ -2445,10 +2445,11 @@ impl Planner {
         // The picture after the steps compares with the one before them. A film's has none.
         let kept = |(i, root): (usize, &Root)| (!skipped(i)).then(|| (i, root.parts.iter().map(Shown::of).collect::<Vec<_>>()));
         self.shown = if advancing && !self.filming { self.roots.iter().enumerate().filter_map(kept).collect() } else { vec![] };
+        let paced = self.ready.paced(self.roots.len());
         if advancing {
-            self.roots.iter_mut().for_each(|r| r.beat.holds = false);
+            for i in paced { self.roots[i].beat.holds = false; }
         } else {
-            self.beats.plan(&mut self.roots, seconds, reset || audit || self.filming || gathers);
+            self.beats.plan(&mut self.roots, paced, seconds, reset || audit || self.filming || gathers);
         }
         self.ready.pose(catalog, &mut self.roots, &mut self.models, &self.keys, seconds, joints, self.viewmodel_preview, skipped, &lookup);
         let (simulated, fitting, tying) = if has_any_pres_sim {
@@ -2508,7 +2509,10 @@ impl Planner {
         // Reports, the path tracer and what the player holds need more than the groups know.
         let alone = advancing || audit || gathers || env.attributes || env.has_viewmodels || self.viewmodel_preview.is_some();
         let direct_lists = !alone && world::parallel::configured_threads() == 1;
-        self.props.resize_with(if direct_lists { self.cells.shared } else { 0 }, || None);
+        // Only the ordered, inline evaluator may borrow earlier poses. If
+        // Ready preplanned a sample, all cache rows still belong to it.
+        let serial = (alone || direct_lists) && self.ready.inline();
+        self.props.fit(if direct_lists { &self.roots[..self.cells.shared] } else { &[] }, catalog);
         let mut saved = lists::Reuse::default();
         let mut turns = if alone || direct_lists {
             lists::Turns::alone(self.roots.len())
@@ -2533,7 +2537,8 @@ impl Planner {
                 let Some(next) = turns.next(&mut out, &self.roots, split_limit) else { break };
                 next
             };
-            let root = &mut self.roots[root_index];
+            let (earlier_roots, rest_roots) = self.roots.split_at_mut(root_index);
+            let root = &mut rest_roots[0];
             if advancing && !self.sim_obstacles && !self.pres_sim.needs_pose(root_index) {
                 continue;
             }
@@ -2590,7 +2595,9 @@ impl Planner {
                 animated: false,
                 sort_offset: state.sort_offset,
             };
-            for (part_index, part) in root.parts.iter_mut().enumerate() {
+            for part_index in 0..root.parts.len() {
+                let (earlier_parts, rest_parts) = root.parts.split_at_mut(part_index);
+                let part = &mut rest_parts[0];
                 if !part.stands(&state) {
                     if part.form == Some(Form::Broken) && !advancing {
                         self.ahead.ask(part.slot, parent * part.local, sight, &mut out.ahead);
@@ -2662,7 +2669,17 @@ impl Planner {
                             looping,
                         };
                         let layers = ready::Names::new(joints, &root.id, part, model).blend(joints, &state);
-                        let (stats, clock, reused) = gpu.samples.clips.sample(&model.rig, &self.keys, controls, &mut part.pose, layers);
+                        let source = gpu.samples.clips.plan(&model.rig, &controls, layers);
+                        let stats = if source.evaluates() {
+                            model.rig.controlled_staged(&self.keys, controls, &mut part.pose, layers)
+                        } else {
+                            Default::default()
+                        };
+                        let (clock, reused) = if serial {
+                            gpu.samples.settle_serial(source, &mut part.pose, earlier_roots, earlier_parts)
+                        } else {
+                            gpu.samples.clips.settle(source, &mut part.pose)
+                        };
                         if !reused {
                             self.ready.weight += ready::weight(&model.rig, animation);
                         }
@@ -3928,7 +3945,6 @@ impl Visuals {
     ) -> Result<bool, String> {
         let clusters=self.cuts.as_ref().is_some_and(|c|c.pages.contains(&id));
         if clusters||self.planner.pages.owns(id){
-            let mut demand=self.need();
             if clusters{
                 if self.cuts.as_ref().is_some_and(|c|c.offsets[id as usize][1]!=0){return Err("duplicate cluster page".into())}
                 self.page_nodes.verify(&catalog.hierarchy,id,&stream.vertices,&stream.indices)?;
@@ -3939,19 +3955,31 @@ impl Visuals {
             }
             let words=if clusters{pack::page_words(stream.triangles.len())}else{stream.indices.len()};
             // The clock that `need` reads, where the page is as good as wanted.
-            let frame=self.cuts.as_ref().map_or(demand.seen,|c|c.frame);
+            let frame=self.cuts.as_ref().map_or(self.planner.pages.clock,|c|c.frame);
             let handy=self.spare(id);
             let staging=handy&&self.planner.ahead.pages.contains(&id);
-            if staging{demand.hold(&self.planner.ahead.pages);}
             let spare=handy&&!staging;
-            let residency=self.residency.as_mut().ok_or("cluster pool missing")?;
+            let residency=self.residency.as_ref().ok_or("cluster pool missing")?;
             let (pool_v,pool_i)=residency.pool();
             if !stream.deltas.is_empty()||!stream.keys.is_empty()||!stream.packed.is_empty()||
                 stream.blocks()>pool_v as usize||words>pool_i as usize{
                 return Err("invalid cluster page payload or capacity".into())
             }
             let size=[stream.blocks()as u32,words as u32];
-            let room=if spare{residency.admit_spare(id,size[0],size[1],frame)}else{residency.admit(id,size[0],size[1],frame,&demand)};
+            // Avoid rematerializing every page's last-use clock on every
+            // upload. These are precisely the two checks for a free admission.
+            // The eviction planner reads demand only if one of them fails.
+            let free = spare || (residency.free().holds(size) && residency.open(size));
+            let demand = (!free).then(|| {
+                let mut d = self.need();
+                if staging { d.hold(&self.planner.ahead.pages); }
+                d
+            });
+            let residency = self.residency.as_mut().unwrap();
+            let room = match demand {
+                Some(d) => residency.admit(id, size[0], size[1], frame, &d),
+                None => residency.admit_spare(id, size[0], size[1], frame),
+            };
             let Some(room)=room else{
                 // Every resident page is still in use. Keep the parent and
                 // let the client ask again once the cut lets one go.

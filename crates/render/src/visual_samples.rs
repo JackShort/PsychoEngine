@@ -1,43 +1,64 @@
 //! Share object-space samples, then share a GPU palette only when both
 //! clocks match. Each actor still owns its world motion and visibility.
 use super::*;
-use std::collections::HashMap;
-use std::hash::{Hash, Hasher};
+use std::collections::{HashMap, hash_map::Entry};
+use std::hash::Hasher;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct PaletteKey {
     current: ClipTime,
     previous: ClipTime,
-}
-impl Hash for PaletteKey {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        struct HashWriter<'a, H: Hasher>(&'a mut H);
-        impl<H: Hasher> std::fmt::Write for HashWriter<'_, H> {
-            fn write_str(&mut self, s: &str) -> std::fmt::Result {
-                self.0.write(s.as_bytes());
-                Ok(())
-            }
-        }
-        use std::fmt::Write;
-        let _ = write!(HashWriter(state), "{:?}|{:?}", self.current, self.previous);
-    }
 }
 
 #[derive(Default)]
 pub(super) struct Samples {
     pub(super) clips: ClipSamples,
+    // Per-pass indices only. The serial loop already owns the sampled poses.
+    owners: Vec<(usize, usize)>,
     palettes: HashMap<PaletteKey, usize>,
 }
 impl Samples {
     pub(super) fn new(rig: &Rig, count: usize, remaining: &mut usize) -> Self {
         Self {
             clips: ClipSamples::for_model(rig, count, remaining),
+            owners: Vec::new(),
             palettes: HashMap::new(),
         }
     }
     pub(super) fn reset(&mut self) {
         self.clips.reset();
+        self.owners.clear();
         self.palettes.clear();
+    }
+    /// Like ClipSamples::settle, but the serial walk leaves each evaluated
+    /// pose in place for the rest of the picture. Remember its owner instead
+    /// of copying all matrices even if no other actor uses this exact time.
+    pub(super) fn settle_serial(
+        &mut self,
+        source: world::visual::evaluator::Source,
+        out: &mut Pose,
+        earlier_roots: &[Root],
+        earlier_parts: &[Part],
+    ) -> (Option<ClipTime>, bool) {
+        use world::visual::evaluator::Source;
+        match source {
+            Source::Own => (None, false),
+            Source::Keep(clock, slot) => {
+                debug_assert_eq!(slot, self.owners.len());
+                self.owners.push((earlier_roots.len(), earlier_parts.len()));
+                (Some(clock), false)
+            }
+            Source::Read(clock, slot) => {
+                let (root, part) = self.owners[slot];
+                let owner = if root == earlier_roots.len() {
+                    &earlier_parts[part]
+                } else {
+                    &earlier_roots[root].parts[part]
+                };
+                out.copy_sample(&owner.pose);
+                (Some(clock), true)
+            }
+        }
     }
     /// Put the joints of a part among those of this frame. `clocks` are the times of its clip
     /// now and in the last frame. Returns where its joints begin.
@@ -55,12 +76,15 @@ impl Samples {
             return first;
         }
         if let [Some(current), Some(previous)] = clocks {
-            let pair = PaletteKey { current, previous };
-            if let Some(&offset) = self.palettes.get(&pair) {
-                stats.shared_palettes += 1;
-                return offset;
+            match self.palettes.entry(PaletteKey { current, previous }) {
+                Entry::Occupied(entry) => {
+                    stats.shared_palettes += 1;
+                    return *entry.get();
+                }
+                Entry::Vacant(entry) => {
+                    entry.insert(first);
+                }
             }
-            self.palettes.insert(pair, first);
         }
         let previous = if reset { current_joints } else { previous_joints };
         debug_assert_eq!(current_joints.len(), previous.len());

@@ -144,6 +144,46 @@ impl<'a> Projection<'a> {
         if let Some(page) = self.finer { out.finer.push(page); }
     }
 }
+/// Only fixed, single-part roots can use a retained draw. Keep their rows
+/// consecutive without reserving one for each animated actor, pooled effect
+/// or streamed placement. A root's address still identifies the row to
+/// invalidate when a mesh reloads or a placement changes.
+#[derive(Default)]
+pub(super) struct Props {
+    slots: Vec<usize>,
+    rows: Vec<Option<Prop>>,
+}
+impl Props {
+    pub(super) fn clear(&mut self) {
+        self.slots.clear();
+        self.rows.clear();
+    }
+    pub(super) fn fit(&mut self, roots: &[Root], catalog: &Catalog) {
+        if self.slots.len() == roots.len() { return; }
+        self.clear();
+        let mut count = 0;
+        self.slots.extend(roots.iter().map(|root| {
+            // Temporary visibility, placement edits and page residency do
+            // not change which roots are eligible for this cache.
+            if root.controller.is_some() || root.rigged || root.breaks
+                || !matches!(root.parts.as_slice(), [part] if part.form.is_none() && !part.viewmodel && catalog.models[part.slot].pieces.len() == 1)
+            {
+                return usize::MAX;
+            }
+            count += 1;
+            count - 1
+        }));
+        self.rows.resize_with(count, || None);
+    }
+    #[inline]
+    pub(super) fn get_mut(&mut self, index: usize) -> Option<&mut Option<Prop>> {
+        self.rows.get_mut(*self.slots.get(index)?)
+    }
+    #[cfg(test)]
+    fn get(&self, index: usize) -> Option<&Prop> {
+        self.rows.get(*self.slots.get(index)?)?.as_ref()
+    }
+}
 /// Compact facts about a stationary, single-piece prop. In particular, an
 /// unseen one needs no chase through part, pose, rest and material for the
 /// bounce light. It still asks for its pages and casts into every active map.
@@ -155,6 +195,9 @@ pub(super) struct Prop {
     fine: Option<(u32, u8)>,
     epoch: Option<u64>,
     piece: std::sync::Arc<rest::Prepared>,
+    /// The prepared draw travels with its prop, keeping runs of visible
+    /// placements sequential even when the rest poses were made far apart.
+    made: rest::Made,
     drawn: bool,
     refracts: bool,
     step: u8,
@@ -165,6 +208,7 @@ pub(super) struct Prop {
     moved: u32,
     sort: f32,
     solid: bool,
+    leaves: bool,
 }
 impl Prop {
     fn of(part: &Part, bounds: Bounds, base: u32, fine: Option<(u32, u8)>, traced: bool, row: &rest::Row) -> Option<Self> {
@@ -173,10 +217,11 @@ impl Prop {
         if made.haze || made.bulges || made.custom_masked || made.wind { return None; }
         Some(Self {
             slot: part.slot, bounds, radius: bounds.radius(), base, fine,
-            epoch: row.program.stationary()?, piece: piece.clone(),
+            epoch: row.program.stationary()?, piece: piece.clone(), made: *made,
             drawn: part.drawn, refracts: part.refracts, step: part.step,
             casts: part.casts, shadow_only: part.shadow_only, traced,
             shade: made.shade > 0., moved: part.moved, sort: part.sort_offset, solid: false,
+            leaves: piece.leaves.is_some(),
         })
     }
     fn draw(&mut self, out: &mut Lists, index: usize, root: &mut Root, env: &Env, models: &[SourceModel], custom: Option<&CustomMaterials>) -> bool {
@@ -188,7 +233,8 @@ impl Prop {
         let model = &env.catalog.models[self.slot];
         let b = self.bounds;
         let view = env.sight.first();
-        let px = 2. * self.radius * view.px / (b.center().distance(view.eye) - 0.3 * self.radius).max(0.05);
+        let squared = b.center().distance_squared(view.eye);
+        let px = 2. * self.radius * view.px / (squared.sqrt() - 0.3 * self.radius).max(0.05);
         // A piece that passed at the smaller margin also passes at the
         // larger one. Try first what was likeliest in the last picture.
         let seen = self.drawn && boxes.visible(b.lo, b.hi, 0.04);
@@ -204,38 +250,60 @@ impl Prop {
             let part = &mut root.parts[0];
             (part.drawn, part.step, part.refracts) = (visible, p.step, glass);
         }
-        out.stationary(&self.piece, env);
-        let now = Now {
-            view, sight: Some(env.sight), visible, shadow_only: self.shadow_only, px,
-            cascades: [self.casts; CASCADES], shadow: self.casts && (env.sun.is_none() || out.keys.is_some()),
-            section_mask: u32::MAX, rigged: false, dynamic: false, moved: self.moved, broken: false,
-            rests: true, traced_active: self.traced, broken_traced: false,
-        };
-        let shadows = if !self.shade || !self.casts {
+        if self.leaves {
+            out.stationary(&self.piece, env);
+        }
+        let camera = shown && !self.shadow_only;
+        let shadow = self.casts && (env.sun.is_none() || out.keys.is_some());
+        let mut hits = if !self.shade || !self.casts {
             rest::Hits::default()
-        } else if self.moved == 0 && !now.shadow {
+        } else if self.moved == 0 && !shadow {
             env.stationary(b)
         } else {
-            now.casts(env, b, b, true, false)
+            self.now(env, visible, px, shadow).casts(env, b, b, true, false)
         };
-        let hits = rest::Hits { visible: shown && !self.shadow_only, ..shadows };
-        let made = &self.piece.made;
-        if hits.visible && !hits.near && !hits.sun() && self.solid {
-            out.ordinary(env, b, b, made, custom, gpu.volume[0].bodies.len() == 1, self.sort, p.high, made.object);
-            out.stats.visible += 1;
-        } else if hits.any() {
-            let part = &mut root.parts[0];
-            let matrix = part.previous[0];
-            let who = Who { root: index, part: 0, id: &root.id, tag: root.tag, driven: false, breaks: false, animated: false, sort_offset: 0. };
-            let sent = rest::Sent { made: *made, hits, matrix, old: matrix, bounds: b, reach: b, joints: 0, morph: 0, sim: false };
-            out.stats.visible += usize::from(hits.visible);
-            out.piece(env, &who, &now, custom, part, model, gpu, 0, sent);
-            // Once the glow settles, drawing only to the camera has no pose,
-            // material or history to update until this row changes.
-            self.solid = part.glow[0].ttl == 0 && !made.clear && !made.strand && made.family != 2 && made.family != 3
-                && !part.cluster_jobs.first().is_some_and(Option::is_some);
-        } else { out.stats.culled += 1; }
+        if !hits.near && !hits.sun() {
+            if !camera {
+                out.stats.culled += 1;
+                return true;
+            }
+            if self.solid {
+                let made = &self.made;
+                out.ordinary(env, b, b, made, custom, sorted_at(squared, self.sort), p.high, &made.object);
+                out.stats.visible += 1;
+                return true;
+            }
+        }
+        hits.visible = camera;
+        let now = self.now(env, visible, px, shadow);
+        self.submit(out, index, root, env, model, gpu, custom, &now, hits);
         true
+    }
+    fn now<'a>(&self, env: &Env<'a>, visible: bool, px: f32, shadow: bool) -> Now<'a> {
+        Now {
+            view: env.sight.first(), sight: Some(env.sight), visible, shadow_only: self.shadow_only, px,
+            cascades: [self.casts; CASCADES], shadow,
+            section_mask: u32::MAX, rigged: false, dynamic: false, moved: self.moved, broken: false,
+            rests: true, traced_active: self.traced, broken_traced: false,
+        }
+    }
+    /// Keep the full submission's matrices and casting state off the fast path.
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    fn submit(&mut self, out: &mut Lists, index: usize, root: &mut Root, env: &Env, model: &Model,
+              gpu: &SourceModel, custom: Option<&CustomMaterials>, now: &Now, hits: rest::Hits) {
+        let made = &self.made;
+        let b = self.bounds;
+        let part = &mut root.parts[0];
+        let matrix = part.previous[0];
+        let who = Who { root: index, part: 0, id: &root.id, tag: root.tag, driven: false, breaks: false, animated: false, sort_offset: 0. };
+        let sent = rest::Sent { made: *made, hits, matrix, old: matrix, bounds: b, reach: b, joints: 0, morph: 0, sim: false };
+        out.stats.visible += usize::from(hits.visible);
+        out.piece(env, &who, now, custom, part, model, gpu, 0, sent);
+        // Once the glow settles, drawing only to the camera has no pose,
+        // material or history to update until this row changes.
+        self.solid = part.glow[0].ttl == 0 && !made.clear && !made.strand && made.family != 2 && made.family != 3
+            && !part.cluster_jobs.first().is_some_and(Option::is_some);
     }
 }
 
@@ -1150,10 +1218,12 @@ impl Lists {
     fn ask(&mut self, aim: &demand::Aim, b: Bounds, made: &rest::Made, custom: Option<&CustomMaterials>) {
         let object = &made.object;
         let opacity = object.tint.w;
-        aim.ask(&mut self.asks, b, 0., opacity, made.texture, made.emissive, made.clear);
+        if made.texture.is_some() || made.emissive.is_some() {
+            aim.ask(&mut self.asks, b, 0., opacity, made.texture, made.emissive, made.clear);
+        }
         // Relief and secondary layered maps are read where their colour map is.
-        aim.ask(&mut self.asks, b, 0., opacity, made.relief, None, made.clear);
-        aim.ask(&mut self.asks, b, 0., opacity, made.second, None, made.clear);
+        if made.relief.is_some() { aim.ask(&mut self.asks, b, 0., opacity, made.relief, None, made.clear); }
+        if made.second.is_some() { aim.ask(&mut self.asks, b, 0., opacity, made.second, None, made.clear); }
         // A custom surface samples the layers its parameters name.
         if object.custom_mat[0] != 0
             && let Some(cm) = custom
@@ -1184,18 +1254,19 @@ impl Lists {
             reach: if made.clear { reach.center().extend(reach.radius()) } else { Vec4::ZERO },
             half: Vec3::ZERO,
             boxed: 0,
-            faces: solid_glass(object) && one_body,
+            faces: one_body && solid_glass(object),
         }
     }
     #[allow(clippy::too_many_arguments)]
-    fn ordinary(&mut self, env: &Env, b: Bounds, reach: Bounds, made: &rest::Made, custom: Option<&CustomMaterials>, one_body: bool, sort: f32, high: bool, mut object: Object) {
+    #[inline]
+    fn ordinary(&mut self, env: &Env, b: Bounds, reach: Bounds, made: &rest::Made, custom: Option<&CustomMaterials>, distance: f32, high: bool, object: &Object) {
         self.ask(&env.aim, b, made, custom);
         let lit = env.lit && made.light != 0;
-        if lit { object.custom_mat[3] = made.light; }
-        let mut item = Self::pending(made, &object, self.objects.len() as u32, lit, false, reach, one_body,
-            sorted_at(b.center().distance_squared(env.sight.first().eye), sort));
+        // Only transparent draws can require separate front and back faces.
+        let mut item = Self::pending(made, object, self.objects.len() as u32, lit, false, reach, false, distance);
         item.boxed = self.boxes.len() as u32;
-        self.objects.push(object);
+        self.objects.push(*object);
+        if lit { self.objects.last_mut().unwrap().custom_mat[3] = made.light; }
         self.opaque.push(item);
         self.boxes.push(crate::behind::Piece::new(reach.lo, reach.hi));
         self.stats.programs[made.program as usize] += 1;
@@ -1247,7 +1318,8 @@ impl Lists {
                     && !made.clear && !made.strand && made.family != 2 && made.family != 3
                     && !part.cluster_jobs.get(i).is_some_and(Option::is_some)
                 {
-                    self.ordinary(env, b, reach, &made, custom, gpu.volume[i].bodies.len() == 1, part.sort_offset + who.sort_offset, part.high, object);
+                    let distance = sorted_at(b.center().distance_squared(now.view.eye), part.sort_offset + who.sort_offset);
+                    self.ordinary(env, b, reach, &made, custom, distance, part.high, &object);
                     self.stats.skinned += piece.skin.is_some() as usize;
                     return;
                 }
@@ -1940,7 +2012,7 @@ impl Root {
     /// Recheck actors in reserve without constructing a temporary presentation.
     /// A hidden actor can move before appearing, so always keep its current place.
     fn still_hidden(&mut self, env: &Env, out: &mut Lists) -> bool {
-        if self.hidden && !self.rigged && self.hand.is_none()
+        if self.hidden && self.hand.is_none()
             && let Some(shown) = env.dormant
             && let Some(id) = &self.controller
             && let Some(pose) = shown.hidden_at(id, &mut self.pose_hint)
@@ -2013,7 +2085,7 @@ impl<'g> Turns<'g> {
     /// Consume the common stretches of scenery without building an optional
     /// presentation per prop. Stop at the first actor requiring a full pose.
     #[inline(never)]
-    pub fn simple(&mut self, out: &mut Lists, roots: &mut [Root], props: &mut [Option<Prop>], env: &Env, models: &[SourceModel], custom: Option<&CustomMaterials>) -> Option<usize> {
+    pub fn simple(&mut self, out: &mut Lists, roots: &mut [Root], props: &mut Props, env: &Env, models: &[SourceModel], custom: Option<&CustomMaterials>) -> Option<usize> {
         self.alone.by_ref().find(|&index| {
             let root = &mut roots[index];
             !out.fixed(index, root, props.get_mut(index), env, models, custom) && !root.still_hidden(env, out)
@@ -2178,12 +2250,83 @@ mod tests {
                     frame / 8 % 8, None, |_| unreachable!()));
             }
             if frame == 14 {
-                assert!(fast.props[0].as_ref().is_some_and(|p| p.solid));
-                assert!(fast.props[1].as_ref().is_some_and(|p| !p.drawn));
+                assert!(fast.props.get(0).is_some_and(|p| p.solid));
+                assert!(fast.props.get(1).is_some_and(|p| !p.drawn));
             }
-            if frame == 62 { assert!(fast.props[0].is_none()); }
+            if frame == 62 { assert!(fast.props.get(0).is_none()); }
             assert_eq!(everything(&fast), everything(&slow), "frame {frame}");
         }
+    }
+
+    #[test]
+    fn retained_draws_refresh_on_detail_changes_and_repaint_at_the_same_address() {
+        let p = project(json!([
+            {"id":"wall","name":"Wall","components":{"Visual":{"kind":"model","asset":"wall"}}}
+        ]));
+        let (mut m, mut g) = (Manifest::default(), Stream::default());
+        triangle(&mut m, &mut g, "wall");
+        m.visuals.slots = vec![0];
+        m.visuals.models[0].detail = Some(Detail { page: 32, threshold: 100., ranges: vec![[0, 3]] });
+        m.pages.push(art::scene::Page { id: 32, visual_vertices: 3, visual_indices: 3, ..Default::default() });
+        let [mut fast, mut audit] = [(); 2].map(|_| Planner::new(&p, &m, &mut g).unwrap());
+        let mut before = None;
+        for frame in 0..72 {
+            let compact = (16..32).contains(&frame) || frame >= 64;
+            let eye = View { compact, ..camera() };
+            let page = if frame < 40 { 12 } else { 27 };
+            if frame == 48 {
+                before = Some(fast.objects[0].tint);
+                m.visuals.models[0].pieces[0].material.color = [0.1, 0.5, 0.8, 1.];
+            }
+            for (plan, full) in [(&mut fast, false), (&mut audit, true)] {
+                plan.model_bias = if frame < 64 { 3. } else { 1. };
+                plan.models[0].loaded = Some(page);
+                plan.sun_frustums = Some([Frustum::between(eye.clip, 1); CASCADES]);
+                if frame == 48 {
+                    plan.forget_model(0);
+                    assert!(plan.props.get(0).is_none());
+                }
+                with_threads(1, || plan.extract(&m.visuals, &eye, frame as f32 / 60., frame == 0,
+                    full, 128, None, |_| unreachable!()));
+            }
+            assert_eq!(everything(&fast), everything(&audit), "frame {frame}");
+            let start = if (16..32).contains(&frame) { 0 } else { page };
+            assert_eq!(fast.opaque.draws[0].indices.start, start, "frame {frame}");
+            if let Some(tint) = before { assert_ne!(fast.objects[0].tint, tint); }
+            if matches!(frame, 15 | 31 | 63) {
+                let prop = fast.props.get(0).unwrap();
+                assert!(prop.solid);
+                assert_eq!(prop.made.start, start);
+                assert_eq!(prop.made.object.tint, fast.objects[0].tint);
+            }
+        }
+    }
+
+    #[test]
+    fn retained_rows_skip_controllers_without_changing_invalidation_indices() {
+        let p = project(json!([
+            {"id":"actor","name":"Actor","components":{"Driver":{},"Visual":{"kind":"model","asset":"moving"}}},
+            {"id":"left","name":"Left","components":{"Visual":{"kind":"model","asset":"left"}}},
+            {"id":"effect","name":"Effect","components":{"Driver":{},"Visual":{"kind":"model","asset":"moving"}}},
+            {"id":"right","name":"Right","components":{"Visual":{"kind":"model","asset":"right"}}}
+        ]));
+        let (mut m, mut g) = (Manifest::default(), Stream::default());
+        for name in ["moving", "left", "right"] { triangle(&mut m, &mut g, name); }
+        m.visuals.slots = vec![0, 1, 0, 2];
+        let mut plan = Planner::new(&p, &m, &mut g).unwrap();
+        for frame in 0..6 {
+            with_threads(1, || plan.extract(&m.visuals, &camera(), frame as f32 / 60.,
+                frame == 0, false, 128, None, |_| Some(world::Presentation::default())));
+        }
+        assert_eq!(plan.props.rows.len(), 2);
+        assert!(plan.props.get_mut(0).is_none() && plan.props.get_mut(2).is_none());
+        assert!(plan.props.get(1).is_some() && plan.props.get(3).is_some());
+        plan.forget_model(2);
+        assert!(plan.props.get(1).is_some() && plan.props.get(3).is_none());
+        plan.forget_model(0);
+        assert!(plan.props.get(1).is_some());
+        plan.forget();
+        assert!(plan.props.rows.is_empty());
     }
 
     #[test]

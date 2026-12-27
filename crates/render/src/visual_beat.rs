@@ -106,12 +106,13 @@ impl Beats {
         BUDGET
     }
     /// Decide for every actor whether it keeps its pose in the picture at `seconds`.
-    pub fn plan(&mut self, roots: &mut [Root], seconds: f32, all: bool) {
+    pub fn plan(&mut self, roots: &mut [Root], paced: impl Iterator<Item = usize> + Clone, seconds: f32, all: bool) {
         self.picture = self.picture.wrapping_add(1);
         let step = seconds - std::mem::replace(&mut self.seconds, seconds);
-        let load: usize = roots.iter().map(|r| r.beat.load).sum();
+        let load: usize = paced.clone().map(|i| roots[i].beat.load).sum();
         if all || !(step > 0. && step < 0.1) || load <= self.budget() {
-            for r in roots {
+            for i in paced {
+                let r = &mut roots[i];
                 (r.beat.every, r.beat.since, r.beat.holds) = (1, 0, false);
             }
             return;
@@ -120,10 +121,10 @@ impl Beats {
             0 => 1,
             _ => 1 + (lag / (STRIDE * b.px.max(1.) * step)).min((LONGEST - 1) as f32) as u32,
         };
-        let work = |lag: f32| roots.iter().map(|r| r.beat.load / every(&r.beat, lag) as usize).sum::<usize>();
+        let work = |lag: f32| paced.clone().map(|i| roots[i].beat.load / every(&roots[i].beat, lag) as usize).sum::<usize>();
         let lag = LAGS.into_iter().find(|&lag| work(lag) <= self.budget()).unwrap_or(LAGS[LAGS.len() - 1]);
-        for (i, r) in roots.iter_mut().enumerate() {
-            let b = &mut r.beat;
+        for i in paced {
+            let b = &mut roots[i].beat;
             b.every = every(b, lag);
             // Neighbours in the list are posed in different pictures.
             b.holds = !(self.picture.wrapping_add(i as u32)).is_multiple_of(b.every) && b.since + 1 < b.every;

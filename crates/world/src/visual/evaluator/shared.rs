@@ -5,7 +5,7 @@ use super::{Clip, Keys, Playback, Pose, PoseStats, Rig};
 use crate::visual::joints::Blend;
 
 /// The exact time passed to channel sampling. Only compare on the same rig.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ClipTime {
     index: Option<usize>,
     time: u32,
@@ -54,12 +54,10 @@ impl ClipTime {
         })
     }
 }
-struct Entry {
-    key: ClipTime,
-    pose: Pose,
-}
 impl Pose {
-    fn copy_sample(&mut self, src: &Self) {
+    /// Copy an exact, shareable clip sample from another actor on the same
+    /// rig. The source must be the earlier pose from a matching Source::Keep.
+    pub fn copy_sample(&mut self, src: &Self) {
         debug_assert!(src.footprints.is_empty());
         self.footprints.clear();
         self.local.clone_from(&src.local);
@@ -92,8 +90,10 @@ impl Source {
 #[derive(Default)]
 pub struct ClipSamples {
     limit: usize,
-    used: usize,
-    rows: Vec<Entry>,
+    // Matching a clock need only touch compact keys. Serial renderers that
+    // remember existing pose owners never allocate duplicate pose rows.
+    keys: Vec<ClipTime>,
+    rows: Vec<Pose>,
 }
 impl ClipSamples {
     pub fn for_model(rig: &Rig, instances: usize, remaining: &mut usize) -> Self {
@@ -110,7 +110,7 @@ impl ClipSamples {
     }
 
     pub fn reset(&mut self) {
-        self.used = 0;
+        self.keys.clear();
     }
 
     pub fn sample<'k>(
@@ -142,18 +142,14 @@ impl ClipSamples {
         let Some(key) = ClipTime::resolve(rig, sample, layers) else {
             return Source::Own;
         };
-        if let Some(row) = self.rows[..self.used].iter().position(|v| v.key == key) {
+        if let Some(row) = self.keys.iter().position(|&k| k == key) {
             return Source::Read(key, row);
         }
-        if self.used == self.limit {
+        if self.keys.len() == self.limit {
             return Source::Own;
         }
-        let row = self.used;
-        match self.rows.get_mut(row) {
-            Some(entry) => entry.key = key,
-            None => self.rows.push(Entry { key, pose: Pose::default() }),
-        }
-        self.used += 1;
+        let row = self.keys.len();
+        self.keys.push(key);
         Source::Keep(key, row)
     }
 
@@ -163,11 +159,14 @@ impl ClipSamples {
         match source {
             Source::Own => (None, false),
             Source::Keep(key, row) => {
-                self.rows[row].pose.copy_sample(out);
+                if self.rows.len() <= row {
+                    self.rows.resize_with(row + 1, Pose::default);
+                }
+                self.rows[row].copy_sample(out);
                 (Some(key), false)
             }
             Source::Read(key, row) => {
-                out.copy_sample(&self.rows[row].pose);
+                out.copy_sample(&self.rows[row]);
                 (Some(key), true)
             }
         }

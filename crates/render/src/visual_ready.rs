@@ -148,6 +148,10 @@ impl Work {
 pub(super) struct Ready {
     /// The actors with a skeleton, in the order of the loop.
     rigged: Vec<usize>,
+    /// Pose budgeting also counts skeletons used for fractures. Newly held
+    /// preview objects are appended beyond the indexed scene.
+    paced: Vec<usize>,
+    indexed: usize,
     /// What the poses of this frame weigh so far. The next frame goes by it.
     pub weight: usize,
     actors: Vec<Actor>,
@@ -165,10 +169,21 @@ impl Ready {
     /// Find the actors with a skeleton again, after the list has changed.
     pub fn find(&mut self, roots: &mut [Root], catalog: &Catalog) {
         self.rigged.clear();
+        self.indexed = roots.len();
+        self.paced.clear();
         for (i, root) in roots.iter_mut().enumerate() {
             root.rigged = root.has_rig(catalog);
             self.rigged.extend(root.rigged.then_some(i));
+            if root.rigged || root.parts.iter().any(|p| !catalog.models[p.slot].rig.is_empty()) {
+                self.paced.push(i);
+            } else {
+                root.beat = Default::default();
+            }
         }
+    }
+    /// The original root numbers are also the phases used to stagger poses.
+    pub fn paced(&self, total: usize) -> impl Iterator<Item = usize> + Clone + '_ {
+        self.paced.iter().copied().chain(self.indexed..total)
     }
     fn least(&self) -> usize {
         #[cfg(test)]
@@ -269,6 +284,10 @@ impl Ready {
             self.ahead = self.work.len();
         }
     }
+    /// No sample rows were preplanned before the walk.
+    pub fn inline(&self) -> bool {
+        self.work.is_empty()
+    }
     /// What is known of the actor that the loop has reached.
     pub fn stand(&mut self, root: usize) -> Option<Stand> {
         let actor = self.actors.get_mut(self.next_actor).filter(|a| a.root == root)?;
@@ -352,6 +371,43 @@ mod tests {
             animation: (!animation.is_null()).then(|| serde_json::from_value(animation).unwrap()),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn serial_sample_owners_change_with_visibility_and_match_parallel_parts() {
+        let entities = ["first", "second"].map(|id| json!({
+            "id":id, "name":id, "components":{"Driver":{},"Visual":{
+                "kind":"model","asset":"pair",
+                "parts":[{"kind":"model","asset":"pair","translation":[0.2,0.,0.]}]
+            }}
+        }));
+        let p = project(json!(entities));
+        let (mut m, mut g) = (Manifest::default(), Stream::default());
+        chain(&mut m, &mut g, "pair", 3);
+        m.visuals.slots.extend([0; 4]);
+        let keys = g.keys.clone();
+        let mut run = |threads| {
+            g.keys.clone_from(&keys);
+            let mut plan = Planner::new(&p, &m, &mut g).unwrap();
+            plan.ready.least = Some(0);
+            let mut frames = vec![];
+            for frame in 0..4 {
+                let time = frame as f32 / 10.;
+                with_threads(threads, || plan.extract(&m.visuals, &camera(), time, frame == 0, false, 40, None, |id| {
+                    Some(Presentation {
+                        clip: Some("walk".into()),
+                        seconds: time,
+                        visible: id != "first" || frame % 2 == 0,
+                        ..Default::default()
+                    })
+                }));
+                let stats = &plan.stats;
+                assert_eq!((stats.sampled, stats.reused), (1, if frame % 2 == 0 { 3 } else { 1 }));
+                frames.push((bytemuck::cast_slice::<_, u32>(&plan.joints).to_vec(), handed_on(&plan)));
+            }
+            frames
+        };
+        assert_eq!(run(1), run(2));
     }
 
     /// Everything that a frame hands on, down to the bits of the joints and
