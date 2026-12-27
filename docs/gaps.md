@@ -96,6 +96,8 @@ Items marked *optional* have a workaround or an accepted limit.
 
 **Wide shot, 27 Dec.** The compact geometry setting now applies to whole models and limits bounce geometry to one proxy per piece. Geometry feedback reuses a bounded membership index. The audio occlusion query reuses unchanged static bounds across small edits. At the same 1280×800 and 0.75 scale the 50-walker check reached 79.00 FPS in the native window (wide 73.18) and 66.59 in visible Chrome (wide 59.21). The offscreen Chrome wide shot measured 61.09. The visible browser still misses the per-shot gate. Verify 138 visual tests, 40 refinement tests and 38 audio/physics tests. Recheck the wide shot and both players with 100 attacking infantry and a moving camera through a collapsing district before closing.
 
+**March and battle, 27 Dec, 497b59631.** The 50-walker cycle now clears 60 in every shot (79.38 native, 68.51 visible Chromium 151, lowest shots 73.53 and 60.71). Add 100 shooting Coalition defenders to the same streets. Native reached 72.29 but a late frame in the browser could exhaust both predicted ticks. The renderer discarded pending work, duplicated it and had to catch up on subsequent frames (23.27 FPS wide, 28.4 ms in simulation per frame). Local changes in crates/render/src/visual_lists.rs retain compact prop rows. In web_ticks.rs and web/runtime.mjs a third queued step and bounded wait for valid predictions brought this run to 63.84 FPS (lowest shot 61.29, p95 interval 20.18 ms). A 3,900-tick replay and separate control changes matched serial state. Repeat on both backends with a continuous camera flight before closing.
+
 ## Streaming and materials
 
 ### ER-51 · More than 256 distinct materials in a browser
