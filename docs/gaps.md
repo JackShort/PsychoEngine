@@ -18,12 +18,6 @@ Items marked *optional* have a workaround or an accepted limit.
 
 ## Rendering
 
-### ER-155 · Codex (Heralds of Destruction) · Crowded groups leave the renderer assembling animated units serially
-
-PsychoEngine 0.2.2 at 1ee1be40b. On M3 Max, run Chrome 150 with threaded WebGPU at 1280 × 800 and sample Capital's 1,000-unit flythrough from seconds 5–21. In an earlier sample at the same actor count, actor extraction took 7.44 ms per presented frame, including 2.34 ms in group preparation. In the authored order one 256-root group contains 1,052 rigged sections. The worker path handles the pose, then repeats much of the per-section work in the ordered walk. After the latest changes, instance preparation as a whole still takes about 10.8 ms per frame.
-
-Investigate staging eligible draws and light bounds in `crates/render/src/visual.rs`, `visual_{lists,ready,paint}.rs`, and prioritizing busy groups in the pool without changing output order. Preserve moving model history, joint palettes, material updates, shadow views and GI. Check cold starts, hidden roots and visibility changes with renderer tests and compare CPU timing and rendered views in the players.
-
 ### Glossy reflections
 
 *What is left of the [pass for glossy surfaces](mesh-tracing.md#a-pass-for-glossy-surfaces), `glossy.rs`.*
