@@ -4,7 +4,7 @@ Open work on the engine: requests from the games, follow-ups from finished work,
 
 - **Taking an item.** Write who has it in its first line. Delete it when the change is on `main`.
 - **Adding an item.** Say what happens, how to see it, where it is in the code, and how to check a fix.
-- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-129. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
+- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-130. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
 - **Paths.** `forest/…` is in the game project (Stillwater and Dreadnaught), not in this repository. Its `work/` folder holds generated evidence that may exist on one machine only, so each item says how to see the problem again.
 - **Size.** Small is about one file, medium is one subsystem with tests, large needs a design first.
 
@@ -52,6 +52,14 @@ Items marked *optional* have a workaround or an accepted limit.
 - **Whether a loose shutter lets daylight in.** The rays of a probe start outside small things that stand free (`husk_around` in `probes.wgsl`). A closed board under 0.6 m wide with more than 2 cm of air on every side would count as one. Nobody has tried it. **Check:** a dark room whose only opening holds such a board. *Small.*
 - **Bounce light beside a small bright opening swings after a cut.** On a dark wall next to a narrow window or door in the sun, the light goes up and down during the first 2.5 s, until the probes have gathered enough rays. Measured on 25 December in a room 6 m wide with a window of 0.5 × 1.5 m, on Standard, as the light over that of the reference: the wall opposite the sun patch goes from 0.3 up to 2.5 after 105 frames and is at 1.06 after 900, the wall 0.5 m beside the window goes 0.6, 1.2, 0.9, 1.5 and ends at 1.23. All of it is dim, 0.001 to 0.01. Some places stay wrong for good: 0.3 of the reference on the other side of the window and below it, 2.2 to 2.9 a metre away, because the light there changes within less than one step of the grid (1.2 m).
   - The cause of the swing: all light in the room comes from one small patch of sun on the floor, which a few rays of a probe meet. The directions already fill the sphere evenly from one update to the next (`probe_ray` in `probes.wgsl`). But `4/(held+4)` weights the later updates more, so that light of several bounces arrives sooner, and 40 updates then count like 17. An even mean would swing less and settle more slowly. *Small, low priority.*
+
+### ER-129 · Match distant sunlight caster detail to shadow texels · Owner: Codex (Meridian)
+
+*Medium, active.* On PsychoEngine 0.2.2 (3ebafbff with fixes through 8cb6ae97, also present at 2ce20c88), camera detail can send very dense meshes to distant sun maps. On M3 Max Chrome 150 WebGPU this contributes to turn costs in a city with 100 walkers, 300 defenders and breaking buildings. The attribution of frame time is still under investigation.
+
+- **Reproduce.** Show several close opaque multi-level models in a dense view. Enable the 384 m and 1,024 m sun layers at 1,024 square. Inspect indexed draws at a frame refreshing both layers. In the 1280×800 flythrough at tick 245 the depth prepass sent 2.96 M triangles. Distant layers sent 5.02 M and 11.64 M, including 2.51 M finest walker triangles on the 1 m map. The worst 60 frames ran at 58.92 fps over two laps.
+- **Cause.** In `crates/render/src/visual_lists.rs`, `Lists::piece` submits the camera index ranges to every conventional sun cascade. `shadowOnly` can provide a simpler mesh for all layers together, which loses close shadow detail. The cluster caster path is separate.
+- **Fix and check.** Test choosing authored ranges from the caster footprint on distant maps only. Preserve silhouettes, animation, breakage, caching, local and near layers and visible camera meshes. Check repeated draw counts, inspect the transitions and time matched flythroughs on both players.
 
 ### Smaller rendering items
 
