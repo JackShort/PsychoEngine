@@ -94,6 +94,8 @@ Items marked *optional* have a workaround or an accepted limit.
 
 **Player update, 27 Dec.** The opt-in threaded player overlaps simulation and page decoding with WebGPU and consumes pending display callbacks. Automatic telemetry previously copied all 899 light records and 1,115 particle rows every 32 frames, adding about 19 ms per sample. Bounded frame reports reduce this to 2–3 ms while explicit inspection keeps the complete lists. With the renderer and particle changes, plus an experimental compact geometry bias and a 16-ray sound budget, the 33 s visible Chrome 151 check on build d7424283bca5578885b8 reached 66.05 FPS (2,180 frames, p95 19.75 ms, 60.01 simulation ticks/s). The wide shot still missed at 58.15 FPS. The serial and threaded runs matched through 3,900 simulation ticks and a separate 600-tick input and pause replay. These are local measurements on the Mac. Use the two-player gate above before closing.
 
+**Wide shot, 27 Dec.** The compact geometry setting now applies to whole models and limits bounce geometry to one proxy per piece. Geometry feedback reuses a bounded membership index. The audio occlusion query reuses unchanged static bounds across small edits. At the same 1280×800 and 0.75 scale the 50-walker check reached 79.00 FPS in the native window (wide 73.18) and 66.59 in visible Chrome (wide 59.21). The offscreen Chrome wide shot measured 61.09. The visible browser still misses the per-shot gate. Verify 138 visual tests, 40 refinement tests and 38 audio/physics tests. Recheck the wide shot and both players with 100 attacking infantry and a moving camera through a collapsing district before closing.
+
 ## Streaming and materials
 
 ### ER-51 · More than 256 distinct materials in a browser
