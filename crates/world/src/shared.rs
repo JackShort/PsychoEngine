@@ -70,6 +70,31 @@ impl<V> Deref for Shared<V> {
     }
 }
 impl<V: Refill> Shared<V> {
+    /// Try to build a shared map's next state directly into a same-sized spare.
+    /// The caller checks the key order, returns None before performing any
+    /// external edits if it differs, and otherwise writes every row once.
+    pub(crate) fn try_refill<R>(
+        &mut self,
+        fill: impl FnOnce(&BTreeMap<String, V>, &mut BTreeMap<String, V>) -> Option<R>,
+    ) -> Option<R> {
+        if Arc::strong_count(&self.map) == 1 {
+            return None;
+        }
+        let mut dest = self.spare.lock().ok()?.pop()?;
+        if self.map.len() == dest.len()
+            && let Some(result) = fill(&self.map, &mut dest)
+        {
+            self.map = Arc::new(dest);
+            return Some(result);
+        }
+        // The general merge below can usually reuse this map after a key change.
+        if let Ok(mut spare) = self.spare.lock()
+            && spare.len() < SPARE
+        {
+            spare.push(dest);
+        }
+        None
+    }
     fn reuse(&mut self, edit: impl Fn(&mut V) + Sync) -> bool {
         if Arc::strong_count(&self.map) > 1 {
             let spare = self.spare.lock().ok().and_then(|mut spare| spare.pop());

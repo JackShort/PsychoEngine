@@ -471,8 +471,7 @@ impl SimEmitterGpu {
         }
     }
 
-    fn update(&mut self, s: &StatefulSite, first: u32, origin: Vec3, carry: Vec3) {
-        let c = s.site.source.simulation.as_ref().unwrap();
+    fn update(&mut self, s: &StatefulSite, first: u32, changed_origin: Option<Vec3>, carry: Vec3) {
         self.ribbon_info[1] = first;
         self.ribbon_info[3] &= !(SIM_FLAG_ENABLED | SIM_FLAG_CLEAR);
         if s.site.enabled {
@@ -482,10 +481,13 @@ impl SimEmitterGpu {
             self.ribbon_info[3] |= SIM_FLAG_CLEAR;
         }
         self.origin_life[..3].copy_from_slice(&s.at.to_array());
-        self.turb_floor[3] = c.collision.as_ref().and_then(|v| v.floor).unwrap_or(0.0) + origin.y;
-        if let Some(a) = &c.attractor {
-            let center = Vec3::from_array(a.center) + if a.local { Vec3::ZERO } else { origin };
-            self.attr_pos[..3].copy_from_slice(&center.to_array());
+        if let Some(origin) = changed_origin {
+            let c = s.site.source.simulation.as_ref().unwrap();
+            self.turb_floor[3] = c.collision.as_ref().and_then(|v| v.floor).unwrap_or(0.0) + origin.y;
+            if let Some(a) = &c.attractor {
+                let center = Vec3::from_array(a.center) + if a.local { Vec3::ZERO } else { origin };
+                self.attr_pos[..3].copy_from_slice(&center.to_array());
+            }
         }
         self.carry = carry.extend(0.).to_array();
     }
@@ -520,6 +522,7 @@ fn inputs<'a>(
     stateful: &[StatefulSite],
     order: &[usize],
     reset: bool,
+    step_recorded: bool,
 ) -> Vec<Inputs<'a>> {
     let Some(game) = &state.play else { return Vec::new() };
     if order.is_empty() {
@@ -557,7 +560,8 @@ fn inputs<'a>(
         // reads the interpolated origin only to clear slots or move a local attractor.
         let on_trail = row.trail.is_some() && !reset;
         let needs_origin = simulated.is_some_and(|s| {
-            s.births.clear || s.births.life != row.life || c.attractor.as_ref().is_some_and(|a| a.local)
+            (!step_recorded && s.births.clear) || s.births.life != row.life
+                || c.attractor.as_ref().is_some_and(|a| a.local)
         });
         if !current_only && (!on_trail || needs_origin) {
             // A few local attractors should not force a walk of the entire previous scene.
@@ -1032,6 +1036,8 @@ pub struct Simulation {
     stats: Buffer,
     stateful_sites: Vec<StatefulSite>,
     packed_stateful: Vec<SimEmitterGpu>,
+    /// Origin for the floor and attractor centres already in packed_stateful.
+    packed_origin: Option<[u32; 3]>,
     sim_emitters_buf: Buffer,
     sim_params_buf: Buffer,
     state_ping: [Buffer; 2],
@@ -1298,6 +1304,7 @@ impl Simulation {
             trail_capacity,
             stats,
             packed_stateful: stateful_sites.iter().map(SimEmitterGpu::configured).collect(),
+            packed_origin: None,
             stateful_sites,
             sim_emitters_buf,
             sim_params_buf,
@@ -1539,16 +1546,15 @@ impl Simulation {
         self.packed_trails.clear();
         self.sheets.begin();
 
-        // Settle the preceding step before deciding which emitters need an interpolated origin.
+        // Settle the preceding clock here, and each emitter when preparing
+        // it below. Only the clear flag affects the intervening pose lookup.
         let mut time_reset = false;
+        let mut recorded = None;
         if !self.stateful_sites.is_empty() {
-            if let Some(reset) = decode_recorded(self.recorded.swap(0, Ordering::Relaxed)) {
+            recorded = decode_recorded(self.recorded.swap(0, Ordering::Relaxed));
+            if recorded.is_some() {
                 self.clock += f64::from(self.step);
                 self.stepped_seconds = self.last_seconds.unwrap_or(clamped_seconds);
-                for s in &mut self.stateful_sites {
-                    s.births.consumed(reset);
-                    s.left = Some(s.at);
-                }
                 self.origins[1] = self.origins[0];
             }
             time_reset = self.last_seconds.is_none_or(|last| {
@@ -1559,6 +1565,7 @@ impl Simulation {
             self.tick = state.tick;
             if time_reset {
                 // Nothing of what was drawn before may show.
+                recorded = None;
                 self.reset_pending.store(true, Ordering::Relaxed);
                 self.clock = 0.;
                 self.stepped_seconds = clamped_seconds;
@@ -1570,7 +1577,7 @@ impl Simulation {
             }
         }
         let do_reset = !self.stateful_sites.is_empty() && self.reset_pending.load(Ordering::Relaxed);
-        let rows = inputs(state, alpha, &self.sites, &self.stateful_sites, &self.read_order, do_reset);
+        let rows = inputs(state, alpha, &self.sites, &self.stateful_sites, &self.read_order, do_reset, recorded.is_some());
         let trail_time = world::particles::trail_seconds(state.tick, alpha);
         // 1. Stateless analytic emitters.
         for (i, site) in self.sites.iter_mut().enumerate() {
@@ -1595,15 +1602,15 @@ impl Simulation {
                 }
                 let first_sample = self.packed_trails.len() as u32;
                 let sample_count = trail.samples.len() as u32;
-                for s in &trail.samples {
+                self.packed_trails.extend(trail.samples.iter().map(|s| {
                     let rel_t = (f64::from(s.tick) / f64::from(world::HZ) - now) as f32;
-                    self.packed_trails.push(TrailSampleGpu {
+                    TrailSampleGpu {
                         pos_time: [s.position[0], s.position[1], s.position[2], rel_t],
                         rot: s.rotation,
                         color: [s.color[0], s.color[1], s.color[2], s.opacity],
                         counts: [s.births, s.scale.size.to_bits(), s.scale.speed.to_bits(), 0],
-                    });
-                }
+                    }
+                }));
                 (w, [first_sample, sample_count, 0, 0])
             } else if let Some((log, at)) = state
                 .play
@@ -1737,7 +1744,14 @@ impl Simulation {
             let kernel_now = self.clock + f64::from(dt);
             let mut fresh = std::mem::take(&mut self.fresh);
             let mut running_sprite = offset.saturating_add(self.analytic_count);
+            let origin_bits = self.origin.to_array().map(f32::to_bits);
+            let changed_origin = (self.packed_origin != Some(origin_bits)).then_some(self.origin);
+            self.packed_origin = Some(origin_bits);
             for (i, s) in self.stateful_sites.iter_mut().enumerate() {
+                if let Some(reset) = recorded {
+                    s.births.consumed(reset);
+                    s.left = Some(s.at);
+                }
                 let row = rows.get(self.sites.len() + i).copied().unwrap_or_default();
                 let (pos, color, opacity, scale) = s.appearance(state, alpha, enabled, row);
                 let c = s.site.source.simulation.as_ref().unwrap();
@@ -1763,7 +1777,7 @@ impl Simulation {
                     if enabled {
                         self.sheets.include(s.site.sheet, s.sprite_slots);
                     }
-                    self.packed_stateful[i].update(s, first, self.origin, carry);
+                    self.packed_stateful[i].update(s, first, changed_origin, carry);
                     first.saturating_add(s.sprite_slots)
                 };
                 let births = &mut s.births;
@@ -2250,7 +2264,10 @@ mod tests {
             s.births.clear = bits & SIM_FLAG_CLEAR != 0;
             let origin = Vec3::splat(n as f32 * 10.);
             s.at = origin + Vec3::X;
-            row.update(&s, n as u32, origin, -origin);
+            row.update(&s, n as u32, Some(origin), -origin);
+            let before = bytemuck::bytes_of(&row).to_vec();
+            row.update(&s, n as u32, None, -origin);
+            assert_eq!(bytemuck::bytes_of(&row), before.as_slice());
             assert_eq!(row.slot_info, immutable);
             assert_eq!(row.ribbon_info, [0, n as u32, 40, SIM_FLAG_FLOOR | bits]);
             assert_eq!(row.origin_life[..3], s.at.to_array());
@@ -2342,7 +2359,7 @@ mod tests {
             game.previous.follow(&game.poses);
             game.previous.insert("z".into(), world::Presentation { visible: false, ..Default::default() });
             for alpha in [-0.5, 0.25, 1., 1.5] {
-                let rows = inputs(&run.state, alpha, &sites, &[], &order, true);
+                let rows = inputs(&run.state, alpha, &sites, &[], &order, true, false);
                 for (i, site) in sites.iter_mut().enumerate() {
                     let (pos, color, opacity, scale) = site.appearance(&run.state, alpha, true, rows[i]);
                     let p = run.state.presentation(&site.mount.root, alpha).unwrap();
@@ -2502,8 +2519,11 @@ mod tests {
             sites[0].births.life = life;
             sites[0].site.source.simulation.as_mut().unwrap().attractor =
                 attractor.map(|local| world::particles::Attractor { local, ..Default::default() });
-            let row = inputs(&run.state, 0.25, &[], &sites, &[0], reset)[0];
+            let row = inputs(&run.state, 0.25, &[], &sites, &[0], reset, false)[0];
             assert_eq!(row.previous.is_some(), sample);
+            // A preceding step consumes the clear flag before the next draw.
+            let settled = inputs(&run.state, 0.25, &[], &sites, &[0], reset, true)[0];
+            assert_eq!(settled.previous.is_some(), reset || life != 0 || attractor == Some(true));
             let (pos, _, _, _) = sites[0].appearance(&run.state, 0.25, true, row);
             if sample {
                 assert_eq!(pos, Vec3::splat(2.));
@@ -2514,7 +2534,7 @@ mod tests {
         }
         // Even a hidden trail must remember the current overrides. Its
         // colour comes from the recorded samples until the trail ends.
-        let row = inputs(&run.state, 1., &[], &sites, &[0], false)[0];
+        let row = inputs(&run.state, 1., &[], &sites, &[0], false, false)[0];
         sites[0].site.source.color = "#000000".into();
         let (pos, _, _, scale) = sites[0].appearance(&run.state, 1., true, Inputs { disabled: true, ..row });
         assert_eq!(pos, Vec3::splat(8.));
@@ -2528,7 +2548,7 @@ mod tests {
         game.emitter_trails.remove(&entity.id);
         game.poses.get_mut(&entity.id).unwrap().emitter = None;
         sites[0].births.life = 0;
-        let row = inputs(&run.state, 0.25, &[], &sites, &[0], false)[0];
+        let row = inputs(&run.state, 0.25, &[], &sites, &[0], false, false)[0];
         let (pos, color, _, _) = sites[0].appearance(&run.state, 0.25, true, row);
         assert_eq!(pos, Vec3::splat(2.));
         assert_eq!(color, linear(to_rgb("#dd8800")));

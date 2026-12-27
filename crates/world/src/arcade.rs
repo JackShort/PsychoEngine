@@ -1419,74 +1419,97 @@ impl Arcade{
             Some(pose)
         });
     }
-    pub(crate) fn record_emitter_trails(&mut self,stage:&Stage,tick:u32){
+    pub(crate) fn record_emitter_trails<'s>(&mut self,stage:&'s Stage,tick:u32){
         use crate::particles::{EmitterTrail,Scale,Space};
         use crate::shared::Along;
-        let (mut jobs,local)=loop{
-            let mut jobs=Vec::with_capacity(self.emitter_trails.len().min(stage.emitters.len()));
-            let mut local=Vec::new();
-            let mut ordered=self.emitter_trails.iter_mut().peekable();
-            let mut rest=Vec::new();
-            let mut new=Vec::new();
-            let mut next=0;
-            for spec in EmitterSpec::recording_order(&stage.emitters){
-                if spec.config.space==Space::Local{local.push(spec);continue}
-                if let Some((_,trail))=ordered.next_if(|(id,_)|**id==spec.id){
-                    jobs.push((spec,trail));
-                    continue
-                }
-                // Children and missing or extra rows can interrupt the order of IDs.
-                // Index only the remaining trails and seek once per ordered run.
-                if rest.is_empty(){rest=ordered.by_ref().map(|(id,t)|(id,Some(t))).collect();}
-                if rest.get(next).is_none_or(|(id,_)|**id!=spec.id){
-                    let Ok(at)=rest.binary_search_by(|(id,_)|(*id).cmp(&spec.id)) else{
-                        new.push((spec.id.clone(),EmitterTrail::default()));
-                        continue
-                    };
-                    next=at;
-                }
-                jobs.push((spec,rest[next].1.take().expect("duplicate emitter ID")));
-                next+=1;
-            }
-            if new.is_empty(){break (jobs,local)}
-            // Only a new or restored stage needs another pass. No writes yet.
-            drop(jobs);
-            let expected=self.emitter_trails.len()+new.len();
-            self.emitter_trails.extend(new);
-            assert_eq!(self.emitter_trails.len(),expected,"duplicate emitter ID");
-        };
+        type Job<'s,'a>=(&'s EmitterSpec,&'a mut EmitterTrail,Option<&'a EmitterTrail>);
         let (physics,poses,previous,members,ledger)=(&self.physics,&self.poses,&self.previous,self.sdk.as_ref().map(|s|&s.members),&self.emission);
-        // Each batch saves only the exceptional histories, in emitter order.
-        // In a single-threaded player the whole table is one ordered walk.
-        let width=if crate::parallel::worker_count(jobs.len(),64)==1{jobs.len().max(1)}else{16};
-        let mut batches=jobs.chunks_mut(width).map(|chunk|(chunk,Vec::new())).collect::<Vec<_>>();
-        crate::parallel::par_for_each_mut_dynamic(&mut batches,2,|_,(jobs,told)|{
-            let first=jobs.iter().find_map(|(spec,_)|spec.mount_actor.as_deref()).unwrap_or("");
-            let mut mounts=Mounts{poses:Along::from(poses,first),before:previous.along(first),members:members.map(|m|Along::from(m,first)),last:None};
-            // Mount IDs are ordered, possibly repeated. Physics may contain
-            // none of them. Walk it once for dense chunks only.
-            let mut bodies=physics.poses().peekable();
-            let dense=jobs.len().saturating_mul(4)>=physics.len();
-            let mut enabled=|id:&str|{
-                if !dense{return physics.pose(id).is_none_or(|b|b.enabled)}
-                while bodies.next_if(|(key,_)|*key<id).is_some(){}
-                bodies.peek().is_none_or(|&(key,body)|key!=id||body.enabled)
-            };
-            let mut last_color=None;
-            for &mut (spec,ref mut trail) in jobs.iter_mut(){
-                let mount=mounts.of(spec);
-                let now=Emitted::of(spec,mount,&mut enabled,trail,&mut last_color);
-                // Hidden emitters keep emitting for the renderer. Destroyed ones take
-                // their particles with them. Follow a copy from the first difference.
-                let differs=if mount.2{!now.visible&&now.rate>0.}else{trail.samples.first().is_some_and(|s|s.births<trail.total_births)};
-                let follows=ledger.follows(&spec.id);
-                if differs||follows{
-                    let before=(!follows).then(||EmitterTrail::clone(trail));
-                    told.push((spec,before,mount.2.then_some(now)));
+        let record=|jobs:&mut [Job<'s,'_>]|{
+            // Each batch saves only the exceptional histories, in emitter order.
+            // In a single-threaded player the whole table is one ordered walk.
+            let width=if crate::parallel::worker_count(jobs.len(),64)==1{jobs.len().max(1)}else{16};
+            let mut batches=jobs.chunks_mut(width).map(|chunk|(chunk,Vec::new())).collect::<Vec<_>>();
+            crate::parallel::par_for_each_mut_dynamic(&mut batches,2,|_,(jobs,told)|{
+                let first=jobs.iter().find_map(|(spec,_,_)|spec.mount_actor.as_deref()).unwrap_or("");
+                let mut mounts=Mounts{poses:Along::from(poses,first),before:previous.along(first),members:members.map(|m|Along::from(m,first)),last:None};
+                // Mount IDs are ordered, possibly repeated. Physics may contain
+                // none of them. Walk it once for dense chunks only.
+                let mut bodies=physics.poses().peekable();
+                let dense=jobs.len().saturating_mul(4)>=physics.len();
+                let mut enabled=|id:&str|{
+                    if !dense{return physics.pose(id).is_none_or(|b|b.enabled)}
+                    while bodies.next_if(|(key,_)|*key<id).is_some(){}
+                    bodies.peek().is_none_or(|&(key,body)|key!=id||body.enabled)
+                };
+                let mut last_color=None;
+                for &mut (spec,ref mut trail,from) in jobs.iter_mut(){
+                    let old=from.unwrap_or(&**trail);
+                    let mount=mounts.of(spec);
+                    let now=Emitted::of(spec,mount,&mut enabled,old,&mut last_color);
+                    // Hidden emitters keep emitting for the renderer. Destroyed ones take
+                    // their particles with them. Follow a copy from the first difference.
+                    let differs=if mount.2{!now.visible&&now.rate>0.}else{old.samples.first().is_some_and(|s|s.births<old.total_births)};
+                    let follows=ledger.follows(&spec.id);
+                    if differs||follows{
+                        let before=(!follows).then(||EmitterTrail::clone(old));
+                        told.push((spec,before,mount.2.then_some(now)));
+                    }
+                    if let Some(from)=from{trail.refill_for_record(from,tick,&spec.config)}
+                    now.record(trail,tick,now.visible,&spec.config);
                 }
-                now.record(trail,tick,now.visible,&spec.config);
-            }
-        });
+            });
+            batches.into_iter().flat_map(|(_,told)|told).collect::<Vec<_>>()
+        };
+        // A steady table of world emitters can fuse the map copy and recording.
+        // Check every key before any writes. Changing stages, extra rows, local
+        // emitters and non-contiguous child IDs use the general pairing below.
+        let copied=if self.emitter_trails.len()==stage.emitters.len(){
+            self.emitter_trails.try_refill(|src,dst|{
+                let mut jobs=Vec::with_capacity(src.len());
+                let rows=src.iter().zip(dst.iter_mut());
+                for (spec,((id,from),(other,to))) in EmitterSpec::recording_order(&stage.emitters).zip(rows){
+                    if spec.config.space==Space::Local||id!=other||*id!=spec.id{return None}
+                    jobs.push((spec,to,Some(from)));
+                }
+                Some(record(&mut jobs))
+            })
+        }else{None};
+        let (saved,local)=if let Some(told)=copied{(told,Vec::new())}else{
+            let (mut jobs,local)=loop{
+                let mut jobs=Vec::with_capacity(self.emitter_trails.len().min(stage.emitters.len()));
+                let mut local=Vec::new();
+                let mut ordered=self.emitter_trails.iter_mut().peekable();
+                let mut rest=Vec::new();
+                let mut new=Vec::new();
+                let mut next=0;
+                for spec in EmitterSpec::recording_order(&stage.emitters){
+                    if spec.config.space==Space::Local{local.push(spec);continue}
+                    if let Some((_,trail))=ordered.next_if(|(id,_)|**id==spec.id){
+                        jobs.push((spec,trail,None));
+                        continue
+                    }
+                    // Children and missing or extra rows can interrupt the order of IDs.
+                    // Index only the remaining trails and seek once per ordered run.
+                    if rest.is_empty(){rest=ordered.by_ref().map(|(id,t)|(id,Some(t))).collect();}
+                    if rest.get(next).is_none_or(|(id,_)|**id!=spec.id){
+                        let Ok(at)=rest.binary_search_by(|(id,_)|(*id).cmp(&spec.id)) else{
+                            new.push((spec.id.clone(),EmitterTrail::default()));
+                            continue
+                        };
+                        next=at;
+                    }
+                    jobs.push((spec,rest[next].1.take().expect("duplicate emitter ID"),None));
+                    next+=1;
+                }
+                if new.is_empty(){break (jobs,local)}
+                // Only a new or restored stage needs another pass. No writes yet.
+                drop(jobs);
+                let expected=self.emitter_trails.len()+new.len();
+                self.emitter_trails.extend(new);
+                assert_eq!(self.emitter_trails.len(),expected,"duplicate emitter ID");
+            };
+            (record(&mut jobs),local)
+        };
         if !local.is_empty(){
             let mut at=Mounts{poses:Along::new(poses),before:|_:&str|None,members:members.map(|m|Along::new(m)),last:None};
             for spec in local{
@@ -1496,7 +1519,7 @@ impl Arcade{
                 self.emission.local(&spec.id,tick,member.then_some(rate),scale,spec.base_rate,&spec.config)
             }
         }
-        for (spec,before,now) in batches.into_iter().flat_map(|(_,told)|told){
+        for (spec,before,now) in saved{
             if let Some(trail)=before{self.emission.split(&spec.id,trail)}
             self.emission.world(&spec.id,now.map(|now|move |trail:&mut EmitterTrail|now.record(trail,tick,true,&spec.config)));
         }

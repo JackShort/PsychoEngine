@@ -739,6 +739,24 @@ pub struct BirthSample {
 }
 
 impl EmitterTrail {
+    /// Copy into a recycled trail immediately before recording this tick. The
+    /// prefix record() would remove can stay in the previous snapshot. Keep
+    /// at least the last three, so even the two-sample idle case is unchanged.
+    pub(crate) fn refill_for_record(&mut self, from: &Self, tick: u32, config: &Config) {
+        let mut keep = from.samples.as_slice();
+        if keep.len() > 3 && from.last_tick.checked_add(1) == Some(tick) {
+            let life = (f64::from(config.lifetime) * f64::from(crate::HZ)).ceil() as u32;
+            if let Some(cutoff) = tick.checked_sub(life.saturating_add(2)) {
+                while keep.len() > 3 && keep[1].tick <= cutoff {
+                    keep = &keep[1..];
+                }
+            }
+        }
+        self.samples.clear();
+        self.samples.extend_from_slice(keep);
+        *self = Self { samples: std::mem::take(&mut self.samples), ..*from };
+    }
+
     /// Whether `record` can have left this at `tick`. A trail from a file has to pass, because
     /// everything after it counts on the order of the samples.
     pub(crate) fn fits(&self, tick: u32) -> bool {
@@ -1052,6 +1070,14 @@ impl EmitterTrail {
         }
         let mut lo = 0usize;
         let mut hi = self.samples.len() - 1;
+        // Presentation normally samples the most recent tick. Expiration
+        // usually falls just after the two ticks kept as history. Use the
+        // same upper-bound convention as the search, including equal ticks.
+        if hi > 1 && t_of(&self.samples[hi - 1]) <= query_seconds {
+            lo = hi - 1;
+        } else if hi > 3 && t_of(&self.samples[3]) > query_seconds {
+            hi = 3;
+        }
         while lo + 1 < hi {
             let mid = (lo + hi) >> 1;
             if t_of(&self.samples[mid]) <= query_seconds {
@@ -1113,6 +1139,11 @@ impl EmitterTrail {
         }
         let mut lo = 0usize;
         let mut hi = self.samples.len() - 1;
+        // In steady state the renderer normally asks just for births since
+        // the last sample. Seek across the full history on a hitch or reset.
+        if self.samples[hi - 1].births <= birth {
+            lo = hi - 1;
+        }
         while lo + 1 < hi {
             let mid = (lo + hi) >> 1;
             if self.samples[mid].births <= birth {
@@ -1138,16 +1169,25 @@ impl EmitterTrail {
         let p0 = glam::Vec3::from_array(s0.position);
         let p1 = glam::Vec3::from_array(s1.position);
         let position = p0.lerp(p1, frac).to_array();
-        let q0 = glam::Quat::from_array(s0.rotation);
-        let mut q1 = glam::Quat::from_array(s1.rotation);
-        if q0.dot(q1) < 0. {
-            q1 = -q1;
-        }
-        let q = q0.lerp(q1, frac);
-        let rotation = if q.is_finite() && q.length_squared() > 1e-8 {
-            q.normalize().to_array()
+        // The normalized lerp of two canonical identities is the identity.
+        // Match bits so non-canonical signed zeros take the ordinary path.
+        let identity = [0, 0, 0, 1f32.to_bits()];
+        let rotation = if s0.rotation.map(f32::to_bits) == identity
+            && s1.rotation.map(f32::to_bits) == identity
+        {
+            s0.rotation
         } else {
-            [0., 0., 0., 1.]
+            let q0 = glam::Quat::from_array(s0.rotation);
+            let mut q1 = glam::Quat::from_array(s1.rotation);
+            if q0.dot(q1) < 0. {
+                q1 = -q1;
+            }
+            let q = q0.lerp(q1, frac);
+            if q.is_finite() && q.length_squared() > 1e-8 {
+                q.normalize().to_array()
+            } else {
+                [0., 0., 0., 1.]
+            }
         };
         let c0 = glam::Vec3::from_array(s0.color);
         let c1 = glam::Vec3::from_array(s1.color);
@@ -1898,6 +1938,54 @@ mod tests {
     }
 
     #[test]
+    fn refilling_the_live_suffix_preserves_every_sample_and_counter() {
+        for (lifetime, burst, capacity) in [(0.1, 0, 2), (0.2, 12, 8), (2.5, 0, 1024), (95., 1, 64)] {
+            let c = Config { space: Space::World, lifetime, burst, capacity, ..Default::default() };
+            let mut expected = EmitterTrail::default();
+            let mut spare = EmitterTrail::default();
+            let q = [0., 0., 0., 1.];
+            for t in (0..=260u32).chain([260, 271, 272, 0, 1, 2]) {
+                let x = t as f32;
+                let rate = if (37..=90).contains(&t) || t % 27 == 14 { 0. } else { 127.5 };
+                let prev = if t % 19 == 3 { x } else { x - 1. };
+                let record = |trail: &mut EmitterTrail| {
+                    trail.record(t, [x; 3], q, [prev; 3], q, rate, Scale::default(),
+                        [1.; 3], 1., t % 17 != 8, &c);
+                };
+                spare.refill_for_record(&expected, t, &c);
+                record(&mut expected);
+                record(&mut spare);
+                assert_eq!(spare, expected, "tick {t} lifetime {lifetime}");
+            }
+        }
+    }
+
+    #[test]
+    fn shared_recording_preserves_copy_on_write_and_hidden_trail_forks() {
+        let emitter = json!({"kind":"smoke","color":"#ffffff","rate":120,
+            "simulation":Config { space:Space::World, lifetime:0.1, burst:4, ..Default::default() }});
+        let run = world_trail_run("return {step(){return {}}}", emitter, vec![]);
+        let stage = run.nav.stage.as_deref().unwrap();
+        let mut game = run.state.play.unwrap();
+        for tick in 1..=24 {
+            game.previous.follow(&game.poses);
+            let p = game.poses.get_mut("mover").unwrap();
+            p.translation[0] = tick as f32;
+            p.visible = tick != 12;
+            let saved = game.emitter_trails.clone();
+            let mut standard = game.clone();
+            standard.emitter_trails = (*saved).clone().into();
+            let old = saved["mover"].clone();
+            game.record_emitter_trails(stage, tick);
+            standard.record_emitter_trails(stage, tick);
+            assert_eq!(saved["mover"], old);
+            assert_eq!(game.emitter_trails, standard.emitter_trails);
+            assert_eq!(game.emitter_trail("mover"), standard.emitter_trail("mover"));
+            assert_eq!(serde_json::to_vec(&game.emission).unwrap(), serde_json::to_vec(&standard.emission).unwrap());
+        }
+    }
+
+    #[test]
     fn ordinary_trail_ticks_reuse_storage_without_changing_snapshots_or_failed_ticks() {
         let emitter = json!({"kind":"smoke","color":"#ffffff","rate":60,
             "simulation":Config { space:Space::World, ..Default::default() }});
@@ -1932,6 +2020,43 @@ mod tests {
             let trail = &run.state.play.as_ref().unwrap().emitter_trails["mover"];
             let birth = trail.evaluate_birth(0, 12. / 60., &config).unwrap();
             assert_eq!(birth.position[0], expected);
+        }
+    }
+
+    #[test]
+    fn recent_and_expiring_births_match_full_history_with_bursts_and_snaps() {
+        let c = Config { space: Space::World, lifetime: 0.7, burst: 6, ..Default::default() };
+        let mut trail = EmitterTrail::default();
+        let q = [0., 0., 0., 1.];
+        for tick in 0..=90 {
+            let t = tick as f32;
+            let rate = if tick % 7 == 1 { 0. } else { 130. };
+            let prev = if tick % 11 == 5 { t } else { t - 1. };
+            trail.record(tick, [t; 3], q, [prev; 3], q, rate, Scale::default(), [1.; 3], 1., true, &c);
+        }
+        let seconds = |s: &TrailSample| f64::from(s.tick) / f64::from(crate::HZ);
+        let now = seconds(trail.samples.last().unwrap());
+        let pair = |s: &[TrailSample]| EmitterTrail { samples: s.to_vec(), ..Default::default() };
+        for tick in 44..=91 {
+            for alpha in [0., 0.00001, 0.25, 0.75, 1.] {
+                let t = trail_seconds(tick, alpha);
+                let i = trail.samples.partition_point(|s| seconds(s) <= t);
+                let lo = i.saturating_sub(1).min(trail.samples.len() - 2);
+                let exact = pair(&trail.samples[lo..lo + 2]);
+                assert_eq!(trail.births_at_or_before(t), exact.births_at_or_before(t));
+            }
+        }
+        for ordinal in trail.samples[0].births..trail.total_births {
+            let i = trail.samples.partition_point(|s| s.births <= ordinal);
+            let exact = pair(&trail.samples[i - 1..i + 1]);
+            let birth = trail.evaluate_birth(ordinal, now, &c);
+            assert_eq!(birth, exact.evaluate_birth(ordinal, now, &c));
+            if let Some(b) = birth {
+                let span = exact.samples[1].births - exact.samples[0].births;
+                let f = ((f64::from(ordinal - exact.samples[0].births) + 0.5) / f64::from(span)) as f32;
+                let expected = glam::Quat::IDENTITY.lerp(glam::Quat::IDENTITY, f).normalize().to_array();
+                assert_eq!(b.rotation.map(f32::to_bits), expected.map(f32::to_bits));
+            }
         }
     }
 
