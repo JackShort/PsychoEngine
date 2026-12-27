@@ -2,7 +2,8 @@
 use super::Refill;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
+use std::hash::{DefaultHasher, Hasher};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::{iter, slice};
 
 /// Values in a new block.
@@ -23,11 +24,23 @@ pub struct Blocks<V> {
     keys: Arc<Vec<Arc<Vec<String>>>>,
     values: Arc<Vec<Arc<Vec<V>>>>,
     len: usize,
+    /// Read-only hints shared by successive ticks until a key is added or removed.
+    slots: Option<Arc<OnceLock<Vec<Slot>>>>,
     /// Where the clones of a map leave their blocks for each other.
     names: Pool<String>,
     pool: Pool<V>,
 }
 type Pool<V> = Arc<Mutex<Vec<Arc<Vec<V>>>>>;
+type Slot = (usize, usize);
+const EMPTY: Slot = (usize::MAX, 0);
+const COLLISION: Slot = (usize::MAX, 1);
+
+#[inline]
+fn bucket(key: &str, count: usize) -> usize {
+    let mut hash = DefaultHasher::new();
+    hash.write(key.as_bytes());
+    (hash.finish() as usize) & (count - 1)
+}
 
 /// A block that nobody else has, copied if necessary.
 fn own<'a, V: Refill>(block: &'a mut Arc<Vec<V>>, pool: &Pool<V>) -> &'a mut Vec<V> {
@@ -71,7 +84,9 @@ fn halve<T>(list: &mut Vec<T>) -> Arc<Vec<T>> {
 
 impl<V> Clone for Blocks<V> {
     fn clone(&self) -> Self {
-        Self { keys: self.keys.clone(), values: self.values.clone(), len: self.len, names: self.names.clone(), pool: self.pool.clone() }
+        // Start indexing on the next snapshot, never in the middle of a batch of edits.
+        let slots = (self.len >= 2 * MOST).then(|| self.slots.clone().unwrap_or_default());
+        Self { keys: self.keys.clone(), values: self.values.clone(), len: self.len, slots, names: self.names.clone(), pool: self.pool.clone() }
     }
 }
 impl<V> Drop for Blocks<V> {
@@ -105,15 +120,36 @@ impl<V> Blocks<V> {
             Err(at) => Err((block, at)),
         }
     }
+    /// Many actors have no physics body. An empty bucket rules one out, and a
+    /// single entry needs just one comparison. Collisions use the ordered search.
+    fn find(&self, key: &str) -> Option<Slot> {
+        let Some(index) = &self.slots else { return self.place(key).ok() };
+        let slots = index.get_or_init(|| {
+            let count = self.len.next_power_of_two() * 2;
+            let mut slots = vec![EMPTY; count];
+            for (block, keys) in self.keys.iter().enumerate() {
+                for (at, key) in keys.iter().enumerate() {
+                    let slot = &mut slots[bucket(key, count)];
+                    *slot = if *slot == EMPTY { (block, at) } else { COLLISION };
+                }
+            }
+            slots
+        });
+        match slots[bucket(key, slots.len())] {
+            EMPTY => None,
+            COLLISION => self.place(key).ok(),
+            (block, at) => (self.keys[block][at] == key).then_some((block, at)),
+        }
+    }
     pub fn get_key_value(&self, key: &str) -> Option<(&String, &V)> {
-        let (block, at) = self.place(key).ok()?;
+        let (block, at) = self.find(key)?;
         Some((&self.keys[block][at], &self.values[block][at]))
     }
     pub fn get(&self, key: &str) -> Option<&V> {
         self.get_key_value(key).map(|(_, value)| value)
     }
     pub fn contains_key(&self, key: &str) -> bool {
-        self.place(key).is_ok()
+        self.find(key).is_some()
     }
     pub fn iter(&self) -> Iter<'_, V> {
         Iter { blocks: self.keys.iter().zip(self.values.iter()), now: [].iter().zip([].iter()), left: self.len }
@@ -124,7 +160,7 @@ impl<V> Blocks<V> {
 }
 impl<V: Refill> Blocks<V> {
     pub fn get_mut(&mut self, key: &str) -> Option<&mut V> {
-        let (block, at) = self.place(key).ok()?;
+        let (block, at) = self.find(key)?;
         Some(&mut own(&mut Arc::make_mut(&mut self.values)[block], &self.pool)[at])
     }
     pub fn values_mut(&mut self) -> impl Iterator<Item = &mut V> {
@@ -155,6 +191,7 @@ impl<V: Refill> Blocks<V> {
             Err(place) => place,
         };
         let (keys, values) = (Arc::make_mut(&mut self.keys), Arc::make_mut(&mut self.values));
+        self.slots = None;
         self.len += 1;
         if keys.is_empty() {
             keys.push(Arc::new(vec![key]));
@@ -178,6 +215,7 @@ impl<V: Refill> Blocks<V> {
     pub fn remove(&mut self, key: &str) -> Option<V> {
         let (block, at) = self.place(key).ok()?;
         let (keys, values) = (Arc::make_mut(&mut self.keys), Arc::make_mut(&mut self.values));
+        self.slots = None;
         self.len -= 1;
         let names = own(&mut keys[block], &self.names);
         names.remove(at);
@@ -242,7 +280,7 @@ impl<'a, V> IntoIterator for &'a Blocks<V> {
 
 impl<V> Default for Blocks<V> {
     fn default() -> Self {
-        Self { keys: Arc::default(), values: Arc::default(), len: 0, names: Arc::default(), pool: Arc::default() }
+        Self { keys: Arc::default(), values: Arc::default(), len: 0, slots: None, names: Arc::default(), pool: Arc::default() }
     }
 }
 impl<V> From<BTreeMap<String, V>> for Blocks<V> {
@@ -254,7 +292,7 @@ impl<V> From<BTreeMap<String, V>> for Blocks<V> {
             keys.push(Arc::new(names));
             values.push(Arc::new(list));
         }
-        Self { keys: Arc::new(keys), values: Arc::new(values), len, names: Arc::default(), pool: Arc::default() }
+        Self { keys: Arc::new(keys), values: Arc::new(values), len, slots: None, names: Arc::default(), pool: Arc::default() }
     }
 }
 impl<V> FromIterator<(String, V)> for Blocks<V> {
@@ -412,6 +450,26 @@ mod tests {
                     assert_eq!(*then == map, *was == plain);
                 }
             }
+        }
+    }
+    #[test]
+    fn indexed_reads_follow_the_keys_of_each_snapshot() {
+        let plain = (0..500).map(|k| (key(2 * k), row(k))).collect::<Plain>();
+        let first = Blocks::from(plain.clone()).clone();
+        for k in 0..1000 {
+            assert_eq!(first.get(&key(k)), plain.get(&key(k)));
+        }
+        let mut next = first.clone();
+        next.get_mut(&key(20)).unwrap().name.push('!');
+        assert_ne!(next.get(&key(20)), first.get(&key(20)));
+        for k in 0..200 {
+            next.remove(&key(2 * k));
+            next.insert(key(2 * k + 1), row(k));
+        }
+        let after = next.clone();
+        for k in 0..1000 {
+            assert_eq!(first.get(&key(k)), plain.get(&key(k)));
+            assert_eq!(after.get(&key(k)), next.get(&key(k)));
         }
     }
     #[test]

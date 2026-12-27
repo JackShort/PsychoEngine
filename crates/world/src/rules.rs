@@ -460,6 +460,8 @@ pub trait OrderPolicy{
 pub(crate) fn set<'a>(c:&mut HostCtx<'a>,o:Val<'a>,key:&str,v:Val<'a>)->Result<()>{
     c.set(o,key,v).map_err(|e|c.format_val(e))
 }
+// Keep scalar fields in their caller. Only a list or record needs room for its children.
+#[inline(always)]
 pub(crate) fn component<'a>(c:&mut HostCtx<'a>,value:&serde_json::Value,depth:usize)->Result<Val<'a>>{
     if depth>MAX_NESTING{return Err(format!("script input is nested deeper than {MAX_NESTING} levels"))}
     use serde_json::Value;
@@ -467,6 +469,13 @@ pub(crate) fn component<'a>(c:&mut HostCtx<'a>,value:&serde_json::Value,depth:us
         Value::Null=>Val::null(),Value::Bool(b)=>Val::bool(*b),
         Value::Number(n)=>Val::num(n.as_f64().ok_or("component number out of range")?),
         Value::String(s)=>c.string(s),
+        Value::Array(_)|Value::Object(_)=>return container(c,value,depth),
+    })
+}
+#[inline(never)]
+fn container<'a>(c:&mut HostCtx<'a>,value:&serde_json::Value,depth:usize)->Result<Val<'a>>{
+    use serde_json::Value;
+    Ok(match value{
         Value::Array(list)=>{
             let mut few=[Val::undefined();FEW];
             let mut many=vec![];
@@ -482,6 +491,7 @@ pub(crate) fn component<'a>(c:&mut HostCtx<'a>,value:&serde_json::Value,depth:us
             }
             c.object_from(if many.is_empty(){&few[..fields.len()]}else{&many})
         }
+        _=>unreachable!("a scalar has no children"),
     })
 }
 /// Lists and objects of up to this many values need no memory of their own on their way into a script.
@@ -688,7 +698,7 @@ mod tests{
      let mut room=usize::MAX;
      let mut detach=Detach::new(&mut room,OVERFLOW);
      detach.write(c,v,0,None,&mut out)?;
-     assert!(detach.scratch.is_empty());
+     assert!(detach.scratch.is_empty()&&detach.names.is_empty());
      let left=std::mem::replace(detach.allowance,usize::MAX);
      // The same as text too, so in the same order, and as large for the limit.
      assert_eq!(out.to_string(),new.to_string(),"over {old}");
@@ -833,12 +843,13 @@ struct Detach<'a,'b>{
     allowance:&'b mut usize,
     limit:&'b str,
     preserve_f32:bool,
-    /// The fields of the objects around a value. A name is missing if it is the old one.
-    scratch:Vec<(Option<String>,Val<'a>)>,
+    /// Values awaiting a recursive read. Only a changed suffix needs names of its own.
+    scratch:Vec<Val<'a>>,
+    names:Vec<String>,
 }
 impl<'a,'b> Detach<'a,'b>{
     fn new(allowance:&'b mut usize,limit:&'b str)->Self{
-        Self{allowance,limit,preserve_f32:crate::sdk::scene::preserve_f32(),scratch:Vec::with_capacity(64)}
+        Self{allowance,limit,preserve_f32:crate::sdk::scene::preserve_f32(),scratch:Vec::with_capacity(64),names:Vec::new()}
     }
     fn charge(&mut self,size:usize,path:Option<&PathNode<'_>>)->Result<()>{
         *self.allowance=self.allowance.checked_sub(size).ok_or_else(||at_path(self.limit,path))?;
@@ -851,6 +862,7 @@ impl<'a,'b> Detach<'a,'b>{
     }
     /// Make `out` this value. Names, texts and lists that it already has keep their memory, which is
     /// most of the work for a large state. After an error it holds some of both.
+    #[inline(always)]
     fn write(&mut self,c:&mut HostCtx<'a>,v:Val<'a>,depth:usize,path:Option<&PathNode<'_>>,out:&mut serde_json::Value)->Result<()>{
         use serde_json::Value;
         self.charge(8,path)?;
@@ -866,6 +878,12 @@ impl<'a,'b> Detach<'a,'b>{
         }
         if let Some(b)=v.as_bool(){*out=Value::Bool(b);return Ok(())}
         if v.is_null(){*out=Value::Null;return Ok(())}
+        self.write_heap(c,v,depth,path,out)
+    }
+    // Keep the field scratch and collection iterators off the stack of primitive writes.
+    #[inline(never)]
+    fn write_heap(&mut self,c:&mut HostCtx<'a>,v:Val<'a>,depth:usize,path:Option<&PathNode<'_>>,out:&mut serde_json::Value)->Result<()>{
+        use serde_json::Value;
         if let Some(s)=c.text(v){
             self.charge(s.len(),path)?;
             match out{Value::String(old)=>str::clone_into(&s,old),_=>*out=Value::String(s.into_owned())}
@@ -887,38 +905,45 @@ impl<'a,'b> Detach<'a,'b>{
             return Ok(())
         }
         if c.type_of(v)!="object"{return Err(at_path(format!("gameplay output contains {}",c.type_of(v)),path))}
-        let mut old=match out.take(){Value::Object(old)=>old,_=>serde_json::Map::new()};
-        let base=self.scratch.len();
+        if !out.is_object(){*out=Value::Object(serde_json::Map::new())}
+        let Value::Object(old)=out else{unreachable!()};
+        let (base,saved)=(self.scratch.len(),self.names.len());
         let mut oversized=false;
         // The first fields often have the names of the old ones, in the same order.
         let mut names=old.keys();
-        let mut same=true;
         if let Err(e)=c.for_each_own(v,|k,field|{
             if self.scratch.len()-base>=65_536{
                 oversized=true;
                 return Err(Val::undefined());
             }
-            same=same&&names.next().is_some_and(|name|name==k);
-            self.scratch.push(((!same).then(||k.to_owned()),field));
+            if self.names.len()!=saved||names.next().is_none_or(|name|name!=k){
+                self.names.push(k.to_owned());
+            }
+            self.scratch.push(field);
             Ok(())
         }){
             self.scratch.truncate(base);
+            self.names.truncate(saved);
             if oversized{return Err(at_path("oversized gameplay record",path))}
             return Err(c.format_val(e));
         }
-        same=same&&names.next().is_none();
         let end=self.scratch.len();
         let mut field=|this:&mut Self,i:usize,key:&str,out:&mut Value|{
             if key=="__proto__"||key.len()>128{return Err(at_path("invalid result field name",path))}
             this.charge(key.len(),path)?;
-            let v=this.scratch[i].1;
+            let v=this.scratch[i];
             this.write(c,v,depth+1,Some(&PathNode{parent:path,seg:PathSeg::Key(key)}),out)
         };
-        let made=if same{
-            old.iter_mut().zip(base..end).try_for_each(|((key,out),i)|field(self,i,key,out)).map(|()|old)
-        }else{
+        if self.names.len()==saved&&old.len()==end-base{
+            let result=old.iter_mut().zip(base..end).try_for_each(|((key,out),i)|field(self,i,key,out));
+            self.scratch.truncate(base);
+            return result
+        }
+        let made={
+            let old=std::mem::take(old);
             let mut made=serde_json::Map::with_capacity(end-base);
-            let first=self.scratch[base..end].iter().take_while(|(name,_)|name.is_none()).count();
+            let changed=end-(self.names.len()-saved);
+            let first=changed-base;
             // When even the first name changed, the old map is already the lookup we need.
             let (mut kept,mut rest)=if first==0{
                 (Vec::new().into_iter(),old)
@@ -928,16 +953,20 @@ impl<'a,'b> Detach<'a,'b>{
                 (kept,before.collect::<serde_json::Map<_,_>>())
             };
             (base..end).try_for_each(|i|{
-                let (key,mut out)=match self.scratch[i].0.take(){
-                    Some(key)=>{let out=rest.remove(&key).unwrap_or(Value::Null);(key,out)}
-                    None=>kept.next().expect("the names before the first other one"),
+                let (key,mut out)=if i<changed{
+                    kept.next().expect("the names before the first other one")
+                }else{
+                    let key=std::mem::take(&mut self.names[saved+(i-changed)]);
+                    let out=rest.remove(&key).unwrap_or(Value::Null);
+                    (key,out)
                 };
                 field(self,i,&key,&mut out)?;
                 made.insert(key,out);
-                Ok(())
+                Ok::<(),String>(())
             }).map(|()|made)
         };
         self.scratch.truncate(base);
+        self.names.truncate(saved);
         *out=Value::Object(made?);
         Ok(())
     }

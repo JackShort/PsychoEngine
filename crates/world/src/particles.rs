@@ -768,7 +768,10 @@ impl EmitterTrail {
         };
         let norm_rot = |r: [f32; 4]| {
             let q = glam::Quat::from_array(r);
-            if q.is_finite() && q.length_squared() > 1e-8 {
+            let squared = q.length_squared();
+            if squared == 1. {
+                r
+            } else if q.is_finite() && squared > 1e-8 {
                 q.normalize().to_array()
             } else {
                 [0., 0., 0., 1.]
@@ -822,8 +825,6 @@ impl EmitterTrail {
             });
         }
 
-        let t_prev = f64::from(self.last_tick) / f64::from(crate::HZ);
-        let t_cur = f64::from(tick) / f64::from(crate::HZ);
         let prev_births = self.total_births;
 
         // Break the trail cleanly across teleports (`snap: true`) so births never streak.
@@ -845,28 +846,31 @@ impl EmitterTrail {
             }
         }
 
-        let start = f64::from(config.start);
-        let pulse = config.burst > 0
-            && effective_rate > 0.
-            && t_cur > start
-            && !((self.last_rate > 0. || self.held) && t_prev > start);
-        if pulse {
-            // Two samples at one moment, so the whole burst is born then and there.
-            let prev_rot = norm_rot(prev_rotation);
-            for births in [prev_births, prev_births.saturating_add(config.burst)] {
-                self.samples.push(TrailSample {
-                    tick: self.last_tick,
-                    position: prev_position,
-                    rotation: prev_rot,
-                    births,
-                    color,
-                    opacity,
-                    scale,
-                });
-                self.total_births = births;
-            }
-        }
+        // Idle emitters need their latest pose, but no birth times or pulse checks.
+        let mut pulse = false;
         if effective_rate > 0. {
+            let t_prev = f64::from(self.last_tick) / f64::from(crate::HZ);
+            let t_cur = f64::from(tick) / f64::from(crate::HZ);
+            let start = f64::from(config.start);
+            pulse = config.burst > 0
+                && t_cur > start
+                && !((self.last_rate > 0. || self.held) && t_prev > start);
+            if pulse {
+                // Two samples at one moment, so the whole burst is born then and there.
+                let prev_rot = norm_rot(prev_rotation);
+                for births in [prev_births, prev_births.saturating_add(config.burst)] {
+                    self.samples.push(TrailSample {
+                        tick: self.last_tick,
+                        position: prev_position,
+                        rotation: prev_rot,
+                        births,
+                        color,
+                        opacity,
+                        scale,
+                    });
+                    self.total_births = births;
+                }
+            }
             let added = if t_prev >= start {
                 f64::from(effective_rate) * f64::from(tick.saturating_sub(self.last_tick))
                     / f64::from(crate::HZ)
@@ -904,10 +908,7 @@ impl EmitterTrail {
             scale,
         };
 
-        let rate_changed = pulse
-            || (effective_rate - self.last_rate).abs() > 1e-3
-            || visible != self.last_visible
-            || scale != self.last_scale;
+        let (last_rate, last_visible, last_scale) = (self.last_rate, self.last_visible, self.last_scale);
         self.last_tick = tick;
         self.last_rate = effective_rate;
         self.last_visible = visible;
@@ -944,7 +945,7 @@ impl EmitterTrail {
             (vb - proj).length_squared() <= 1e-4
         };
         let can_coalesce_stride = stride > 1
-            && !rate_changed
+            && !(pulse || (effective_rate - last_rate).abs() > 1e-3 || visible != last_visible || scale != last_scale)
             && len >= 2
             && self.samples[len - 1].births > self.samples[len - 2].births
             && self.total_births > self.samples[len - 1].births
@@ -1007,6 +1008,7 @@ impl EmitterTrail {
             return;
         }
         // At the sample just appended the end of the live range is already known.
+        let t_cur = f64::from(tick) / f64::from(crate::HZ);
         let expired = self.births_at_or_before(t_cur - f64::from(config.lifetime));
         let requested = self.total_births.saturating_sub(expired.max(self.samples[0].births));
         if requested == 0 {
