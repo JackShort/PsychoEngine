@@ -180,6 +180,13 @@ impl Stamp {
         let stamp = program.map(|id| custom.map_or((0, None), |c| (c.epoch(), id.and_then(|id| c.stamp(id)))));
         Self(stamp, program.and(custom).and_then(|c| c.own(base)))
     }
+    /// A change of actor parameters can reuse its master without retaining
+    /// its old dynamic allocation. A material reload takes the full path.
+    pub fn current(&self, custom: &crate::materials::custom::Parameters, id: &str) -> bool {
+        // holds() advances the epoch even on a failed lookup. The
+        // original stamp is authoritative on an ordered retry.
+        matches!(self.0, Some((epoch, Some(stamp))) if epoch == custom.epoch() && custom.stamp(id) == Some(stamp))
+    }
     /// Dynamic rows must be visited every picture to keep their own slots alive.
     /// Static slots are stable within a material epoch.
     pub fn stationary(&self) -> Option<Option<u64>> {

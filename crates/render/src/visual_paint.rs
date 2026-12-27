@@ -49,6 +49,25 @@ impl Dress {
     pub fn matches(&self, state: &world::Presentation) -> bool {
         self.values == Values::of(state) && self.materials == state.materials
     }
+    /// A lone override bound to this piece and confined to shader parameters
+    /// changes only the custom row. Be exhaustive so a new built-in field
+    /// cannot silently stop invalidating the paint.
+    pub fn parameters<'a>(&self, state: &'a world::Presentation, name: Option<&str>) -> Option<&'a world::MaterialOverride> {
+        if self.values != Values::of(state) || self.materials.len() != 1 || state.materials.len() != 1 {
+            return None;
+        }
+        let (key, over) = state.materials.first_key_value()?;
+        if !matches!(key.as_str(), "*" | "0") && name != Some(key.as_str()) {
+            return None;
+        }
+        let only = |o: &world::MaterialOverride| matches!(o, world::MaterialOverride {
+            tint: None, emission: None, emission_color: None, opacity: None, roughness: None, metallic: None,
+            wetness: None, wetness_direct: None, layer_blend: None, layer_blend_offset: None, uv_offset: None,
+            uv_scale: None, render_target: None, coat_weight: None, coat_roughness: None,
+            sheen_weight: None, sheen_roughness: None, params: _,
+        });
+        (only(over) && only(self.materials.get(key)?)).then_some(over)
+    }
     /// Note what the actor wears now. Keep the shared material allocation
     /// when only a tint, fade or other scalar changes.
     pub fn worn(kept: &mut Option<Self>, state: &world::Presentation) -> bool {

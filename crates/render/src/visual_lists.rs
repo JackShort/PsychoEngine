@@ -2154,7 +2154,7 @@ impl Group {
         }
     }
 }
-/// A single alpha draw whose only dependencies on its placement are bounds,
+/// A single ordinary draw whose only dependencies on its placement are bounds,
 /// depth sorting, motion and glow. Animated materials still check their stamp.
 pub(super) struct Moving {
     pub made: rest::Made,
@@ -2162,77 +2162,117 @@ pub(super) struct Moving {
     pub stamp: rest::Stamp,
 }
 impl Moving {
-    pub fn accepts(part: &Part, model: &Model, made: &rest::Made, paint: &paint::Paint) -> bool {
+    pub fn accepts(part: &Part, model: &Model, paint: &paint::Paint) -> bool {
         let [piece] = model.pieces.as_slice() else { return false };
         model.rig.is_empty() && model.detail.is_none() && !part.high && part.form.is_none()
             && part.trees.is_empty() && part.broken_traced.is_empty() && !part.viewmodel && !part.shadow_only
             && part.place == 0 && piece.skin.is_none() && piece.node.is_none() && piece.morph.is_none()
-            && piece.tress.is_none() && piece.material.wind.is_none() && !made.slab && !made.bulges
-            && made.family != 2 && made.family != 3 && paint.transmission <= 0.
+            && piece.tress.is_none() && piece.material.wind.is_none() && paint.slab.is_none() && !paint.bulges
+            && !matches!(paint.family as usize, 2 | 3) && paint.transmission <= 0.
             && !part.cluster_jobs.first().is_some_and(Option::is_some)
             && !part.finish.shading.or(piece.material.shading).and_then(|s| s.displacement_scale).is_some_and(|d| d > 0.)
             && !part.piece_materials.first().and_then(Option::as_ref).is_some_and(|m| m.has_vertex)
     }
 }
 impl Lists {
-    /// A billboard can turn on every frame without changing its shader,
-    /// geometry or sorting policy. Keep the camera-independent work on the
-    /// actor, and place it here in the worker with the rest of its group.
-    fn moving(&mut self, index: usize, root: &mut Root, stand: &ready::Stand,
-              env: &Env, models: &[SourceModel], custom: Option<&Parameters>) -> bool {
+    /// A rigid actor, such as a pair of crossed billboards, can turn on
+    /// every frame without changing its shaders or geometry. Validate all
+    /// parts before touching any history or output so a cache miss can
+    /// return the entire actor to its ordered turn.
+    #[allow(clippy::too_many_arguments)]
+    pub fn moving(&mut self, index: usize, root: &mut Root, stand: &ready::Stand,
+              env: &Env, models: &[SourceModel], custom: Option<&Parameters>,
+              refresh: Option<(&mut Parameters, paint::Tables)>) -> bool {
         let Some(boxes) = &env.boxes else { return false };
         let state = &stand.state;
         if !stand.driven || state.clip.is_some() || state.pieces.is_some()
             || env.simulated.get(index).is_some_and(|&s| s)
-            || !rest::Look::rests(root, state, root.last_parent, true)
+            || root.look.is_none() || root.look != rest::Look::new(root, state, root.last_parent, true)
         {
             return false;
         }
-        let part = &mut root.parts[0];
-        if !part.stands(state) || part.rest.is_some() || part.gi || part.casts || part.shadow_only
-            || part.viewmodel || !part.trees.is_empty() || !part.broken_traced.is_empty()
-        {
+        let Some(dress) = &mut root.dress else { return false };
+        if refresh.is_none() && !dress.matches(state) {
             return false;
         }
-        let gpu = &models[part.slot];
-        let id = part.piece_materials.first().and_then(Option::as_ref).filter(|m| m.programmable).and_then(|m| m.id.as_deref());
-        let cached = part.paints.moving.as_mut().unwrap();
-        if gpu.base != Some(cached.base) || !cached.stamp.holds(custom, id) {
-            return false;
+        for part in &root.parts {
+            let Some(cached) = &part.paints.moving else { return false };
+            if !part.stands(state) || part.rest.is_some() || part.gi || part.casts || part.shadow_only
+                || part.viewmodel || !part.trees.is_empty() || !part.broken_traced.is_empty()
+                || models[part.slot].base != Some(cached.base)
+            {
+                return false;
+            }
         }
-
-        let world = stand.parent * part.local;
-        let old = if env.reset || !part.drawn { world } else { part.previous[0] };
-        let b = gpu.volume[0].in_world(world, None, None);
-        let view = env.sight.first();
-        let seen = part.drawn && boxes.visible(b.lo, b.hi, 0.04);
-        let visible = seen || boxes.visible(b.lo, b.hi, 0.05);
-        let shown = seen || (!part.drawn && visible && boxes.visible(b.lo, b.hi, 0.04));
-        let distance = b.center().distance_squared(view.eye);
-        let radius = b.radius();
-        let px = 2. * radius * view.px / (distance.sqrt() - 0.3 * radius).max(0.05);
-        part.refracts = env.filming || refracts(px, part.refracts);
-        part.previous[0] = world;
-        part.drawn = visible;
-        part.gone = None;
+        let custom = if let Some((parameters, tables)) = refresh {
+            let [part] = root.parts.as_mut_slice() else { return false };
+            let id = part.piece_materials.first().and_then(Option::as_ref).filter(|m| m.programmable).and_then(|m| m.id.as_deref());
+            let cached = part.paints.moving.as_mut().unwrap();
+            // Only the ordered walk can allocate a new parameter slot. Do
+            // not keep the old slot alive when replacing it, even offscreen.
+            let Some(id) = id else { return false };
+            if !cached.stamp.current(parameters, id) || cached.made.custom_masked {
+                return false;
+            }
+            let name = env.catalog.models[part.slot].pieces[0].material_name.as_deref();
+            let Some(over) = dress.parameters(state, name) else { return false };
+            let Some(row) = parameters.resolve_slot(id, Some(&over.params), |surface| {
+                tables.surfaces.get(surface).copied().unwrap_or(crate::materials::custom::UNBOUND_SURFACE_SLOT)
+            }) else { return false };
+            debug_assert_eq!(cached.made.object.custom_mat[0], row[0]);
+            cached.made.object.custom_mat[1] = row[1];
+            cached.stamp = rest::Stamp::of(Some(parameters), Some(Some(id)), row[1]);
+            // A later slow path must never see a paint for the previous row.
+            part.paints.fit(None, 1);
+            paint::Dress::worn(&mut root.dress, state);
+            Some(&*parameters)
+        } else {
+            for part in &mut root.parts {
+                let id = part.piece_materials.first().and_then(Option::as_ref).filter(|m| m.programmable).and_then(|m| m.id.as_deref());
+                if !part.paints.moving.as_mut().unwrap().stamp.holds(custom, id) {
+                    return false;
+                }
+            }
+            custom
+        };
+        let mut submitted = false;
+        for part in &mut root.parts {
+            let cached = part.paints.moving.as_mut().unwrap();
+            let gpu = &models[part.slot];
+            let world = stand.parent * part.local;
+            let old = if env.reset || !part.drawn { world } else { part.previous[0] };
+            let b = gpu.volume[0].in_world(world, None, None);
+            let view = env.sight.first();
+            let seen = part.drawn && boxes.visible(b.lo, b.hi, 0.04);
+            let visible = seen || boxes.visible(b.lo, b.hi, 0.05);
+            let shown = seen || (!part.drawn && visible && boxes.visible(b.lo, b.hi, 0.04));
+            let distance = b.center().distance_squared(view.eye);
+            let radius = b.radius();
+            let px = 2. * radius * view.px / (distance.sqrt() - 0.3 * radius).max(0.05);
+            part.refracts = env.filming || refracts(px, part.refracts);
+            part.previous[0] = world;
+            part.drawn = visible;
+            part.gone = None;
+            if !shown {
+                self.stats.culled += 1;
+                continue;
+            }
+            let made = &mut cached.made;
+            made.object.current = rows(world);
+            made.object.previous = rows(old);
+            self.ordinary(env, b, b, made, custom, sorted_at(distance, part.sort_offset + state.sort_offset), false, &made.object);
+            let object = self.objects.last_mut().unwrap();
+            let glow = object.glow.truncate();
+            if part.glow[0].live(glow, object.uv_xform, made.glow_map, world != old, env.reset) && glow.max_element() > 0. {
+                object.response.y += LIVE_GLOW;
+            }
+            submitted = true;
+        }
         root.last_parent = stand.parent;
         root.look.as_mut().unwrap().parent = stand.parent;
         (root.hidden, root.gone) = (false, false);
         (root.beat.load, root.beat.px) = (0, 0.);
-        if !shown {
-            self.stats.culled += 1;
-            return true;
-        }
-        let made = &mut cached.made;
-        made.object.current = rows(world);
-        made.object.previous = rows(old);
-        self.ordinary(env, b, b, made, custom, sorted_at(distance, part.sort_offset + state.sort_offset), false, &made.object);
-        let object = self.objects.last_mut().unwrap();
-        let glow = object.glow.truncate();
-        if part.glow[0].live(glow, object.uv_xform, made.glow_map, world != old, env.reset) && glow.max_element() > 0. {
-            object.response.y += LIVE_GLOW;
-        }
-        self.stats.visible += 1;
+        self.stats.visible += usize::from(submitted);
         true
     }
 }
@@ -2258,8 +2298,8 @@ impl<'a> Reuse<'a> {
         custom: Option<&Parameters>,
         mut grouped: Option<(&mut Vec<Room>, &mut usize)>,
     ) -> bool {
-        if root.parts.len() == 1 && root.parts[0].paints.moving.is_some()
-            && out.moving(index, root, stand, env, models, custom)
+        if root.parts.first().is_some_and(|p| p.paints.moving.is_some())
+            && out.moving(index, root, stand, env, models, custom, None)
         {
             return true;
         }
@@ -2828,7 +2868,7 @@ mod tests {
             let [mut fast, mut fresh] = [(); 2].map(|_| Planner::new(&p, &m, &mut g).unwrap());
             let mut pose = world::Presentation::default();
             for frame in 0..32 {
-                pose.translation = [if (4..9).contains(&frame) { 90. } else { frame as f32 * 0.012 }, 0., 0.];
+                pose.translation = [if frame < 2 || (4..9).contains(&frame) { 90. + frame as f32 } else { frame as f32 * 0.012 }, 0., 0.];
                 pose.visible = frame != 13;
                 pose.sort_offset = (frame % 3) as f32;
                 pose.section_mask = if frame == 16 { 0 } else { u32::MAX };
@@ -2851,13 +2891,78 @@ mod tests {
                         frame == 0 || frame == 11, audit, 16, None, |_| Some(pose.clone())));
                 }
                 assert_eq!(everything(&fast), everything(&fresh), "frame {frame}, threads {threads}");
-                if frame == 1 {
+                if frame == 1 || frame == 2 {
+                    // Start offscreen and move immediately into view. Both
+                    // frames reuse the template without losing motion history.
                     assert!(fast.roots[0].parts[0].paints.moving.is_some());
                     assert_eq!(fast.left(), 0);
                 }
             }
         }
     }
+
+    #[test]
+    fn moving_parts_keep_order_and_reject_a_late_miss_together() {
+        let p = project(json!([{"id":"pair","name":"Pair","components":{"Driver":{},
+            "Visual":{"kind":"group","gi":false,"castsShadow":false,"parts":[
+                {"kind":"model","asset":"core","gi":false,"castsShadow":false},
+                {"kind":"model","asset":"rim","gi":false,"castsShadow":false,"translation":[21.,0.,0.]}
+            ]}}}]));
+        let (mut m, mut g) = (Manifest::default(), Stream::default());
+        triangle(&mut m, &mut g, "core");
+        triangle(&mut m, &mut g, "rim");
+        m.visuals.slots = vec![0, 1];
+        m.visuals.models[1].pieces[0].material.blend = true;
+        m.visuals.models[1].pieces[0].material.glow = [0.25; 3];
+        for threads in [1, 3] {
+            let [mut fast, mut fresh] = [(); 2].map(|_| Planner::new(&p, &m, &mut g).unwrap());
+            for frame in 0..40 {
+                let x = [-51., -50., -19., -12., -0.01, 0.01, 1.2, 3.][frame % 8];
+                let pose = world::Presentation {
+                    translation: [x, 0., 0.], visible: frame != 9, sort_offset: (frame % 3) as f32,
+                    section_mask: if frame == 17 { 0 } else { u32::MAX },
+                    opacity: if frame >= 22 { 0.8 } else { 1. },
+                    ..Default::default()
+                };
+                if frame == 13 {
+                    fast.roots[0].parts[1].paints.moving = None;
+                }
+                for (plan, audit) in [(&mut fast, false), (&mut fresh, true)] {
+                    if frame == 28 { plan.forget_model(1); }
+                    with_threads(threads, || plan.extract(&m.visuals, &camera(), frame as f32 / 60.,
+                        frame == 0 || frame == 20, audit, 16, None, |_| Some(pose.clone())));
+                }
+                assert_eq!(everything(&fast), everything(&fresh), "frame {frame}, threads {threads}");
+                if frame == 1 || frame == 2 {
+                    assert!(fast.roots[0].parts.iter().all(|p| p.paints.moving.is_some()));
+                    assert_eq!(fast.left(), 0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn parameter_refresh_never_keeps_a_previous_builtin_override() {
+        let mut state = world::Presentation::default();
+        state.materials.insert("ink".into(), world::MaterialOverride {
+            params: [("age".into(), world::materials::ParamValue::Scalar(1.))].into(), ..Default::default()
+        });
+        let mut dress = None;
+        paint::Dress::worn(&mut dress, &state);
+        let kept = dress.as_ref().unwrap();
+        state.materials.get_mut("ink").unwrap().params.insert("age".into(), world::materials::ParamValue::Scalar(2.));
+        assert!(kept.parameters(&state, Some("ink")).is_some());
+        assert!(kept.parameters(&state, Some("paper")).is_none());
+        state.tint[0] = 0.3;
+        assert!(kept.parameters(&state, Some("ink")).is_none());
+        state.tint[0] = 1.;
+        let old = state.clone();
+        state.materials.get_mut("ink").unwrap().uv_scale = Some([2., 2.]);
+        assert!(kept.parameters(&state, Some("ink")).is_none());
+        paint::Dress::worn(&mut dress, &state);
+        assert!(dress.as_ref().unwrap().parameters(&old, Some("ink")).is_none());
+    }
+
 
     #[test]
     fn one_piece_shadow_bounds_follow_lamps_and_cached_cascades() {

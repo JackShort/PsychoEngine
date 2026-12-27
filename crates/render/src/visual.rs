@@ -2615,6 +2615,12 @@ impl Planner {
             if direct_lists && !root.rigged && saved.draw(&mut out, root_index, root, stand, &env, &self.models, &self.ahead, custom.as_deref().map(|m| &m.parameters), None) {
                 continue;
             }
+            if !alone && !root.rigged && root.parts.len() == 1 && root.parts[0].paints.moving.is_some()
+                && let Some(materials) = custom.as_deref_mut()
+                && out.moving(root_index, root, stand, &env, &self.models, None, Some((&mut materials.parameters, tables)))
+            {
+                continue;
+            }
             out.flush(&env);
             root.last_parent = stand.parent;
             (root.hidden, root.gone) = (false, false);
@@ -2650,7 +2656,8 @@ impl Planner {
                 animated: false,
                 sort_offset: state.sort_offset,
             };
-            let single = !alone && driven && root.parts.len() == 1 && !simulated && root.look.is_some();
+            let mobile = !alone && driven && !simulated && root.look.is_some()
+                && (root.parts.len() == 1 || root.parts.iter().all(|p| !p.casts && !p.gi));
             for part_index in 0..root.parts.len() {
                 let (earlier_parts, rest_parts) = root.parts.split_at_mut(part_index);
                 let part = &mut rest_parts[0];
@@ -3173,7 +3180,13 @@ impl Planner {
                         let shadows = if casts { now.casts(&env, b, reach, false, haze) } else { Default::default() };
                         rest::Hits { visible: show && now.in_view(&env, reach), ..shadows }
                     };
-                    if row.is_none() && !hits.any() && !gathers {
+                    // Warm a simple moving draw even if it enters off camera. Otherwise
+                    // it must repeat the entire ordered walk on each turn until it
+                    // crosses the frustum. These templates can't reserve a palette,
+                    // a slab or morph rows and never participate in shadows or GI.
+                    let moving = mobile && immediate && !part.casts && !part.gi
+                        && lists::Moving::accepts(part, model, paint);
+                    if row.is_none() && !hits.any() && !gathers && !moving {
                         out.stats.culled += 1;
                         if !immediate {
                             fresh.push(rest::Fresh { index: i, leaves, held, made: None });
@@ -3446,9 +3459,7 @@ impl Planner {
                     if let Some(row) = &mut row {
                         (row.ready, row.prepared) = (true, Some(std::sync::Arc::new(rest::Prepared { made, leaves })));
                     } else {
-                        if single && immediate && made.clear && !part.casts && !part.gi
-                            && lists::Moving::accepts(part, model, &made, paint)
-                        {
+                        if moving {
                             let stamp = rest::Stamp::of(custom.as_deref().map(|m| &m.parameters), part.program(i), made.object.custom_mat[1]);
                             let cached = lists::Moving { made, base, stamp };
                             if let Some(mut slot) = prior.take() {
@@ -3456,6 +3467,10 @@ impl Planner {
                                 paints.moving = Some(slot);
                             } else {
                                 paints.moving = Some(Box::new(cached));
+                            }
+                            if !hits.any() {
+                                out.stats.culled += 1;
+                                continue;
                             }
                         }
                         let sent = rest::Sent { made, hits, matrix, old, bounds: b, reach, joints, morph, sim: has_pres_sim };
