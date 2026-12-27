@@ -4,7 +4,7 @@ Open work on the engine: requests from the games, follow-ups from finished work,
 
 - **Taking an item.** Write who has it in its first line. Delete it when the change is on `main`.
 - **Adding an item.** Say what happens, how to see it, where it is in the code, and how to check a fix.
-- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-124. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
+- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-125. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
 - **Paths.** `forest/…` is in the game project (Stillwater and Dreadnaught), not in this repository. Its `work/` folder holds generated evidence that may exist on one machine only, so each item says how to see the problem again.
 - **Size.** Small is about one file, medium is one subsystem with tests, large needs a design first.
 
@@ -250,6 +250,13 @@ Run `scripts/with-env cargo test --locked --lib --release --config 'profile.rele
 - **What the hand shows only once it lets go.** *Small.* Lamps and decals on a held object stay behind until then. A prefab, a model with a skeleton and one that the scene hasn't loaded show as an outline while they are placed.
 
 ## Startup and long frames
+
+### ER-124 · Temporarily capture the mouse during a viewport drag · Owner: Codex (Meridian)
+
+- **Affected.** 0.2.2 through 2cf67704c. A portable viewport can drag via absolute pointer positions but stops turning at the edge of the screen. The captured mode supports relative motion, yet the initiating control can no longer see the release that should end that mode.
+- **Reproduce.** Bind a full-screen portable panel to pointer down, drag, up and cancel. Start with a visible cursor, issue `command("cursor",{mode:"captured"})` from right down, move beyond the screen and release right. The interface gets no corresponding up while locked. This follows from input routing in web/platform.mjs and crates/desktop/src/platform.rs. Both deliberately bypass hit testing while locked. This is a missing temporary mode, not a reason to forward unrelated clicks into menus.
+- **Workaround.** Meridian currently drags with the visible pointer. An editor-style free camera needs relative motion only while the initiating button is held, like the Unreal viewport's right-button fly controls.
+- **Verification planned.** Exercise a hold, quick tap, denial, escape, blur, pause and ordinary persistent capture. Check release on both native and WebGPU, and that flying continues with the movement keys held.
 
 ### ER-123 · Near building fronts fold across windows under streaming pressure · Owner: Codex (Meridian)
 
