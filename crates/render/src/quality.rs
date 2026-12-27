@@ -122,6 +122,8 @@ pub struct Overrides {
     pub light_clusters: Option<bool>,
     pub soft_shadows: Option<bool>,
     pub shadow_cascades: Option<bool>,
+    /// Independently choose the 1,024 m sun layer when distant shadows are active.
+    pub outer_sun_cascade: Option<bool>,
     pub refraction: Option<bool>,
     pub decals: Option<bool>,
     pub subsurface: Option<bool>,
@@ -294,6 +296,13 @@ impl Quality {
         let depth_of_field = !offline && request.depth_of_field.unwrap_or(true);
         let radius = if features & AMBIENT_OCCLUSION != 0 { 1.1 } else { 0. };
         let mut cascades = crate::cascades::Plan::new(compact, offline, features & SHADOW_CASCADES != 0, features & SOFT_SHADOWS != 0);
+        // The outer layer uses the existing distant depth array. Keep the
+        // profile's texel budget, refresh schedule, filters and near detail.
+        if !offline && cascades.distant > 0 {
+            if let Some(wide) = request.outer_sun_cascade {
+                cascades.distant = if wide { crate::cascades::DISTANT } else { 1 };
+            }
+        }
         cascades.detail = features & SUN_DETAIL != 0;
         Self {
             cascades,

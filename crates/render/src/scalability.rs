@@ -189,6 +189,7 @@ pub struct GraphicsSettings {
     pub bloom: Toggle,
     pub motion_blur: Toggle,
     pub depth_of_field: Toggle,
+    pub outer_sun_cascade: Toggle,
     pub tsr_sharpening: Toggle,
 }
 
@@ -247,6 +248,7 @@ impl GraphicsSettings {
                 "bloom" => next.bloom = parse_toggle("bloom", value)?,
                 "motionBlur" => next.motion_blur = parse_toggle("motionBlur", value)?,
                 "depthOfField" => next.depth_of_field = parse_toggle("depthOfField", value)?,
+                "outerSunCascade" => next.outer_sun_cascade = parse_toggle("outerSunCascade", value)?,
                 "tsrSharpening" => next.tsr_sharpening = parse_toggle("tsrSharpening", value)?,
                 other => return Err(format!("Unknown graphics setting {other}")),
             }
@@ -288,6 +290,9 @@ impl GraphicsSettings {
         if let Some(v) = obj.get("depthOfField").and_then(Value::as_str).and_then(Toggle::parse) {
             out.depth_of_field = v;
         }
+        if let Some(v) = obj.get("outerSunCascade").and_then(Value::as_str).and_then(Toggle::parse) {
+            out.outer_sun_cascade = v;
+        }
         if let Some(v) = obj.get("tsrSharpening").and_then(Value::as_str).and_then(Toggle::parse) {
             out.tsr_sharpening = v;
         }
@@ -327,6 +332,9 @@ impl GraphicsSettings {
         if self.depth_of_field != Toggle::Auto {
             map.insert("depthOfField".into(), json!(self.depth_of_field.name()));
         }
+        if self.outer_sun_cascade != Toggle::Auto {
+            map.insert("outerSunCascade".into(), json!(self.outer_sun_cascade.name()));
+        }
         if self.tsr_sharpening != Toggle::Auto {
             map.insert("tsrSharpening".into(), json!(self.tsr_sharpening.name()));
         }
@@ -345,6 +353,7 @@ impl GraphicsSettings {
             "bloom": self.bloom.name(),
             "motionBlur": self.motion_blur.name(),
             "depthOfField": self.depth_of_field.name(),
+            "outerSunCascade": self.outer_sun_cascade.name(),
             "tsrSharpening": self.tsr_sharpening.name(),
             "customized": !self.is_auto(),
         })
@@ -362,6 +371,7 @@ impl GraphicsSettings {
             "bloom": TOGGLE_MODES,
             "motionBlur": TOGGLE_MODES,
             "depthOfField": TOGGLE_MODES,
+            "outerSunCascade": TOGGLE_MODES,
             "tsrSharpening": TOGGLE_MODES,
         })
     }
@@ -509,6 +519,9 @@ impl GraphicsSettings {
         if let Some(v) = self.depth_of_field.as_bool() {
             shading.insert("depthOfField".into(), json!(v));
         }
+        if let Some(v) = self.outer_sun_cascade.as_bool() {
+            shading.insert("outerSunCascade".into(), json!(v));
+        }
         if let Some(v) = self.tsr_sharpening.as_bool() {
             shading.insert("tsrSharpening".into(), json!(v));
         }
@@ -541,6 +554,36 @@ mod tests {
         let compiled = g.compile(Some(&relief));
         assert_eq!(compiled.shading, Some(relief));
         assert_eq!(compiled.cluster_error_scale, None);
+    }
+
+    #[test]
+    fn outer_sun_cascade_keeps_the_profile_and_respects_disabled_distant_shadows() {
+        let mut g = GraphicsSettings::default();
+        let view = |g: &GraphicsSettings, compact: bool, film: bool| {
+            let value = g.compile(None).shading.unwrap_or(json!({}));
+            let request: Overrides = serde_json::from_value(value).unwrap();
+            Quality::new(compact, film, &request, 720.).cascades
+        };
+        let normal = view(&g, true, false);
+        assert_eq!(normal.reach(), 192.);
+        assert_eq!(view(&g, false, false).reach(), 512.);
+        g.apply_patch(&json!({"outerSunCascade":true})).unwrap();
+        let stored = g.to_stored().unwrap();
+        assert_eq!(stored, r#"{"outerSunCascade":"on"}"#);
+        assert_eq!(GraphicsSettings::from_stored(&stored), g);
+        let wide = view(&g, true, false);
+        assert_eq!(wide.reach(), 512.);
+        assert_eq!(wide.taps, normal.taps);
+        assert_eq!(wide.interval, normal.interval);
+        assert_eq!(wide.detail, normal.detail);
+        assert!((0..6).all(|i| !(wide.due(0, i, false) && wide.due(1, i, false))));
+        g.apply_patch(&json!({"shadows":"low"})).unwrap();
+        assert_eq!(view(&g, true, false).reach(), 74.);
+        g.apply_patch(&json!({"shadows":"medium","outerSunCascade":"off"})).unwrap();
+        assert_eq!(view(&g, false, false).reach(), 192.);
+        assert_eq!(view(&g, false, true).reach(), 512.);
+        g.apply_patch(&json!({"outerSunCascade":"auto"})).unwrap();
+        assert_eq!(view(&g, true, false).reach(), 192.);
     }
 
     #[test]

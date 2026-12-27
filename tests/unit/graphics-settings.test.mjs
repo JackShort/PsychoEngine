@@ -236,3 +236,15 @@ test('live displayControl applies session-scoped settings without polluting loca
   assert.equal(saved.get('game.renderer.antiAliasing'), 'off')
   assert.match(saved.get('game.renderer.graphics'), /"shadows":"low"/)
 })
+
+test('the outer sun cascade is optional across storage, relief and reset', () => {
+  const g = new GraphicsSettings()
+  assert.equal(g.model().outerSunCascade, 'auto')
+  g.applyPatch({outerSunCascade:true})
+  assert.deepEqual(JSON.parse(g.toStored()), {outerSunCascade:'on'})
+  assert.equal(GraphicsSettings.fromStored(g.toStored()).compile().shading.outerSunCascade, true)
+  g.applyPatch({outerSunCascade:'off'})
+  assert.equal(g.compile({outerSunCascade:true}).shading.outerSunCascade, false)
+  g.applyPatch({reset:true})
+  assert.equal(g.compile().shading, null)
+})

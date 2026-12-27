@@ -533,6 +533,7 @@ export function installStudio() {
       ['bloom', 'Bloom', () => ['auto', 'off', 'on']],
       ['motionBlur', 'Motion blur', () => ['auto', 'off', 'on']],
       ['depthOfField', 'Depth of field', () => ['auto', 'off', 'on']],
+      ['outerSunCascade', 'Outer sun cascade', () => ['auto', 'off', 'on']],
       ['tsrSharpening', 'TSR sharpen', () => ['auto', 'off', 'on']],
     ]
     for (const [key, label] of GFX_CONTROLS) {

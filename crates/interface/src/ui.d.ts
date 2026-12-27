@@ -40,6 +40,7 @@ interface GraphicsSettingsState {
   bloom: ToggleSetting
   motionBlur: ToggleSetting
   depthOfField: ToggleSetting
+  outerSunCascade: ToggleSetting
   tsrSharpening: ToggleSetting
   customized: boolean
 }
@@ -53,6 +54,7 @@ interface GraphicsSettingsPatch {
   bloom?: ToggleSetting | boolean
   motionBlur?: ToggleSetting | boolean
   depthOfField?: ToggleSetting | boolean
+  outerSunCascade?: ToggleSetting | boolean
   tsrSharpening?: ToggleSetting | boolean
   reset?: boolean
 }

@@ -805,7 +805,7 @@ fn validate_graphics_request(a: &Value) -> Result<(bool, serde_json::Map<String,
         );
         patch.insert("ambientOcclusion".into(), json!(s));
     }
-    for key in ["bloom", "motionBlur", "depthOfField", "tsrSharpening"] {
+    for key in ["bloom", "motionBlur", "depthOfField", "outerSunCascade", "tsrSharpening"] {
         if let Some(v) = a.get(key) {
             patch.insert(key.into(), check_toggle(key, v)?);
         }
