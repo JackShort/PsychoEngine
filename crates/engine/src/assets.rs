@@ -333,15 +333,31 @@ pub fn meshes(base:&Path,p:&Project)->Result<BTreeMap<String,Mesh>>{
     }
     Ok(out)
 }
+/// The caller can spell the project folder differently from the open session
+/// (for example /var and /private/var on macOS). Resolve only the folder above
+/// assets, so project::local still sees every link inside the project.
+fn import_path(root:&Path,path:&Path)->Result<std::path::PathBuf>{
+    let relative=if !path.is_absolute(){
+        path
+    }else if let Ok(relative)=path.strip_prefix(root){
+        relative
+    }else{
+        let root=project::canonical(root)?;
+        let prefix=path.ancestors()
+            .filter(|p|p.file_name().is_some_and(|s|s=="assets"))
+            .filter_map(Path::parent)
+            .find(|p|project::canonical(p).is_ok_and(|folder|folder==root))
+            .context("source must be in this project's assets/ folder")?;
+        path.strip_prefix(prefix)?
+    };
+    let source=project::portable(relative)?;
+    ensure!(source.starts_with("assets/")&&!source.starts_with("assets/data/"),"place local sources beneath assets/ outside the immutable data folder");
+    project::local(root,&source)
+}
+
 pub fn import(root:&Path,p:&mut Project,a:&Value)->Result<Value>{
     let key=id(a.text("id")?)?;
-    let path=a.text("path")?;
-    let source=if Path::new(path).is_absolute(){
-        Path::new(path).strip_prefix(root).context("source must be in this project's assets/ folder")?
-    }else{Path::new(path)};
-    let source=project::portable(source)?;
-    ensure!(source.starts_with("assets/")&&!source.starts_with("assets/data/"),"place local sources beneath assets/ outside the immutable data folder");
-    let path=project::local(root,&source)?;
+    let path=import_path(root,Path::new(a.text("path")?))?;
     let format=path.extension().and_then(|s|s.to_str()).context("missing file extension")?.to_ascii_lowercase();
     let surface=a["settings"].opt("kind")==Some("surface");
     let profile=a["settings"].opt("kind")==Some("profile");
@@ -471,6 +487,37 @@ pub fn inspect(root:&Path,p:&Project,rev:&str,op:&str,a:&Value)->Result<Value>{
           .map(|(name,v)|json!({"id":name,"digest":v.digest,"format":v.format,"bytes":v.bytes,"distribute":v.distribute,"license":v.license,"users":users(p,name)})).collect();
         page(rows,rev,a)
     }
+}
+
+#[cfg(all(test,unix))]
+#[test]
+fn asset_import_accepts_project_aliases_but_rejects_linked_sources()->Result<()>{
+    use std::{fs,os::unix::fs::symlink};
+    let work=std::env::temp_dir().join(format!("pe-import-alias-{}",std::process::id()));
+    fs::create_dir(&work)?;
+    let project=work.join("project");
+    let alias=work.join("alias");
+    fs::create_dir_all(project.join("assets/props"))?;
+    fs::create_dir_all(project.join("assets/data"))?;
+    fs::create_dir_all(work.join("other/assets"))?;
+    symlink(&project,&alias)?;
+    let root=project::canonical(&project)?;
+    let name=Path::new("assets/props/chair.glb");
+    fs::write(root.join(name),b"chair")?;
+    for source in [name.to_path_buf(),root.join(name),alias.join(name)] {
+        assert_eq!(import_path(&root,&source)?,root.join(name));
+    }
+    symlink(root.join(name),root.join("assets/link.glb"))?;
+    symlink(work.join("other"),root.join("assets/elsewhere"))?;
+    for source in [
+        alias.join("assets/link.glb"),alias.join("assets/elsewhere/model.glb"),
+        alias.join("assets/data/blob.glb"),alias.join("assets/../game.json"),
+        work.join("other/assets/chair.glb"),
+    ] {
+        assert!(import_path(&root,&source).is_err(),"accepted {source:?}");
+    }
+    fs::remove_dir_all(work)?;
+    Ok(())
 }
 
 #[cfg(test)]
