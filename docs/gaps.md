@@ -4,7 +4,7 @@ Open work on the engine: requests from the games, follow-ups from finished work,
 
 - **Taking an item.** Write who has it in its first line. Delete it when the change is on `main`.
 - **Adding an item.** Say what happens, how to see it, where it is in the code, and how to check a fix.
-- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-141. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
+- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-142. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
 - **Paths.** `forest/…` is in the game project (Stillwater and Dreadnaught), not in this repository. Its `work/` folder holds generated evidence that may exist on one machine only, so each item says how to see the problem again.
 - **Size.** Small is about one file, medium is one subsystem with tests, large needs a design first.
 
@@ -17,6 +17,12 @@ Items marked *optional* have a workaround or an accepted limit.
 3. [Shadow specks and trails](#shadow-specks-and-trails-behind-moving-things) once somebody can compare them in Dreadnaught or Meridian. The drawn scenes show little more.
 
 ## Rendering
+
+### ER-141 · Codex (Meridian) · Avoid rebuilding spent emitter trails and their render data
+
+PsychoEngine 0.2.2 on main at bfd47878a. Run the Capital District thousand-unit flight with the particle pool enabled, then profile the browser after the first salvos. With 1,647 sites including 243 unmounted emitters, record_emitter_trails alone takes about 1.25 ms per simulation tick in the sampled run. A spent trail still takes part in the unsorted lookup and the VFX plugin prepares appearance data with no births. This contributes to the missed 60 Hz deadline. Its share of the total deficit is under investigation.
+
+Check crates/world/src/arcade.rs, crates/world/src/particles.rs and plugins/vfx/src/particles/emission.rs. There is no game workaround that preserves the pool and burst capacity. Reuse adjacent lookups and skip redundant work only for empty spans and consumed uploads. Verify trail history, changes in colour, restarts, restores, live particles after a rate drops to zero, actor order and retried transfers. Compare the active scene on WebGPU and desktop. No fix upstream yet.
 
 ### ER-140 · Codex (Meridian) · Match indirect albedo to the surface of a custom material
 
