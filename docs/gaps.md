@@ -4,7 +4,7 @@ Open work on the engine: requests from the games, follow-ups from finished work,
 
 - **Taking an item.** Write who has it in its first line. Delete it when the change is on `main`.
 - **Adding an item.** Say what happens, how to see it, where it is in the code, and how to check a fix.
-- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-131. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
+- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-132. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
 - **Paths.** `forest/…` is in the game project (Stillwater and Dreadnaught), not in this repository. Its `work/` folder holds generated evidence that may exist on one machine only, so each item says how to see the problem again.
 - **Size.** Small is about one file, medium is one subsystem with tests, large needs a design first.
 
@@ -17,6 +17,14 @@ Items marked *optional* have a workaround or an accepted limit.
 3. [Shadow specks and trails](#shadow-specks-and-trails-behind-moving-things) once somebody can compare them in Dreadnaught or Meridian. The drawn scenes show little more.
 
 ## Rendering
+
+### ER-131 · Codex (Meridian) · Compact light lists cut out distant street fires
+
+Meridian Capital District at `22f5bb33d`, still applicable on `2dad96a7f`. The compact live renderer puts all lights outside a 512 m square into its edge cells. Widely separated fires compete for the same 16 slots. During a flythrough with 100 walkers and 300 defenders, the light cluster report at tick 4309 showed 57 refused assignments, 48 lights omitted entirely and seven partially lit. This accounts for missing local light contributions. Other visual artifacts need separate investigation.
+
+- Reproduce with the 150 lamps from `levels_keep_lists_short_where_the_fixed_grid_overflowed` in `crates/render/src/lighting/clusters.rs`. Build the compact layout around the origin and inspect `overflow`, `omitted` and the lookup at the far end of the street. In game check `shading.lightClusters` while crossing the city.
+- The standard profile has an extra grid level and avoids the cutoff on this map. It also changes mesh detail and memory use. At 1280 × 800 that change alone to the preset brought this flight to 40.6 FPS on the test machine.
+- Let a compact scene request wider coverage independently in `crates/render/src/render.rs`. Check the street and dense cells, default and disabled paths, and both native and Chrome with the original geometry and a moving camera. Verify local lights, memory, frame times and the on-screen result.
 
 ### Glossy reflections
 
