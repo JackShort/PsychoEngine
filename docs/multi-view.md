@@ -94,7 +94,9 @@ renderer.draw(game, JSON.stringify({scale: 1, alpha, seconds, views: [
 | `tangents` | Optional frustum edges at unit distance: left, right, bottom, top. They replace `fov` and the aspect ratio and may be off axis. |
 | `cut` | Restart this view's temporal history, as after a teleport. |
 
-The list holds at most four views. Each must cover at least 8 by 8 display pixels. A view's internal size is its share of the resolve size, times `scale`. An invalid list rejects the draw call and nothing is drawn.
+A renderer draw call accepts up to 16 views. Each must cover at least 8 by 8 display pixels. A view's internal size is its share of the resolve size, times `scale`. An invalid list rejects the draw call and nothing is drawn.
+
+The local multiplayer limit is four seats. A gameplay step can therefore commit up to four cameras. A scene can also have up to 16 independent `RenderTarget` cameras for images on surfaces. The `render.capture` command accepts up to eight views for a still contact sheet and one camera for a clip.
 
 Work is split like this:
 
@@ -253,7 +255,7 @@ The page asks for a new picture only after the last one arrives. The 2D canvas t
 
 `Stereo.start` requests `"local"` as required and `"local-floor"` + `"hand-tracking"` as optional features. It acquires `"local-floor"` first for room-scale standing height (setting `floorOffset = 1.6` m so standing eye height aligns with `camera.eye`, while crouching lowers the viewpoint naturally) and falls back automatically to `"local"` (`floorOffset = 0`) if the runtime does not support `"local-floor"`. The reference space origin is turned to the camera's horizontal heading so the horizon stays level regardless of camera pitch or roll.
 
-The renderer's `stereo` draw option takes one entry per eye, up to four. It replaces `views`:
+The renderer's `stereo` draw option replaces `views` and accepts up to 16 eyes. Each entry describes one eye.
 
 | Field | Meaning |
 |---|---|
