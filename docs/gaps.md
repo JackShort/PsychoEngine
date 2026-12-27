@@ -4,7 +4,7 @@ Open work on the engine: requests from the games, follow-ups from finished work,
 
 - **Taking an item.** Write who has it in its first line. Delete it when the change is on `main`.
 - **Adding an item.** Say what happens, how to see it, where it is in the code, and how to check a fix.
-- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-134. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
+- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-135. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
 - **Paths.** `forest/…` is in the game project (Stillwater and Dreadnaught), not in this repository. Its `work/` folder holds generated evidence that may exist on one machine only, so each item says how to see the problem again.
 - **Size.** Small is about one file, medium is one subsystem with tests, large needs a design first.
 
@@ -17,6 +17,14 @@ Items marked *optional* have a workaround or an accepted limit.
 3. [Shadow specks and trails](#shadow-specks-and-trails-behind-moving-things) once somebody can compare them in Dreadnaught or Meridian. The drawn scenes show little more.
 
 ## Rendering
+
+### ER-134 · Codex (Meridian) · Tall articulated vehicles black out the street in compact indirect light
+
+PsychoEngine 0.2.2, Chrome client at a2fcfd164 (still present on 73d979f7a). In Capital District 72278635007d66a86422 a storefront, a defender and a car under a Bastion lose almost all visible detail while the space between its feet is open to daylight.
+
+- Reproduce at compact geometry low with a skinned vehicle spanning a road, the body raised high on widely spaced animated legs. Look along the pavement and at the shaded storefront under it. In the 100-walker flight use the test viewpoint at [-25.4,2.79,-103.1], yaw -0.686, pitch 0.22, at 22.9 s.
+- Confirmed in matched player captures with the same sun and exposure. Only disabling the walkers' Visual.gi restores the light and preserves direct shadows. This diagnostic also loses their indirect occlusion and reflected colour. The game needs both. Raising the whole exposure washes out the snow.
+- In crates/render/src/visual.rs, Planner::extract_actors sets split_limit to zero for model_bias >= 2. The one-box fallback includes open air under the chassis. Investigate using the existing skin regions for large articulated shapes within compact budgets. Check the supported geometry fallback, moving limbs, sun and probe continuity, bright exterior and dark street captures, and the full native and Chrome workloads.
 
 ### Glossy reflections
 
