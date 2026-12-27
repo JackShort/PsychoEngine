@@ -4,7 +4,7 @@ Open work on the engine: requests from the games, follow-ups from finished work,
 
 - **Taking an item.** Write who has it in its first line. Delete it when the change is on `main`.
 - **Adding an item.** Say what happens, how to see it, where it is in the code, and how to check a fix.
-- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-127. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
+- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-128. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
 - **Paths.** `forest/…` is in the game project (Stillwater and Dreadnaught), not in this repository. Its `work/` folder holds generated evidence that may exist on one machine only, so each item says how to see the problem again.
 - **Size.** Small is about one file, medium is one subsystem with tests, large needs a design first.
 
@@ -276,6 +276,15 @@ Run `scripts/with-env cargo test --locked --lib --release --config 'profile.rele
 - **Confirmed in code.** The vertex stage of `plugins/vfx/shaders/particle_sheets.wgsl` chooses the sign of the horizontal local coordinate from the dot product of camera right and sun. This also reverses coverage, heat and motion vectors. `mirror: false` alone leaves this rule active for gas.
 - **Game workaround.** In Meridian's local f1503e265fecf98b2b39 build, 509 gas emitters opt into `oneSided` and the separate blast material picks its side once at birth. Reviewed the Chrome WebGPU flythrough. The highlight on those sheets stays on its baked side while ambient light and lamps can still vary. No engine change shipped for this.
 - **Possible improvement.** Provide continuous directional lighting without changing the coverage coordinates. Keep the current look available to authored effects. Check a fixed-age asymmetric sheet for continuity in both directions, then check moving columns with several overlapping layers in WebGPU and native Metal.
+
+### ER-127 · Let a compact city use the outer sun cascade · Owner: Codex (Meridian)
+
+*Medium, active.* PsychoEngine 0.2.2, city players based on 3ebafbff with the Meridian patches. The same limit is present on main at a169e66a3. A wide view across snow shows a central patch of cast shadows. Walkers and buildings farther out lose their grounding. This is the documented compact range. Selecting more detailed shadows on compact sharpens nearby contacts but does not extend that range.
+
+- **Reproduce.** Use a low sun over a snowy city, a focus at street level, a camera over a kilometre away and animated casters 100, 300 and 450 m from the focus. Compare compact with cascades enabled to standard at the same output size. Check `sunShadows.widthsM` and `reachM` while rotating.
+- **Location.** `crates/render/src/cascades.rs` limits the compact plan to one distant layer. `quality.rs` and `scalability.rs` allow the distant pair to be disabled together but do not let the project request the outer one independently of tier.
+- **Current option.** Standard also changes the rest of the renderer. On the M3 Max stress flight with 100 walkers and 300 soldiers, standard drew 38 FPS at 1280 × 800 in a short Chrome WebGPU trial. Compact ran above 60. These figures measure the complete profiles, not the cost of the single map.
+- **Check.** Keep the default profile costs, explicit shadows-off setting and film quality intact. Opt into wider coverage, check for the 1,024 m layer, compare stationary and moving casters in both players and time the wide view and moving camera.
 
 - **Loops that compare each with each, behind limits that rose on 23 December.** *Free to take, each on its own. Small.* The one that held up games for 24 s with 9,000 strands of hair is [solved](cloth.md#hair-strands-and-their-guides) (Claude, Windows, 25 December). Marks on characters find their actor by a map since the same day. The rest, of which only the lamps were measured:
   - **What is left when hair arrives.** The frame that takes the ties makes the buffers of all placements of the model. With three heads of 9,000 strands that frame took 26 ms on the processor on Direct3D 12, on a busy PC, and stood out on Vulkan not at all. One placement a frame would spread it.
