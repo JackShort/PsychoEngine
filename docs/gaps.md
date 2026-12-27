@@ -4,7 +4,7 @@ Open work on the engine: requests from the games, follow-ups from finished work,
 
 - **Taking an item.** Write who has it in its first line. Delete it when the change is on `main`.
 - **Adding an item.** Say what happens, how to see it, where it is in the code, and how to check a fix.
-- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-118. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
+- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-119. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
 - **Paths.** `forest/…` is in the game project (Stillwater and Dreadnaught), not in this repository. Its `work/` folder holds generated evidence that may exist on one machine only, so each item says how to see the problem again.
 - **Size.** Small is about one file, medium is one subsystem with tests, large needs a design first.
 
@@ -147,6 +147,10 @@ Items marked *optional* have a workaround or an accepted limit.
 - **Patterns of custom materials change once every 16 km** in a streamed world, unless their period divides 16,384 m (`opening_place` in `global.wgsl`, described in [custom materials](custom-materials.md)). *Low priority.*
 
 ## Captures and films
+
+### ER-118 · Opaque particle sheets turn translucent near the lens · Owner: Codex (Meridian)
+
+On 0.2.2, 9a3facb6, run the Metal particle tests with `cargo test -p pe-vfx --features render --lib particles:: -- --test-threads=1`. Four GPU tests fail, including the two-sheet overlap and motion interpolation. At a depth of 10 an opaque sheet of radius 4 has alpha 0.84375, so the red card shows through the green one. Confirmed on the published VFX sources without the local sorting changes. The camera fade in `plugins/vfx/shaders/emission.wgsl` from d86a7314 uses the same two-radius transition for all sprites. Keep that transition for gas and smoke but restore full opacity sooner for solid sheets. Verify the four tests and the continuous pass through a smoke puff on both particle paths.
 
 ### Checks left from native captures
 
