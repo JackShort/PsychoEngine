@@ -18,10 +18,6 @@ Items marked *optional* have a workaround or an accepted limit.
 
 ## Rendering
 
-### ER-136 · Codex (Meridian) · Stationary actors with vertex displacement rebuild draw rows
-
-PsychoEngine 0.2.2 at `5a7287c7a`. In Meridian’s compact WebGPU district flythrough with 100 walkers, 300 soldiers and 246 deformable street cars, camera turns drop below 60. In the same run replacing the crush material with its non-displacing variant brought instance work from 10.48 to 10.05 ms, also losing the dents. That is a diagnostic comparison, not an acceptable workaround or an attribution of all of the difference. Reproduce in `crates/render/src/visual.rs` by extracting three frames of an unanimated placed car with a programmable vertex offset. `paint.bulges` blocks the rest row even when placement and parameters match, because the clock goes into the prepared depth stamp. Check moving the clock to per-frame caster submission in `visual_lists.rs`, preserving fresh lamp and cascade depth, override changes and bounds, then compare images and performance in both players.
-
 ### Glossy reflections
 
 *What is left of the [pass for glossy surfaces](mesh-tracing.md#a-pass-for-glossy-surfaces), `glossy.rs`.*
