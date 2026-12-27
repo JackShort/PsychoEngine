@@ -994,6 +994,64 @@ fn skin_occluders_follow_joints_and_mapped_emission_does_not_flood_probes() {
 }
 
 #[test]
+fn compact_light_passes_between_raised_sections_of_large_skins() {
+    let p = project(json!([{"id":"rig","name":"Rig","components":{
+        "Driver":{},"Visual":{"kind":"model","asset":"rig","clip":"lift"}
+    }}]));
+    let mut manifest = Manifest::default();
+    let mut stream = Stream::default();
+    triangle(&mut manifest, &mut stream, "rig");
+    manifest.visuals.slots = vec![0];
+    for (v, x) in stream.vertices.iter_mut().zip([-5., 5., 0.]) {
+        v.pos[0] = x;
+    }
+    for pos in [vec3(-5., 8., -4.), vec3(5., 8., -4.), vec3(0., 9., 4.)] {
+        let mut vertex = ModelVertex::new(pos, Vec3::Y, Vec2::ZERO);
+        vertex.joints[0] = 1;
+        stream.indices.push(stream.vertices.len() as u32);
+        stream.vertices.push(vertex);
+    }
+    let model = &mut manifest.visuals.models[0];
+    model.pieces[0] = Piece::measure(&stream, 0).unwrap();
+    model.pieces[0].skin = Some(0);
+    model.rig.nodes = vec![Node::default(), Node::default()];
+    model.rig.skins.push(Skin {
+        joints: vec![0, 1],
+        inverse: vec![Mat4::IDENTITY.to_cols_array(); 2],
+    });
+    model.rig.clips.push(Clip {
+        name: "lift".into(),
+        length: 1.,
+        channels: vec![Channel {
+            node: 1, path: Path::Translation, curve: Curve::Linear, first: 0, count: 2,
+        }],
+    });
+    stream.keys = vec![
+        Key { time: 0., value: [0.; 4] },
+        Key { time: 1., value: [0., 4., 0., 0.] },
+    ];
+    let mut plan = Planner::new(&p, &manifest, &mut stream).unwrap();
+    let v = View { compact: true, ..camera() };
+    plan.model_bias = 3.;
+    // The middle of the air gap stays open as the top joint moves.
+    for (frame, t) in [0., 0.25, 0.5, 0.5].into_iter().enumerate() {
+        plan.extract(&manifest.visuals, &v, t, frame == 0, false, 2, None, |_| Some(Presentation {
+            seconds: t, clip: Some("lift".into()), ..Default::default()
+        }));
+        assert_eq!(plan.proxies.len(), 2);
+        assert_eq!(plan.proxies[0].max[1], 1.);
+        assert_eq!(plan.proxies[1].min[1], 8. + t * 4.);
+    }
+    // A true shortage of room and a small model still use one box.
+    for (limit, scale) in [(1, 1.), (10, 0.2)] {
+        plan.extract(&manifest.visuals, &v, 0., true, false, limit, None, |_| Some(Presentation {
+            scale: [scale; 3], clip: Some("lift".into()), ..Default::default()
+        }));
+        assert_eq!(plan.proxies.len(), 1);
+    }
+}
+
+#[test]
 fn cutout_threshold_and_actor_fade_are_independent() {
     let p = project(json!([{"id":"cutout","name":"Cutout","components":{
         "Driver":{},"Visual":{"kind":"model","asset":"leaf"}
@@ -1144,6 +1202,39 @@ fn skin_region_preserves_solid_walls_but_does_not_fill_empty_space() {
     corner.extend(quad(Vec3::ZERO, 1e-3 * Vec3::X, Vec3::Y).into_iter().chain(quad(Vec3::ZERO, Vec3::X, 1e-3 * Vec3::Y)));
     let [all, some] = [stack(1.), corner].map(|t| fill(&t).at(0.5));
     assert!(some < 0.5 * all && all < 1., "{some} and {all}");
+}
+
+#[test]
+fn compact_joint_choice_leaves_room_for_supports_outside_a_large_body() {
+    let mut manifest = Manifest::default();
+    let mut stream = Stream::default();
+    triangle(&mut manifest, &mut stream, "rig");
+    let model = &mut manifest.visuals.models[0];
+    model.pieces[0].skin = Some(0);
+    model.rig.nodes = (0..8).map(|_| Node::default()).collect();
+    model.rig.skins.push(Skin {
+        joints: (0..8).collect(),
+        inverse: vec![Mat4::IDENTITY.to_cols_array(); 8],
+    });
+    let piece = &model.pieces[0];
+    let mut v = Volume::new(piece, &stream, model);
+    // A broad body, a large contained turret, four feet, and two small
+    // extremities. The four feet deserve the remaining slots.
+    for (i, (x, y, length)) in [(0., 8., 10.), (0., 8., 7.), (-9., 0., 3.), (-3., 0., 3.),
+        (3., 0., 3.), (9., 0., 3.), (15., 3., 2.), (19., 3., 2.)].into_iter().enumerate()
+    {
+        for p in [vec3(x - length, y, 0.), vec3(x + length, y, 0.), vec3(x, y, length)] {
+            let mut vertex = ModelVertex::new(p, Vec3::Y, Vec2::ZERO);
+            vertex.joints[0] = i as _;
+            stream.indices.push(stream.vertices.len() as u32);
+            stream.vertices.push(vertex);
+        }
+    }
+    v.include_skin(piece, &stream, model, [3, 24]);
+    assert_eq!(v.occluders.len(), 8);
+    assert_eq!(v.compact_occluders.iter().map(|b| b.0).collect::<Vec<_>>(), [0, 2, 3, 4, 5]);
+    v.include_skin(piece, &stream, model, [3, 6]);
+    assert_eq!(v.compact_occluders.len(), 1);
 }
 
 #[test]

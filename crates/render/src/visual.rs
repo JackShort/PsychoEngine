@@ -337,6 +337,7 @@ struct Volume {
     shapes: Option<Box<Shapes>>,
     bones: Vec<(usize, Bounds)>,
     occluders: Vec<(usize, Bounds, f32)>,
+    compact_occluders: Vec<(usize, Bounds, f32)>,
     coverage: f32,
     /// How the surfaces of a piece with holes in its texture fill it as one box, and each of its
     /// `boxes`.
@@ -433,6 +434,24 @@ fn mean_paint(vertices: &[ModelVertex], indices: &[u32]) -> Vec3 {
     if total > 0. { sum / total } else { Vec3::ONE }
 }
 impl Volume {
+    /// Enclosing an entire articulated structure blocks light under its
+    /// raised body. Keep the existing joint proxies for large skins even
+    /// when rigid scenery uses one box. Choose once from bind size and
+    /// world scale, independent of the camera, gait and turn angle.
+    fn probe_budget(&self, world: Mat4, ordinary: usize, available: usize) -> usize {
+        if ordinary == available || self.compact_occluders.len() < 2 {
+            return ordinary;
+        }
+        let d = self.rest.hi - self.rest.lo;
+        let span = Vec3::new(
+            world.x_axis.truncate().length_squared(),
+            world.y_axis.truncate().length_squared(),
+            world.z_axis.truncate().length_squared(),
+        ) * d * d;
+        // Require a body wide enough in every direction to surround an
+        // entire street-level probe, excluding characters and thin props.
+        if span.min_element() >= 6. * 6. { available } else { ordinary }
+    }
     /// The volume of a piece whose geometry is still to come.
     fn bare(p: &Piece) -> Self {
         Self {
@@ -443,6 +462,7 @@ impl Volume {
             shapes: None,
             bones: vec![],
             occluders: vec![],
+            compact_occluders: vec![],
             coverage: 1.,
             fills: None,
             paint: Vec3::ONE,
@@ -583,6 +603,23 @@ impl Volume {
             .collect::<Vec<_>>();
         prominent.sort_by(|(_, a), (_, b)| b.twice_area.total_cmp(&a.twice_area));
         prominent.truncate(24);
+        // Select a small set of spatially distinct parts in bind space.
+        // There is little benefit to a second box inside the first one
+        // (e.g. a turret enclosed by a hull), but feet matter. Pick at
+        // import time, independently of the camera and animation.
+        let selected = &mut self.compact_occluders;
+        selected.clear();
+        for &(bone, ref region) in &prominent {
+            let center = (region.bounds.lo + region.bounds.hi) * 0.5;
+            if selected.iter().any(|(_, b, _)| center.cmpge(b.lo).all() && center.cmple(b.hi).all()) {
+                continue;
+            }
+            selected.push((bone, region.bounds, region.coverage()));
+            if selected.len() == 5 {
+                break;
+            }
+        }
+        selected.sort_unstable_by_key(|v| v.0);
         prominent.sort_unstable_by_key(|v| v.0);
         self.occluders = prominent
             .into_iter()
@@ -2387,9 +2424,10 @@ impl Planner {
             self.gathered = std::mem::take(&mut self.gather_next).then(Vec::new);
         }
         // Beyond this a piece is one box, so that all who come later find room for theirs.
-        // Low geometry on compact uses the whole bounce proxy per piece.
-        // This is the same fallback as exhausting the split-proxy budget.
-        let split_limit = if self.model_bias >= 2. { 0 } else { proxy_limit.min(crate::lighting::SPLIT_PROXIES) };
+        // Compact scenery uses one bounce proxy per piece. Only large
+        // articulated models may still split inside the available budget.
+        let available = proxy_limit.min(crate::lighting::SPLIT_PROXIES);
+        let split_limit = if self.model_bias >= 2. { 0 } else { available };
         self.jobs.reset();
         self.instances.clear();
         self.objects.clear();
@@ -2963,12 +3001,14 @@ impl Planner {
                     let casts = casts && shade > 0.;
                     let mut leaves = None;
                     let stands = part.gi && !beyond && coverage > 0. && opacity > 0.45 && solid.radius() > 0.015;
+                    let piece_budget = gpu.volume[i].probe_budget(world, split_limit, available);
                     let mut held = stands && moved.is_some() && piece.skin.is_some();
                     if stands && !held {
                         let &paint::Paint { power, albedo, sheer, leafy, .. } = paint;
                         let volume = &gpu.volume[i];
+                        let bones = if split_limit == 0 { &volume.compact_occluders } else { &volume.occluders };
                         let proxies = if piece.skin.is_some() {
-                            volume.occluders.len()
+                            bones.len()
                         } else {
                             piece.boxes.len()
                         };
@@ -3039,13 +3079,13 @@ impl Planner {
                         };
                         let divides = divides && sheet.is_none();
                         // Without room for them now there is none later in this frame either.
-                        let full = out.proxies.len().saturating_add(proxies) > split_limit;
+                        let full = out.proxies.len().saturating_add(proxies) > piece_budget;
                         let split = if !divides || full && row.is_none() && !saves {
                             vec![]
                         } else if let Some(skin) = piece.skin {
                             let joints = &placed[part.pose.starts[skin]..];
                             let mut all = Vec::with_capacity(proxies);
-                            all.extend(volume.occluders.iter().filter_map(|&(bone, bounds, fill)| {
+                            all.extend(bones.iter().filter_map(|&(bone, bounds, fill)| {
                                 leaf(bounds.displaced(offset).transform(joints[bone]?), fill * coverage, None, None, false)
                             }));
                             all
@@ -3082,7 +3122,7 @@ impl Planner {
                     }
                     if immediate {
                         let retained = part.held.as_ref().filter(|_| held).and_then(|h| h.rows[i].leaves.as_ref());
-                        out.leaves(retained, leaves.as_ref(), None, moved.as_ref(), split_limit);
+                        out.leaves(retained, leaves.as_ref(), None, moved.as_ref(), piece_budget);
                     }
                     let haze = now.is_haze(&env, paint.blend, paint.custom[0]);
                     let hits = {
@@ -3390,7 +3430,8 @@ impl Planner {
                     let row = kept.as_ref().map(|k| &k.rows[i]).filter(|r| r.ready);
                     let held = part.held.as_ref().filter(|_| new.as_ref().is_some_and(|n| n.held)).and_then(|h| h.rows[i].leaves.as_ref());
                     let leaves = new.as_ref().map_or_else(|| row.and_then(rest::Row::leaves), |n| n.leaves.as_ref());
-                    out.leaves(held, leaves, row, moved.as_ref(), split_limit);
+                    let piece_budget = gpu.volume[i].probe_budget(world, split_limit, available);
+                    out.leaves(held, leaves, row, moved.as_ref(), piece_budget);
                     let sent = match (new, row) {
                         (Some(new), _) => new.made,
                         (None, Some(rest::Row { prepared: Some(piece), bounds, reach, .. })) => {
