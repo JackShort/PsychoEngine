@@ -4,7 +4,7 @@ Open work on the engine: requests from the games, follow-ups from finished work,
 
 - **Taking an item.** Write who has it in its first line. Delete it when the change is on `main`.
 - **Adding an item.** Say what happens, how to see it, where it is in the code, and how to check a fix.
-- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-128. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
+- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-129. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
 - **Paths.** `forest/…` is in the game project (Stillwater and Dreadnaught), not in this repository. Its `work/` folder holds generated evidence that may exist on one machine only, so each item says how to see the problem again.
 - **Size.** Small is about one file, medium is one subsystem with tests, large needs a design first.
 
@@ -276,6 +276,15 @@ Run `scripts/with-env cargo test --locked --lib --release --config 'profile.rele
 - **Confirmed in code.** The vertex stage of `plugins/vfx/shaders/particle_sheets.wgsl` chooses the sign of the horizontal local coordinate from the dot product of camera right and sun. This also reverses coverage, heat and motion vectors. `mirror: false` alone leaves this rule active for gas.
 - **Game workaround.** In Meridian's local f1503e265fecf98b2b39 build, 509 gas emitters opt into `oneSided` and the separate blast material picks its side once at birth. Reviewed the Chrome WebGPU flythrough. The highlight on those sheets stays on its baked side while ambient light and lamps can still vary. No engine change shipped for this.
 - **Possible improvement.** Provide continuous directional lighting without changing the coverage coordinates. Keep the current look available to authored effects. Check a fixed-age asymmetric sheet for continuity in both directions, then check moving columns with several overlapping layers in WebGPU and native Metal.
+
+### ER-128 · Distinguish queued lamp shadows from a full atlas · Owner: Codex (Meridian)
+
+*Small, active.* PsychoEngine 0.2.2, reproduced on a city player based on 3ebafbff with patches through 3669ace22. Confirmed in source on main b82116d29. The player recommends raising `localShadowAtlas` even when every requested face already has a tile. This leads to unnecessary allocations during lighting work.
+
+- **Reproduce.** On Compact, turn the camera toward several newly visible mapped point lights. Compare `lamp_shadows_cut` with `graphics.localShadows.assignments`. The district run had 303 requests, 170 mapped faces and 133 assigned tiles in the proxy state, with 2,547,712 texels free and no evictions.
+- **Cause.** `crates/render/src/shadows.rs` counts every unmapped request in `fallback()`. In `Plan::schedule`, a tile with no current depth also uses a proxy while it waits for its turn. `crates/render/src/notices.rs` treats the whole difference as a lack of space. The compact notice path in `render.rs` only passes the total.
+- **Workaround.** Compare the proxy tiles with the fallback count before adjusting the atlas. The larger limit alone did not clear the queue. This does not establish that the queue causes frame drops.
+- **Verify.** Exercise a roomy atlas on the first frame, a genuinely full atlas and a mixed frame. Preserve the aggregate count for existing consumers. Give capacity advice only for requests without a tile and confirm the same result on both reporting paths.
 
 - **Loops that compare each with each, behind limits that rose on 23 December.** *Free to take, each on its own. Small.* The one that held up games for 24 s with 9,000 strands of hair is [solved](cloth.md#hair-strands-and-their-guides) (Claude, Windows, 25 December). Marks on characters find their actor by a map since the same day. The rest, of which only the lamps were measured:
   - **What is left when hair arrives.** The frame that takes the ties makes the buffers of all placements of the model. With three heads of 9,000 strands that frame took 26 ms on the processor on Direct3D 12, on a busy PC, and stood out on Vulkan not at all. One placement a frame would spread it.
