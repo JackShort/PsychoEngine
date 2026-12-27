@@ -1018,6 +1018,7 @@ fn movable<'a>(entity: &'a world::Entity, by_id: impl Fn(&str) -> Option<&'a wor
 }
 struct Root {
     id: String,
+    pose_hint: usize,
     tag: u32,
     controller: Option<String>,
     movable: bool,
@@ -1055,6 +1056,7 @@ impl Root {
         let movable = controller.is_some() && movable(entity, |id| p.by_id(id));
         Ok(Self {
             id: entity.id.clone(),
+            pose_hint: usize::MAX,
             tag,
             controller,
             movable,
@@ -2359,13 +2361,13 @@ impl Planner {
     ) {
         let sight = sight.into();
         let facing = billboard::Facing::from_view(sight.first());
-        let lookup = |id: &str| {
-            let mut pose = lookup(id)?;
+        let place = |mut pose: world::Presentation| {
             if pose.visible && let Some(b) = pose.billboard {
                 facing.place(&mut pose, b);
             }
-            Some(pose)
+            pose
         };
+        let lookup = |id: &str| lookup(id).map(place);
         #[cfg(any(test, feature = "path-tracer"))]
         {
             self.gathered = std::mem::take(&mut self.gather_next).then(Vec::new);
@@ -2535,7 +2537,14 @@ impl Planner {
             if advancing && !self.sim_obstacles && !self.pres_sim.needs_pose(root_index) {
                 continue;
             }
-            let stand = known.or_else(|| self.ready.stand(root_index)).unwrap_or_else(|| root.stand(seconds, &lookup));
+            let stand = known.or_else(|| self.ready.stand(root_index)).unwrap_or_else(|| {
+                if let Some(shown) = dormant {
+                    let pose = root.controller.as_deref().and_then(|id| shown.get_at(id, &mut root.pose_hint));
+                    root.placed_stand(seconds, pose.map(place))
+                } else {
+                    root.stand(seconds, &lookup)
+                }
+            });
             if root.absent(&stand) {
                 root.withdraw(stand.parent, self.traced_sent, &mut out);
                 if audit {

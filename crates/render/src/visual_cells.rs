@@ -455,6 +455,7 @@ impl Planner {
             tag: 0,
             movable: anchor.controller.is_some() && movable(entity, by_id),
             controller: anchor.controller,
+            pose_hint: usize::MAX,
             relative: anchor.relative,
             fallback: anchor.fallback,
             visible: anchor.visible,

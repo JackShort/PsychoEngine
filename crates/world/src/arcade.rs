@@ -203,16 +203,31 @@ impl Shown<'_>{
  /// placement still matters, but there is no reason to build a whole pose.
  /// Disabled physics bodies still need sampling for their interpolated pose.
  pub fn hidden(&self,id:&str)->Option<&Presentation>{
+    let mut hint=usize::MAX;self.hidden_at(id,&mut hint)
+ }
+ /// An index in last frame's rows is only a hint. A new actor, a removed
+ /// actor or even a different world cannot make it refer to a stale pose.
+ #[inline]
+ fn locate(&self,id:&str,hint:&mut usize)->Option<usize>{
+    if self.rows.get(*hint).is_some_and(|r|r.id==id){return Some(*hint)}
+    *hint=self.find(id,self.next.load(std::sync::atomic::Ordering::Relaxed))?;
+    Some(*hint)
+ }
+ pub fn hidden_at(&self,id:&str,hint:&mut usize)->Option<&Presentation>{
     use std::sync::atomic::Ordering::Relaxed;
-    let at=self.find(id,self.next.load(Relaxed))?;
+    let at=self.locate(id,hint)?;
     let p=self.rows[at].current;
     if p.visible{return None}
     self.next.store(at+1,Relaxed);
     Some(p)
  }
  pub fn get(&self,id:&str)->Option<Presentation>{
+    let mut hint=usize::MAX;self.get_at(id,&mut hint)
+ }
+ /// Update the caller's per-controller hint after a successful lookup.
+ pub fn get_at(&self,id:&str,hint:&mut usize)->Option<Presentation>{
     use std::sync::atomic::Ordering::Relaxed;
-    let at=self.find(id,self.next.load(Relaxed))?;
+    let at=self.locate(id,hint)?;
     self.next.store(at+1,Relaxed);
     let ShownRow{id,current,previous,enabled}=self.rows[at];
     // Many games keep more actors ready than they show. There is nothing to tell of those but their place.
@@ -2529,6 +2544,14 @@ mod tests{
                 continue
             }
             assert_eq!(seen,found,"{id} at {alpha}");
+        }
+        // Reserved actors can appear or disappear between two frames.
+        // Replay stale indices, then hit the same slot on the next call.
+        let mut hint=usize::MAX;
+        for id in ["n6","n6","n1","n1","missing","n8","mover","n6"]{
+            assert_eq!(shown.hidden_at(id,&mut hint),shown.hidden(id));
+            assert_eq!(shown.get_at(id,&mut hint),shown.get(id));
+            if let Some(expected)=shown.rows.iter().position(|r|r.id==id){assert_eq!(hint,expected)}
         }
         assert!(shown.hidden("n5").is_none());
         assert_eq!(shown.hidden("n6").unwrap().translation[2],6.);

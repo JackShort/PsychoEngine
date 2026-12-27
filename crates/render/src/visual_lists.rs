@@ -1943,7 +1943,7 @@ impl Root {
         if self.hidden && !self.rigged && self.hand.is_none()
             && let Some(shown) = env.dormant
             && let Some(id) = &self.controller
-            && let Some(pose) = shown.hidden(id)
+            && let Some(pose) = shown.hidden_at(id, &mut self.pose_hint)
         {
             self.withdraw(placement::driven(pose, self.relative), env.traced_sent, out);
             return true;

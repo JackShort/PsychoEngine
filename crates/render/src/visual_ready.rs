@@ -63,7 +63,10 @@ pub(super) struct Stand {
 }
 impl Root {
     pub(super) fn stand(&self, seconds: f32, lookup: &impl Fn(&str) -> Option<Presentation>) -> Stand {
-        let mut stand = match self.controller.as_deref().and_then(lookup) {
+        self.placed_stand(seconds, self.controller.as_deref().and_then(lookup))
+    }
+    pub(super) fn placed_stand(&self, seconds: f32, pose: Option<Presentation>) -> Stand {
+        let mut stand = match pose {
             Some(state) => Stand { parent: placement::driven(&state, self.relative), state, driven: true },
             None => Stand {
                 parent: self.fallback,
