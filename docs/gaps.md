@@ -4,7 +4,7 @@ Open work on the engine: requests from the games, follow-ups from finished work,
 
 - **Taking an item.** Write who has it in its first line. Delete it when the change is on `main`.
 - **Adding an item.** Say what happens, how to see it, where it is in the code, and how to check a fix.
-- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-136. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
+- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-137. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
 - **Paths.** `forest/…` is in the game project (Stillwater and Dreadnaught), not in this repository. Its `work/` folder holds generated evidence that may exist on one machine only, so each item says how to see the problem again.
 - **Size.** Small is about one file, medium is one subsystem with tests, large needs a design first.
 
@@ -17,6 +17,10 @@ Items marked *optional* have a workaround or an accepted limit.
 3. [Shadow specks and trails](#shadow-specks-and-trails-behind-moving-things) once somebody can compare them in Dreadnaught or Meridian. The drawn scenes show little more.
 
 ## Rendering
+
+### ER-136 · Codex (Meridian) · Stationary actors with vertex displacement rebuild draw rows
+
+PsychoEngine 0.2.2 at `5a7287c7a`. In Meridian’s compact WebGPU district flythrough with 100 walkers, 300 soldiers and 246 deformable street cars, camera turns drop below 60. In the same run replacing the crush material with its non-displacing variant brought instance work from 10.48 to 10.05 ms, also losing the dents. That is a diagnostic comparison, not an acceptable workaround or an attribution of all of the difference. Reproduce in `crates/render/src/visual.rs` by extracting three frames of an unanimated placed car with a programmable vertex offset. `paint.bulges` blocks the rest row even when placement and parameters match, because the clock goes into the prepared depth stamp. Check moving the clock to per-frame caster submission in `visual_lists.rs`, preserving fresh lamp and cascade depth, override changes and bounds, then compare images and performance in both players.
 
 ### Glossy reflections
 
