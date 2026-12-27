@@ -249,6 +249,18 @@ test('distant caster detail round-trips without changing the shadow profile', ()
   assert.equal(g.compile().shading, null)
 })
 
+test('extended compact light grid round-trips without changing geometry settings', () => {
+  const g = new GraphicsSettings()
+  assert.equal(g.model().extendedLightGrid, 'auto')
+  g.applyPatch({extendedLightGrid:true})
+  assert.deepEqual(JSON.parse(g.toStored()), {extendedLightGrid:'on'})
+  assert.deepEqual(GraphicsSettings.fromStored(g.toStored()).compile().shading, {extendedLightGrid:true})
+  g.applyPatch({extendedLightGrid:'off'})
+  assert.equal(g.compile({extendedLightGrid:true}).shading.extendedLightGrid, false)
+  g.applyPatch({reset:true})
+  assert.equal(g.compile().shading, null)
+})
+
 test('the outer sun cascade is optional across storage, relief and reset', () => {
   const g = new GraphicsSettings()
   assert.equal(g.model().outerSunCascade, 'auto')

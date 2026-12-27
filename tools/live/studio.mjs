@@ -534,6 +534,7 @@ export function installStudio() {
       ['motionBlur', 'Motion blur', () => ['auto', 'off', 'on']],
       ['depthOfField', 'Depth of field', () => ['auto', 'off', 'on']],
       ['outerSunCascade', 'Outer sun cascade', () => ['auto', 'off', 'on']],
+      ['extendedLightGrid', 'Extended compact light grid', () => ['auto', 'off', 'on']],
       ['distantCasterLod', 'Distant shadow mesh detail', () => ['auto', 'off', 'on']],
       ['tsrSharpening', 'TSR sharpen', () => ['auto', 'off', 'on']],
     ]

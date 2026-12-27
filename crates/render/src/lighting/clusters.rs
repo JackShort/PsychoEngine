@@ -6,7 +6,8 @@
 //! so that a view from far above finds few lamps per pixel too. They also
 //! stratify vertical height into `Y_SLICES = 4` bands per level (4 m, 16 m,
 //! 64 m) so multi-storey interiors do not steal each other's light slots.
-//! Compact and disabled layouts have 16 x 16 cells and `y_slices = 1`.
+//! Extended compact uses up to 32 x 32 cells and the same height slices.
+//! Default compact and disabled layouts have 16 x 16 cells and `y_slices = 1`.
 //! A point reads the finest level that contains it. The widest level saturates
 //! to its edge cells in XZ and Y, so a light beyond every level is still found
 //! by a point beside it. A cell wholly inside the next finer level is never
@@ -56,6 +57,18 @@ impl Layout {
             (true, true) => Self { levels: 2, limit: 16, lamps: MAX_LAMPS, side: SIDE },
             (true, false) => Self { levels: LEVELS, limit: CELL_LIMIT, lamps: MAX_LAMPS, side: FINEST },
         }
+    }
+    /// A large compact map can request the full horizontal and vertical
+    /// coverage while limiting per-frame list work and the per-pixel loop.
+    pub fn for_view(compact: bool, enabled: bool, extended: bool) -> Self {
+        if compact && enabled && extended {
+            Self { levels: LEVELS, limit: 64, lamps: MAX_LAMPS, side: 32 }
+        } else {
+            Self::new(compact, enabled)
+        }
+    }
+    pub fn height_slices(self) -> usize {
+        if self.levels == LEVELS { Y_SLICES } else { 1 }
     }
     /// Half the width of one level (64 m, 256 m, 1024 m).
     fn half(level: usize) -> f32 {
@@ -728,6 +741,29 @@ mod tests {
         clusters.build(Layout::new(true, true), [0., 0.], &lights);
         assert_eq!(clusters.layout.extent(), 512.);
         assert!(clusters.lookup(200., 0.).contains(&22));
+    }
+    #[test]
+    fn compact_can_light_a_long_street_without_folding_lamps_into_the_same_edge_cell() {
+        let lights: Vec<_> = (0..150).map(|i| [70. + i as f32 * 6., 3., (i % 3) as f32 * 4., 7.]).collect();
+        let mut clusters = Clusters::default();
+        let base = Layout::for_view(true, true, false);
+        assert_eq!(base, Layout::new(true, true));
+        assert_eq!(base.height_slices(), 1);
+        clusters.build(base, [0., 0.], &lights);
+        assert!(!clusters.omitted.is_empty());
+        let wide = Layout::for_view(true, true, true);
+        assert_eq!((wide.extent(), wide.height_slices()), (2048., 4));
+        for focus in [[0., 0., 0.], [180., 31., -20.], [575., 62., 135.]] {
+            clusters.build_3d(wide, focus, wide.height_slices(), &lights);
+            assert_eq!(clusters.overflow, 0);
+            assert!(clusters.fits(wide, focus, wide.height_slices()));
+            assert!(!clusters.fits(base, focus, base.height_slices()));
+            for (i, &[x, y, z, _]) in lights.iter().enumerate() {
+                assert!(clusters.lookup_3d(x, y, z).contains(&(i as u32)));
+            }
+        }
+        assert_eq!(Layout::for_view(true, false, true), Layout::new(true, false));
+        assert_eq!(Layout::for_view(false, true, true), Layout::new(false, true));
     }
     #[test]
     fn a_wide_field_of_lamps_gives_short_lists_and_a_crowd_of_large_ones_loses_none() {

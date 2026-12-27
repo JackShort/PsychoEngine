@@ -25,6 +25,7 @@ Meridian Capital District at `22f5bb33d`, still applicable on `2dad96a7f`. The c
 - Reproduce with the 150 lamps from `levels_keep_lists_short_where_the_fixed_grid_overflowed` in `crates/render/src/lighting/clusters.rs`. Build the compact layout around the origin and inspect `overflow`, `omitted` and the lookup at the far end of the street. In game check `shading.lightClusters` while crossing the city.
 - The standard profile has an extra grid level and avoids the cutoff on this map. It also changes mesh detail and memory use. At 1280 × 800 that change alone to the preset brought this flight to 40.6 FPS on the test machine.
 - Let a compact scene request wider coverage independently in `crates/render/src/render.rs`. Check the street and dense cells, default and disabled paths, and both native and Chrome with the original geometry and a moving camera. Verify local lights, memory, frame times and the on-screen result.
+- Local fix verified on M3 Max. With `extendedLightGrid` enabled, the final frame after two laps had no rejected assignments on native Metal or Chrome WebGPU. Both reached 60 simulation ticks/s. The slowest rolling 60 frames reached 89.02 and 63.72 FPS respectively at 1280 × 800. The render tests (37) and web graphics tests (6) passed. The compact defaults, disabled grid and standard grid keep their previous layouts.
 
 ### Glossy reflections
 

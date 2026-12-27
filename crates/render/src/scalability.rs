@@ -191,6 +191,7 @@ pub struct GraphicsSettings {
     pub depth_of_field: Toggle,
     pub outer_sun_cascade: Toggle,
     pub distant_caster_lod: Toggle,
+    pub extended_light_grid: Toggle,
     pub tsr_sharpening: Toggle,
 }
 
@@ -251,6 +252,7 @@ impl GraphicsSettings {
                 "depthOfField" => next.depth_of_field = parse_toggle("depthOfField", value)?,
                 "outerSunCascade" => next.outer_sun_cascade = parse_toggle("outerSunCascade", value)?,
                 "distantCasterLod" => next.distant_caster_lod = parse_toggle("distantCasterLod", value)?,
+                "extendedLightGrid" => next.extended_light_grid = parse_toggle("extendedLightGrid", value)?,
                 "tsrSharpening" => next.tsr_sharpening = parse_toggle("tsrSharpening", value)?,
                 other => return Err(format!("Unknown graphics setting {other}")),
             }
@@ -298,6 +300,9 @@ impl GraphicsSettings {
         if let Some(v) = obj.get("distantCasterLod").and_then(Value::as_str).and_then(Toggle::parse) {
             out.distant_caster_lod = v;
         }
+        if let Some(v) = obj.get("extendedLightGrid").and_then(Value::as_str).and_then(Toggle::parse) {
+            out.extended_light_grid = v;
+        }
         if let Some(v) = obj.get("tsrSharpening").and_then(Value::as_str).and_then(Toggle::parse) {
             out.tsr_sharpening = v;
         }
@@ -343,6 +348,9 @@ impl GraphicsSettings {
         if self.distant_caster_lod != Toggle::Auto {
             map.insert("distantCasterLod".into(), json!(self.distant_caster_lod.name()));
         }
+        if self.extended_light_grid != Toggle::Auto {
+            map.insert("extendedLightGrid".into(), json!(self.extended_light_grid.name()));
+        }
         if self.tsr_sharpening != Toggle::Auto {
             map.insert("tsrSharpening".into(), json!(self.tsr_sharpening.name()));
         }
@@ -363,6 +371,7 @@ impl GraphicsSettings {
             "depthOfField": self.depth_of_field.name(),
             "outerSunCascade": self.outer_sun_cascade.name(),
             "distantCasterLod": self.distant_caster_lod.name(),
+            "extendedLightGrid": self.extended_light_grid.name(),
             "tsrSharpening": self.tsr_sharpening.name(),
             "customized": !self.is_auto(),
         })
@@ -382,6 +391,7 @@ impl GraphicsSettings {
             "depthOfField": TOGGLE_MODES,
             "outerSunCascade": TOGGLE_MODES,
             "distantCasterLod": TOGGLE_MODES,
+            "extendedLightGrid": TOGGLE_MODES,
             "tsrSharpening": TOGGLE_MODES,
         })
     }
@@ -535,6 +545,9 @@ impl GraphicsSettings {
         if let Some(v) = self.distant_caster_lod.as_bool() {
             shading.insert("distantCasterLod".into(), json!(v));
         }
+        if let Some(v) = self.extended_light_grid.as_bool() {
+            shading.insert("extendedLightGrid".into(), json!(v));
+        }
         if let Some(v) = self.tsr_sharpening.as_bool() {
             shading.insert("tsrSharpening".into(), json!(v));
         }
@@ -567,6 +580,23 @@ mod tests {
         let compiled = g.compile(Some(&relief));
         assert_eq!(compiled.shading, Some(relief));
         assert_eq!(compiled.cluster_error_scale, None);
+    }
+
+    #[test]
+    fn extended_light_grid_is_independent_of_scene_detail() {
+        let mut g = GraphicsSettings::default();
+        g.apply_patch(&json!({"extendedLightGrid":true})).unwrap();
+        let stored = g.to_stored().unwrap();
+        assert_eq!(GraphicsSettings::from_stored(&stored), g);
+        assert_eq!(g.model()["extendedLightGrid"], "on");
+        let compiled = g.compile(None);
+        assert_eq!(compiled.cluster_error_scale, None);
+        let mut request: Overrides = serde_json::from_value(compiled.shading.unwrap()).unwrap();
+        assert!(Quality::new(true, false, &request, 720.).extended_light_grid);
+        request.light_clusters = Some(false);
+        assert!(!Quality::new(true, false, &request, 720.).extended_light_grid);
+        g.apply_patch(&json!({"extendedLightGrid":"auto"})).unwrap();
+        assert!(g.is_auto());
     }
 
     #[test]

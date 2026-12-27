@@ -125,6 +125,7 @@ pub struct Overrides {
     /// Independently choose the 1,024 m sun layer when distant shadows are active.
     pub outer_sun_cascade: Option<bool>,
     pub distant_caster_lod: Option<bool>,
+    pub extended_light_grid: Option<bool>,
     pub refraction: Option<bool>,
     pub decals: Option<bool>,
     pub subsurface: Option<bool>,
@@ -172,6 +173,8 @@ pub struct Quality {
     pub cascades: crate::cascades::Plan,
     /// Match conventional mesh detail to distant sun texels during play.
     pub distant_caster_lod: bool,
+    /// Use three height-stratified levels for a large compact scene.
+    pub extended_light_grid: bool,
     /// Scene taps per pixel of rough glass, smallest thickness in metres, how
     /// far half of the light may spread as a fraction of the frame height,
     /// largest thickness.
@@ -308,6 +311,7 @@ impl Quality {
         }
         cascades.detail = features & SUN_DETAIL != 0;
         Self {
+            extended_light_grid: compact && features & LIGHT_CLUSTERS != 0 && request.extended_light_grid == Some(true),
             distant_caster_lod: !offline && cascades.distant > 0 && request.distant_caster_lod == Some(true),
             cascades,
             features,
@@ -384,6 +388,8 @@ impl Quality {
             "localShadowMaps":{"enabled":self.has(LOCAL_MAPS),"appliesTo":"lights with shadow map; proxies when off"},
             "lightProfiles":{"enabled":self.has(LIGHT_PROFILES),"taps":if self.has(LIGHT_PROFILES){1}else{0},
                 "appliesTo":"spot lights with a photometric or projected profile; the plain cone when off"},
+            "extendedLightGrid":{"enabled":self.extended_light_grid,
+                "appliesTo":"compact local lights across three levels with height slices"},
             "distantCasterLod":{"enabled":self.distant_caster_lod,
                 "appliesTo":"opaque conventional geometry on distant sun layers during play"},
             "sunDetail":{"enabled":self.has(SUN_DETAIL),"widthM":crate::cascades::DETAIL_WIDTH,

@@ -2396,7 +2396,7 @@ pub fn draw_beside(&mut self,game:&Game,options:&str,meanwhile:&mut dyn FnMut())
           Some(o)=>o.compile(camera.fov.clamp(5.,155.),resolve_height).map_err(err)?,
           None=>Vec4::ZERO,
       };
-      self.steady.transport.layout=crate::lighting::clusters::Layout::new(self.compact,quality.has(quality::LIGHT_CLUSTERS));
+      self.steady.transport.layout=crate::lighting::clusters::Layout::for_view(self.compact,quality.has(quality::LIGHT_CLUSTERS),quality.extended_light_grid);
       if !offline && let Some(output)=&self.output{self.output_mode.refresh(output);}
       let mut display_params=grade.compile().with_headroom(if offline{0.}else{self.output_mode.headroom(stereo)}).params;
       if offline{display_params[4].z=0.;}

@@ -74,21 +74,22 @@ Occlusion sees only what the depth buffer holds. Geometry behind the camera, out
 
 A level may place any number of local lights. One picture shows up to 1,024 of them. When more shine, the renderer picks those that look largest from the camera (distance against radius), dims the last of them so none goes out at once, and keeps eight rows for a film. A light keeps its row while it shows, so its shadow maps stay. `cellLights.sharedWithoutRoom` in the frame report counts the lights that wait. A light that a glowing mesh names (`emissive`) must be among the first 255 and always shows.
 
-Lights are found through three nested grids around the camera focus. On the standard and film profiles, each level is a **3D height-stratified froxel grid** of `16 × 4 × 16` cells (four vertical height bands per level) so lamps on different floors of a multi-storey interior no longer share a single column or steal each other's light slots. The compact profile and draws with `lightClusters: false` keep 2D vertical columns (`heightSlices = 1`) for backward compatibility.
+On a compact city map set `graphics.extendedLightGrid` to `"on"` to cover 2,048 m and keep separate light lists for different heights. The equivalent shading override is `extendedLightGrid: true`. It leaves geometry and shadow settings alone. On compact, `"auto"` and `"off"` use the original two levels of vertical columns. Standard and film draws already use three levels with height slices. Setting `lightClusters: false` always selects the fixed grid.
 
-| Level | XZ cell | Y slice (3D) | XZ extent | Y span (3D) | Profiles |
-| --- | --- | --- | --- | --- | --- |
-| 0 | 8 m | 4 m | 128 m | 16 m | compact (2D), standard (3D), film (3D) |
-| 1 | 32 m | 16 m | 512 m | 64 m | compact (2D), standard (3D), film (3D) |
-| 2 | 128 m | 64 m | 2,048 m | 256 m | standard (3D), film (3D) |
+| Light grid | Widths in metres | Most cells per level (X × Y × Z) | Lights per cell |
+| --- | --- | --- | --- |
+| Fixed | 128 | 16 × 1 × 16 | 8 |
+| Compact | 128, 512 | 16 × 1 × 16 | 16 |
+| Extended compact | 128, 512, 2,048 | 32 × 4 × 32 | 64 |
+| Standard or film | 128, 512, 2,048 | 64 × 4 × 64 | 255 |
 
-A shaded point reads the finest level that contains it (in XZ and, when stratified, Y), then loops over that froxel's list. Surface shading, indirect probe updates, local reflections and lamp scattering in air all use the same lists, so a lamp is not required to be on screen. Each level's XZ and Y origins snap to its own cell sizes, and lights wholly contained in a finer level skip coarser levels completely. The lists rebuild only when the focus crosses a cell boundary or a light changes.
+A shaded point reads the finest level containing it. Each level follows the camera focus in steps of 8, 32 or 128 m horizontally. In a 3D grid the four height slices on each level are 4, 16 or 64 m tall respectively. For dense scenes the renderer can double a level's horizontal cell size until it reaches 16 cells across. Surface lighting, probe updates, local reflections and lamp scattering in air share the lists. A lamp can light a visible surface from off screen.
 
-A froxel keeps the first 64 lights that overlap it in the standard and film profiles and the first 16 in the compact profile, in light-list order. The earlier grid kept eight lights per 8 m cell inside one 128 m square and pushed everything beyond that square into its edge cells, where a street of lamps soon ran out of slots. The widest level still saturates to its edge cells in XZ and Y, so a light beyond every level reaches the points beside it.
+A lamp wholly within a finer level can skip the coarser ones. Lamps beyond the last level share its edge cells. In a full cell the live renderer favors lights with higher power divided by squared distance to the cell center. If distant lights disappear, inspect the overflow report while moving the focus. A larger grid takes longer to build but may shorten the light list for a pixel.
 
 In crowded froxels with more than two active proxy-shadowed lights on interactive standard opaque surfaces, `main.wgsl::lamp_light` upgrades proxy shadow evaluation to **stochastic two-reservoir importance sampling (RIS)**: lights are ranked by unshadowed contribution (`power × attenuation × NdotL`) using spatio-temporal blue-noise/PCG jitter and at most two candidates trace full triangle-BVH / hardware ray-query shadows per pixel with unbiased `1 / pdf` weighting. Unshadowed and shadow-mapped lights in the same cell evaluate deterministically, and diagnostic views (`lampIrradiance`), offline film, compact, skin, and hair stay deterministic.
 
-`renderer.report().lighting.lightClusters` gives levels, `heightSlices`, `heightSliceSizesM`, `cellSizesM`, `stochasticManyLightRis`, the number of list entries, the largest cell and `overflow`. During overflow, `partialLightSlots` and `omittedLightSlots` list zero-based light indices that lost some or all of their cells. `lightOverflow` and the plugin light statuses now describe these cells. The 3D froxel cluster buffer takes 396 KiB of GPU memory and the light buffer 16 KiB.
+`shading.lightClusters` gives levels, `heightSlices`, `heightSliceSizesM`, `cellSizesM`, `stochasticManyLightRis`, the number of list entries, the largest cell and `overflow`. During overflow, `partialLightSlots` and `omittedLightSlots` list zero-based light indices that lost some or all of their cells. `lightOverflow` and the plugin light statuses now describe these cells. The 3D froxel cluster buffer takes 1,216 KiB of GPU memory and the light buffer 64 KiB.
 
 Clusters add no pass. Their cost is the extra lamps that each pixel evaluates inside the forward, indirect and composite passes. To measure it, draw the same frame with `shading: {lightClusters: false}`, which restores the earlier 2D fixed grid: one level, eight lights per cell and the first 64 lights. Compare `forwardMs` in `shading.lightClusters.timing`, or the forward pass in the public trace.
 

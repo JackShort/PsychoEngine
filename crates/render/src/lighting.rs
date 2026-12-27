@@ -848,7 +848,7 @@ impl Transport{
     q.write(&self.tiles,0,bytemuck::cast_slice(&cells));
     let reach:Vec<[f32;4]>=lights.iter().map(|l|{let [x,y,z,r]=l.pos_radius;[x,y,z,if l.color_watts[3]!=0.{r}else{0.}]}).collect();
     let powers:Vec<f32>=lights.iter().map(clusters::light_power).collect();
-    let y_slices=if !self.compact&&self.layout.levels>=clusters::LEVELS{clusters::Y_SLICES}else{1};
+    let y_slices=self.layout.height_slices();
     self.clusters.build_3d_weighted(self.layout,self.cluster_focus,y_slices,&reach,&powers);
     q.write_late(&self.cluster_words,0,bytemuck::cast_slice(&self.clusters.words));
     // Clear stale records when the list shrinks. A gpu.scene reader is
@@ -903,7 +903,7 @@ impl Transport{
         q.write(&self.cluster_words,(relief::FIRST+part.offset)as u64*4,bytemuck::cast_slice(&part.values));
     }
     let tile_origin=[(focus.x/8.).round()*8.,(focus.z/8.).round()*8.];
-    let y_slices=if !self.compact&&self.layout.levels>=clusters::LEVELS{clusters::Y_SLICES}else{1};
+    let y_slices=self.layout.height_slices();
     let tiles_shifted=tile_origin!=self.tile_origin||!self.clusters.fits(self.layout,[focus.x,focus.y,focus.z],y_slices);
     self.tile_origin=tile_origin;
     self.cluster_focus=[focus.x,focus.y,focus.z];

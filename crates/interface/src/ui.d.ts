@@ -42,6 +42,7 @@ interface GraphicsSettingsState {
   depthOfField: ToggleSetting
   outerSunCascade: ToggleSetting
   distantCasterLod: ToggleSetting
+  extendedLightGrid: ToggleSetting
   tsrSharpening: ToggleSetting
   customized: boolean
 }
@@ -57,6 +58,7 @@ interface GraphicsSettingsPatch {
   depthOfField?: ToggleSetting | boolean
   outerSunCascade?: ToggleSetting | boolean
   distantCasterLod?: ToggleSetting | boolean
+  extendedLightGrid?: ToggleSetting | boolean
   tsrSharpening?: ToggleSetting | boolean
   reset?: boolean
 }

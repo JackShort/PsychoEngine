@@ -16,10 +16,11 @@ export const GRAPHICS_OPTIONS=Object.freeze({
   depthOfField:Object.freeze(['auto','off','on']),
   outerSunCascade:Object.freeze(['auto','off','on']),
   distantCasterLod:Object.freeze(['auto','off','on']),
+  extendedLightGrid:Object.freeze(['auto','off','on']),
   tsrSharpening:Object.freeze(['auto','off','on']),
 })
 const GRAPHICS_KEYS=Object.freeze(Object.keys(GRAPHICS_OPTIONS))
-const TOGGLE_KEYS=new Set(['bloom','motionBlur','depthOfField','outerSunCascade','distantCasterLod','tsrSharpening'])
+const TOGGLE_KEYS=new Set(['bloom','motionBlur','depthOfField','outerSunCascade','distantCasterLod','extendedLightGrid','tsrSharpening'])
 export class GraphicsSettings {
   constructor(initial=null){
     this.reset()
