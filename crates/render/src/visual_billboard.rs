@@ -32,7 +32,23 @@ impl Facing {
     }
 
     pub(super) fn place(&self, pose: &mut Presentation, b: Billboard) {
-        let rotation = self.rotation * Quat::from_rotation_z(b.roll);
+        let rotation = if let Some(axis) = b.axis {
+            let y = Vec3::from_array(axis).normalize_or(Vec3::Y);
+            // End-on, use the camera's right vector projected onto the
+            // cross section. No fixed world axis is safe for an orbit.
+            let side = y.cross(self.back);
+            let x = if side.length_squared() > 1e-10 {
+                side.normalize()
+            } else {
+                let right = self.rotation * Vec3::X;
+                (right - y * right.dot(y))
+                    .try_normalize()
+                    .unwrap_or_else(|| y.any_orthonormal_vector())
+            };
+            Quat::from_mat3(&Mat3::from_cols(x, y, x.cross(y)))
+        } else {
+            self.rotation * Quat::from_rotation_z(b.roll)
+        };
         let mut scale = Vec3::from_array(pose.scale);
         let mut point = Vec3::from_array(pose.translation);
         let to_eye = self.eye - point;
@@ -44,7 +60,14 @@ impl Facing {
         };
         // Keep the ground clearance constant when the viewing angle changes.
         // When looking along the horizon, cap the lift. Never cross the eye.
-        let lift = |d: f32| (d / towards.y.abs().max(0.3)).min(0.45 * distance);
+        // A directional card needs clearance along the view ray, independent
+        // of altitude. Ground-anchored cards retain the vertical convention.
+        let divisor = if b.axis.is_some() {
+            1.
+        } else {
+            towards.y.abs().max(0.3)
+        };
+        let lift = |d: f32| (d / divisor).min(0.45 * distance);
         let pull = lift(b.clearance);
         point += towards * pull;
         if self.perspective && distance > 0. {
@@ -82,6 +105,7 @@ mod tests {
             sort_center: 0.5,
             sort_clearance: Some(0.),
             roll: 0.25,
+            axis: None,
         };
         Facing::from_view(&view).place(&mut pose, style);
         pose
@@ -115,6 +139,58 @@ mod tests {
                 (a.sort_offset + point(0.5).distance(eye) - p.distance(eye) - 1.).abs() < 0.0001
             );
             assert!((q * Vec3::Z).dot(eye.normalize()) > 0.99999);
+        }
+    }
+
+    #[test]
+    fn axial_billboard_retains_barrel_and_depth_during_orbit() {
+        let p = Vec3::ZERO;
+        let axis = vec3(2., 1., 0.);
+        let y = axis.normalize();
+        for eye in [
+            axis * 20.,
+            -axis * 20.,
+            vec3(11., 2., -8.),
+            vec3(-1., 0., 0.),
+        ] {
+            let clip =
+                Mat4::perspective_rh(1., 1.5, 0.1, 1000.) * Mat4::look_at_rh(eye, p, Vec3::Y);
+            let v = View {
+                eye,
+                clip,
+                px: 100.,
+                compact: false,
+            };
+            let mut pose = Presentation {
+                translation: p.to_array(),
+                scale: [4., 6., 4.],
+                sort_offset: 2.,
+                ..Default::default()
+            };
+            let b = Billboard {
+                axis: Some(axis.to_array()),
+                anchor: 0.25,
+                clearance: 2.,
+                sort_clearance: Some(1.),
+                sort_center: 0.5,
+                ..Default::default()
+            };
+            Facing::from_view(&v).place(&mut pose, b);
+            let q = Quat::from_array(pose.rotation);
+            assert!(q.is_normalized() && (q * Vec3::Y).dot(y) > 0.99999);
+            assert!((q * Vec3::Z).dot(eye.normalize()) > -1e-5);
+            let at = |t| Vec3::from_array(pose.translation) + y * (pose.scale[1] * t);
+            let dist = eye.length();
+            let cap = 0.45 * dist;
+            assert!((at(b.anchor).distance(eye) - (dist - cap.min(2.))).abs() < 1e-4);
+            assert!(
+                (pose.sort_offset + at(b.sort_center).distance(eye) - (2. + dist - cap.min(1.)))
+                    .abs()
+                    < 1e-4
+            );
+            let project = |p| clip.project_point3(p).truncate();
+            assert!(project(at(0.25)).distance(project(p)) < 1e-4);
+            assert!(project(at(0.35)).distance(project(p + 0.6 * y)) < 1e-4);
         }
     }
 

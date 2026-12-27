@@ -594,6 +594,11 @@ pub struct Window {
 }
 /// How many of the first `n` births get one of the `slots` that `period` births share.
 fn admitted(n: u32, slots: u32, period: u32) -> u32 {
+    // No thinning. Avoid two integer divisions per endpoint, including
+    // a software 64-bit divide on players without a native one.
+    if slots == period {
+        return n;
+    }
     let rest = u64::from(n % period) * u64::from(slots);
     n / period * slots + rest.div_ceil(u64::from(period)) as u32
 }
@@ -1074,6 +1079,13 @@ impl EmitterTrail {
     pub fn live_birth_range(&self, now_seconds: f64, config: &Config) -> (u32, u32) {
         if self.samples.len() < 2 {
             return (0, 0);
+        }
+        // A spent trail retains an anchor and the latest pose, both at
+        // the same cumulative ordinal. Rate zero alone says nothing about
+        // particles still in flight. Compare the retained span instead.
+        let first = self.samples[0].births;
+        if first == self.samples[self.samples.len() - 1].births {
+            return (first, first);
         }
         let end = self.births_at_or_before(now_seconds);
         let expired = self.births_at_or_before(now_seconds - f64::from(config.lifetime));
@@ -1924,6 +1936,32 @@ mod tests {
     }
 
     #[test]
+    fn spent_trail_preserves_the_ordinal_and_a_new_burst_after_idle() {
+        let c = Config { space: Space::World, lifetime: 0.2, burst: 8, capacity: 3, ..Default::default() };
+        let mut trail = EmitterTrail::default();
+        let q = [0., 0., 0., 1.];
+        for tick in 0..=90 {
+            let rate = if tick == 1 || tick == 90 { 60. } else { 0. };
+            trail.record(tick, [1.; 3], q, [1.; 3], q, rate, Scale::default(), [1.; 3], 1., true, &c);
+            for alpha in [0., 0.5, 1.] {
+                let now = trail_seconds(tick, alpha);
+                let end = trail.births_at_or_before(now);
+                let first = trail.births_at_or_before(now - f64::from(c.lifetime)).min(end);
+                let w = trail.window(now, &c);
+                assert_eq!((w.births, w.requested), (end, end - first));
+                if tick == 2 {
+                    assert!(w.active > 0, "the rate cut must not cull a live burst");
+                }
+                if tick == 89 {
+                    assert_eq!((w.births, w.active, w.admitted), (9, 0, 9));
+                }
+            }
+        }
+        assert_eq!(trail.total_births, 18);
+        assert_eq!(admitted(u32::MAX, 7, 7), u32::MAX);
+    }
+
+    #[test]
     fn trail_pairing_keeps_mount_order_distinct_from_id_order() {
         let emitter = |rate| json!({
             "kind":"smoke","color":"#ffffff","rate":rate,
@@ -1937,6 +1975,8 @@ mod tests {
         ]);
         let specs = &run.nav.stage.as_ref().unwrap().emitters;
         assert_eq!(specs.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["a", "z", "mover"]);
+        let rows = crate::arcade::EmitterSpec::recording_order(specs);
+        assert_eq!(rows.map(|s| s.id.as_str()).collect::<Vec<_>>(), ["a", "mover", "z"]);
         run.advance(3).unwrap();
         let trails = &run.state.play.as_ref().unwrap().emitter_trails;
         assert_eq!((trails["a"].total_births, trails["mover"].total_births, trails["z"].total_births), (3, 6, 9));

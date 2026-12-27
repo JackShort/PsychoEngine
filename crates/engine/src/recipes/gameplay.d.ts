@@ -380,7 +380,7 @@ interface ActorChange {
   /** Metres added to the distance by which see-through pieces are sorted. Below 0 the actor draws later, over things that stand nearer. */
   sortOffset?:number,
   /** Draw local XY toward the camera. Anchor and sortCenter are local Y, roll is in radians, clearances in metres. Clear with null. */
-  billboard?:{anchor?:number,roll?:number,clearance?:number,sortCenter?:number,sortClearance?:number}|null,
+  billboard?:{axis?:Vec3,anchor?:number,roll?:number,clearance?:number,sortCenter?:number,sortClearance?:number}|null,
   roughness?:number|null, metallic?:number|null, wetness?:number|null, wetnessDirect?:boolean|null, layerBlend?:number|null, layerBlendOffset?:number|null,
   materials?:Record<string,MaterialOverride|null>,
   velocity?:Vec3, angularVelocity?:Vec3, impulse?:Vec3, force?:Vec3, torque?:Vec3, actions?:BodyAction[]

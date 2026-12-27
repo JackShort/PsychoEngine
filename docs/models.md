@@ -110,6 +110,8 @@ return {actors:{cloud:{
 
 All fields are optional. An empty object centres the local origin at the actor’s position. `roll` turns about the viewing axis in radians. `anchor` places that local Y coordinate at the attachment. `clearance` pulls the card toward the camera to clear that many vertical metres. The renderer caps the pull near the horizon and at 45% of the eye distance, and scales perspective cards to preserve their apparent size. These fields default to zero.
 
+For a muzzle flash, set `billboard:{axis:[3,0,1],anchor:0.2,clearance:0.5}`. The renderer aligns local Y with this nonzero world direction and turns the card around it to face the camera. Omit `roll` or use zero with an axis. Both clearances now measure metres toward the camera along the viewing ray. The anchor stays on the same pixel when the camera moves. Looking straight down the axis shows the edge of the card.
+
 For a translucent card whose centre moves as it expands, set `sortClearance` to sort about the attachment with that much clearance. Give `sortCenter` the local Y of the mesh centre (default 0). `sortOffset` still applies. Omit `sortClearance` to sort about the actual centre. Anchor, centre and roll range from −100 to 100. Both clearances range from 0 to 10,000 metres.
 
 ## Import local and licensed assets

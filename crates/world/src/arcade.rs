@@ -113,6 +113,9 @@ pub struct RenderTargetChange{
 #[derive(Debug, Default, Clone, Copy, Serialize, Deserialize, PartialEq)]
 #[serde(default, rename_all="camelCase", deny_unknown_fields)]
 pub struct Billboard {
+    /// Fixed local Y direction in world space, for example along a discharge.
+    #[serde(skip_serializing_if="Option::is_none")]
+    pub axis: Option<[f32; 3]>,
     pub anchor: f32,
     pub roll: f32,
     pub clearance: f32,
@@ -122,7 +125,10 @@ pub struct Billboard {
 }
 impl Billboard {
     fn valid(self) -> bool {
-        self.anchor.abs() <= 100. && self.roll.abs() <= 100. && self.sort_center.abs() <= 100.
+        self.axis.is_none_or(|[x,y,z]| {
+            let n=x*x+y*y+z*z;
+            n.is_finite() && n > 1e-12 && self.roll == 0.
+        }) && self.anchor.abs() <= 100. && self.roll.abs() <= 100. && self.sort_center.abs() <= 100.
             && (0. ..=10000.).contains(&self.clearance)
             && self.sort_clearance.is_none_or(|d| (0. ..=10000.).contains(&d))
     }
@@ -502,7 +508,8 @@ impl<'a,F:FnMut(&str)->Option<&'a Presentation>> Mounts<'a,F>{
 #[derive(Clone,Copy)]
 struct Emitted{pos:[f32;3],rot:[f32;4],prev_pos:[f32;3],prev_rot:[f32;4],rate:f32,scale:crate::particles::Scale,color:[f32;3],opacity:f32,visible:bool}
 impl Emitted{
-    fn of(spec:&EmitterSpec,(pose,prev,member):Mount<'_>,enabled:impl FnOnce(&str)->bool,trail:&crate::particles::EmitterTrail)->Self{
+    fn of<'p>(spec:&EmitterSpec,(pose,prev,member):Mount<'p>,enabled:impl FnOnce(&str)->bool,
+        trail:&crate::particles::EmitterTrail,last_color:&mut Option<(&'p str,[f32;3])>)->Self{
         use crate::particles::Scale;
         let Some(actor)=&spec.mount_actor else{
             return Self{pos:spec.static_pos,rot:spec.static_rot,prev_pos:spec.static_pos,prev_rot:spec.static_rot,rate:spec.base_rate,scale:Scale::default(),
@@ -524,7 +531,19 @@ impl Emitted{
             (place(pose),place(prev))
         };
         let (rate,scale,base)=match &pose.emitter{
-            Some(em) if spec.direct=>(em.rate,Scale{size:em.size,speed:em.speed},hex_to_linear(&em.color)),
+            Some(em) if spec.direct=>{
+                // Pool neighbours usually share a pigment. Compare the current
+                // setting, not its authored default or last tick's appearance.
+                let base=match *last_color{
+                    Some((key,color)) if key==em.color.as_str()=>color,
+                    _=>{
+                        let color=hex_to_linear(&em.color);
+                        *last_color=Some((em.color.as_str(),color));
+                        color
+                    }
+                };
+                (em.rate,Scale{size:em.size,speed:em.speed},base)
+            },
             _=>(spec.base_rate,Scale::default(),spec.base_linear_color),
         };
         let color=std::array::from_fn(|i|base[i]*pose.tint[i]*pose.emission);
@@ -536,6 +555,20 @@ impl Emitted{
     }
 }
 impl EmitterSpec{
+    // Stages keep the unmounted sites first, then all mounts in actor order.
+    // Interleave the two sorted runs when pairing with the trail map. A pool
+    // of direct actors and a few static fires then need no secondary index.
+    // Never reorder mounts relative to one another. Child IDs may still be
+    // out of sequence and use the same indexed fallback as restored maps.
+    pub(crate) fn recording_order(specs:&[Self])->impl Iterator<Item=&Self>{
+        let (fixed,mounted)=specs.split_at(specs.partition_point(|s|s.mount_actor.is_none()));
+        let (mut a,mut b)=(fixed.iter().peekable(),mounted.iter().peekable());
+        std::iter::from_fn(move||match (a.peek(),b.peek()){
+            (Some(l),Some(r)) if l.id<=r.id=>a.next(),
+            (_,Some(_))=>b.next(),
+            _=>a.next(),
+        })
+    }
     pub(crate) fn list(terrain:&Terrain,cast:&Cast)->Vec<Self>{
         let entities=cast.entities;
         let simulated=|e:&Entity|e.components.emitter.as_ref().is_some_and(|em|em.simulation.is_some());
@@ -1396,13 +1429,13 @@ impl Arcade{
             let mut rest=Vec::new();
             let mut new=Vec::new();
             let mut next=0;
-            for spec in &stage.emitters{
+            for spec in EmitterSpec::recording_order(&stage.emitters){
                 if spec.config.space==Space::Local{local.push(spec);continue}
                 if let Some((_,trail))=ordered.next_if(|(id,_)|**id==spec.id){
                     jobs.push((spec,trail));
                     continue
                 }
-                // Children and unmounted emitters can interrupt the order of IDs.
+                // Children and missing or extra rows can interrupt the order of IDs.
                 // Index only the remaining trails and seek once per ordered run.
                 if rest.is_empty(){rest=ordered.by_ref().map(|(id,t)|(id,Some(t))).collect();}
                 if rest.get(next).is_none_or(|(id,_)|**id!=spec.id){
@@ -1439,9 +1472,10 @@ impl Arcade{
                 while bodies.next_if(|(key,_)|*key<id).is_some(){}
                 bodies.peek().is_none_or(|&(key,body)|key!=id||body.enabled)
             };
+            let mut last_color=None;
             for &mut (spec,ref mut trail) in jobs.iter_mut(){
                 let mount=mounts.of(spec);
-                let now=Emitted::of(spec,mount,&mut enabled,trail);
+                let now=Emitted::of(spec,mount,&mut enabled,trail,&mut last_color);
                 // Hidden emitters keep emitting for the renderer. Destroyed ones take
                 // their particles with them. Follow a copy from the first difference.
                 let differs=if mount.2{!now.visible&&now.rate>0.}else{trail.samples.first().is_some_and(|s|s.births<trail.total_births)};
@@ -3041,7 +3075,7 @@ mod tests{
  }
  #[test]fn a_billboard_preserves_the_simulated_pose_and_clears_explicitly(){
     let mut r=start(r#"return {step(f){
-        if(f.tick===1)return {actors:{mover:{translation:[2,3,4],billboard:{anchor:.2,clearance:2,roll:-.3,sortCenter:.5,sortClearance:3}}}}
+        if(f.tick===1)return {actors:{mover:{translation:[2,3,4],billboard:{axis:[0,2,1],anchor:.2,clearance:2,sortCenter:.5,sortClearance:3}}}}
         if(f.tick===2)return {actors:{mover:{scale:[2,2,2]}}}
         return {actors:{mover:{billboard:null}}}
     }}"#);
@@ -3049,11 +3083,12 @@ mod tests{
     let pose=r.state.presentation("mover",0.5).unwrap();
     assert_eq!(pose.translation,[2.,3.,4.]);
     assert_eq!(pose.billboard.unwrap().sort_clearance,Some(3.));
+    assert_eq!(pose.billboard.unwrap().axis,Some([0.,2.,1.]));
     let saved=serde_json::to_string(&pose).unwrap();
     assert_eq!(serde_json::from_str::<Presentation>(&saved).unwrap(),pose);
     r.step().unwrap();
     assert!(!serde_json::to_string(&r.state.presentation("mover",1.).unwrap()).unwrap().contains("billboard"));
-    for bad in ["{clearance:-1}","{roll:101}","{sortClearance:99999}","{anchor:500}","{foo:1}","true"]{
+    for bad in ["{axis:[0,0,0]}","{axis:[0,1]}","{axis:[2,1,3],roll:.2}","{clearance:-1}","{roll:101}","{sortClearance:99999}","{anchor:500}","{foo:1}","true"]{
         assert!(start(&format!("return {{step(f){{return {{actors:{{mover:{{billboard:{bad}}}}}}}}}}}")).step().is_err(),"{bad}");
     }
  }

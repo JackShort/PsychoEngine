@@ -579,6 +579,23 @@ fn inputs<'a>(
 }
 
 impl Site {
+    /// An empty world-space span contributes no draw block. Keep the same
+    /// reporting and actor overrides as appearance(), without converting
+    /// colours or interpolating poses that the GPU will never read.
+    fn dormant(&mut self, row: Inputs<'_>, enabled: bool, now: f64) -> bool {
+        let (Some(trail), Some(p), None) = (row.trail, row.current, row.previous) else {
+            return false;
+        };
+        if p.staged.is_some() || trail.samples.first().is_some_and(|a| a.births != trail.total_births) {
+            return false;
+        }
+        self.settings(Some(p));
+        self.enabled = enabled && !row.disabled && p.visible;
+        self.window = trail.window(now, self.source.simulation.as_ref().unwrap());
+        self.trail_samples = trail.samples.len();
+        true
+    }
+
     fn settings(&mut self, pose: Option<&world::Presentation>) -> Scale {
         let mut scale = Scale::default();
         if let Some(e) = pose.and_then(|p| p.emitter.as_ref()) {
@@ -750,6 +767,19 @@ fn authored(
     })
 }
 impl Births {
+    /// No new births to transfer and no previous transfer to retry. The
+    /// simulation still steps its live slots, including ribbons and sparks.
+    fn caught_up(&mut self, row: Inputs<'_>, at: f64) -> bool {
+        if self.clear || self.life != row.life || !self.pending.is_empty()
+            || !row.trail.is_some_and(|trail| self.taken == Some(trail.total_births))
+        {
+            return false;
+        }
+        self.source = Source::Trail;
+        self.at = at;
+        true
+    }
+
     /// Births the simulation recorded since the last call. The first call takes up every particle
     /// still alive, so a loaded save or a new renderer shows what is in flight. The trail counts
     /// every tick, so a pulse that rises and falls between two presented frames is kept.
@@ -1545,6 +1575,9 @@ impl Simulation {
         // 1. Stateless analytic emitters.
         for (i, site) in self.sites.iter_mut().enumerate() {
             let row = rows.get(i).copied().unwrap_or_default();
+            if site.dormant(row, enabled, trail_time) {
+                continue;
+            }
             let (pos, color, opacity, scale) = site.appearance(state, alpha, enabled, row);
             let c = site.source.simulation.as_ref().unwrap();
             site.trail_samples = 0;
@@ -1711,7 +1744,34 @@ impl Simulation {
                 s.at = pos;
                 let local = c.space == world::particles::Space::Local;
                 let carry = if local { pos - s.left.unwrap_or(pos) } else { shift };
+                // Even quiet sites retain their sprite slots in the same
+                // order. Keep diagnostics, shifts and kernel parameters live.
+                let mut finish = |s: &mut StatefulSite, first: u32| {
+                    let births = &s.births;
+                    let live = births.live.len() as u32;
+                    let refused = births.refused.len() as u32;
+                    let total = births.taken.unwrap_or(0);
+                    s.site.window = Window {
+                        first: births.admitted.saturating_sub(live),
+                        active: live,
+                        requested: live + refused,
+                        births: total,
+                        admitted: births.admitted,
+                        dropped: births.dropped,
+                        ..Window::default()
+                    };
+                    if enabled {
+                        self.sheets.include(s.site.sheet, s.sprite_slots);
+                    }
+                    self.packed_stateful[i].update(s, first, self.origin, carry);
+                    first.saturating_add(s.sprite_slots)
+                };
                 let births = &mut s.births;
+                if births.caught_up(row, trail_time) {
+                    births.expire(kernel_now, f64::from(c.lifetime));
+                    running_sprite = finish(s, running_sprite);
+                    continue;
+                }
                 for p in &mut births.pending {
                     p.birth.position += waited;
                 }
@@ -1794,23 +1854,7 @@ impl Simulation {
                         bytemuck::cast_slice(run),
                     );
                 }
-                let live = births.live.len() as u32;
-                let refused = births.refused.len() as u32;
-                let total = births.taken.unwrap_or(0);
-                s.site.window = Window {
-                    first: births.admitted.saturating_sub(live),
-                    active: live,
-                    requested: live + refused,
-                    births: total,
-                    admitted: births.admitted,
-                    dropped: births.dropped,
-                    ..Window::default()
-                };
-                if enabled {
-                    self.sheets.include(s.site.sheet, s.sprite_slots);
-                }
-                self.packed_stateful[i].update(s, running_sprite, self.origin, carry);
-                running_sprite = running_sprite.saturating_add(s.sprite_slots);
+                running_sprite = finish(s, running_sprite);
             }
             self.fresh = fresh;
             let sub_sprite_base = running_sprite;
@@ -2318,6 +2362,33 @@ mod tests {
     }
 
     #[test]
+    fn an_idle_kernel_must_not_skip_a_pending_upload_or_a_new_life() {
+        let c = world::particles::Config { space: world::particles::Space::World, gpu_sim: true, ..Default::default() };
+        let mut trail = EmitterTrail::default();
+        let q = Quat::IDENTITY.to_array();
+        trail.record(1, [1.; 3], q, [1.; 3], q, 60., Scale::default(), [1.; 3], 1., true, &c);
+        let row = Inputs { trail: Some(&trail), ..Default::default() };
+        let mut b = Births::default();
+        assert!(!b.caught_up(row, 1.));
+        let mut fresh = Vec::new();
+        b.from_trail(&trail, &c, 1. / 60., 1. / 60., &mut fresh);
+        assert_eq!(fresh.len(), 1);
+        b.place(fresh[0], 0., 1., c.capacity);
+        assert!(!b.caught_up(row, 2.));
+        b.consumed(false);
+        assert!(b.caught_up(row, 3.));
+        assert_eq!(b.at, 3.);
+        assert_eq!(b.live.len(), 1);
+        assert!(!b.caught_up(Inputs { life: 1, ..row }, 4.));
+        assert!(!b.caught_up(Inputs::default(), 4.));
+        b.end(1);
+        assert!(!b.caught_up(Inputs { life: 1, ..row }, 5.));
+        b.consumed(false);
+        trail.record(2, [1.; 3], q, [1.; 3], q, 60., Scale::default(), [1.; 3], 1., true, &c);
+        assert!(!b.caught_up(Inputs { trail: Some(&trail), life: 1, ..Default::default() }, 6.));
+    }
+
+    #[test]
     fn a_caught_up_trail_still_sees_the_next_pulse() {
         let c = world::particles::Config {
             space: world::particles::Space::World, gpu_sim: true,
@@ -2338,6 +2409,51 @@ mod tests {
             assert_eq!(out.len(), n);
         }
         assert_eq!(out.iter().map(|b| b.ordinal).collect::<Vec<_>>(), [0, 1]);
+    }
+
+    #[test]
+    fn empty_analytic_span_preserves_the_hidden_emitters_overrides() {
+        let project = world::fixtures::example();
+        let mut entity = project.scene.entities[0].clone();
+        entity.id = "moving".into();
+        entity.parent = None;
+        let mut site = Site {
+            id: entity.id.clone(),
+            source: world::Emitter {
+                kind: "motes".into(), color: "#ffffff".into(), rate: 0.,
+                simulation: Some(world::particles::Config {
+                    space: world::particles::Space::World, gpu_sim: false, ..Default::default()
+                }),
+            },
+            mount: Mount::new(&project, &entity),
+            position: Vec3::ZERO, seed: 0, sheet: 0, window: Window::default(),
+            enabled: false, trail_samples: 0,
+        };
+        // Analytic sites use the same world overrides when the span
+        // has no births. Retiring the rate alone must not take this path.
+        let p = &world::Presentation {
+            emitter: Some(world::illumination::Emission {
+                color: "#dd8800".into(), rate: 7., size: 2., speed: 3.,
+            }),
+            ..Default::default()
+        };
+        let mut idle = EmitterTrail::default();
+        let q = Quat::IDENTITY.to_array();
+        let c = site.source.simulation.clone().unwrap();
+        for tick in 0..=2 {
+            idle.record(tick, [1.; 3], q, [1.; 3], q, 0., Scale::default(), [1.; 3], 1., true, &c);
+        }
+        let row = Inputs { current: Some(p), trail: Some(&idle), disabled: true, ..Default::default() };
+        site.source.color = "#000000".into();
+        assert!(site.dormant(row, true, 0.03));
+        assert_eq!(site.source.color, "#dd8800");
+        assert_eq!(site.trail_samples, idle.samples.len());
+        assert_eq!(site.window, idle.window(0.03, &c));
+        assert!(!site.enabled);
+        assert!(!site.dormant(Inputs { previous: Some(p), ..row }, true, 0.03));
+        idle.record(3, [1.; 3], q, [1.; 3], q, 60., Scale::default(), [1.; 3], 1., true, &c);
+        idle.record(4, [1.; 3], q, [1.; 3], q, 0., Scale::default(), [1.; 3], 1., true, &c);
+        assert!(!site.dormant(Inputs { current: Some(p), trail: Some(&idle), ..Default::default() }, true, 0.06));
     }
 
     #[test]
