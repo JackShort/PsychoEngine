@@ -251,7 +251,8 @@ impl LampStrips{
 }
 /// Lamps that only one of two lists has. A list in another order has the same.
 /// Beside each lamp of `now` goes the one of `old` that it is the same as.
-fn apart<'a>(old:&'a [Radiance],now:&'a [Radiance],same:impl Fn(&Radiance,&Radiance)->bool)->(Vec<&'a Radiance>,Vec<Option<usize>>){
+/// The third result splits the changed lamps into those that went and those that came.
+fn apart<'a>(old:&'a [Radiance],now:&'a [Radiance],same:impl Fn(&Radiance,&Radiance)->bool)->(Vec<&'a Radiance>,Vec<Option<usize>>,usize){
     let mut left=vec![true;old.len()];
     let index=old.len()>=96&&old.iter().all(|l|l.pos_radius[0].is_finite());
     let mut strips=None;
@@ -277,7 +278,10 @@ fn apart<'a>(old:&'a [Radiance],now:&'a [Radiance],same:impl Fn(&Radiance,&Radia
     }).collect::<Vec<_>>();
     let gone=old.iter().zip(&left).filter(|(_,left)|**left).map(|v|v.0);
     let came=now.iter().zip(&found).filter(|(_,k)|k.is_none()).map(|v|v.0);
-    (gone.chain(came).filter(|l|l.color_watts[3]!=0.).collect(),found)
+    let mut lamps=gone.filter(|l|l.color_watts[3]!=0.).collect::<Vec<_>>();
+    let leaving=lamps.len();
+    lamps.extend(came.filter(|l|l.color_watts[3]!=0.));
+    (lamps,found,leaving)
 }
 /// Whether nobody would see bounced light change from one lamp to the other.
 fn alike(a:&Radiance,b:&Radiance)->bool{same_light(a,b,0.03)}
@@ -308,12 +312,35 @@ fn bright_positions(hot:&mut Vec<Vec4>,lights:&[Radiance],changed:&[&Radiance]){
         }
     }
 }
-fn wake_lamps(field:&mut field::Field,lamps:&[&Radiance]){
+// A substantial change of local incident light warrants immediate samples.
+// Measure the difference for a fade, so a bright steady lamp or its slight
+// flicker cannot repeatedly jump ahead of the rest of the scene.
+const FLASH_STEP:f32=96.;
+fn wake_lamps(field:&mut field::Field,lamps:&[&Radiance],leaving:usize){
     let mut done:Vec<(Vec4,u8)>=vec![];
+    let strength=|l:&Radiance|{let c=Vec4::from_array(l.color_watts);c.truncate()*c.w};
     for (i,lamp) in lamps.iter().enumerate(){
-        let fades=lamps.iter().enumerate().any(|(k,l)|k!=i&&same_light(l,lamp,LAMP_FADE));
-        let samples=if fades{field::DRIFT}else{field::CHANGED};
         let src=Vec4::from_array(lamp.pos_radius);
+        let power=strength(lamp);
+        let mut flash=power.max_element()>=FLASH_STEP;
+        let mut samples=field::CHANGED;
+        for (k,l) in lamps.iter().enumerate(){
+            if k==i{continue}
+            let d=src.distance_squared(Vec4::from_array(l.pos_radius));
+            if d>0.25{continue}
+            let fade=d<0.0025&&same_light(l,lamp,LAMP_FADE);
+            if fade{samples=field::DRIFT;}
+            // Ordinary flame sway still wakes the grid. Reserve the urgent
+            // slots for actual steps, comparing only old against new lamps.
+            if flash&&(k<leaving)!=(i<leaving)
+                &&(fade||(lamp.pos_radius[3]==l.pos_radius[3]&&lamp.direction==l.direction
+                    &&lamp.cone==l.cone&&lamp.color_watts[..3]==l.color_watts[..3]))
+                &&(power-strength(l)).abs().max_element()<FLASH_STEP{
+                flash=false;
+            }
+            if !flash&&fade{break}
+        }
+        if flash{field.flash(src.truncate());}
         // A lamp that fades is here as it was and as it is. Its probes wake once.
         if done.iter().any(|(at,least)|*at==src&&*least<=samples){continue}
         done.push((src,samples));
@@ -1173,9 +1200,9 @@ impl Transport{
     if changed||slid>LEAP{self.field.wake_all(field::CHANGED)}
     else if let Some(n)=slow{self.field.wake_all(n)}
     if relight||changed{
-        let (lamps,found)=apart(&self.seen_lamps,lights,alike);
+        let (lamps,found,leaving)=apart(&self.seen_lamps,lights,alike);
         if !lamps.is_empty()||changed{
-            wake_lamps(&mut self.field,&lamps);
+            wake_lamps(&mut self.field,&lamps,leaving);
             // Extra rays go near a bright source, and near one that just went out.
             self.glow=GLOW;
             bright_positions(&mut self.hot,lights,&lamps);
@@ -1243,7 +1270,7 @@ impl Transport{
  /// volume's own box, so a lamp that does not reach the box is not in it.
  fn lit_volumes(&self,lights:&[Radiance])->Option<[u32;2]>{
     if self.probes.is_empty(){return None}
-    let (lamps,_)=apart(&self.bright,lights,|a,b|a==b);
+    let (lamps,_,_)=apart(&self.bright,lights,|a,b|a==b);
     let reached=|p:&world::reflections::ReflectionProbe|{
         let (centre,half)=(Vec3::from(p.center)+self.origin,Vec3::from(p.half_extents)+0.1);
         lamps.iter().any(|l|{
@@ -1441,7 +1468,7 @@ impl Transport{
     now[0]=source(128.);
     now[1]=source(0.);
     for l in now.iter_mut().skip(5).step_by(13){l.pos_radius[0]+=0.023}
-    let (changed,found)=apart(&old,&now,alike);
+    let (changed,found,_)=apart(&old,&now,alike);
     let mut offset=0isize;
     for (i,lamp) in now.iter().enumerate(){
         let near=i.wrapping_add_signed(offset);
@@ -1460,7 +1487,7 @@ impl Transport{
  #[test]fn a_moved_lamp_wakes_both_places_and_a_new_order_none(){
     let source=|x|Radiance{pos_radius:[x,1.,0.,6.],color_watts:[1.;4],..Default::default()};
     let (old,now)=([source(-20.),source(40.)],[source(20.),source(40.)]);
-    let (changed,found)=apart(&old,&now,alike);
+    let (changed,found,leaving)=apart(&old,&now,alike);
     assert_eq!(found,[None,Some(1)]);
     assert_eq!(changed.iter().map(|l|l.pos_radius[0]).collect::<Vec<_>>(),[-20.,20.]);
     assert!(apart(&old,&[old[1],old[0]],alike).0.is_empty());
@@ -1472,15 +1499,15 @@ impl Transport{
     for i in 0..1200{field.follow(Vec3::ZERO);field.schedule(i,12,false,&[]);}
     assert_eq!(field.awake(),0);
     field.follow(Vec3::ZERO);
-    wake_lamps(&mut field,&changed);
+    wake_lamps(&mut field,&changed,leaving);
     assert!(field.awake()>50&&field.awake()<field.count()/3,"{}",field.awake());
     // Where the lamp only fades a little the probes go on from what they have.
     let least=|field:&field::Field|*field.samples.iter().min().unwrap();
     let mut field=field::Field::new(false);
     for i in 0..1200{field.follow(Vec3::ZERO);field.schedule(i,12,false,&[]);}
-    wake_lamps(&mut field,&apart(&[source(20.)],&[Radiance{color_watts:[1.,1.,1.,0.9],..source(20.)}],alike).0);
+    wake_lamps(&mut field,&apart(&[source(20.)],&[Radiance{color_watts:[1.,1.,1.,0.9],..source(20.)}],alike).0,1);
     assert!(field.awake()>50&&least(&field)>=field::DRIFT);
-    wake_lamps(&mut field,&apart(&[source(20.)],&[],alike).0);
+    wake_lamps(&mut field,&apart(&[source(20.)],&[],alike).0,1);
     assert_eq!(least(&field),field::CHANGED);
  }
  #[test]fn a_lamp_wakes_the_same_probes_once_as_twice(){
@@ -1496,10 +1523,10 @@ impl Transport{
         (&[source(20.,1.)],&[]),(&[source(20.,1.)],&[source(20.,0.2)]),
         (&[source(20.,1.),source(-9.,1.),source(0.,1.),source(0.,9.)],&[source(20.,0.9),source(-5.,1.),source(0.,0.9),source(0.,2.),source(40.,1.)])];
     for (n,(old,now)) in cases.into_iter().enumerate(){
-        let lamps=apart(old,now,alike).0;
+        let (lamps,_,leaving)=apart(old,now,alike);
         assert!(!lamps.is_empty());
         for field in [&mut once,&mut each]{field.samples.clone_from(&rested);field.woken=0;}
-        wake_lamps(&mut once,&lamps);
+        wake_lamps(&mut once,&lamps,leaving);
         for (i,lamp) in lamps.iter().enumerate(){
             let fades=lamps.iter().enumerate().any(|(k,l)|k!=i&&same_light(l,lamp,LAMP_FADE));
             let [x,y,z,reach]=lamp.pos_radius;

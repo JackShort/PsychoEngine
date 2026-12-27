@@ -152,6 +152,8 @@ pub(super) struct Field {
     cells: Vec<u8>,
     /// Frames a due probe has waited for its rays.
     waited: Vec<u8>,
+    /// Updates left to follow an abrupt local change, including its fade.
+    flash: Vec<u8>,
     /// New probes whose old record is already marked invalid.
     void: Vec<bool>,
     due: Vec<u32>,
@@ -186,6 +188,9 @@ const QUEUE: usize = 380;
 /// Cells by which a probe that has just entered goes ahead of one that holds light.
 /// It enters at the edge of its grid, where it would otherwise come last.
 const ENTERED: usize = 48;
+/// A brief burst of samples near a bright step. A single urgent update
+/// would hold the peak until the next sweep, after the lamp has gone.
+const FLASH: u8 = 6;
 /// Values past any sample count, for the fixed shares a film blends with.
 const FILM: u32 = 62;
 const FILM_CHANGED: u32 = 63;
@@ -232,6 +237,7 @@ impl Field {
             turns: vec![0; count],
             cells: vec![0; count],
             waited: vec![0; count],
+            flash: vec![0; count],
             void: vec![false; count],
             due: vec![],
             order: vec![],
@@ -284,6 +290,7 @@ impl Field {
             }
             if !kept {
                 self.samples[start..start + level.dims[3] as usize].fill(0);
+                self.flash[start..start + level.dims[3] as usize].fill(0);
             } else if new != old {
                 for y in 0..size.y {
                     for z in 0..size.z {
@@ -291,7 +298,9 @@ impl Field {
                             let cell = new + glam::ivec3(x, y, z);
                             let before = cell - old;
                             if before.cmplt(IVec3::ZERO).any() || before.cmpge(size).any() {
-                                self.samples[start + level.slot(cell)] = 0;
+                                let slot = start + level.slot(cell);
+                                self.samples[slot] = 0;
+                                self.flash[slot] = 0;
                             }
                         }
                     }
@@ -367,6 +376,30 @@ impl Field {
             }
         }
     }
+    /// Ask for the eight probes around a bright change, plus the four below
+    /// that often see it reflected off the ground. Leave the wide grid, the
+    /// history blend and the total ray limit alone. Positions outside a level
+    /// must never wrap to probes on its other side.
+    pub(super) fn flash(&mut self, p: Vec3) {
+        for k in 0..2 {
+            let (level, first, offset) = (&self.levels[k], self.first[k], self.offset(k));
+            let low = level.place(first);
+            let cell = ((p - low) / level.step).floor().as_ivec3();
+            let size = level.size();
+            if cell.cmplt(-IVec3::ONE).any() || cell.cmpge(size + IVec3::Y).any() {
+                continue;
+            }
+            let lo = (cell - IVec3::Y).max(IVec3::ZERO);
+            let hi = (cell + 1).min(size - 1);
+            for y in lo.y..=hi.y {
+                for z in lo.z..=hi.z {
+                    for x in lo.x..=hi.x {
+                        self.flash[offset + level.slot(first + glam::ivec3(x, y, z))] = FLASH;
+                    }
+                }
+            }
+        }
+    }
     /// A bit for each slot of a level whose probe stands within one of these spheres.
     fn shone_on(&self, k: usize, spheres: &[Vec4]) -> Vec<u64> {
         if spheres.is_empty() {
@@ -433,7 +466,7 @@ impl Field {
                     v if v < rest => self.hurry || turn % level.pace == 0,
                     _ => turn % TRICKLE == 0 || under_clouds((turn.wrapping_sub(frame) % TRICKLE) as f32),
                 };
-                if !ready && *waited == 0 {
+                if !ready && *waited == 0 && self.flash[start + i as usize] == 0 {
                     continue;
                 }
                 let wants = if *n == 0 && new <= NEW_WITH_MORE_RAYS {
@@ -497,6 +530,7 @@ impl Field {
         }
         *n = (*n).min(last);
         self.waited[i] = 0;
+        self.flash[i] = self.flash[i].saturating_sub(1);
         self.void[i] = false;
         self.scheduled += if factor == MORE { self.rays * 4 } else { self.rays };
         self.list.push(entry(i as u32, factor, held.into(), *turn));
@@ -522,6 +556,7 @@ impl Field {
             start += level.dims[3] as usize;
         }
         self.waited.fill(0);
+        self.flash.fill(0);
         self.void.fill(false);
     }
     /// Level of a record.
@@ -547,7 +582,8 @@ impl Field {
             } else {
                 let settled = usize::from(self.levels[k].held(n) >= URGENT) * 6 + usize::from(n >= rest[k]) * 6;
                 let entered = usize::from(n == 0) * ENTERED;
-                258 + ENTERED + usize::from(cells & !EIGHTH) + settled - entered - usize::from(self.waited[i])
+                let priority = if n == 0 || self.flash[i] == 0 { 0 } else { 10 + 2 * usize::from(self.flash[i]) };
+                258 + ENTERED + usize::from(cells & !EIGHTH) + settled - entered - priority - usize::from(self.waited[i])
             };
             ends[key] += 1;
             self.keys.push(key as u16);
@@ -627,6 +663,48 @@ mod tests {
         let level = &f.levels[f.level(i)];
         let cell = level.cell(i - f.offset(f.level(i)), f.first[f.level(i)]);
         (cell * 2 - (level.size() - 1)).as_vec3().length() * 0.5
+    }
+    #[test]
+    fn strong_lamp_changes_get_local_updates_in_a_full_queue() {
+        use art::scene::Radiance;
+        let p = vec3(2.1, 1.98, 2.7);
+        let lamp = |power| Radiance { pos_radius: p.extend(16.).to_array(), color_watts: [1., 0.6, 0.3, power], ..Default::default() };
+        let (a, b) = (lamp(300.), lamp(280.));
+        for compact in [true, false] {
+            let mut f = Field::new(compact);
+            let rays = if compact { 9 } else { 12 };
+            f.follow(Vec3::Y);
+            f.samples.fill(AROUND);
+            for i in 0..32 {
+                f.wake_all(AROUND);
+                f.schedule(i, rays, false, &[]);
+            }
+            f.flash(p + vec3(500., 0., 0.));
+            super::super::wake_lamps(&mut f, &[&a, &b], 1); // gradual fade
+            let mut sway = b;
+            sway.pos_radius[0] += 0.24;
+            super::super::wake_lamps(&mut f, &[&a, &sway], 1);
+            assert!(f.flash.iter().all(|n| *n == 0));
+            super::super::wake_lamps(&mut f, &[&a, &sway], 0); // both new
+            assert!(f.flash.iter().any(|n| *n != 0));
+            f.flash.fill(0);
+            super::super::wake_lamps(&mut f, &[&a], 1);
+            let slots: Vec<_> = (0..f.count()).filter(|i| f.flash[*i] != 0).collect();
+            assert_eq!(slots.len(), 24);
+            assert!(slots.iter().all(|i| f.level(*i) != 2));
+            for frame in 0..FLASH {
+                f.wake_all(AROUND);
+                f.schedule(32 + u32::from(frame), rays, false, &[p.extend(13.)]);
+                assert!(f.scheduled <= f.limit);
+                for &i in &slots {
+                    assert_eq!(f.flash[i], FLASH - frame - 1);
+                    assert!(f.list.iter().any(|e| (*e & 0xffff) as usize == i));
+                }
+            }
+            f.flash(p);
+            f.follow(Vec3::X * 500.);
+            assert!(f.flash.iter().all(|n| *n == 0));
+        }
     }
     #[test]
     fn a_probe_asks_for_more_rays_exactly_where_a_bright_sphere_reaches() {

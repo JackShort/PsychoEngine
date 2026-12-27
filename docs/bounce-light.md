@@ -85,6 +85,8 @@ Large objects wake a wide area. When more than eight such areas come up in one g
 
 ### The most rays in a frame
 
+A sudden bright flash or cutoff moves the closest probes up the queue for six updates. This covers the eight corners of the cell containing the light and the four probes immediately beneath it in each of the two local grids. The priority fades with each update so the field follows the light back down. Small changes in brightness or position still wake nearby probes. They receive normal priority. Newly visible cells retain their head start and waiting probes continue to gain priority.
+
 A frame traces at most 27,492 rays on Standard and 5,958 on Compact, whatever changes. That is what the earlier grids traced in every frame. When more probes are due, they queue. Those that have just entered a grid go first, since they hold no light at all. Then the nearest go first, counted in cells of their own grid, and every frame of waiting moves a probe one cell ahead. So a change arrives a few frames later in place of a longer frame, and no probe waits for ever. Rays beyond the usual number, for new probes and those near lamps, come out of what is left.
 
 A new probe has few rays, and one of them can meet the wall right behind a lamp. While the probe holds few samples, its brightest ray counts for no more than the others together, with more allowed for each sample. Otherwise a whole house front would flash yellow until the mean has settled.
