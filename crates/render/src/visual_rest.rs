@@ -251,7 +251,8 @@ pub(super) fn thick(b: Bounds) -> (Vec3, Vec3) {
     let half = ((b.hi - b.lo) * 0.5).max(Vec3::splat(0.015));
     (b.center() - half, b.center() + half)
 }
-/// The pieces of a part without a skeleton.
+/// The pieces of a rigid part, including fragments whose joint addresses
+/// stay valid for every frame of the same fracture version.
 pub(super) struct Rest {
     bounds: Bounds,
     pub sways: bool,
@@ -264,9 +265,10 @@ pub(super) struct Rest {
 impl Rest {
     /// Keep the boxes of a part whose pieces stay as they are for as long as
     /// its actor does. `now` has them as they are in this wind.
-    pub fn new(model: &Model, volume: &[Volume], place: Mat4, now: &[(Mat4, Bounds, Option<Bounds>, Bounds, Bounds)], wind: f32) -> Option<Self> {
-        let suits = model.rig.is_empty() && model.strand_pixels <= 0.
-            && model.pieces.iter().all(|p| p.skin.is_none() && p.node.is_none() && p.morph.is_none() && p.tress.is_none());
+    pub fn new(model: &Model, volume: &[Volume], place: Mat4, now: &[(Mat4, Bounds, Option<Bounds>, Bounds, Bounds)], wind: f32, settled: bool) -> Option<Self> {
+        let suits = model.strand_pixels <= 0. && (settled || model.rig.is_empty())
+            && model.pieces.iter().all(|p| p.morph.is_none() && p.tress.is_none()
+                && if settled { p.skin.is_some() && p.material.wind.is_none() } else { p.skin.is_none() && p.node.is_none() });
         let rows: Vec<Row> = model.pieces.iter().zip(volume).zip(now).filter(|_| suits).map(|((piece, volume), &(_, bounds, _, reach, solid))| Row {
             still: piece.material.wind.map(|w| (volume.in_world(place, None, None), w)),
             bounds, reach, solid, ready: false, program: Stamp::default(), prepared: None,

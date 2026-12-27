@@ -2645,9 +2645,17 @@ impl Planner {
                 // The pieces of a broken model lie still most of the time. Then their boxes,
                 // hundreds in a large one, are those of the last picture.
                 let lies = broken.is_some() && rests && !advancing;
+                // Once both GPU poses have settled, the same look (which includes
+                // the fracture version) keeps the boxes, surfaces and draw rows.
+                // Do not keep a frozen palette of a newly revealed version.
+                let settled = lies && !part.on_nodes
+                    && part.debris.as_ref().is_some_and(|slot| slot.still == broken.map(|p| p.version));
+                if broken.is_some() && !settled {
+                    kept = None;
+                }
                 let keeps = part.keeps(&beat) || lies && part.held.is_some();
                 // Since the pose, its bounds and boxes have only moved.
-                let moved = part.held.as_ref().filter(|_| keeps).and_then(|h| h.moved(world));
+                let moved = part.held.as_ref().filter(|_| keeps && !settled).and_then(|h| h.moved(world));
                 if made.is_none() && !keeps {
                     part.turn_pose();
                 }
@@ -2833,7 +2841,7 @@ impl Planner {
                     seen.union(reach);
                 }
                 // Keep them if the next pictures may go by them. The wind goes on in between.
-                let saves = moved.is_none() && (beat.every > 1 && broken.is_none() || lies) && !advancing && !simulated && !part.viewmodel
+                let saves = moved.is_none() && (beat.every > 1 && broken.is_none() || lies && !settled) && !advancing && !simulated && !part.viewmodel
                     && !model.rig.is_empty() && model.pieces.iter().all(|p| p.material.wind.is_none());
                 if saves {
                     let held = part.held.get_or_insert_default();
@@ -2844,7 +2852,7 @@ impl Planner {
                     part.held = None;
                 }
                 if kept.is_none() && rests && !simulated {
-                    kept = rest::Rest::new(model, &gpu.volume, world, &current, self.wind).map(Box::new);
+                    kept = rest::Rest::new(model, &gpu.volume, world, &current, self.wind, settled).map(Box::new);
                 }
                 if advancing {
                     for (i, &(matrix, ..)) in current.iter().enumerate() {

@@ -836,6 +836,20 @@ fn a_breaking_model_shows_its_whole_or_its_pieces_and_never_both() {
         reserved.extract(&manifest.visuals, &camera(), 0., reset, false, 32, None, |_| Some(state.clone()));
         assert!(reserved.joints.is_empty());
         assert_eq!(reserved.stats.skinned, plan.stats.skinned);
+        assert_eq!(reserved.stats.logical_joints, plan.stats.logical_joints);
+        assert_eq!(reserved.instances.len(), plan.instances.len());
+        for (live, direct) in reserved.instances.iter().zip(&plan.instances) {
+            let mut normalized = *live;
+            if direct.meta[1] & JOINT_MASK != 0 {
+                assert_eq!(live.meta[1] & JOINT_MASK, 10);
+                normalized.meta[1] = (live.meta[1] & !JOINT_MASK) | (direct.meta[1] & JOINT_MASK);
+            }
+            assert_eq!(bytemuck::bytes_of(&normalized), bytemuck::bytes_of(direct));
+        }
+        assert_eq!(bytemuck::cast_slice::<_, u8>(&reserved.proxies), bytemuck::cast_slice::<_, u8>(&plan.proxies));
+        if writes.len() == 5 {
+            assert!(reserved.roots.iter().flat_map(|r| &r.parts).any(|p| p.debris.is_some() && p.rest.is_some()));
+        }
         writes.push(reserved.scenery.count());
         reserved.scenery.send(0, |at, rows| {
             assert_eq!(at, 9);

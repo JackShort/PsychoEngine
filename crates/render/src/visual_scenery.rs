@@ -10,7 +10,7 @@ use super::{Form, Joint, Mat4, Root};
 pub(super) struct Slot {
     at: usize,
     /// Some only if BOTH poses in the buffer match this version.
-    still: Option<u64>,
+    pub(super) still: Option<u64>,
 }
 
 /// The moving crowd grows from zero. Reserve the opposite end for fixed

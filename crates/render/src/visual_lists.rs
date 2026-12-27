@@ -399,7 +399,7 @@ impl Now<'_> {
     /// A piece that was kept, unless nothing sees it.
     pub fn sent(&self, env: &Env, made: &rest::Made, bounds: Bounds, reach: Bounds, matrix: &Mat4) -> Option<rest::Sent> {
         let hits = self.hits(env, made, bounds, reach);
-        (hits.any() || env.gathers).then(|| rest::Sent { made: *made, hits, matrix: *matrix, old: *matrix, bounds, reach, joints: 0, morph: 0, sim: false })
+        (hits.any() || env.gathers).then(|| rest::Sent { made: *made, hits, matrix: *matrix, old: *matrix, bounds, reach, joints: made.object.meta[1] & JOINT_MASK, morph: 0, sim: false })
     }
 }
 /// A clustered placement on its way to `Jobs`.
@@ -1306,7 +1306,7 @@ impl Lists {
                 return;
             }
             if std::ptr::eq(now.view, env.sight.first()) && !env.audit && !part.viewmodel
-                && !made.wind && !made.bulges && !made.strand && made.family != 2 && made.family != 3
+                && !made.wind && !made.bulges && !made.strand && made.family != 2 && made.family != 3 && model.pieces[i].skin.is_none()
                 && !(now.dynamic && now.broken) && !part.cluster_jobs.get(i).is_some_and(Option::is_some)
                 && (!made.clear || !solid_glass(&made.object))
             {
@@ -1321,7 +1321,7 @@ impl Lists {
                 return;
             }
         }
-        let sent = rest::Sent { made: *made, hits, matrix: *world, old: *world, bounds, reach, joints: 0, morph: 0, sim: false };
+        let sent = rest::Sent { made: *made, hits, matrix: *world, old: *world, bounds, reach, joints: made.object.meta[1] & JOINT_MASK, morph: 0, sim: false };
         self.piece(env, who, now, custom, part, model, gpu, i, sent);
     }
     /// Put a piece into every list that draws it.
@@ -2033,6 +2033,7 @@ impl<'a> Reuse<'a> {
             who.part = *part_index;
             let model = &env.catalog.models[part.slot];
             let kept = part.rest.take().expect("put back above");
+            out.stats.logical_joints += part.pose.joints.len();
             // Those of a hidden section are never made.
             for (i, row) in kept.rows.iter().enumerate().filter(|(_, r)| r.ready) {
                 if let Some(leaves) = row.leaves() {
