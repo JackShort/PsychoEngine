@@ -538,3 +538,46 @@ button{width:120px;height:40px;background:#111111;color:#ffffff}
         "disabled target retained stale :hover paint"
     );
 }
+
+#[test]
+fn live_state_matches_owned_state_on_rebind_reuse_and_inspection() {
+    let p: world::Project = serde_json::from_value(json!({
+        "game":{"schema":1,"scene":"stage","id":"meter","name":"Meter","seed":1,"tickLimit":100,"rules":"logic",
+            "environment":{},"terrain":{"form":"void"},"play":{}},
+        "scripts":{"logic":"return {step(f){return {}}}"},
+        "scene":{"schema":1,"scene":"stage","entities":[{"id":"cam","name":"Camera","components":{"Transform":{"translation":[0,2,6]},"Camera":{"target":[0,1,0],"fov":50}}}]}
+    })).unwrap();
+    let mut run = world::Run::new(&p, &world::cook_rules(&p.scripts["logic"]).unwrap(), 1, 0).unwrap();
+    for expr in [
+        "u.game.state && u.game.state.h ? u.game.state.h.score : 'empty'",
+        "JSON.stringify(u.game.state)",
+        "JSON.stringify(structuredClone(u.game.state))",
+    ] {
+        let source = json!({"jsx":format!("function view(u){{return <screen id=\"s\"><text id=\"line\">{{{expr}}}</text></screen>}}"),"css":""});
+        let bytes = build(&source);
+        let mut live = Surface::load(&bytes).unwrap();
+        let mut owned = Surface::load(&bytes).unwrap();
+        for (i, state) in [
+            json!({"h":{"score":"ten"},"body":[4,5]}),
+            json!({"h":{"score":"ten"},"body":[4,6]}),
+            json!({"h":{"score":"five"},"body":[4,6]}),
+            json!({"body":[4,6],"h":{"score":"five"}}),
+            json!([1,2]), json!(42), Value::Null, json!({"h":{"score":"end"}}),
+        ].into_iter().enumerate() {
+            run.state.play.as_mut().unwrap().state = state.into();
+            let time = i as f32 * 40.;
+            let mut model = json!({"phase":"playing"});
+            live.update_with_world(&model, &run, Default::default(), time, None).unwrap();
+            bind_world(&mut model, &run);
+            owned.update(&model, Default::default(), time, None).unwrap();
+            assert_eq!(live.bound_model(), model, "{expr} at {i}");
+            assert_eq!(live.tree.get("line").unwrap().text, owned.tree.get("line").unwrap().text, "{expr} at {i}");
+            if i == 2 {
+                model["state"] = json!({"h":{"score":"rebound"}});
+                live.update(&model, Default::default(), time + 10., None).unwrap();
+                assert_eq!(live.bound_model(), model);
+                assert!(live.tree.get("line").unwrap().text.contains("rebound"));
+            }
+        }
+    }
+}

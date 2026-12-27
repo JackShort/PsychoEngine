@@ -187,6 +187,9 @@ pub struct Surface {
     windows: Value,
     root: Vec<Rc<world::Piece>>,
     model: Value,
+    // An immutable snapshot for the state slot of a live model. Only
+    // inspection, serialization and explicit rebinding need an owned tree.
+    live_state: Option<world::Lent<Value>>,
     view: Viewport,
     requested_view: Viewport,
     pub(crate) revision: u32,
@@ -238,6 +241,7 @@ impl Surface {
             windows: json!({}),
             root: vec![],
             model: Value::Null,
+            live_state: None,
             view: Viewport::default(),
             requested_view: Viewport::default(),
             revision: 1,
@@ -297,7 +301,7 @@ impl Surface {
     }
     pub fn snapshot(&self) -> Value {
         json!({"version":self.package.config.version,"state":self.state,"local":self.local,"interaction":self.router.input,"focusStack":self.router.saved_focus,"scope":self.router.scope,
-       "overlays":self.overlays,"serial":self.router.serial,"model":self.model,"view":self.view,"timeMs":self.last_ms,"projection":self.last_matrix})
+       "overlays":self.overlays,"serial":self.router.serial,"model":self.bound_model(),"view":self.view,"timeMs":self.last_ms,"projection":self.last_matrix})
     }
     pub fn restore(&mut self, save: &Value) -> Result<()> {
         if save["version"] != self.package.config.version {
@@ -470,7 +474,7 @@ impl Surface {
                 // Focus went to something out of sight. Lay it out where it
                 // scrolls to, because the next key may already press it.
                 if self.tree.get(&self.router.input.focus).is_some_and(|n| !n.visible) {
-                    let model = self.model.clone();
+                    let model = self.bound_model();
                     self.update(&model, self.requested_view.clone(), self.last_ms, self.last_matrix)?;
                     self.needs_view = true;
                 }
@@ -500,7 +504,7 @@ impl Surface {
         );
         report["state"] = self.state.clone();
         report["windows"] = self.window_report();
-        report["bindings"] = self.model.clone();
+        report["bindings"] = self.bound_model();
         report["trace"] = json!(self.router.trace);
         report["digest"] = json!(self.digest());
         report["package"] = json!(self.package.digest);
@@ -537,28 +541,53 @@ impl Surface {
         }
         Ok(view)
     }
+    fn bound_model(&self) -> Value {
+        let mut model = self.model.clone();
+        if let Some(state) = &self.live_state {
+            model["state"] = Value::clone(state);
+        }
+        model
+    }
     fn reads_input_like(&self, now: &VmInputKey) -> bool {
         self.last_vm_input.as_ref().is_some_and(|last| now.reads_like(last, &self.last_ui_reads))
     }
     /// Whether all that the last view read of `game` is still the same.
-    fn reads_game_like(&self, game: &serde_json::Map<String, Value>) -> bool {
+    fn reads_game_like(&self, game: &serde_json::Map<String, Value>, live: Option<&Value>) -> bool {
         game.len() == self.last_model_keys.len()
             && game.keys().all(|k| self.last_model_keys.contains(k))
             && self.last_read_keys.iter().all(|k| match (k.as_str(), game.get(k)) {
-                ("state", Some(state)) => self.reads_state_like(state),
+                ("state", Some(state)) => self.reads_state_like(live.unwrap_or(state)),
                 (_, v) => v == self.model.get(k),
             })
     }
     /// Whether all that the last view read of `game.state` is still the same. It can tell which
     /// fields there are, too.
     fn reads_state_like(&self, state: &Value) -> bool {
-        match (self.model.get("state"), state) {
+        // JS observes key order (Object.keys, JSON.stringify). Value's
+        // equality ignores insertion order, even inside an array.
+        fn same(a: &Value, b: &Value) -> bool {
+            if std::ptr::eq(a, b) {
+                return true;
+            }
+            match (a, b) {
+                (Value::Object(a), Value::Object(b)) => a.len() == b.len()
+                    && a.iter().zip(b).all(|((k, v), (l, w))| k == l && same(v, w)),
+                (Value::Array(a), Value::Array(b)) => a.len() == b.len()
+                    && a.iter().zip(b).all(|(v, w)| same(v, w)),
+                _ => a == b,
+            }
+        }
+        match (self.live_state.as_deref().or_else(|| self.model.get("state")), state) {
             (Some(Value::Object(old)), Value::Object(now)) if !self.vm.takes_state_whole() => {
                 old.len() == now.len()
                     && old.keys().eq(now.keys())
-                    && self.last_state_reads.iter().all(|k| old.get(k) == now.get(k))
+                    && self.last_state_reads.iter().all(|k| match (old.get(k), now.get(k)) {
+                        (Some(v), Some(w)) => same(v, w),
+                        (None, None) => true,
+                        _ => false,
+                    })
             }
-            (old, now) => old == Some(now),
+            (old, now) => old.is_some_and(|v| same(v, now)),
         }
     }
     fn can_skip_vm_model(&self, model: &Value, view: &Viewport, vm_input: &VmInputKey) -> bool {
@@ -572,7 +601,7 @@ impl Surface {
         {
             return false;
         }
-        model.as_object().is_some_and(|game| self.reads_game_like(game))
+        model.as_object().is_some_and(|game| self.reads_game_like(game, None))
     }
     fn can_skip_vm_world(
         &self,
@@ -728,6 +757,7 @@ impl Surface {
     fn eval_and_commit(
         &mut self,
         model_val: Value,
+        live: Option<world::Lent<Value>>,
         view: Viewport,
         time: f32,
         matrix: Option<[f32; 16]>,
@@ -766,14 +796,20 @@ impl Surface {
             && Rc::ptr_eq(&strings, &self.strings)
             && !self.last_ui_reads.contains("events")
             && self.reads_input_like(&vm_input)
-            && game.as_ref().is_some_and(|game| self.reads_game_like(game));
+            && game.as_ref().is_some_and(|game| self.reads_game_like(game, live.as_deref()));
         #[cfg(test)]
-        let anew = (ui.clone(), game.clone());
+        let anew = {
+            let mut copy = game.clone();
+            if let (Some(model), Some(state)) = (&mut copy, &live) {
+                model.insert("state".into(), Value::clone(state));
+            }
+            (ui.clone(), copy)
+        };
         let own = &self.root[..self.root.len() - self.shown_overlays];
         let (reply, game) = if known && !had_events {
             (world::ViewReply { commands: json!([]), settled: true, ..Default::default() }, game)
         } else {
-            self.vm.show(ui, game, own, known, UI_VM_STEP_LIMIT)?
+            self.vm.show_lent(ui, game, live.as_ref(), own, known, UI_VM_STEP_LIMIT)?
         };
         #[cfg(test)]
         self.compare_with_a_full_run(&reply, anew.0, anew.1);
@@ -888,6 +924,7 @@ impl Surface {
             self.last_model_keys = model_out.as_object().into_iter().flat_map(|m| m.keys().cloned()).collect();
         }
         self.model = model_out;
+        self.live_state = live;
         self.finish_update(time, matrix, need_resolve)
     }
     pub fn update(
@@ -917,9 +954,10 @@ impl Surface {
                 self.compare_with_a_full_run(&reply, ui, model.as_object().cloned());
             }
             self.model = model.clone();
+            self.live_state = None;
             return self.finish_update(time, matrix, false);
         }
-        self.eval_and_commit(model.clone(), view, time, matrix)
+        self.eval_and_commit(model.clone(), None, view, time, matrix)
     }
     /// Update the interface directly against the live simulation without cloning
     /// unread world fields (such as `game.state`) when all read dependencies are
@@ -959,12 +997,15 @@ impl Surface {
                     }
                 }
                 obj.insert("tick".into(), json!(run.state.tick));
+                obj.insert("state".into(), Value::Null);
+                self.live_state = run.state.play.as_ref().map(|game| game.state.clone());
             }
             return self.finish_update(time, matrix, false);
         }
         let mut bound = platform_model.clone();
-        bind_state(&mut bound, run);
-        self.eval_and_commit(bound, view, time, matrix)
+        let live = run.state.play.as_ref().map(|game| game.state.clone());
+        bind_state(&mut bound, run, live.is_some());
+        self.eval_and_commit(bound, live, view, time, matrix)
     }
 }
 pub mod draw;
@@ -988,17 +1029,17 @@ fn subtitled<'a>(model: &'a Value, run: &world::Run) -> Cow<'a, Value> {
 /// Write the committed portion of the view model. This intentionally
 /// leaves local platform settings, selection, phase and input intact.
 pub fn bind_world(model: &mut Value, run: &world::Run) {
-    bind_state(model, run);
+    bind_state(model, run, false);
     if let Some(line) = run.subtitle() {
         model["caption"] = json!(line)
     }
 }
-fn bind_state(model: &mut Value, run: &world::Run) {
+fn bind_state(model: &mut Value, run: &world::Run, lent: bool) {
     let state = &run.state;
     model["tick"] = json!(state.tick);
     model["outcome"] = json!(state.result);
     if let Some(game) = &state.play {
-        model["state"] = Value::clone(&game.state);
+        model["state"] = if lent { Value::Null } else { Value::clone(&game.state) };
         model["hud"] = game.ui.clone();
         model["camera"] = json!(game.camera);
         if let Some(level) = &game.level {

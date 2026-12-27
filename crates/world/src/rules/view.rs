@@ -37,6 +37,9 @@ const STATE: usize = 2;
 /// the script when that first reads it.
 struct Scope {
     fields: [Map<String, Value>; 3],
+    // The world pins a copy-on-write snapshot for this invocation. Keep the
+    // key in GAME (and its position in enumeration) but read its value here.
+    live: Option<crate::Lent<Value>>,
     read: [BTreeSet<String>; 3],
     /// Whether a field was still unread, while the engine looks at the records itself.
     unread: Option<bool>,
@@ -49,7 +52,23 @@ struct Scope {
 impl Scope {
     /// Give `game.state` a place of its own, if it is a record. The view then depends on just
     /// those of its fields that it reads, and not on all that a game keeps.
+    fn fields(&self, which: usize) -> &Map<String, Value> {
+        if which == STATE && let Some(Value::Object(fields)) = self.live.as_deref() {
+            return fields;
+        }
+        &self.fields[which]
+    }
+    fn value(&self, which: usize, key: &str) -> Option<&Value> {
+        if which == GAME && key == "state" && self.live.is_some() {
+            return self.live.as_deref();
+        }
+        self.fields(which).get(key)
+    }
     fn part(&mut self) -> bool {
+        if let Some(state) = &self.live {
+            self.parted = !self.whole && state.is_object();
+            return self.parted;
+        }
         if !self.parted && !self.whole && let Some(Value::Object(state)) = self.fields[GAME].get_mut("state") {
             let state = std::mem::take(state);
             self.fields[STATE] = state;
@@ -60,7 +79,7 @@ impl Scope {
     /// The fields of the view's record and of `game`, as they were given.
     fn given(self) -> ([Map<String, Value>; 2], [BTreeSet<String>; 3]) {
         let [ui, mut game, state] = self.fields;
-        if self.parted {
+        if self.parted && self.live.is_none() {
             game.insert("state".into(), Value::Object(state));
         }
         ([ui, game], self.read)
@@ -74,14 +93,14 @@ fn scope<T>(f: impl FnOnce(&mut Scope) -> T) -> Option<T> {
 }
 struct Guard;
 impl Guard {
-    fn enter(fields: [Map<String, Value>; 2], whole: bool) -> Result<Self> {
+    fn enter(fields: [Map<String, Value>; 2], whole: bool, live: Option<crate::Lent<Value>>) -> Result<Self> {
         SCOPE.with(|cell| {
             let mut slot = cell.borrow_mut();
             if slot.is_some() {
                 return Err("nested UI VM evaluation".into());
             }
             let [ui, game] = fields;
-            *slot = Some(Scope { fields: [ui, game, Map::new()], read: Default::default(), unread: None, state: None, parted: false, whole });
+            *slot = Some(Scope { live, fields: [ui, game, Map::new()], read: Default::default(), unread: None, state: None, parted: false, whole });
             Ok(Self)
         })
     }
@@ -108,7 +127,7 @@ fn define<'a>(
 }
 /// A record with the fields of the scope's record `which`.
 fn record<'a>(c: &mut HostCtx<'a>, which: usize) -> Result<Val<'a>> {
-    let keys: Vec<String> = scope(|s| s.fields[which].keys().cloned().collect()).unwrap_or_default();
+    let keys: Vec<String> = scope(|s| s.fields(which).keys().cloned().collect()).unwrap_or_default();
     let object = c.object_with_capacity(keys.len() + 2);
     let mut make = || {
         let reader = c.get_global("__engineUiRead")?;
@@ -145,7 +164,7 @@ pub(super) fn read_host() -> HostFunction {
                 s.read[which].insert(key);
                 return Ok(v);
             }
-            let v = s.fields[which].get(&key).map_or(Ok(Val::undefined()), |v| component(c, v, 0));
+            let v = s.value(which, &key).map_or(Ok(Val::undefined()), |v| component(c, v, 0));
             s.read[which].insert(key);
             v
         });
@@ -387,7 +406,7 @@ impl<'a> Before<'a> {
         if which == GAME
             && key == "state"
             && let Some((id, expected)) = scope(|s| {
-                let keys = given_order(&s.fields[STATE]).map(|(k, _)| k.clone()).collect::<Vec<_>>();
+                let keys = given_order(s.fields(STATE)).map(|(k, _)| k.clone()).collect::<Vec<_>>();
                 s.parted.then_some((s.state, keys))
             })
             .flatten()
@@ -399,6 +418,17 @@ impl<'a> Before<'a> {
                 && !c.is_frozen(v)
                 && names(c, v) == expected
                 && expected.iter().all(|key| self.same(c, look, STATE, v, key));
+        }
+        // Re-entering a getter while looking inside a JS value can also
+        // enter the scope. Release its borrow before that comparison.
+        if (which == STATE || which == GAME && key == "state")
+            && let Some(state) = scope(|s| s.live.clone()).flatten()
+        {
+            return if which == GAME {
+                look.is(c, v, &state)
+            } else {
+                state.get(key).is_some_and(|value| look.is(c, v, value))
+            };
         }
         let Some(value) = scope(|s| s.fields[which].get_mut(key).map(Value::take)).flatten() else { return false };
         let same = look.is(c, v, &value);
@@ -420,15 +450,28 @@ impl Rules {
         known: bool,
         budget: u32,
     ) -> Result<(ViewReply, Option<Map<String, Value>>)> {
+        self.show_lent(ui, game, None, last, known, budget)
+    }
+    /// As in `show`, with an optional immutable value for the existing
+    /// `game.state` key. Its slot in the returned map stays as supplied.
+    pub fn show_lent(
+        &mut self,
+        ui: Map<String, Value>,
+        game: Option<Map<String, Value>>,
+        state: Option<&crate::Lent<Value>>,
+        last: &[Rc<Piece>],
+        known: bool,
+        budget: u32,
+    ) -> Result<(ViewReply, Option<Map<String, Value>>)> {
         let with_game = game.is_some();
-        let (reply, given) = self.show_once([ui, game.unwrap_or_default()], with_game, last, known, budget);
+        let (reply, given) = self.show_once([ui, game.unwrap_or_default()], with_game, state, last, known, budget);
         let (reply, [_, game]) = match (reply, given) {
             // A few built-ins, such as `structuredClone`, can't read a record whose fields wait
             // to be read. From then on this interface gets the state in one piece.
             (Err(e), Some((fields, true))) if e.to_string().contains(UNREADABLE) => {
                 self.whole = true;
                 self.machine = Some(super::Machine::start(&self.crew.module)?);
-                let (reply, given) = self.show_once(fields, with_game, last, known, budget);
+                let (reply, given) = self.show_once(fields, with_game, state, last, known, budget);
                 (reply?, given.ok_or("nested UI VM evaluation")?.0)
             }
             (reply, given) => (reply?, given.ok_or("nested UI VM evaluation")?.0),
@@ -445,6 +488,7 @@ impl Rules {
         &mut self,
         fields: [Map<String, Value>; 2],
         with_game: bool,
+        state: Option<&crate::Lent<Value>>,
         last: &[Rc<Piece>],
         known: bool,
         budget: u32,
@@ -452,7 +496,7 @@ impl Rules {
         let mut l = limits();
         l.max_steps = Some(budget as u64);
         let events = fields[0].get("events").and_then(Value::as_array).is_some_and(|v| !v.is_empty());
-        let _guard = match Guard::enter(fields, self.whole) {
+        let _guard = match Guard::enter(fields, self.whole, state.cloned()) {
             Ok(guard) => guard,
             Err(e) => return (Err(e), None),
         };

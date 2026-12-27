@@ -196,7 +196,7 @@ impl Surface {
         }
         self.scroll_to(&list, &key, e)?;
         self.update(
-            &self.model.clone(),
+            &self.bound_model(),
             self.requested_view.clone(),
             self.last_ms,
             self.last_matrix,
