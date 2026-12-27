@@ -251,13 +251,6 @@ Run `scripts/with-env cargo test --locked --lib --release --config 'profile.rele
 
 ## Startup and long frames
 
-### ER-124 · Temporarily capture the mouse during a viewport drag · Owner: Codex (Meridian)
-
-- **Affected.** 0.2.2 through 2cf67704c. A portable viewport can drag via absolute pointer positions but stops turning at the edge of the screen. The captured mode supports relative motion, yet the initiating control can no longer see the release that should end that mode.
-- **Reproduce.** Bind a full-screen portable panel to pointer down, drag, up and cancel. Start with a visible cursor, issue `command("cursor",{mode:"captured"})` from right down, move beyond the screen and release right. The interface gets no corresponding up while locked. This follows from input routing in web/platform.mjs and crates/desktop/src/platform.rs. Both deliberately bypass hit testing while locked. This is a missing temporary mode, not a reason to forward unrelated clicks into menus.
-- **Workaround.** Meridian currently drags with the visible pointer. An editor-style free camera needs relative motion only while the initiating button is held, like the Unreal viewport's right-button fly controls.
-- **Verification planned.** Exercise a hold, quick tap, denial, escape, blur, pause and ordinary persistent capture. Check release on both native and WebGPU, and that flying continues with the movement keys held.
-
 ### ER-123 · Near building fronts fold across windows under streaming pressure · Owner: Codex (Meridian)
 
 - **Affected.** PsychoEngine 0.2.2, city assets imported with 3ebafbff. Seen on Chrome 150 / WebGPU, M3 Max, with the recent player through 230b8c7ae. Check the same view on Metal before attributing this to a graphics API.
