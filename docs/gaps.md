@@ -4,7 +4,7 @@ Open work on the engine: requests from the games, follow-ups from finished work,
 
 - **Taking an item.** Write who has it in its first line. Delete it when the change is on `main`.
 - **Adding an item.** Say what happens, how to see it, where it is in the code, and how to check a fix.
-- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-123. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
+- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-124. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
 - **Paths.** `forest/…` is in the game project (Stillwater and Dreadnaught), not in this repository. Its `work/` folder holds generated evidence that may exist on one machine only, so each item says how to see the problem again.
 - **Size.** Small is about one file, medium is one subsystem with tests, large needs a design first.
 
@@ -251,19 +251,12 @@ Run `scripts/with-env cargo test --locked --lib --release --config 'profile.rele
 
 ## Startup and long frames
 
-### ER-122 · Dragging in a portable HUD copies unrelated simulation data · Owner: Codex (Meridian)
+### ER-123 · Near building fronts fold across windows under streaming pressure · Owner: Codex (Meridian)
 
-- **Affected.** PsychoEngine 0.2.2 on main at be47fb12e. Measured in Chrome 150 on M3 Max with the local ER-121 fix. A small pointer-sensitive HUD on a world with thousands of actors can still miss its 16.67 ms frame budget.
-- **How to see it.** Use the Washington flight, 100 walkers, 300 defenders, fixed 1280 × 800. Keep its panel listening for pointer drag. Hold the right button and sweep 1,000 px in three seconds, then repeat in reverse. Compare idle frames with a renderer-worker CPU profile. An event frame spent about 2.3 ms in Surface::update_with_world versus 0.05–0.12 ms while idle. Opening a menu and loading are excluded.
-- **Investigation.** crates/interface/src/lib.rs can skip a settled view until an event arrives. Its event path calls bind_state and clones every field of game.state before crates/world/src/rules/view.rs selects the small subset read by the handler or view. Measure the cost of copying separately from the script itself.
-- **Fix and verification in progress.** Share the existing immutable world state with the view for the duration of a frame. Preserve field access tracking, reads in handlers, output inspection and save/restore. Compare the same profile and test cross-player input and playback.
-
-### ER-121 · Continuous pointer input stalls threaded web playback · Owner: Codex (Meridian)
-
-- **Affected.** PsychoEngine 0.2.2, web player based on 3ebafbff with the threaded runtime through b1a54a25b. The same live stepping path is present on main at 961e2043f. Chrome 150 on M3 Max, WebGPU.
-- **Reproduce.** Start Meridian's 100-walker, 300-defender Washington flight at 1280×800 compact, fixed 0.75 scale, 90 cap. After 5 s hold right mouse and sweep ~1,000 CSS px over 3 s, back, then four more such turns. Compare held keyboard yaw. Record individual profile frames, CPU, GPU and count actual ticks. Six drags gave 36.15 FPS over 26 s, p95 116.6 ms and stretches at 8 FPS. Held-key turns stayed around 67–69 FPS.
-- **Investigation.** In web/runtime.mjs render(), pulse inputs including UI drag packets issue controls at the next tick, invalidating speculative work (crates/world/src/run/ahead.rs, crates/render/src/web_ticks.rs). Exact advancement then runs on the draw worker. The trace shows 105–114 ms/frame there during two slow stretches. Measure this separately from geometry, GPU and frame pacing. A scripted camera alone misses it.
-- **Fix and verification in progress.** Preserve exact input and replay, overlap real input with drawing for live play, and bound lag. Compare real continuous pointer, keyboard and idle flight. Check button release, saved ticks, pause/resume, frame tails and desktop parity. Temporary mitigation is keyboard steering.
+- **Affected.** PsychoEngine 0.2.2, city assets imported with 3ebafbff. Seen on Chrome 150 / WebGPU, M3 Max, with the recent player through 230b8c7ae. Check the same view on Metal before attributing this to a graphics API.
+- **How to see it.** Fly the 100-walker, 300-defender Washington battle at 1280 × 800 Compact and stop around 8–11 seconds facing the offices. Intact cornices, windows and floors turn into skewed triangular panels. The image remains wrong with motion stopped. Switching to Standard with 176 MiB geometry and a 14.6M cut restored the facade in one test but the full profile ran at only 42 FPS.
+- **Investigation.** Watch the top of crates/art/src/refinement/builder.rs's hierarchy and the fallback cut. Compare the reduction of disconnected walls and recesses with the source. See crates/render/src/tier.rs and crates/render/src/refinement.rs (Valve, adapt). Compact keeps a 48 MiB pool. One test forcing 1 px saturated it with 1,068 resident pages and still reported 9.4 px missing error. A 28 s pilot prioritizing intact over broken and ground pages had ~16k evictions. This experiment demonstrates pressure, not a recommended setting.
+- **Workaround and verification in progress.** Author exterior geometry that retains planar openings at the resident level. Compare fixed cameras, moving near and far views, visible damage and collapse, first load, streaming churn and frame-time tails in both players. A tighter numeric tolerance alone is insufficient.
 
 - **Loops that compare each with each, behind limits that rose on 23 December.** *Free to take, each on its own. Small.* The one that held up games for 24 s with 9,000 strands of hair is [solved](cloth.md#hair-strands-and-their-guides) (Claude, Windows, 25 December). Marks on characters find their actor by a map since the same day. The rest, of which only the lamps were measured:
   - **What is left when hair arrives.** The frame that takes the ties makes the buffers of all placements of the model. With three heads of 9,000 strands that frame took 26 ms on the processor on Direct3D 12, on a busy PC, and stood out on Vulkan not at all. One placement a frame would spread it.
