@@ -4,7 +4,7 @@ Open work on the engine: requests from the games, follow-ups from finished work,
 
 - **Taking an item.** Write who has it in its first line. Delete it when the change is on `main`.
 - **Adding an item.** Say what happens, how to see it, where it is in the code, and how to check a fix.
-- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-150. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
+- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-151. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
 - **Paths.** `forest/…` is in the game project (Stillwater and Dreadnaught), not in this repository. Its `work/` folder holds generated evidence that may exist on one machine only, so each item says how to see the problem again.
 - **Size.** Small is about one file, medium is one subsystem with tests, large needs a design first.
 
@@ -17,6 +17,12 @@ Items marked *optional* have a workaround or an accepted limit.
 3. [Shadow specks and trails](#shadow-specks-and-trails-behind-moving-things) once somebody can compare them in Dreadnaught or Meridian. The drawn scenes show little more.
 
 ## Rendering
+
+### ER-150 · Codex (Heralds of Destruction) · Allocating each actor edit twice on live SDK ticks
+
+PsychoEngine 0.2.2, e9646e286, Chrome 150 threaded WebGPU on M3 Max. Run The Capital with 1,000 units for a 30-second circuit and profile the simulation worker. The simulation takes about 19 ms median and 24 ms p95. `crates/world/src/rules.rs` detach accounts for about 2 ms per displayed frame across all outputs. `crates/world/src/arcade.rs` spends another 0.4 ms reading actor edits from that JSON. An isolated Wasm fixture of 24 ticks with 266–357 actor updates per tick measures about 0.69 ms to materialize just the actor JSON and then read it again.
+
+Investigate decoding the typed changes from the same validated values on the live SDK path. Preserve field order, getter side effects, nested errors, output limits, command conflicts and ordinary public JSON replies. Treat this as a partial cost inside the overall budget. Verify SDK diagnostics, reload, capture, and player performance before landing.
 
 ### ER-149 · Codex (Heralds of Destruction) · Copying live particle history and replaying it for the renderer
 
