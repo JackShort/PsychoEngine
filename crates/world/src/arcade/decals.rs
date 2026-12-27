@@ -195,8 +195,10 @@ impl RuntimeDecal {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields, default)]
 pub struct RuntimeDecals {
-    #[serde(skip_serializing_if = "crate::shared::none")]
-    pub items: crate::Shared<RuntimeDecal>,
+    /// A footstep or an expiring scorch copies only the blocks it changes.
+    /// Snapshots still serialize as one map in ascending ID order.
+    #[serde(skip_serializing_if = "crate::Blocks::is_empty")]
+    pub items: crate::Blocks<RuntimeDecal>,
     #[serde(skip_serializing_if = "is_zero_u32")]
     pub serial: u32,
 }
@@ -223,8 +225,13 @@ impl RuntimeDecals {
     pub fn expire(&mut self, tick: u32) {
         // Keep the snapshot shared until at least one mark actually expires.
         let expired = |d: &RuntimeDecal| d.ttl_ticks.is_some_and(|ttl| tick >= d.born_tick.saturating_add(ttl));
-        if self.items.values().any(expired) {
-            self.items.retain(|_, d| !expired(d));
+        let gone: Vec<_> = self.items.iter().filter(|(_, decal)| expired(decal)).map(|(id, _)| id.clone()).collect();
+        if !gone.is_empty() && gone.len() == self.items.len() {
+            self.items.clear();
+        } else {
+            for id in gone {
+                self.items.remove(&id);
+            }
         }
     }
     /// Rebase unattached world-space runtime decals during open-world origin shifts.
@@ -492,4 +499,39 @@ pub(crate) struct RuntimeDecalPatch {
     pub ttl_ticks: Option<Option<u32>>,
     #[serde(default, deserialize_with = "super::deserialize_nullable")]
     pub fade_ticks: Option<Option<u32>>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn runtime_decals_expire_across_blocks_without_changing_previous_ticks() {
+        let spawn: Vec<_> = (0..720)
+            .map(|i| serde_json::json!({
+                "id": format!("burn-{i:04}"), "size": [1, 1, 1], "ttlTicks": 1 + i % 3,
+            }))
+            .collect();
+        let mut marks = RuntimeDecals::default();
+        let changes = serde_json::from_value(serde_json::json!({ "spawn": spawn })).unwrap();
+        marks.apply(changes, 12, |_| false).unwrap();
+        let original = marks.clone();
+        marks.expire(12);
+        assert!(original.items.shares(&marks.items));
+        marks.expire(13);
+        let middle = marks.clone();
+        marks.expire(14);
+        assert_eq!(marks.items.len(), 240);
+        marks.expire(15);
+        assert!(marks.items.is_empty());
+        assert_eq!(marks.serial, original.serial);
+        assert_eq!(original.items.len(), 720);
+        assert_eq!(middle.items.len(), 480);
+        let wire = serde_json::to_string(&middle).unwrap();
+        let restored: RuntimeDecals = serde_json::from_str(&wire).unwrap();
+        assert_eq!(restored, middle);
+        for (i, (key, value)) in original.items.iter().enumerate() {
+            assert_eq!(restored.items.get(key), (i % 3 != 0).then_some(value));
+        }
+    }
 }

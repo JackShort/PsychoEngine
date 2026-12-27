@@ -33,7 +33,9 @@ pub struct Blocks<V> {
 type Pool<V> = Arc<Mutex<Vec<Arc<Vec<V>>>>>;
 type Slot = (usize, usize);
 const EMPTY: Slot = (usize::MAX, 0);
-const COLLISION: Slot = (usize::MAX, 1);
+// Keep insertion and lookup bounded even for a run of colliding names.
+// After these near slots, a lookup can still use the ordered keys.
+const PROBES: usize = 4;
 
 #[inline]
 fn bucket(key: &str, count: usize) -> usize {
@@ -107,6 +109,16 @@ impl<V> Blocks<V> {
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }
+    pub fn clear(&mut self) {
+        *self = Self::default();
+    }
+    // A large edit may be followed by many reads in the *same* tick, before
+    // a clone would normally enable the index. Keep construction lazy.
+    pub(crate) fn prepare_reads(&mut self) {
+        if self.len >= 2 * MOST && self.slots.is_none() {
+            self.slots = Some(Arc::default());
+        }
+    }
     /// Whether nobody has written to either since one was cloned from the other.
     pub fn shares(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.keys, &other.keys) && Arc::ptr_eq(&self.values, &other.values)
@@ -121,7 +133,8 @@ impl<V> Blocks<V> {
         }
     }
     /// Many actors have no physics body. An empty bucket rules one out, and a
-    /// single entry needs just one comparison. Collisions use the ordered search.
+    /// single entry needs just one comparison. Probe neighbours before
+    /// falling back to the ordered search. Never trust a hash without a key.
     fn find(&self, key: &str) -> Option<Slot> {
         let Some(index) = &self.slots else { return self.place(key).ok() };
         let slots = index.get_or_init(|| {
@@ -129,17 +142,29 @@ impl<V> Blocks<V> {
             let mut slots = vec![EMPTY; count];
             for (block, keys) in self.keys.iter().enumerate() {
                 for (at, key) in keys.iter().enumerate() {
-                    let slot = &mut slots[bucket(key, count)];
-                    *slot = if *slot == EMPTY { (block, at) } else { COLLISION };
+                    let first = bucket(key, count);
+                    for offset in 0..PROBES {
+                        let slot = &mut slots[(first + offset) & (count - 1)];
+                        if *slot == EMPTY {
+                            *slot = (block, at);
+                            break;
+                        }
+                    }
                 }
             }
             slots
         });
-        match slots[bucket(key, slots.len())] {
-            EMPTY => None,
-            COLLISION => self.place(key).ok(),
-            (block, at) => (self.keys[block][at] == key).then_some((block, at)),
+        let first = bucket(key, slots.len());
+        for offset in 0..PROBES {
+            let (block, at) = slots[(first + offset) & (slots.len() - 1)];
+            if block == EMPTY.0 {
+                return None;
+            }
+            if self.keys[block][at] == key {
+                return Some((block, at));
+            }
         }
+        self.place(key).ok()
     }
     pub fn get_key_value(&self, key: &str) -> Option<(&String, &V)> {
         let (block, at) = self.find(key)?;
@@ -451,6 +476,33 @@ mod tests {
                 }
             }
         }
+    }
+    #[test]
+    fn clustered_hints_wrap_then_use_the_ordered_keys() {
+        let count = 2 * MOST;
+        let buckets = count.next_power_of_two() * 2;
+        let keys: Vec<_> = (0..).map(key).filter(|k| bucket(k, buckets) == buckets - 1).take(PROBES + 3).collect();
+        let mut plain: Plain = (0..count - PROBES - 2).map(|i| (format!("x{i}"), row(i))).collect();
+        for (i, id) in keys.iter().take(PROBES + 2).enumerate() {
+            plain.insert(id.clone(), row(i));
+        }
+        let mut map = Blocks::from(plain.clone());
+        map.prepare_reads();
+        let before = map.clone();
+        for id in &keys {
+            assert_eq!(map.get(id), plain.get(id));
+        }
+        for id in &keys {
+            assert_eq!(map.remove(id), plain.remove(id));
+        }
+        map.prepare_reads();
+        for id in &keys {
+            assert!(!map.contains_key(id));
+        }
+        map.clear();
+        assert!(map.is_empty());
+        assert_eq!(before.len(), count);
+        assert_eq!(before.get(&keys[PROBES + 1]), Some(&row(PROBES + 1)));
     }
     #[test]
     fn indexed_reads_follow_the_keys_of_each_snapshot() {

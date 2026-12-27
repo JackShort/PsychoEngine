@@ -173,6 +173,9 @@ impl Physics {
                 self.0.aside().shape_changes.remove(entity);
             }
         }
+        // Removing and reinserting the fractured bodies invalidated the
+        // lookup hints. The rest of the tick still has to visit the actors.
+        self.0.aside().bodies.prepare_reads();
         Ok(())
     }
     /// Undo `replace_own` with the body that the entity had.
