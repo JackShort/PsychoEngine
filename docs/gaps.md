@@ -18,16 +18,6 @@ Items marked *optional* have a workaround or an accepted limit.
 
 ## Rendering
 
-### ER-151 · Codex (Heralds of Destruction) · Repeating setup for moving transparent actors during camera turns
-
-PsychoEngine 0.2.2 at 1452bbf46. In The Capital flythrough (1,000 units, 385 outlets, 265 with two planes), the browser player spends 12.8 ms median / 17.6 ms p95 on instances. Rotate through airborne traffic and inspect the worker's actor-gather profile. Before first visibility single transparent actors can be repeatedly culled without caching. New parameters or two simple parts also take the slow path every turn. These are confirmed eligibility misses in crates/render/src/visual_{lists,paint,rest}.rs. Their contribution to frame time is under investigation. No game-side fidelity workaround. Testing guarded reuse of common draw templates with per-part visibility, sort, shader parameters, previous transforms and invalidation preserved. Verify with ordered draw parity tests and matched player flythroughs before landing.
-
-### ER-150 · Codex (Heralds of Destruction) · Allocating each actor edit twice on live SDK ticks
-
-PsychoEngine 0.2.2, e9646e286, Chrome 150 threaded WebGPU on M3 Max. Run The Capital with 1,000 units for a 30-second circuit and profile the simulation worker. The simulation takes about 19 ms median and 24 ms p95. `crates/world/src/rules.rs` detach accounts for about 2 ms per displayed frame across all outputs. `crates/world/src/arcade.rs` spends another 0.4 ms reading actor edits from that JSON. An isolated Wasm fixture of 24 ticks with 266–357 actor updates per tick measures about 0.69 ms to materialize just the actor JSON and then read it again.
-
-Investigate decoding the typed changes from the same validated values on the live SDK path. Preserve field order, getter side effects, nested errors, output limits, command conflicts and ordinary public JSON replies. Treat this as a partial cost inside the overall budget. Verify SDK diagnostics, reload, capture, and player performance before landing.
-
 ### ER-149 · Codex (Heralds of Destruction) · Copying live particle history and replaying it for the renderer
 
 PsychoEngine 0.2.2, e9646e286, Chrome 150 WebGPU on M3 Max. Run The Capital at 1280 × 800 with 1,000 units and 2,036 emitters, including 285 engine wakes attached to animated outlets. Profile 5–21 seconds in the simulation and render workers separately. `Arcade::record_emitter_trails` in `crates/world/src/arcade.rs` is about 1.4 ms per displayed frame with substantial copy-on-write costs, and the particle prepare pass in `plugins/vfx/src/particles/emission.rs` another 1.18 ms in a separate worker. Both worker budgets are exceeded during the first wave of motion and building destruction.
