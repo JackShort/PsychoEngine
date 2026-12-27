@@ -4,7 +4,7 @@ Open work on the engine: requests from the games, follow-ups from finished work,
 
 - **Taking an item.** Write who has it in its first line. Delete it when the change is on `main`.
 - **Adding an item.** Say what happens, how to see it, where it is in the code, and how to check a fix.
-- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-117. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
+- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-118. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
 - **Paths.** `forest/…` is in the game project (Stillwater and Dreadnaught), not in this repository. Its `work/` folder holds generated evidence that may exist on one machine only, so each item says how to see the problem again.
 - **Size.** Small is about one file, medium is one subsystem with tests, large needs a design first.
 
@@ -145,6 +145,10 @@ Items marked *optional* have a workaround or an accepted limit.
 - **Patterns of custom materials change once every 16 km** in a streamed world, unless their period divides 16,384 m (`opening_place` in `global.wgsl`, described in [custom materials](custom-materials.md)). *Low priority.*
 
 ## Captures and films
+
+### ER-117 · Desktop trace writes interrupt long measured runs · Owner: Codex (Meridian)
+
+On 0.2.2, 937884a19, the native player retains 1,024 frames. A 33 s camera run at 60–90 FPS overflows this window. To reproduce, issue a desktop script with a series of 5.5 s waits and trace writes in Washington. The following frames take 29–41 ms at the write boundaries. An initial inspect also takes time. See `crates/desktop/src/frame_time.rs` and the synchronous script operations in `crates/desktop/src/lib.rs`. Joining overlapping traces preserves intervals but perturbs playback, and tick boundaries are estimates. Allow a bounded longer history with presented tick numbers, save once after playback, and verify continuous IDs, repeated ticks, correct shot boundaries and the unchanged default memory limit.
 
 ### Checks left from native captures
 
