@@ -568,11 +568,21 @@ pub fn pages(groups: &[Group], manifest: &[Page], model: bool) -> Result<BTreeSe
             }
         }
     }
+    // Spans are in page order. Walk a sorted manifest once, instead of
+    // restarting a linear scan for every page in a large city. Imported
+    // manifests can be unordered and still use first-match semantics.
+    let sorted = manifest.is_sorted_by_key(|p| p.id);
+    let mut remaining = manifest;
     for (&id, sections) in &mut spans {
-        let page = manifest
-            .iter()
-            .find(|p| p.id == id)
-            .ok_or("unknown cluster page")?;
+        let page = if sorted {
+            while remaining.first().is_some_and(|p| p.id < id) {
+                remaining = &remaining[1..];
+            }
+            remaining.first().filter(|p| p.id == id)
+        } else {
+            manifest.iter().find(|p| p.id == id)
+        }
+        .ok_or("unknown cluster page")?;
         sections.sort_unstable();
         let mut next = 0u32;
         for &(at, size) in sections.iter() {

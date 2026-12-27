@@ -61,6 +61,13 @@ fn validate_controls_and_residency_manifest(){
     let listing=[Page{id:32,visual_indices:6,..Default::default()}];
     let expected=BTreeSet::from([32]);
     assert_eq!(pages(&[group()],&listing,true).unwrap(),expected);
+    let page = |id| Page { id, visual_indices: 6, ..Default::default() };
+    for ids in [[30, 32, 34], [34, 32, 30], [32, 32, 33]] {
+        assert_eq!(pages(&[group()], &ids.map(page), true).unwrap(), expected);
+    }
+    for ids in [[31, 33], [31, 30], [30, 31]] {
+        assert_eq!(pages(&[group()], &ids.map(page), true).unwrap_err(), "unknown cluster page");
+    }
     assert!(pages(&[group(),group()],&listing,true).is_err());
     assert!(pages(&[group()],&listing,false).is_err());
     let mut overlap=group();
