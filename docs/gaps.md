@@ -4,7 +4,7 @@ Open work on the engine: requests from the games, follow-ups from finished work,
 
 - **Taking an item.** Write who has it in its first line. Delete it when the change is on `main`.
 - **Adding an item.** Say what happens, how to see it, where it is in the code, and how to check a fix.
-- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-145. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
+- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-146. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
 - **Paths.** `forest/…` is in the game project (Stillwater and Dreadnaught), not in this repository. Its `work/` folder holds generated evidence that may exist on one machine only, so each item says how to see the problem again.
 - **Size.** Small is about one file, medium is one subsystem with tests, large needs a design first.
 
@@ -17,6 +17,12 @@ Items marked *optional* have a workaround or an accepted limit.
 3. [Shadow specks and trails](#shadow-specks-and-trails-behind-moving-things) once somebody can compare them in Dreadnaught or Meridian. The drawn scenes show little more.
 
 ## Rendering
+
+### ER-145 · Codex (Heralds of Destruction) · A worn-out tower still reports moving rubble after 900 ticks
+
+PsychoEngine 0.2.2 at 39b7b1ba8. Run `cargo test -p pe-destruction --lib -- what_loses_its_support` on main. The second 96-piece house in `plugins/destruction/src/wreck/tests.rs` has zero standing parts but still reports 12 moving and falling true after 900 ticks. This blocks reliable collapse regression checks for The Capital. Verified on clean main and with ER-144's optional release split disabled. Both runs fail at the same assertion.
+
+Investigating the debris lifetime and contact path in `plugins/destruction/src/wreck`. No confirmed root cause yet. Keep the full 900-tick assertion and verify settlement and landing events with the original fixture and the live building. No game workaround applied.
 
 ### ER-144 · Codex (Heralds of Destruction) · Large unsupported floor stacks drop as one block
 
