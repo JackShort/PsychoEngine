@@ -148,10 +148,6 @@ Items marked *optional* have a workaround or an accepted limit.
 
 ## Captures and films
 
-### ER-118 · Opaque particle sheets turn translucent near the lens · Owner: Codex (Meridian)
-
-On 0.2.2, 9a3facb6, run the Metal particle tests with `cargo test -p pe-vfx --features render --lib particles:: -- --test-threads=1`. Four GPU tests fail, including the two-sheet overlap and motion interpolation. At a depth of 10 an opaque sheet of radius 4 has alpha 0.84375, so the red card shows through the green one. Confirmed on the published VFX sources without the local sorting changes. The camera fade in `plugins/vfx/shaders/emission.wgsl` from d86a7314 uses the same two-radius transition for all sprites. Keep that transition for gas and smoke but restore full opacity sooner for solid sheets. Verify the four tests and the continuous pass through a smoke puff on both particle paths.
-
 ### Checks left from native captures
 
 - **The interface in captures and films** hasn't run on the injury route of Stillwater. On Windows its pixels are the same with Vulkan, Direct3D 12 and in the browser (`tests/e2e/whole_film.py`). *Check only.*
