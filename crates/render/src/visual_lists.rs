@@ -144,6 +144,60 @@ impl<'a> Projection<'a> {
         if let Some(page) = self.finer { out.finer.push(page); }
     }
 }
+/// Tests shared by the complete walk and the skinned worker jobs. They
+/// depend on the current cameras and lamps, never last frame's visibility.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ShadowTests {
+    cascades: [bool; CASCADES],
+    shadow: bool,
+}
+impl ShadowTests {
+    fn new(env: &Env, part: &Part, keyed: bool, bounds: Bounds, seen: Bounds) -> Self {
+        let mut cascades = [false; CASCADES];
+        if let Some(frustums) = &env.sun && part.casts {
+            for (k, frustum) in frustums.iter().enumerate() {
+                cascades[k] = frustum.intersects_aabb(seen.lo, seen.hi, PAD);
+            }
+        }
+        let center = bounds.center();
+        let shadow = (env.sun.is_none() || keyed) && part.casts && match env.lamps {
+            Some(lamps) => lamps.reaches(center, bounds.half()),
+            None => {
+                let r = bounds.radius();
+                env.sight.distance(center) <= 140. + r
+                    || env.pair > 0. && center.distance(env.focus) <= env.pair + r
+            }
+        };
+        Self { cascades, shadow }
+    }
+}
+/// A worker can project an ordinary skin after fitting the bones. It
+/// records what to request, but the ordered pass still submits it.
+pub(super) struct SkinView {
+    pub bounds: Bounds,
+    shadows: ShadowTests,
+    visible: bool,
+    px: f32,
+    high: bool,
+    step: u8,
+    request: Option<u32>,
+    finer: Option<u32>,
+}
+impl SkinView {
+    fn new(env: &Env, part: &Part, model: &Model, gpu: &SourceModel, keyed: bool, bounds: Bounds) -> Self {
+        let Projection { visible, px, high, step, request, finer, .. } =
+            Projection::new(env, part, model, gpu.loaded, bounds, bounds);
+        let shadows = ShadowTests::new(env, part, keyed, bounds, bounds);
+        Self { bounds, shadows, visible, px, high, step, request, finer }
+    }
+    fn projection<'a>(&self, env: &Env<'a>) -> Projection<'a> {
+        debug_assert!(env.boxes.is_some());
+        Projection {
+            sight: Some(env.sight), view: env.sight.first(), visible: self.visible,
+            px: self.px, high: self.high, step: self.step, request: self.request, finer: self.finer,
+        }
+    }
+}
 /// Only fixed, single-part roots can use a retained draw. Keep their rows
 /// consecutive without reserving one for each animated actor, pooled effect
 /// or streamed placement. A root's address still identifies the row to
@@ -559,7 +613,7 @@ struct Stretch {
 }
 /// The places of one stretch in the joined lists.
 struct Places<'l> {
-    stretch: Stretch,
+    stretch: &'l Stretch,
     opaque: &'l mut [Pending],
     transparent: &'l mut [Pending],
     surface_layers: &'l mut [Pending],
@@ -567,10 +621,8 @@ struct Places<'l> {
     shadow: &'l mut [Pending],
     sun_static: [&'l mut [Pending]; CASCADES],
     sun_dynamic: [&'l mut [Pending]; CASCADES],
-    stills: [&'l mut [Still]; DISTANT],
     placed: &'l mut [Placed],
     cut_casters: &'l mut [CutCaster],
-    keys: &'l mut [Caster],
     proxies: &'l mut [BoxProxy],
     planes: &'l mut [(usize, BoxProxy)],
 }
@@ -582,37 +634,33 @@ impl Places<'_> {
         let objects = (at.objects as u32).wrapping_sub(a.objects as u32);
         let boxed = (at.boxes as u32).wrapping_sub(a.boxes as u32);
         let instances = (at.instances as u32).wrapping_sub(a.instances as u32);
-        let moved = |to: &mut [Pending], from: &[Pending]| {
-            for (to, p) in to.iter_mut().zip(from) {
-                *to = Pending { object: p.object.wrapping_add(objects), ..*p };
-            }
-        };
-        moved(self.opaque, &from.opaque[a.opaque..b.opaque]);
-        self.opaque.iter_mut().for_each(|p| p.boxed = p.boxed.wrapping_add(boxed));
-        moved(self.transparent, &from.transparent[a.transparent..b.transparent]);
-        moved(self.surface_layers, &from.surface_layers[a.surface_layers..b.surface_layers]);
-        moved(self.haze, &from.haze[a.haze..b.haze]);
-        moved(self.shadow, &from.shadow[a.shadow..b.shadow]);
-        for k in 0..CASCADES {
-            moved(self.sun_static[k], &from.sun_static[k][a.sun_static[k]..b.sun_static[k]]);
-            moved(self.sun_dynamic[k], &from.sun_dynamic[k][a.sun_dynamic[k]..b.sun_dynamic[k]]);
+        // The rows are already in their final lists. Only their relative
+        // indices change. Do not copy complete draw and shadow records again.
+        for p in self.opaque.iter_mut() {
+            p.object = p.object.wrapping_add(objects);
+            p.boxed = p.boxed.wrapping_add(boxed);
         }
-        for k in 0..DISTANT {
-            self.stills[k].copy_from_slice(&from.stills[k][a.stills[k]..b.stills[k]]);
+        if objects != 0 {
+            let moved = |rows: &mut [Pending]| {
+                for p in rows { p.object = p.object.wrapping_add(objects); }
+            };
+            moved(self.transparent);
+            moved(self.surface_layers);
+            moved(self.haze);
+            moved(self.shadow);
+            for k in 0..CASCADES {
+                moved(self.sun_static[k]);
+                moved(self.sun_dynamic[k]);
+            }
+            for c in self.cut_casters.iter_mut() { c.object = c.object.wrapping_add(objects); }
         }
         for (to, p) in self.placed.iter_mut().zip(&mut from.placed[a.placed..b.placed]) {
             *to = std::mem::take(p);
             to.instance = to.instance.map(|i| i.wrapping_add(instances));
         }
-        for (to, c) in self.cut_casters.iter_mut().zip(&from.cut_casters[a.cut_casters..b.cut_casters]) {
-            *to = CutCaster { object: c.object.wrapping_add(objects), ..*c };
-        }
-        if let Some(from) = from.keys.as_ref().filter(|_| !self.keys.is_empty()) {
-            self.keys.copy_from_slice(&from[a.keys..b.keys]);
-        }
         if self.stretch.whole {
-            for (to, &(row, plane)) in self.planes.iter_mut().zip(&from.planes[a.planes..b.planes]) {
-                *to = (row - a.proxies + at.proxies, plane);
+            for (row, _) in self.planes.iter_mut() {
+                *row = *row - a.proxies + at.proxies;
             }
         } else {
             let (mut proxies, mut planes) = (0, 0);
@@ -634,16 +682,17 @@ impl Places<'_> {
     }
 }
 /// The parts of `list` at each stretch, from the first to the last.
-fn cut<'l, T>(mut list: &'l mut [T], stretches: &[Stretch], of: impl Fn(&Mark) -> usize) -> std::vec::IntoIter<&'l mut [T]> {
+fn cut<'l, T>(mut list: &'l mut [T], stretches: &'l [Stretch], of: impl Fn(&Mark) -> usize + 'l)
+    -> impl Iterator<Item = &'l mut [T]> + 'l
+{
     let mut gone = 0;
-    let cut = stretches.iter().map(|s| {
+    stretches.iter().map(move |s| {
         let (at, end) = (of(&s.at), of(&s.end));
         let (part, rest) = std::mem::take(&mut list).split_at_mut(end - gone);
         let first = at - std::mem::replace(&mut gone, end);
         list = rest;
         &mut part[first..]
-    });
-    cut.collect::<Vec<_>>().into_iter()
+    })
 }
 /// How long the lists of a group were at some point.
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -801,36 +850,33 @@ impl Lists {
         if a == b {
             return None;
         }
-        // Append unmodified arrays once. Only lists with cross-list
-        // references need a place for the parallel fixups in Places::fill.
-        /// Any row holds the place of those to come.
-        fn grow<T: Copy>(list: &mut Vec<T>, from: &[T], a: usize, b: usize) {
-            if a < b {
-                list.resize(list.len() + (b - a), from[a]);
-            }
+        // Bulk-copy each consecutive range once (memory.copy in Wasm).
+        // Later, the workers only relocate indices or split over-budget proxies.
+        fn append<T: Copy>(list: &mut Vec<T>, from: &[T], a: usize, b: usize) {
+            if a < b { list.extend_from_slice(&from[a..b]); }
         }
         let from = &group.lists;
         let at = self.mark(0);
         self.objects.extend_from_slice(&from.objects[a.objects..b.objects]);
         self.instances.extend_from_slice(&from.instances[a.instances..b.instances]);
         self.boxes.extend_from_slice(&from.boxes[a.boxes..b.boxes]);
-        grow(&mut self.opaque, &from.opaque, a.opaque, b.opaque);
-        grow(&mut self.transparent, &from.transparent, a.transparent, b.transparent);
-        grow(&mut self.surface_layers, &from.surface_layers, a.surface_layers, b.surface_layers);
-        grow(&mut self.haze, &from.haze, a.haze, b.haze);
-        grow(&mut self.shadow, &from.shadow, a.shadow, b.shadow);
+        append(&mut self.opaque, &from.opaque, a.opaque, b.opaque);
+        append(&mut self.transparent, &from.transparent, a.transparent, b.transparent);
+        append(&mut self.surface_layers, &from.surface_layers, a.surface_layers, b.surface_layers);
+        append(&mut self.haze, &from.haze, a.haze, b.haze);
+        append(&mut self.shadow, &from.shadow, a.shadow, b.shadow);
         for k in 0..CASCADES {
-            grow(&mut self.sun_static[k], &from.sun_static[k], a.sun_static[k], b.sun_static[k]);
-            grow(&mut self.sun_dynamic[k], &from.sun_dynamic[k], a.sun_dynamic[k], b.sun_dynamic[k]);
+            append(&mut self.sun_static[k], &from.sun_static[k], a.sun_static[k], b.sun_static[k]);
+            append(&mut self.sun_dynamic[k], &from.sun_dynamic[k], a.sun_dynamic[k], b.sun_dynamic[k]);
         }
         for k in 0..DISTANT {
-            grow(&mut self.stills[k], &from.stills[k], a.stills[k], b.stills[k]);
+            append(&mut self.stills[k], &from.stills[k], a.stills[k], b.stills[k]);
         }
         self.sun_piece_masks.extend_from_slice(&from.sun_piece_masks[a.sun_piece_masks..b.sun_piece_masks]);
         self.placed.resize_with(at.placed + (b.placed - a.placed), Placed::default);
-        grow(&mut self.cut_casters, &from.cut_casters, a.cut_casters, b.cut_casters);
+        append(&mut self.cut_casters, &from.cut_casters, a.cut_casters, b.cut_casters);
         if let (Some(keys), Some(from)) = (&mut self.keys, &from.keys) {
-            grow(keys, from, a.keys, b.keys);
+            append(keys, from, a.keys, b.keys);
         }
         self.movers.extend_from_slice(&from.movers[a.movers..b.movers]);
         self.traced.extend_from_slice(&from.traced[a.traced..b.traced]);
@@ -838,7 +884,7 @@ impl Lists {
         let whole = from.compact_group || at.proxies + (b.proxies - a.proxies) + group.most <= split_limit;
         if whole {
             self.proxies.extend_from_slice(&from.proxies[a.proxies..b.proxies]);
-            grow(&mut self.planes, &from.planes, a.planes, b.planes);
+            append(&mut self.planes, &from.planes, a.planes, b.planes);
         } else {
             let (mut proxies, mut planes) = (at.proxies, at.planes);
             for room in &mut group.rooms[a.rooms..b.rooms] {
@@ -858,19 +904,23 @@ impl Lists {
         let mut surface_layers = cut(&mut self.surface_layers, stretches, |m| m.surface_layers);
         let mut haze = cut(&mut self.haze, stretches, |m| m.haze);
         let mut shadow = cut(&mut self.shadow, stretches, |m| m.shadow);
-        let mut k = 0;
-        let mut sun_static = self.sun_static.each_mut().map(|list| (cut(list, stretches, |m| m.sun_static[k]), k += 1).0);
-        k = 0;
-        let mut sun_dynamic = self.sun_dynamic.each_mut().map(|list| (cut(list, stretches, |m| m.sun_dynamic[k]), k += 1).0);
-        k = 0;
-        let mut stills = self.stills.each_mut().map(|list| (cut(list, stretches, |m| m.stills[k]), k += 1).0);
+        let mut indices = 0..;
+        let mut sun_static = self.sun_static.each_mut().map(|list| {
+            let k = indices.next().unwrap();
+            cut(list, stretches, move |m| m.sun_static[k])
+        });
+        let mut indices = 0..;
+        let mut sun_dynamic = self.sun_dynamic.each_mut().map(|list| {
+            let k = indices.next().unwrap();
+            cut(list, stretches, move |m| m.sun_dynamic[k])
+        });
         let mut placed = cut(&mut self.placed, stretches, |m| m.placed);
         let mut cut_casters = cut(&mut self.cut_casters, stretches, |m| m.cut_casters);
-        let keyed = self.keys.is_some();
-        let mut keys = cut(self.keys.as_deref_mut().unwrap_or_default(), stretches, |m| if keyed { m.keys } else { 0 });
         let mut proxies = cut(&mut self.proxies, stretches, |m| m.proxies);
         let mut planes = cut(&mut self.planes, stretches, |m| m.planes);
-        let mut places = stretches.iter().map(|&stretch| Places {
+        // Slice the joined rows once. A single contiguous job table
+        // replaces a temporary vector for every list and worker group.
+        let mut places: Vec<_> = stretches.iter().map(|stretch| Places {
             stretch,
             opaque: opaque.next().unwrap(),
             transparent: transparent.next().unwrap(),
@@ -879,18 +929,22 @@ impl Lists {
             shadow: shadow.next().unwrap(),
             sun_static: sun_static.each_mut().map(|v| v.next().unwrap()),
             sun_dynamic: sun_dynamic.each_mut().map(|v| v.next().unwrap()),
-            stills: stills.each_mut().map(|v| v.next().unwrap()),
             placed: placed.next().unwrap(),
             cut_casters: cut_casters.next().unwrap(),
-            keys: keys.next().unwrap(),
             proxies: proxies.next().unwrap(),
             planes: planes.next().unwrap(),
-        }).peekable();
-        let mut work: Vec<_> = groups.iter_mut().enumerate().map(|(i, group)| {
-            let own: Vec<_> = std::iter::from_fn(|| places.next_if(|p| p.stretch.group == i)).collect();
-            (group, own)
         }).collect();
-        let fill = |_: usize, (group, own): &mut (&mut Group, Vec<Places>)| own.iter_mut().for_each(|p| p.fill(group, roots));
+        let mut rest = places.as_mut_slice();
+        let mut work = Vec::with_capacity(groups.len());
+        for (i, group) in groups.iter_mut().enumerate() {
+            let n = rest.iter().take_while(|p| p.stretch.group == i).count();
+            if n == 0 { continue; }
+            let (own, later) = rest.split_at_mut(n);
+            rest = later;
+            work.push((group, own));
+        }
+        debug_assert!(rest.is_empty());
+        let fill = |_: usize, (group, own): &mut (&mut Group, &mut [Places])| own.iter_mut().for_each(|p| p.fill(group, roots));
         crate::prepare::fill(&mut work, 3, fill);
     }
     /// What does not depend on the order, once for the whole group.
@@ -1063,34 +1117,35 @@ impl Lists {
         current: &[(Mat4, Bounds, Option<Bounds>, Bounds, Bounds)],
         rests: bool,
         driven: bool,
+        skin: Option<&SkinView>,
     ) -> Now<'a> {
         let reset = env.reset || !part.drawn;
         let broken = state.pieces.as_ref().filter(|_| part.form == Some(Form::Broken));
         let center = bounds.center();
         let r = bounds.radius();
         let last_high = (part.high, part.step);
-        let projection = Projection::new(env, part, model, loaded, bounds, seen);
+        let projection = skin.map_or_else(
+            || Projection::new(env, part, model, loaded, bounds, seen),
+            |s| s.projection(env),
+        );
+        #[cfg(test)]
+        if let Some(s) = skin {
+            let expected = Projection::new(env, part, model, loaded, bounds, seen);
+            let fields = |p: &Projection| (p.visible, p.px.to_bits(), p.high, p.step, p.request, p.finer);
+            assert_eq!(fields(&projection), fields(&expected));
+            assert!(std::ptr::eq(projection.view, expected.view));
+            assert_eq!(s.shadows, ShadowTests::new(env, part, self.keys.is_some(), bounds, seen));
+        }
         projection.apply(env, part, self);
         let Projection { sight: active_sight, view, visible, px, .. } = projection;
         if env.advancing || reset && env.filming {
             part.tress = 0.;
         }
-        let away = center.distance(env.focus);
-        let mut cascades = [false; crate::cascades::CASCADES];
-        if let Some(frustums) = &env.sun
-            && part.casts
-        {
-            for (k, frustum) in frustums.iter().enumerate() {
-                cascades[k] = frustum.intersects_aabb(seen.lo, seen.hi, PAD);
-            }
-        }
+        let ShadowTests { cascades, shadow } = skin.map_or_else(
+            || ShadowTests::new(env, part, self.keys.is_some(), bounds, seen),
+            |s| s.shadows,
+        );
         let any_sun = cascades.iter().any(|&v| v);
-        let shadow = (env.sun.is_none() || self.keys.is_some())
-            && part.casts
-            && match env.lamps {
-                Some(lamps) => lamps.reaches(center, bounds.half()),
-                None => env.sight.distance(center) <= 140. + r || env.pair > 0. && away <= env.pair + r,
-            };
         let section_mask = if driven { state.section_mask } else { part.section_mask };
         // Classify rigid driven parts dynamically while they move, fade or
         // switch LOD so they do not thrash cached static village depth.
@@ -1186,6 +1241,8 @@ impl Lists {
         let settled = whole || shares(traced::TreeKind::Still, false);
         // An actor can rest while a clip moves its nodes.
         let (mut still, mut same) = (rests, true);
+        // Every prepared skin uses the part's transform for all its pieces.
+        let tree_world = |i: usize| if skin.is_some() { world } else { current[i].0 };
         for tree in &mut part.trees {
             // Pieces that share a tree are traced while all of them show.
             let active = traced_active
@@ -1198,7 +1255,7 @@ impl Lists {
                     traced::TreeKind::Spare => !settled,
                 };
             same &= tree.active == active;
-            still &= !active || !part.on_nodes || part.previous[tree.piece] == current[tree.piece].0;
+            still &= !active || !part.on_nodes || part.previous[tree.piece] == tree_world(tree.piece);
             tree.active = active;
         }
         part.told = part.told.filter(|t| still && same && t.1 == traced_active);
@@ -1218,7 +1275,7 @@ impl Lists {
             for tree in &part.trees {
                 self.traced.push(crate::traced::DynamicUpdate {
                     slot: tree.slot,
-                    world: if part.on_nodes && !tree.kind.shared() { current[tree.piece].0 } else { world },
+                    world: if part.on_nodes && !tree.kind.shared() { tree_world(tree.piece) } else { world },
                     tint,
                     emission: part.emission * state.emission,
                     active: tree.active,
@@ -1924,6 +1981,7 @@ struct Left {
     stand: Option<usize>,
     /// Start of any precomputed bounds, up to the next actor or the group's end.
     skin: usize,
+    view: Option<usize>,
 }
 /// What a piece takes up in the bounce light.
 pub(super) struct Room {
@@ -1949,6 +2007,7 @@ pub(super) struct Group {
     // separate so a run of rigged actors only steps through tiny indices.
     stands: Vec<ready::Stand>,
     skin: Vec<Bounds>,
+    views: Vec<SkinView>,
     /// Scratch for one actor. Only the final boxes live until submission.
     joints: Vec<Option<Mat4>>,
 }
@@ -2000,12 +2059,20 @@ impl Group {
     pub(super) fn skin_len(&self) -> usize {
         self.skin.len()
     }
+    #[cfg(test)]
+    pub(super) fn projected(&self) -> usize {
+        self.views.len()
+    }
     fn leave(&mut self, root: usize, stand: Option<usize>) {
-        let now = self.lists.mark(self.rooms.len());
-        if self.marks.last() != Some(&now) {
-            self.marks.push(now);
+        // A rig queued directly after a deferred actor has no intervening
+        // scenery. In a crowd the mark can describe hundreds of actors.
+        if stand.is_some() || self.left.last().is_none_or(|last| last.root + 1 != root) {
+            let now = self.lists.mark(self.rooms.len());
+            if self.marks.last() != Some(&now) {
+                self.marks.push(now);
+            }
         }
-        self.left.push(Left { root, mark: self.marks.len() - 1, stand, skin: self.skin.len() });
+        self.left.push(Left { root, mark: self.marks.len() - 1, stand, skin: self.skin.len(), view: None });
     }
     fn fill(
         &mut self,
@@ -2024,6 +2091,7 @@ impl Group {
         self.lists.compact_group = env.split_limit == 0;
         let mut cache = cached.iter_mut();
         self.skin.clear();
+        self.views.clear();
         let mut poses = ready.worlds(first).peekable();
         for (root, index) in roots.iter_mut().zip(first..) {
             if root.rigged {
@@ -2045,9 +2113,24 @@ impl Group {
                     {
                         self.joints.clear();
                         self.joints.extend(part.pose.joints.iter().map(|&joint| (joint != Mat4::ZERO).then(|| world * joint)));
+                        let mut all = Bounds::default();
                         for (piece, volume) in model.pieces.iter().zip(&gpu.volume) {
                             let start = part.pose.starts[piece.skin.unwrap()];
-                            self.skin.push(volume.in_world(world, Some(&self.joints[start..]), None));
+                            let b = volume.in_world(world, Some(&self.joints[start..]), None);
+                            all.union(b);
+                            self.skin.push(b);
+                        }
+                        // Culling can use the skin directly if the shader, wind and
+                        // simulation cannot further enlarge it. Multiple views
+                        // must still choose the nearest camera on the full path.
+                        if env.boxes.is_some() && model.strand_pixels <= 0.
+                            && !env.simulated.get(index).is_some_and(|&s| s)
+                            && model.pieces.iter().all(|piece| piece.material.wind.is_none()
+                                && !part.finish.shading.or(piece.material.shading).and_then(|s| s.displacement_scale).is_some_and(|d| d > 0.))
+                            && !part.piece_materials.iter().flatten().any(|m| m.has_vertex && m.max_displacement > 0.)
+                        {
+                            self.left.last_mut().unwrap().view = Some(self.views.len());
+                            self.views.push(SkinView::new(env, part, model, gpu, self.lists.keys.is_some(), all));
                         }
                     }
                 }
@@ -2099,9 +2182,9 @@ impl Lists {
               env: &Env, models: &[SourceModel], custom: Option<&Parameters>) -> bool {
         let Some(boxes) = &env.boxes else { return false };
         let state = &stand.state;
-        if !stand.driven || state.clip.is_some() || state.pieces.is_some() || root.look.is_none()
+        if !stand.driven || state.clip.is_some() || state.pieces.is_some()
             || env.simulated.get(index).is_some_and(|&s| s)
-            || root.look != rest::Look::new(root, state, root.last_parent, true)
+            || !rest::Look::rests(root, state, root.last_parent, true)
         {
             return false;
         }
@@ -2182,10 +2265,10 @@ impl<'a> Reuse<'a> {
         }
         let Self { before, trees, nows } = self;
         let ready::Stand { state, parent, driven } = stand;
-        // Reject moving parts before cloning and comparing material overrides.
+        // Reject moving parts before comparing material overrides.
         let known = |p: &Part| !p.stands(state) || models[p.slot].base.is_none() || p.rest.is_some();
         if root.look.is_none() || env.simulated.get(index).is_some_and(|&s| s) || !root.parts.iter().all(known)
-            || root.look != rest::Look::new(root, state, *parent, *driven)
+            || !rest::Look::rests(root, state, *parent, *driven)
         {
             return false;
         }
@@ -2218,7 +2301,7 @@ impl<'a> Reuse<'a> {
             let mut kept = part.rest.take().expect("asked for above");
             let world = *parent * part.local;
             let (bounds, seen) = kept.blow(env.wind, env.bends);
-            let now = out.choose(env, &who, part, model, gpu.loaded, state, world, [bounds, seen], &[], true, *driven);
+            let now = out.choose(env, &who, part, model, gpu.loaded, state, world, [bounds, seen], &[], true, *driven, None);
             kept.fit(base, if part.high { gpu.loaded.map(|page| (page, part.step)) } else { None }, now.traced_active);
             holds = (0..model.pieces.len()).all(|i| now.hides(i) || kept.rows[i].holds(custom, part.program(i).flatten()));
             part.rest = Some(kept);
@@ -2371,7 +2454,7 @@ impl<'g> Turns<'g> {
     }
     /// The next actor to work out. What comes before it has its place in `out`, but is not in it
     /// until this answers with `None`.
-    pub fn next(&mut self, out: &mut Lists, roots: &[Root], split_limit: usize) -> Option<(usize, Option<&ready::Stand>, &[Bounds])> {
+    pub fn next(&mut self, out: &mut Lists, roots: &[Root], split_limit: usize) -> Option<(usize, Option<&ready::Stand>, &[Bounds], Option<&SkinView>)> {
         while self.now.0 < self.groups.len() {
             let (index, next) = self.now;
             let group = &mut self.groups[index];
@@ -2391,7 +2474,8 @@ impl<'g> Turns<'g> {
                 let group = &self.groups[index];
                 let start = group.left[next].skin;
                 let end = group.left.get(next + 1).map_or(group.skin.len(), |l| l.skin);
-                return Some((root, stand.map(|i| &group.stands[i]), &group.skin[start..end]));
+                let view = group.left[next].view.map(|i| &group.views[i]);
+                return Some((root, stand.map(|i| &group.stands[i]), &group.skin[start..end], view));
             }
             group.stands.clear();
             out.add(&group.lists);
@@ -2400,7 +2484,7 @@ impl<'g> Turns<'g> {
         if !self.stretches.is_empty() {
             out.fill(self.groups, &std::mem::take(&mut self.stretches), roots);
         }
-        self.alone.next().map(|i| (i, None, &[][..]))
+        self.alone.next().map(|i| (i, None, &[][..], None))
     }
 }
 
@@ -2749,6 +2833,13 @@ mod tests {
                 pose.sort_offset = (frame % 3) as f32;
                 pose.section_mask = if frame == 16 { 0 } else { u32::MAX };
                 pose.opacity = if frame >= 20 { 0.7 } else { 1. };
+                pose.tint = if frame == 12 { [0.2, 0.9, 0.3] } else { [1.; 3] };
+                pose.emission = if frame == 13 { 2.0 } else { 1.0 };
+                pose.wetness = (frame == 14).then_some(0.7);
+                pose.roughness = (frame == 17).then_some(0.2);
+                pose.metallic = (frame == 18).then_some(0.8);
+                pose.layer_blend = (frame == 19).then_some(0.6);
+                if frame == 26 { pose.materials.clear(); }
                 if frame == 24 {
                     pose.materials.insert("*".into(), world::MaterialOverride { tint: Some([0.3, 1., 0.2]), ..Default::default() });
                 }

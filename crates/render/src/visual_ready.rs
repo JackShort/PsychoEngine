@@ -5,8 +5,8 @@
 //! every actor with a skeleton beforehand, whatever its model, and the loop
 //! only reads. The shared samples are handed out and filled in the order of
 //! the loop, so the poses, the shared palettes and the numbers in the report
-//! are those of one thread. In a browser, and with little to pose, nothing
-//! here runs and the loop poses each actor itself.
+//! are those of one thread. With little to pose or no workers, the loop
+//! poses each actor itself.
 use super::*;
 use world::{
     Presentation,
@@ -108,9 +108,9 @@ pub(super) struct Made {
 }
 struct Actor {
     root: usize,
-    stand: Stand,
+    stand: Option<Stand>,
 }
-struct Work {
+pub(super) struct Work {
     root: usize,
     part: usize,
     slot: usize,
@@ -120,13 +120,16 @@ struct Work {
     looping: bool,
     speed: f32,
     animated: bool,
-    model: Mat4,
+    missing: bool,
+    pub model: Mat4,
     names: Names,
     source: Source,
-    pose: Pose,
-    made: Made,
+    pub made: Made,
 }
 impl Work {
+    pub fn selected<'a>(&self, state: &'a Presentation) -> (Option<usize>, Option<&'a Animation>, bool, bool) {
+        (self.clip, state.animation.as_ref().filter(|_| self.animated), self.looping, self.missing)
+    }
     fn playback<'a>(&self, state: &'a Presentation) -> Playback<'a> {
         Playback {
             model: self.model,
@@ -199,7 +202,7 @@ impl Ready {
         joints: Option<(&History, f32)>,
         viewmodel_preview: Option<Mat4>,
         skips: impl Fn(usize) -> bool,
-        lookup: &impl Fn(&mut Root) -> Stand,
+        lookup: &(impl Fn(&mut Root) -> Stand + Sync),
     ) {
         self.actors.clear();
         self.work.clear();
@@ -210,41 +213,72 @@ impl Ready {
         if std::mem::take(&mut self.weight) < self.least() || !crate::prepare::parallel() {
             return;
         }
-        for &index in self.rigged.iter().filter(|&&i| !skips(i)) {
-            let root = &mut roots[index];
-            let stand = lookup(root);
-            if !root.absent(&stand) {
+        // Sampling a controller can blend transforms, joint layers and shader
+        // parameters. Assign disjoint ranges of the sparse rigged list to workers.
+        // Plan clips in root order afterwards, exactly as for a single thread.
+        self.actors.extend(self.rigged.iter().copied().filter(|&i| !skips(i))
+            .map(|root| Actor { root, stand: None }));
+        let count = self.actors.len();
+        let mut rest = roots;
+        let mut start = 0;
+        let mut spans: Vec<_> = self.actors.chunks_mut(16).map(|actors| {
+            let end = actors.last().unwrap().root + 1;
+            let (here, later) = std::mem::take(&mut rest).split_at_mut(end - start);
+            rest = later;
+            let at = start;
+            start = end;
+            (actors, at, here)
+        }).collect();
+        crate::prepare::fill(&mut spans, 3, |_, (actors, start, here)| {
+            for actor in actors.iter_mut() {
+                actor.stand = Some(lookup(&mut here[actor.root - *start]));
+            }
+        });
+
+        // Keep the pose buffers on the parts. Only a compact reference goes
+        // through the evaluator, not two moves of a complete Pose per actor.
+        let mut poses = Vec::with_capacity(count);
+        let mut actor_index = 0;
+        for (actors, start, mut here) in spans {
+            let mut from = start;
+            for actor in actors {
+                let index = actor.root;
+                let (_, tail) = here.split_at_mut(index - from);
+                let (root, later) = tail.split_first_mut().unwrap();
+                here = later;
+                from = index + 1;
+                let stand = actor.stand.as_ref().unwrap();
+                let id = actor_index;
+                actor_index += 1;
+                if root.absent(stand) { continue; }
                 let direct = root.direct();
-                for i in 0..root.parts.len() {
-                    let model = &catalog.models[root.parts[i].slot];
-                    if model.rig.is_empty() || !root.parts[i].stands(&stand.state) || root.parts[i].form == Some(Form::Broken) {
+                for (i, part) in root.parts.iter_mut().enumerate() {
+                    let model = &catalog.models[part.slot];
+                    // The ordered walk consumes no pose before the model's
+                    // base page arrives. A queued one would stall its cursor.
+                    if model.rig.is_empty() || models[part.slot].base.is_none()
+                        || !part.stands(&stand.state) || part.form == Some(Form::Broken) || part.keeps(&root.beat)
+                    {
                         continue;
                     }
-                    if root.parts[i].keeps(&root.beat) {
-                        continue;
-                    }
-                    let names = Names::new(joints, &root.id, &root.parts[i], model);
-                    let part = &mut root.parts[i];
-                    let (clip, animation, looping, _) = placement::select(
+                    let names = Names::new(joints, &root.id, part, model);
+                    let (clip, animation, looping, missing) = placement::select(
                         &model.rig, &stand.state, direct, stand.driven, part.primary, part.clip, part.looping,
                     );
+                    let world = stand.parent * part.local;
                     let mut work = Work {
                         root: index,
                         part: i,
                         slot: part.slot,
-                        actor: self.actors.len(),
+                        actor: id,
                         clip,
                         looping,
                         speed: part.speed,
                         animated: animation.is_some(),
-                        model: if part.viewmodel {
-                            viewmodel_preview.map_or(stand.parent * part.local, |m| m * (stand.parent * part.local))
-                        } else {
-                            stand.parent * part.local
-                        },
+                        missing,
+                        model: if part.viewmodel { viewmodel_preview.map_or(world, |m| m * world) } else { world },
                         names,
                         source: Source::Own,
-                        pose: Pose::default(),
                         made: Made { stats: PoseStats::default(), clock: None, reused: false },
                     };
                     work.source = models[part.slot].samples.clips.plan(&model.rig, &work.playback(&stand.state), names.blend(joints, &stand.state));
@@ -252,25 +286,27 @@ impl Ready {
                         self.weight += weight(&model.rig, animation);
                     }
                     part.turn_pose();
-                    std::mem::swap(&mut part.pose, &mut work.pose);
+                    poses.push(&mut part.pose);
                     self.work.push(work);
                 }
             }
-            self.actors.push(Actor { root: index, stand });
         }
         let actors = &self.actors;
-        let evaluate = |_: usize, work: &mut Work| {
-            if work.source.evaluates() {
-                let state = &actors[work.actor].stand.state;
-                work.made.stats = catalog.models[work.slot].rig.controlled_staged(
-                    keys, work.playback(state), &mut work.pose, work.names.blend(joints, state),
-                );
+        // Small runs amortize the shared work queue lock for crowds. The
+        // order of completed evaluations never determines palette indices.
+        let mut runs: Vec<_> = self.work.chunks_mut(8).zip(poses.chunks_mut(8)).collect();
+        crate::prepare::fill(&mut runs, 2, |_, (jobs, poses)| {
+            for (work, pose) in jobs.iter_mut().zip(poses.iter_mut()) {
+                if work.source.evaluates() {
+                    let state = &actors[work.actor].stand.as_ref().unwrap().state;
+                    work.made.stats = catalog.models[work.slot].rig.controlled_staged(
+                        keys, work.playback(state), pose, work.names.blend(joints, state),
+                    );
+                }
             }
-        };
-        crate::prepare::fill(&mut self.work, 2, evaluate);
-        for work in &mut self.work {
-            (work.made.clock, work.made.reused) = models[work.slot].samples.clips.settle(work.source, &mut work.pose);
-            std::mem::swap(&mut roots[work.root].parts[work.part].pose, &mut work.pose);
+        });
+        for (work, pose) in self.work.iter_mut().zip(poses) {
+            (work.made.clock, work.made.reused) = models[work.slot].samples.clips.settle(work.source, pose);
         }
         #[cfg(test)]
         {
@@ -305,12 +341,12 @@ impl<'a> Walk<'a> {
     pub fn stand(&mut self, root: usize) -> Option<&'a Stand> {
         let (actor, rest) = self.actors.split_first().filter(|(a, _)| a.root == root)?;
         self.actors = rest;
-        Some(&actor.stand)
+        actor.stand.as_ref()
     }
-    pub fn made(&mut self, root: usize, part: usize) -> Option<Made> {
+    pub fn planned(&mut self, root: usize, part: usize) -> Option<&'a Work> {
         let (work, rest) = self.work.split_first().filter(|(w, _)| (w.root, w.part) == (root, part))?;
         self.work = rest;
-        Some(work.made)
+        Some(work)
     }
 }
 
@@ -353,6 +389,40 @@ mod tests {
             }
             model.rig.clips.push(Clip { name: clip.into(), length: 1., channels });
         }
+    }
+    #[test]
+    fn an_absent_rig_page_does_not_strand_later_poses() {
+        let p = project(json!([
+            {"id":"missing","name":"Missing","components":{"Driver":{},"Visual":{"kind":"model","asset":"away"}}},
+            {"id":"left","name":"Left","components":{"Driver":{},"Visual":{"kind":"model","asset":"here"}}},
+            {"id":"right","name":"Right","components":{"Driver":{},"Visual":{"kind":"model","asset":"here"}}}
+        ]));
+        let (mut m, mut g) = (Manifest::default(), Stream::default());
+        chain(&mut m, &mut g, "away", 3);
+        chain(&mut m, &mut g, "here", 4);
+        m.visuals.slots.extend([0, 1, 1]);
+        let keys = g.keys.clone();
+        let mut run = |threads| {
+            g.keys.clone_from(&keys);
+            let mut plan = Planner::new(&p, &m, &mut g).unwrap();
+            plan.ready.least = Some(0);
+            let base = plan.models[0].base;
+            let mut frames = vec![];
+            for frame in 0..5 {
+                let time = frame as f32 / 10.;
+                let missing = frame == 1 || frame == 2;
+                plan.models[0].base = if missing { None } else { base };
+                with_threads(threads, || plan.extract(&m.visuals, &camera(), time, frame == 0, false, 40, None, |_| {
+                    Some(Presentation { clip: Some("walk".into()), seconds: time, ..Default::default() })
+                }));
+                if threads > 1 {
+                    assert_eq!(plan.ready.ahead, if missing { 2 } else { 3 });
+                }
+                frames.push((bytemuck::cast_slice::<_, u32>(&plan.joints).to_vec(), handed_on(&plan)));
+            }
+            frames
+        };
+        assert_eq!(run(1), run(3));
     }
     /// Multiple sections of one skin share a transform, but have distinct
     /// shadow stamps, culling, material and GI occupancy. Compare the audit
@@ -405,6 +475,7 @@ mod tests {
                 assert!(plan.stats.skinned > 0);
                 if plan.ready.ahead > 0 && !audit && frame == 0 {
                     assert_eq!(plan.groups.iter().map(|g| g.skin_len()).sum::<usize>(), 8);
+                    assert_eq!(plan.groups.iter().map(|g| g.projected()).sum::<usize>(), 2);
                 }
                 frames.push((bytemuck::cast_slice::<_, u32>(&plan.joints).to_vec(), handed_on(&plan)));
             }
@@ -487,7 +558,9 @@ mod tests {
     /// the numbers of the report, on any number of threads.
     #[test]
     fn poses_made_ahead_on_any_number_of_threads_are_those_of_the_loop() {
-        const ACTORS: usize = 44;
+        // More than three sparse groups of rigged roots exercise the
+        // parallel placement path as well as parallel evaluation.
+        const ACTORS: usize = 80;
         let mut entities = vec![];
         for i in 0..ACTORS {
             let asset = ["small", "tall", "stone"][i % 3];

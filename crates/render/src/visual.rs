@@ -1071,7 +1071,7 @@ struct Root {
     /// How it looked in the last frame, when that can be told from numbers.
     look: Option<rest::Look>,
     /// What its pieces are painted for.
-    dress: Option<Box<paint::Dress>>,
+    dress: Option<paint::Dress>,
     beat: beat::Beat,
     /// Whether nothing of it shows, and so none of its decals.
     hidden: bool,
@@ -2584,9 +2584,9 @@ impl Planner {
         };
         let mut poses = self.ready.walk();
         loop {
-            let (root_index, known, skinned) = if direct_lists {
+            let (root_index, known, skinned, skin_view) = if direct_lists {
                 let Some(index) = turns.simple(&mut out, &mut self.roots, &mut self.props, &env, &self.models, custom.as_deref().map(|m| &m.parameters)) else { break };
-                (index, None, &[][..])
+                (index, None, &[][..], None)
             } else {
                 let Some(next) = turns.next(&mut out, &self.roots, split_limit) else { break };
                 next
@@ -2625,9 +2625,9 @@ impl Planner {
             // What rested in the last frame as well is drawn as it was then.
             let vm_pivoted = self.viewmodel_preview.is_some() && root.parts.iter().any(|p| p.viewmodel);
             let look = if advancing || vm_pivoted { None } else { rest::Look::new(root, state, parent, driven) };
-            let rests = look.is_some() && root.look == look;
-            root.look = look;
             let worn = !advancing && paint::Dress::worn(&mut root.dress, state);
+            let rests = worn && look.is_some() && root.look == look;
+            root.look = look;
             let simulated = has_any_pres_sim && simulated[root_index];
             let before = out.stats.submitted;
             let mut clips = vec![];
@@ -2669,29 +2669,26 @@ impl Planner {
                 let model = &catalog.models[part.slot];
                 let gpu = &mut self.models[part.slot];
                 let Some(base) = gpu.base else { continue };
-                let (selected,animation,looping,missing) = placement::select(
-                    &model.rig,state,direct,driven,part.primary,part.clip,part.looping
+                let planned = poses.planned(root_index, part_index);
+                let (selected,animation,looping,missing) = planned.map_or_else(
+                    || placement::select(&model.rig,state,direct,driven,part.primary,part.clip,part.looping),
+                    |w| w.selected(state),
                 );
                 (who.part, who.animated) = (part_index, root.movable || selected.is_some());
                 out.stats.missing_clips += usize::from(missing);
-                let time = model
-                    .rig
-                    .clock(selected, state.seconds, part.speed, looping);
-                if let Some(i) = selected {
-                    if audit {
-                        clips.push(json!({"name":model.rig.clips[i].name,"time":time,"looping":looping}));
-                    }
+                if audit && let Some(i) = selected {
+                    let time = model.rig.clock(selected, state.seconds, part.speed, looping);
+                    clips.push(json!({"name":model.rig.clips[i].name,"time":time,"looping":looping}));
                 }
                 let cut = reset;
                 let reset = reset || !part.drawn;
-                let world = if part.viewmodel {
-                    self.viewmodel_preview.map_or(parent * part.local, |m| m * (parent * part.local))
-                } else {
-                    parent * part.local
-                };
+                let world = planned.map_or_else(|| {
+                    let world = parent * part.local;
+                    if part.viewmodel { self.viewmodel_preview.map_or(world, |m| m * world) } else { world }
+                }, |w| w.model);
                 part.stamped &= rests;
                 let mut kept = part.rest.take().filter(|_| rests && !simulated);
-                let made = poses.made(root_index, part_index);
+                let made = planned.map(|w| w.made);
                 // The pieces of a broken model lie still most of the time. Then their boxes,
                 // hundreds in a large one, are those of the last picture.
                 let lies = broken.is_some() && rests && !advancing;
@@ -2816,7 +2813,22 @@ impl Planner {
                 let mut bounds = Bounds::default();
                 let mut seen = Bounds::default();
                 current.clear();
-                if let Some(k) = &mut kept {
+                if let Some(view) = skin_view {
+                    debug_assert!(kept.is_none() && moved.is_none() && !advancing && !simulated);
+                    debug_assert_eq!(skinned.len(), model.pieces.len());
+                    (bounds, seen) = (view.bounds, view.bounds);
+                    #[cfg(test)]
+                    {
+                        let mut check = Bounds::default();
+                        for (i, piece) in model.pieces.iter().enumerate() {
+                            let start = part.pose.starts[piece.skin.unwrap()];
+                            let b = gpu.volume[i].in_world(world, Some(&placed[start..]), None);
+                            assert_eq!(b, skinned[i]);
+                            check.union(b);
+                        }
+                        assert_eq!(check, view.bounds);
+                    }
+                } else if let Some(k) = &mut kept {
                     (bounds, seen) = k.blow(self.wind, &self.bends);
                 }
                 if let (Some(moved), Some(held)) = (&moved, &part.held) {
@@ -2828,7 +2840,7 @@ impl Planner {
                         seen.union(b);
                     }
                 }
-                for (i, piece) in model.pieces.iter().enumerate().filter(|_| kept.is_none() && moved.is_none()) {
+                for (i, piece) in model.pieces.iter().enumerate().filter(|_| skin_view.is_none() && kept.is_none() && moved.is_none()) {
                     let matrix = match (piece.skin, piece.node) {
                         (None, Some(index)) => world * part.pose.world[index],
                         _ => world,
@@ -2903,11 +2915,15 @@ impl Planner {
                     let held = part.held.get_or_insert_default();
                     held.world = world;
                     held.rows.clear();
-                    held.rows.extend(current.iter().map(|&(_, bounds, offset, _, solid)| beat::Row { bounds, solid, offset, leaves: None }));
+                    if skin_view.is_some() {
+                        held.rows.extend(skinned.iter().map(|&bounds| beat::Row { bounds, solid: bounds, offset: None, leaves: None }));
+                    } else {
+                        held.rows.extend(current.iter().map(|&(_, bounds, offset, _, solid)| beat::Row { bounds, solid, offset, leaves: None }));
+                    }
                 } else if moved.is_none() && !advancing {
                     part.held = None;
                 }
-                if kept.is_none() && rests && !simulated {
+                if skin_view.is_none() && kept.is_none() && rests && !simulated {
                     kept = rest::Rest::new(model, &gpu.volume, world, &current, self.wind, settled).map(Box::new);
                 }
                 if advancing {
@@ -2925,7 +2941,7 @@ impl Planner {
                     }
                 }
                 let drawn = (part.high, part.step, part.tress);
-                let now = out.choose(&env, &who, part, model, gpu.loaded, state, world, [bounds, seen], &current, rests, driven);
+                let now = out.choose(&env, &who, part, model, gpu.loaded, state, world, [bounds, seen], &current, rests, driven, skin_view);
                 let (view, visible, section_mask) = (now.view, now.visible, now.section_mask);
                 let mut across = 0.;
                 let simulated = simulated && {
@@ -2964,6 +2980,7 @@ impl Planner {
                     }
                     let (matrix, b, offset, reach, solid) = match &kept {
                         Some(k) => (world, k.rows[i].bounds, None, k.rows[i].reach, k.rows[i].solid),
+                        None if skin_view.is_some() => (world, skinned[i], None, skinned[i], skinned[i]),
                         None => current[i],
                     };
                     let old = if reset { matrix } else { part.previous[i] };

@@ -14,8 +14,12 @@ use world::materials::BlendMode;
 use world::shading::{CoatSlab, Family, SheenSlab};
 
 /// All of an actor's state that the paint of its pieces goes by.
-#[derive(Clone, PartialEq)]
 pub(super) struct Dress {
+    values: Values,
+    materials: world::visual::MaterialOverrides,
+}
+#[derive(Clone, Copy, PartialEq)]
+struct Values {
     tint: [f32; 3],
     emission: f32,
     opacity: f32,
@@ -25,9 +29,8 @@ pub(super) struct Dress {
     wetness_direct: Option<bool>,
     layer_blend: Option<f32>,
     layer_blend_offset: Option<f32>,
-    materials: world::visual::MaterialOverrides,
 }
-impl Dress {
+impl Values {
     fn of(state: &world::Presentation) -> Self {
         Self {
             tint: state.tint,
@@ -39,20 +42,28 @@ impl Dress {
             wetness_direct: state.wetness_direct,
             layer_blend: state.layer_blend,
             layer_blend_offset: state.layer_blend_offset,
-            materials: state.materials.clone(),
         }
     }
-    /// Note what the actor wears now. Returns whether it wore the same before.
-    pub fn worn(kept: &mut Option<Box<Self>>, state: &world::Presentation) -> bool {
-        let now = Self::of(state);
+}
+impl Dress {
+    pub fn matches(&self, state: &world::Presentation) -> bool {
+        self.values == Values::of(state) && self.materials == state.materials
+    }
+    /// Note what the actor wears now. Keep the shared material allocation
+    /// when only a tint, fade or other scalar changes.
+    pub fn worn(kept: &mut Option<Self>, state: &world::Presentation) -> bool {
+        let values = Values::of(state);
         if let Some(previous) = kept {
-            if **previous == now {
-                return true;
+            let same = previous.values == values && previous.materials == state.materials;
+            if !same {
+                previous.values = values;
+                if !previous.materials.shares(&state.materials) {
+                    previous.materials = state.materials.clone();
+                }
             }
-            **previous = now;
-        } else {
-            *kept = Some(Box::new(now));
+            return same;
         }
+        *kept = Some(Self { values, materials: state.materials.clone() });
         false
     }
 }

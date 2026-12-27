@@ -3,7 +3,7 @@
 //! every frame. Culling, drawing and the wind still ask about every frame.
 //!
 //! A kept piece is made again when
-//! - the `Look` of its actor differs from that of the last frame: it moved,
+//! - the `Look` or `Dress` of its actor differs from the last frame: it moved,
 //!   changed its colour, faded, was hidden, has other overrides or an animation,
 //! - its part changes to another level of detail, or leaves the traced scene,
 //! - the page of its model has moved in the index buffer,
@@ -12,26 +12,16 @@
 //!   read again or a detailed mesh or the page of a model has loaded.
 use super::*;
 
-/// All that decides how the parts of an actor look, apart from the parts
-/// themselves. Equal looks give equal pieces.
-#[derive(Clone, PartialEq)]
+/// Placement and visibility. Together with the paint in root.dress this
+/// identifies a resting actor. Keep only one copy of the material overrides.
+#[derive(Clone, Copy, PartialEq)]
 pub(super) struct Look {
     pub parent: Mat4,
     tag: u32,
-    tint: [f32; 3],
-    emission: f32,
-    opacity: f32,
     section_mask: Option<u32>,
-    roughness: Option<f32>,
-    metallic: Option<f32>,
-    wetness: Option<f32>,
-    wetness_direct: Option<bool>,
-    layer_blend: Option<f32>,
-    layer_blend_offset: Option<f32>,
     beyond: bool,
     /// Where the pieces of a broken model are.
     pieces: Option<u64>,
-    materials: world::visual::MaterialOverrides,
 }
 impl Look {
     /// `None` for an actor with an animation.
@@ -39,20 +29,15 @@ impl Look {
         (state.animation.is_none() && state.staged.is_none()).then(|| Self {
             parent,
             tag: root.tag,
-            tint: state.tint,
-            emission: state.emission,
-            opacity: state.opacity,
             section_mask: driven.then_some(state.section_mask),
-            roughness: state.roughness,
-            metallic: state.metallic,
-            wetness: state.wetness,
-            wetness_direct: state.wetness_direct,
-            layer_blend: state.layer_blend,
-            layer_blend_offset: state.layer_blend_offset,
             beyond: root.home.as_ref().is_some_and(|h| h.far),
             pieces: state.pieces.as_ref().map(|p| p.version),
-            materials: state.materials.clone(),
         })
+    }
+    /// Check both halves of the cache without cloning the overrides.
+    pub fn rests(root: &Root, state: &world::Presentation, parent: Mat4, driven: bool) -> bool {
+        root.look.is_some() && root.look == Self::new(root, state, parent, driven)
+            && root.dress.as_ref().is_some_and(|dress| dress.matches(state))
     }
 }
 /// A box of the bounce light and the planes that tighten it.
