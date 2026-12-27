@@ -375,6 +375,122 @@ struct StatefulSite {
     left: Option<Vec3>,
 }
 
+impl SimEmitterGpu {
+    // A site's simulation, slot range and sheet are fixed for this Simulation.
+    // Pack them once after the sub-particle and ribbon offsets are final.
+    fn configured(s: &StatefulSite) -> Self {
+        let c = s.site.source.simulation.as_ref().unwrap();
+        let kind = sprite_kind(&s.site.source, c) | s.site.sheet;
+        let mut flags = 0u32;
+        if c.collide_scene.as_ref().is_some_and(|sc| sc.enabled) {
+            flags |= SIM_FLAG_COLLIDE_SCENE;
+            if c.collide_scene.as_ref().is_some_and(|sc| sc.depth_buffer) {
+                flags |= SIM_FLAG_COLLIDE_DEPTH;
+            }
+        }
+        if c.collision.as_ref().is_some_and(|v| v.extinguish_in_water) {
+            flags |= SIM_FLAG_EXTINGUISH_WATER;
+        }
+        if c.collision.as_ref().and_then(|v| v.floor).is_some() {
+            flags |= SIM_FLAG_FLOOR;
+        }
+        if c.attractor.as_ref().is_some_and(|a| a.local) {
+            flags |= SIM_FLAG_ATTR_LOCAL;
+        }
+        if let Some(sub) = &c.sub_emitter {
+            if sub.on_collision {
+                flags |= SIM_FLAG_SUB_COLLISION;
+            }
+            if sub.on_water {
+                flags |= SIM_FLAG_SUB_WATER;
+            }
+        }
+        let turb = c.turbulence.as_ref();
+        let sc = c.collide_scene.as_ref();
+        let floor_rest = c.collision.as_ref().map_or(0.0, |v| v.restitution);
+        let attr = c.attractor.as_ref();
+        let attr_axis = attr
+            .map(|a| Vec3::from_array(a.axis).normalize_or(Vec3::Y))
+            .unwrap_or(Vec3::Y);
+        let rib = c.ribbon.as_ref().filter(|r| r.enabled);
+        let sub = c.sub_emitter.as_ref();
+        let sub_rgb = sub
+            .map(|se| linear(to_rgb(&se.color)))
+            .unwrap_or(Vec3::ONE);
+
+        Self {
+            slot_info: [s.first_primary, c.capacity, s.site.seed, kind],
+            ribbon_info: [s.ribbon_segments, 0, s.first_trail_slot, flags],
+            origin_life: [0., 0., 0., c.lifetime],
+            air: [c.drag, c.wind, 0., 0.],
+            accel_rain: [
+                c.acceleration[0],
+                c.acceleration[1],
+                c.acceleration[2],
+                c.rain,
+            ],
+            size_spin: [c.radius[0], c.radius[1], c.aspect, c.spin],
+            turb_floor: [
+                turb.map_or(0.0, |t| t.strength),
+                turb.map_or(1.0, |t| t.frequency),
+                turb.map_or(0.0, |t| t.scroll_speed),
+                0.,
+            ],
+            collide_cfg: [
+                sc.map_or(0.25, |v| v.friction),
+                sc.map_or(0.45, |v| v.restitution),
+                sc.map_or(1.0, |v| v.radius_scale),
+                floor_rest,
+            ],
+            attr_pos: [0., 0., 0., attr.map_or(0.0, |a| a.strength)],
+            attr_axis: [
+                attr_axis.x,
+                attr_axis.y,
+                attr_axis.z,
+                attr.map_or(0.0, |a| a.radius),
+            ],
+            attr_weights: [
+                attr.map_or(1.0, |a| a.radial),
+                attr.map_or(0.0, |a| a.swirl),
+                rib.map_or(0.0, |r| r.width),
+                rib.map_or(1.0, |r| r.stretch),
+            ],
+            sub_color: [
+                sub_rgb.x,
+                sub_rgb.y,
+                sub_rgb.z,
+                sub.map_or(0.5, |se| se.lifetime),
+            ],
+            sub_cfg: [
+                sub.map_or(0.0, |se| se.burst_count as f32),
+                sub.map_or(1.0, |se| se.spread),
+                sub.map_or(2.0, |se| se.speed),
+                sub.map_or(0.03, |se| se.radius),
+            ],
+            carry: [0.; 4],
+        }
+    }
+
+    fn update(&mut self, s: &StatefulSite, first: u32, origin: Vec3, carry: Vec3) {
+        let c = s.site.source.simulation.as_ref().unwrap();
+        self.ribbon_info[1] = first;
+        self.ribbon_info[3] &= !(SIM_FLAG_ENABLED | SIM_FLAG_CLEAR);
+        if s.site.enabled {
+            self.ribbon_info[3] |= SIM_FLAG_ENABLED;
+        }
+        if s.births.clear {
+            self.ribbon_info[3] |= SIM_FLAG_CLEAR;
+        }
+        self.origin_life[..3].copy_from_slice(&s.at.to_array());
+        self.turb_floor[3] = c.collision.as_ref().and_then(|v| v.floor).unwrap_or(0.0) + origin.y;
+        if let Some(a) = &c.attractor {
+            let center = Vec3::from_array(a.center) + if a.local { Vec3::ZERO } else { origin };
+            self.attr_pos[..3].copy_from_slice(&center.to_array());
+        }
+        self.carry = carry.extend(0.).to_array();
+    }
+}
+
 /// Actor and trail reads can follow the maps' key order. Drawing, slot assignment and
 /// reports still follow the two site lists in scene order.
 fn read_order(sites: &[Site], stateful: &[StatefulSite]) -> Vec<usize> {
@@ -463,6 +579,16 @@ fn inputs<'a>(
 }
 
 impl Site {
+    fn settings(&mut self, pose: Option<&world::Presentation>) -> Scale {
+        let mut scale = Scale::default();
+        if let Some(e) = pose.and_then(|p| p.emitter.as_ref()) {
+            self.source.rate = e.rate;
+            self.source.color.clone_from(&e.color);
+            scale = Scale { size: e.size, speed: e.speed };
+        }
+        scale
+    }
+
     fn appearance(
         &mut self,
         state: &world::State,
@@ -493,12 +619,7 @@ impl Site {
         } else {
             None
         };
-        let mut scale = Scale::default();
-        if let Some(e) = pose.and_then(|p| p.emitter.as_ref()) {
-            self.source.rate = e.rate;
-            self.source.color.clone_from(&e.color);
-            scale = Scale { size: e.size, speed: e.speed };
-        }
+        let scale = self.settings(pose);
         let mut color = linear(to_rgb(&self.source.color));
         let mut opacity = self.source.simulation.as_ref().unwrap().opacity;
         let mut pos = self.position;
@@ -515,6 +636,42 @@ impl Site {
             opacity *= p.opacity;
         }
         (pos, color, opacity, scale)
+    }
+}
+
+impl StatefulSite {
+    /// A world trail supplies its own colours, opacity and scale. When it
+    /// needs no interpolation, read only visibility, origin and settings.
+    /// Keep settings current even while hidden, in case the trail ends.
+    fn appearance(
+        &mut self,
+        state: &world::State,
+        alpha: f32,
+        enabled: bool,
+        row: Inputs<'_>,
+    ) -> (Vec3, Vec3, f32, Scale) {
+        if row.trail.is_some() && row.previous.is_none()
+            && let Some(p) = row.current
+            && p.staged.is_none()
+        {
+            let scale = self.site.settings(Some(p));
+            self.site.enabled = enabled && !row.disabled && p.visible;
+            (Vec3::from_array(p.translation), Vec3::ZERO, 0., scale)
+        } else {
+            self.site.appearance(state, alpha, enabled, row)
+        }
+    }
+
+    /// Stateful particles have their own actual birth counters. Only
+    /// diagnostics need the hypothetical steady-rate admission schedule.
+    fn reported_window(&self, at: Option<f32>) -> Window {
+        let Some(now) = at else { return self.site.window };
+        let c = self.site.source.simulation.as_ref().unwrap();
+        let counts = self.site.window;
+        Window {
+            period: c.window(self.site.source.rate, f64::from(now)).period,
+            ..counts
+        }
     }
 }
 
@@ -604,6 +761,12 @@ impl Births {
         seconds: f64,
         out: &mut Vec<Birth>,
     ) {
+        // A trail with no outstanding birth cannot extend this range,
+        // even if the display clock advances within the same tick.
+        if self.taken == Some(trail.total_births) {
+            self.source = Source::Trail;
+            return;
+        }
         let end = trail.births_at_or_before(now);
         let first = match self.taken {
             Some(last) if last <= trail.total_births => last,
@@ -851,6 +1014,8 @@ pub struct Simulation {
     analytic_count: u32,
     stateful_count: u32,
     last_seconds: Option<f32>,
+    /// Time of the stateful counters. Entering or resuming may reset last_seconds.
+    reported_at: Option<f32>,
     /// Presentation time the GPU state has reached. `prepare` may run several times per step.
     stepped_seconds: f32,
     /// Simulated tick of the last prepared frame, and the game it belongs to.
@@ -1102,7 +1267,7 @@ impl Simulation {
             trails,
             trail_capacity,
             stats,
-            packed_stateful: Vec::with_capacity(stateful_sites.len()),
+            packed_stateful: stateful_sites.iter().map(SimEmitterGpu::configured).collect(),
             stateful_sites,
             sim_emitters_buf,
             sim_params_buf,
@@ -1116,6 +1281,7 @@ impl Simulation {
             analytic_count: 0,
             stateful_count: 0,
             last_seconds: None,
+            reported_at: None,
             stepped_seconds: 0.,
             origin: Vec3::ZERO,
             origins: [Vec3::ZERO; 2],
@@ -1375,6 +1541,7 @@ impl Simulation {
         }
         let do_reset = !self.stateful_sites.is_empty() && self.reset_pending.load(Ordering::Relaxed);
         let rows = inputs(state, alpha, &self.sites, &self.stateful_sites, &self.read_order, do_reset);
+        let trail_time = world::particles::trail_seconds(state.tick, alpha);
         // 1. Stateless analytic emitters.
         for (i, site) in self.sites.iter_mut().enumerate() {
             let row = rows.get(i).copied().unwrap_or_default();
@@ -1382,7 +1549,7 @@ impl Simulation {
             let c = site.source.simulation.as_ref().unwrap();
             site.trail_samples = 0;
             let (w, trail_header) = if let Some(trail) = row.trail {
-                let now = world::particles::trail_seconds(state.tick, alpha);
+                let now = trail_time;
                 let w = trail.window(now, c);
                 site.window = w;
                 site.trail_samples = trail.samples.len();
@@ -1410,8 +1577,7 @@ impl Simulation {
                 .as_ref()
                 .and_then(|g| g.emission.rates(&site.id))
                 .map(|log| {
-                    let at = world::particles::trail_seconds(state.tick, alpha);
-                    (Cow::Borrowed(log), at * f64::from(world::HZ))
+                    (Cow::Borrowed(log), trail_time * f64::from(world::HZ))
                 })
                 .or_else(|| authored(site.source.rate, f64::from(self.seconds), c))
                 .filter(|_| {
@@ -1525,6 +1691,7 @@ impl Simulation {
                 .unwrap_or(clamped_seconds);
             let now = clamped_seconds.max(last);
             self.last_seconds = Some(now);
+            self.reported_at = Some(now);
             if !enabled {
                 // Nothing steps while effects are off. The particles wait where they are.
                 self.stepped_seconds = now;
@@ -1536,11 +1703,10 @@ impl Simulation {
             let squeeze = f64::from(if elapsed > dt { dt / elapsed } else { 1. });
             let kernel_now = self.clock + f64::from(dt);
             let mut fresh = std::mem::take(&mut self.fresh);
-            self.packed_stateful.clear();
             let mut running_sprite = offset.saturating_add(self.analytic_count);
             for (i, s) in self.stateful_sites.iter_mut().enumerate() {
                 let row = rows.get(self.sites.len() + i).copied().unwrap_or_default();
-                let (pos, color, opacity, scale) = s.site.appearance(state, alpha, enabled, row);
+                let (pos, color, opacity, scale) = s.appearance(state, alpha, enabled, row);
                 let c = s.site.source.simulation.as_ref().unwrap();
                 s.at = pos;
                 let local = c.space == world::particles::Space::Local;
@@ -1554,7 +1720,7 @@ impl Simulation {
                 if births.life != row.life {
                     births.end(row.life);
                 }
-                let at = world::particles::trail_seconds(state.tick, alpha);
+                let at = trail_time;
                 if let Some(trail) = row.trail {
                     births.from_trail(trail, c, at, f64::from(now), &mut fresh);
                 } else {
@@ -1596,7 +1762,7 @@ impl Simulation {
                 births.expire(kernel_now, life);
                 // Fill the slots the next step reads. Repeating this before that step only
                 // refreshes their ages.
-                let em_idx = self.packed_stateful.len() as u32;
+                let em_idx = i as u32;
                 self.born.clear();
                 self.born.extend(births.pending.iter().map(|p| {
                     let b = &p.birth;
@@ -1638,115 +1804,12 @@ impl Simulation {
                     births: total,
                     admitted: births.admitted,
                     dropped: births.dropped,
-                    ..c.window(s.site.source.rate, f64::from(now))
+                    ..Window::default()
                 };
-                let kind = sprite_kind(&s.site.source, c) | s.site.sheet;
                 if enabled {
                     self.sheets.include(s.site.sheet, s.sprite_slots);
                 }
-                let mut flags = 0u32;
-                if s.site.enabled {
-                    flags |= SIM_FLAG_ENABLED;
-                }
-                if births.clear {
-                    flags |= SIM_FLAG_CLEAR;
-                }
-                if c.collide_scene.as_ref().is_some_and(|sc| sc.enabled) {
-                    flags |= SIM_FLAG_COLLIDE_SCENE;
-                    if c.collide_scene.as_ref().is_some_and(|sc| sc.depth_buffer) {
-                        flags |= SIM_FLAG_COLLIDE_DEPTH;
-                    }
-                }
-                if c.collision.as_ref().is_some_and(|v| v.extinguish_in_water) {
-                    flags |= SIM_FLAG_EXTINGUISH_WATER;
-                }
-                if c.collision.as_ref().and_then(|v| v.floor).is_some() {
-                    flags |= SIM_FLAG_FLOOR;
-                }
-                if c.attractor.as_ref().is_some_and(|a| a.local) {
-                    flags |= SIM_FLAG_ATTR_LOCAL;
-                }
-                if let Some(sub) = &c.sub_emitter {
-                    if sub.on_collision {
-                        flags |= SIM_FLAG_SUB_COLLISION;
-                    }
-                    if sub.on_water {
-                        flags |= SIM_FLAG_SUB_WATER;
-                    }
-                }
-                let turb = c.turbulence.as_ref();
-                let sc = c.collide_scene.as_ref();
-                let floor_y = c.collision.as_ref().and_then(|v| v.floor).unwrap_or(0.0) + self.origin.y;
-                let floor_rest = c.collision.as_ref().map_or(0.0, |v| v.restitution);
-                let attr = c.attractor.as_ref();
-                let attr_at = attr.map_or(Vec3::ZERO, |a| {
-                    Vec3::from_array(a.center) + if a.local { Vec3::ZERO } else { self.origin }
-                });
-                let attr_axis = attr
-                    .map(|a| Vec3::from_array(a.axis).normalize_or(Vec3::Y))
-                    .unwrap_or(Vec3::Y);
-                let rib = c.ribbon.as_ref().filter(|r| r.enabled);
-                let sub = c.sub_emitter.as_ref();
-                let sub_rgb = sub
-                    .map(|se| linear(to_rgb(&se.color)))
-                    .unwrap_or(Vec3::ONE);
-
-                self.packed_stateful.push(SimEmitterGpu {
-                    slot_info: [s.first_primary, c.capacity, s.site.seed, kind],
-                    ribbon_info: [s.ribbon_segments, running_sprite, s.first_trail_slot, flags],
-                    origin_life: [pos.x, pos.y, pos.z, c.lifetime],
-                    air: [c.drag, c.wind, 0., 0.],
-                    accel_rain: [
-                        c.acceleration[0],
-                        c.acceleration[1],
-                        c.acceleration[2],
-                        c.rain,
-                    ],
-                    size_spin: [c.radius[0], c.radius[1], c.aspect, c.spin],
-                    turb_floor: [
-                        turb.map_or(0.0, |t| t.strength),
-                        turb.map_or(1.0, |t| t.frequency),
-                        turb.map_or(0.0, |t| t.scroll_speed),
-                        floor_y,
-                    ],
-                    collide_cfg: [
-                        sc.map_or(0.25, |v| v.friction),
-                        sc.map_or(0.45, |v| v.restitution),
-                        sc.map_or(1.0, |v| v.radius_scale),
-                        floor_rest,
-                    ],
-                    attr_pos: [
-                        attr_at.x,
-                        attr_at.y,
-                        attr_at.z,
-                        attr.map_or(0.0, |a| a.strength),
-                    ],
-                    attr_axis: [
-                        attr_axis.x,
-                        attr_axis.y,
-                        attr_axis.z,
-                        attr.map_or(0.0, |a| a.radius),
-                    ],
-                    attr_weights: [
-                        attr.map_or(1.0, |a| a.radial),
-                        attr.map_or(0.0, |a| a.swirl),
-                        rib.map_or(0.0, |r| r.width),
-                        rib.map_or(1.0, |r| r.stretch),
-                    ],
-                    sub_color: [
-                        sub_rgb.x,
-                        sub_rgb.y,
-                        sub_rgb.z,
-                        sub.map_or(0.5, |se| se.lifetime),
-                    ],
-                    sub_cfg: [
-                        sub.map_or(0.0, |se| se.burst_count as f32),
-                        sub.map_or(1.0, |se| se.spread),
-                        sub.map_or(2.0, |se| se.speed),
-                        sub.map_or(0.03, |se| se.radius),
-                    ],
-                    carry: carry.extend(0.).to_array(),
-                });
+                self.packed_stateful[i].update(s, running_sprite, self.origin, carry);
                 running_sprite = running_sprite.saturating_add(s.sprite_slots);
             }
             self.fresh = fresh;
@@ -1991,7 +2054,7 @@ impl Simulation {
                 v
             })
             .chain(self.stateful_sites.iter().map(|s| {
-                let mut v = s.site.window.report(
+                let mut v = s.reported_window(self.reported_at).report(
                     &s.site.id,
                     &s.site.source,
                     s.site.source.simulation.as_ref().unwrap(),
@@ -2111,6 +2174,49 @@ mod tests {
     }
 
     #[test]
+    fn prepared_emitter_preserves_layout_across_frames_and_origin_changes() {
+        let project = world::fixtures::example();
+        let mut s = StatefulSite {
+            site: Site {
+                id: "test".into(),
+                source: world::Emitter {
+                    kind: "embers".into(), color: "#ee8822".into(), rate: 5.,
+                    simulation: Some(world::particles::Config {
+                        capacity: 8, gpu_sim: true,
+                        collision: Some(world::particles::Collision {
+                            floor: Some(3.), restitution: 0.5, ..Default::default()
+                        }),
+                        attractor: Some(world::particles::Attractor {
+                            local: false, center: [4., 5., 6.], ..Default::default()
+                        }),
+                        ..Default::default()
+                    }),
+                },
+                mount: Mount::new(&project, &project.scene.entities[0]),
+                position: Vec3::ZERO, seed: 99, sheet: 0, window: Window::default(),
+                enabled: false, trail_samples: 0,
+            },
+            first_primary: 7, ribbon_segments: 0, first_trail_slot: 40, sprite_slots: 8,
+            births: Births::default(), at: Vec3::ZERO, left: None,
+        };
+        let mut row = SimEmitterGpu::configured(&s);
+        let immutable = row.slot_info;
+        for (n, bits) in [SIM_FLAG_ENABLED, SIM_FLAG_CLEAR, 0].into_iter().enumerate() {
+            s.site.enabled = bits & SIM_FLAG_ENABLED != 0;
+            s.births.clear = bits & SIM_FLAG_CLEAR != 0;
+            let origin = Vec3::splat(n as f32 * 10.);
+            s.at = origin + Vec3::X;
+            row.update(&s, n as u32, origin, -origin);
+            assert_eq!(row.slot_info, immutable);
+            assert_eq!(row.ribbon_info, [0, n as u32, 40, SIM_FLAG_FLOOR | bits]);
+            assert_eq!(row.origin_life[..3], s.at.to_array());
+            assert_eq!(row.turb_floor[3], 3. + origin.y);
+            assert_eq!(row.attr_pos[..3], (vec3(4., 5., 6.) + origin).to_array());
+            assert_eq!(row.carry, (-origin).extend(0.).to_array());
+        }
+    }
+
+    #[test]
     fn primary_slot_search_matches_contiguous_ranges() {
         // Mirror emission.wgsl on CPU for singletons, partial workgroups and large
         // non-power-of-two tables. The GPU test below checks the actual slot metadata.
@@ -2212,6 +2318,29 @@ mod tests {
     }
 
     #[test]
+    fn a_caught_up_trail_still_sees_the_next_pulse() {
+        let c = world::particles::Config {
+            space: world::particles::Space::World, gpu_sim: true,
+            lifetime: 2., capacity: 12, ..Default::default()
+        };
+        let mut trail = EmitterTrail::default();
+        let mut births = Births::default();
+        let mut out = Vec::new();
+        let q = Quat::IDENTITY.to_array();
+        for tick in 1..=8 {
+            let rate = if tick == 6 { world::HZ as f32 * 2. } else { 0. };
+            trail.record(tick, [1.; 3], q, [1.; 3], q, rate, Scale::default(), [1.; 3], 1., true, &c);
+            let t = f64::from(tick) / f64::from(world::HZ);
+            births.from_trail(&trail, &c, t, t, &mut out);
+            assert_eq!(births.taken, Some(trail.births_at_or_before(t)));
+            let n = out.len();
+            births.from_trail(&trail, &c, t, t, &mut out);
+            assert_eq!(out.len(), n);
+        }
+        assert_eq!(out.iter().map(|b| b.ordinal).collect::<Vec<_>>(), [0, 1]);
+    }
+
+    #[test]
     fn world_trails_only_sample_the_actor_when_the_kernel_reads_its_origin() {
         let project = world::fixtures::example();
         let rules = world::cook_rules(&project.scripts["game"]).unwrap();
@@ -2259,7 +2388,7 @@ mod tests {
                 attractor.map(|local| world::particles::Attractor { local, ..Default::default() });
             let row = inputs(&run.state, 0.25, &[], &sites, &[0], reset)[0];
             assert_eq!(row.previous.is_some(), sample);
-            let (pos, _, _, _) = sites[0].site.appearance(&run.state, 0.25, true, row);
+            let (pos, _, _, _) = sites[0].appearance(&run.state, 0.25, true, row);
             if sample {
                 assert_eq!(pos, Vec3::splat(2.));
             }
@@ -2267,6 +2396,16 @@ mod tests {
             assert_eq!(sites[0].site.source.rate, 7.);
             assert_eq!(sites[0].site.source.color, "#dd8800");
         }
+        // Even a hidden trail must remember the current overrides. Its
+        // colour comes from the recorded samples until the trail ends.
+        let row = inputs(&run.state, 1., &[], &sites, &[0], false)[0];
+        sites[0].site.source.color = "#000000".into();
+        let (pos, _, _, scale) = sites[0].appearance(&run.state, 1., true, Inputs { disabled: true, ..row });
+        assert_eq!(pos, Vec3::splat(8.));
+        assert_eq!(scale, Scale { size: 2., speed: 3. });
+        assert!(!sites[0].site.enabled);
+        assert_eq!(sites[0].site.source.color, "#dd8800");
+
         // If the trail or the emitter override goes away, sampling resumes with
         // the current pair of poses and the last settings seen on the actor.
         let game = run.state.play.as_mut().unwrap();
@@ -2274,9 +2413,25 @@ mod tests {
         game.poses.get_mut(&entity.id).unwrap().emitter = None;
         sites[0].births.life = 0;
         let row = inputs(&run.state, 0.25, &[], &sites, &[0], false)[0];
-        let (pos, color, _, _) = sites[0].site.appearance(&run.state, 0.25, true, row);
+        let (pos, color, _, _) = sites[0].appearance(&run.state, 0.25, true, row);
         assert_eq!(pos, Vec3::splat(2.));
         assert_eq!(color, linear(to_rgb("#dd8800")));
+
+        // The steady-rate period affects peak demand in the report only.
+        let s = &mut sites[0];
+        assert_eq!(s.reported_window(None), Window::default());
+        s.site.window = Window { births: 17, admitted: 11, active: 3, requested: 4, dropped: 6, first: 8, ..Window::default() };
+        for burst in [0, 2] {
+            let c = s.site.source.simulation.as_mut().unwrap();
+            c.burst = burst;
+            let c = s.site.source.simulation.as_ref().unwrap();
+            let old = Window {
+                first: 8, active: 3, requested: 4, births: 17, admitted: 11, dropped: 6,
+                ..c.window(s.site.source.rate, 1.25)
+            };
+            assert_eq!(s.reported_window(Some(1.25)).report("x", &s.site.source, c),
+                       old.report("x", &s.site.source, c));
+        }
     }
 
     #[test]
