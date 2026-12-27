@@ -129,6 +129,27 @@ mod tests{
     fn push(run:&mut Run,value:u32){run.control(json!({"right":value%2})).unwrap();}
 
     #[test]
+    fn taking_background_ticks_respects_the_live_seek_policy(){
+        let (mut p,code)=game(false);
+        let mut serial=Run::new(&p,&code,9,0).unwrap();
+        p.game.cache_seeks=Some(false);
+        let mut live=Run::new(&p,&code,9,0).unwrap();
+        for _ in 0..10{
+            let mut ahead=live.begin_ahead(25).unwrap();
+            for _ in 0..25{assert!(live.take_ahead(&mut ahead).unwrap())}
+            live.end_ahead(ahead);
+            serial.advance(25).unwrap();
+        }
+        assert_eq!(serial.nearest(249),240);
+        assert_eq!(live.nearest(249),0);
+        for tick in [250,121,0,250]{
+            live.seek(tick).unwrap();serial.seek(tick).unwrap();
+            assert_eq!(live.recording(),serial.recording());
+            assert_eq!(live.saved().unwrap(),serial.saved().unwrap());
+        }
+        assert!(live.cache.is_empty());
+    }
+    #[test]
     fn ticks_beside_the_caller_are_the_ticks_in_order(){
         let (p,code)=game(false);
         let mut serial=Run::new(&p,&code,9,0).unwrap();

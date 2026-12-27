@@ -375,7 +375,9 @@ impl Run{
     self.horizon=self.horizon.max(next);self.write_inputs();
     self.cross_epoch()?;self.cross_edits()?;
     self.prefetch_level();
-    if next%SNAP_INTERVAL==0{
+    // Opt out of retaining extra copies of a large changing world. Keep the input tape and
+    // any state a save opened on, so seeks can still replay from that state or the opening.
+    if next%SNAP_INTERVAL==0 && self.template.game.cache_seeks.unwrap_or(true){
        let (every,near)=(snap_interval(next),next.saturating_sub(SNAP_NEAR*SNAP_INTERVAL));
        // The first one can be where a saved game went on.
        let first=self.cache.front().map(|s|s.state.tick);

@@ -36,6 +36,8 @@ pub struct Asset {
 pub struct Game {
     pub schema:u32,pub id:String,pub name:String,pub scene:String,pub seed:u32,
     pub tick_limit:u32,pub rules:String,
+    /// Keep periodic in-memory checkpoints for backwards seeks. No effect on recording or simulation identity.
+    #[serde(default,skip_serializing_if="Option::is_none")]pub cache_seeks:Option<bool>,
     pub environment:Environment,
     #[serde(default,skip_serializing_if="Option::is_none")]pub gpu:Option<crate::graphics::Graph>,
     #[serde(default,skip_serializing_if="Option::is_none")]pub budgets:Option<crate::Budgets>,

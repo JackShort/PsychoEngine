@@ -131,6 +131,9 @@ mod tests {
 
     /// Boxes with behaviors, a pool, timers and chance. The script makes it cost more or do another thing.
     fn game(more: &str) -> Run {
+        with_cache(more, None)
+    }
+    fn with_cache(more: &str, cache: Option<bool>) -> Run {
         let entities: Vec<Value> = (0..14)
             .map(|i| {
                 json!({"id":format!("b{i}"),"name":"B","components":{
@@ -141,7 +144,7 @@ mod tests {
             .chain([json!({"id":"camera","name":"Opening","components":{"Transform":{"translation":[0,4,12]},"Camera":{"target":[0,0,0],"fov":45}}})])
             .collect();
         let mut p: Project = serde_json::from_value(json!({
-            "game":{"schema":1,"id":"replay","name":"replay","scene":"main","seed":1,"tickLimit":100000,"rules":"game","terrain":{},"environment":{"vegetation":0.0},
+            "game":{"schema":1,"id":"replay","name":"replay","cacheSeeks":cache,"scene":"main","seed":1,"tickLimit":100000,"rules":"game","terrain":{},"environment":{"vegetation":0.0},
                 "play":{"controls":{"move":true},"sdk":{"version":1,"behaviors":{"m":{"script":"m","read":["Transform"],"write":["Transform","Body"],
                     "state":{"type":"object","properties":{"n":{"type":"integer","default":0}}}}}}}},
             "scene":{"schema":1,"scene":"main","entities":entities}}))
@@ -166,6 +169,54 @@ mod tests {
         (run.saved().unwrap(), json!([run.events, run.receipts]), run.recording(), [60, 120, 126].map(|t| run.nearest(t)))
     }
 
+    #[test]
+    fn live_cache_is_optional_without_changing_the_tape_or_save() {
+        let mut cached = game("");
+        let mut live = with_cache("", Some(false));
+        assert_eq!(live.simulation, cached.simulation);
+        assert_eq!(serde_json::to_value(&live.template.game).unwrap()["cacheSeeks"], false);
+        assert!(serde_json::to_value(&cached.template.game).unwrap().get("cacheSeeks").is_none());
+        play(&mut cached, 375);
+        play(&mut live, 375);
+        let tape = cached.recording();
+        assert_eq!(tape, live.recording());
+        let saved = cached.saved().unwrap();
+        assert_eq!(live.saved().unwrap(), saved);
+        assert_eq!(cached.nearest(350), 240);
+        assert_eq!(live.nearest(350), 0);
+        assert!(live.cache.is_empty());
+        for tick in [252, 129, 4, 375] {
+            assert_eq!(live.seek(tick).unwrap(), tick);
+            cached.seek(tick).unwrap();
+            assert_eq!(live.saved().unwrap(), cached.saved().unwrap());
+            assert_eq!(live.recording(), cached.recording());
+            assert_eq!(json!(live.events), json!(cached.events));
+        }
+        assert_eq!(live.recording(), tape);
+        let mut replayed = with_cache("", Some(false));
+        replayed.restore(&tape).unwrap();
+        assert_eq!(replayed.saved().unwrap(), saved);
+        assert!(replayed.cache.is_empty());
+
+        // A restored save is a different kind of checkpoint. It remains useful even if
+        // the player will never retain another state for seeking.
+        let mut loaded = with_cache("", Some(false));
+        loaded.restore_from(&tape, &saved, cached.events.clone(), cached.receipts.clone()).unwrap();
+        play(&mut loaded, 245);
+        play(&mut cached, 245);
+        assert_eq!(loaded.recording(), cached.recording());
+        assert_eq!(loaded.cache.len(), 1);
+        assert_eq!(loaded.nearest(610), 375);
+        loaded.seek(375).unwrap();
+        cached.seek(375).unwrap();
+        // Both recordings include future inputs. The journal stops at the current tick.
+        assert_eq!(loaded.recording(), cached.recording());
+        assert_eq!(loaded.stretch(0).inputs, tape.inputs);
+        assert_eq!(loaded.saved().unwrap(), saved);
+        loaded.seek(110).unwrap();
+        cached.seek(110).unwrap();
+        assert_eq!(loaded.saved().unwrap(), cached.saved().unwrap());
+    }
     #[test]
     fn a_long_run_goes_back_to_any_tick_from_few_snapshots() {
         let mut run = game("");

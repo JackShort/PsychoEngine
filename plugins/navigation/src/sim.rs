@@ -1415,6 +1415,7 @@ mod tests {
                 requirements: Vec::new(),
                 description: String::new(),
                 release: None,
+                cache_seeks: None,
                 retired_armies: (),
             },
             scene: Scene {

@@ -22,6 +22,7 @@ pub fn example()->Project{
             requirements:vec![],
             description:String::new(),
             release:None,
+            cache_seeks:None,
             retired_armies:(),
         },
         scene:Scene{
