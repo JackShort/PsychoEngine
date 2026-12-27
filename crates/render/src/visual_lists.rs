@@ -23,6 +23,7 @@ pub(super) struct Env<'a> {
     /// Of the parts that the player holds.
     pub vm_sight: Option<Sight<'a>>,
     pub has_viewmodels: bool,
+    pub model_bias: f32,
     pub aim: demand::Aim,
     pub boxes: Option<crate::rig::BoxTest>,
     pub sun: Option<[Frustum; CASCADES]>,
@@ -123,7 +124,7 @@ impl<'a> Projection<'a> {
         let (mut high, mut step) = if clear { (false, 0) } else { (high, step) };
         let (mut request, mut finer) = (None, None);
         if let Some(detail) = &model.detail {
-            let compact = if view.compact { 1.23 } else { 1. };
+            let compact = if view.compact { 1.23 * env.model_bias } else { 1. };
             let limit = detail.threshold * compact;
             let near = visible && px >= limit * 0.65;
             request = (near && loaded.is_none()).then_some(detail.page);
@@ -2182,6 +2183,26 @@ mod tests {
             }
             if frame == 62 { assert!(fast.props[0].is_none()); }
             assert_eq!(everything(&fast), everything(&slow), "frame {frame}");
+        }
+    }
+
+    #[test]
+    fn compact_detail_changes_requests_without_dropping_the_base_mesh() {
+        let p = project(json!([
+            {"id":"lamp","name":"Lamp","components":{"Visual":{"kind":"model","asset":"lamp"}}}
+        ]));
+        let (mut m, mut g) = (Manifest::default(), Stream::default());
+        triangle(&mut m, &mut g, "lamp");
+        m.visuals.slots = vec![0];
+        m.visuals.models[0].detail = Some(Detail { page: 32, threshold: 100., ranges: vec![[0, 3]] });
+        m.pages.push(art::scene::Page { id: 32, visual_vertices: 3, visual_indices: 3, ..Default::default() });
+        let mut plan = Planner::new(&p, &m, &mut g).unwrap();
+        for (compact, bias, fine) in [(true, 1., true), (true, 3., false), (false, 3., true), (true, 1., true)] {
+            plan.model_bias = bias;
+            let views = [View { compact, ..camera() }];
+            with_threads(1, || plan.extract(&m.visuals, Sight::new(&views), 0., false, false, 128, None, |_| None));
+            assert_eq!(plan.requests.contains(&32), fine);
+            assert_eq!(plan.stats.opaque_triangles, 1);
         }
     }
 

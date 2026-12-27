@@ -2550,7 +2550,12 @@ pub fn draw_beside(&mut self,game:&Game,options:&str,meanwhile:&mut dyn FnMut())
       // A path traced picture follows the rays through the smoke itself.
       r.haze.view=(!skip_maps).then(||crate::haze_shadow::View::new(center,sun_position,eye.distance(focus),r.haze.side));
       let haze_view=r.haze.view.map(|v|v.frustum);
-      if let Some(v)=&mut r.world.visuals{v.set_haze(haze_view);}
+      if let Some(v)=&mut r.world.visuals{
+          v.set_haze(haze_view);
+          // Apply the live geometry setting to whole models as well as clusters.
+          // Offline captures and full profiles retain the authored thresholds.
+          v.set_model_bias(if !offline && camera.live && view.compact { self.cluster_error_scale.clamp(1., 3.) } else { 1. });
+      }
       let lamp_view=local_shadow::View::of(&f);
       let gather_lamps=lamp_view.needs_casters(&camera,offline,live_active||want_attr);
       r.world.set_sun_cascades(frustums,center,quality.cascades.pair(),gather_lamps&&r.local.plan.faces>0,look);

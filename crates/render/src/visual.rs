@@ -1834,6 +1834,7 @@ struct Planner {
     shadow: Batch,
     /// Frustum-culled per-cascade sun shadow batches, split into static and
     /// dynamic casters across all 5 sun cascades (near, far, dist0, dist1, detail).
+    model_bias: f32,
     sun_frustums: Option<[crate::cascades::Frustum; crate::cascades::CASCADES]>,
     /// The frame, counted from one, to tell when a caster last moved.
     picture: u32,
@@ -2199,6 +2200,7 @@ impl Planner {
             shadow: Batch { reach: Some(vec![]), ..Default::default() },
             boxes: vec![],
             sorted_boxes: vec![],
+            model_bias: 1.,
             sun_frustums: None,
             picture: 1,
             sun_static: Default::default(),
@@ -2369,7 +2371,9 @@ impl Planner {
             self.gathered = std::mem::take(&mut self.gather_next).then(Vec::new);
         }
         // Beyond this a piece is one box, so that all who come later find room for theirs.
-        let split_limit = proxy_limit.min(crate::lighting::SPLIT_PROXIES);
+        // Low geometry on compact uses the whole bounce proxy per piece.
+        // This is the same fallback as exhausting the split-proxy budget.
+        let split_limit = if self.model_bias >= 2. { 0 } else { proxy_limit.min(crate::lighting::SPLIT_PROXIES) };
         self.jobs.reset();
         self.instances.clear();
         self.objects.clear();
@@ -2466,6 +2470,7 @@ impl Planner {
             sight,
             vm_sight,
             has_viewmodels: self.has_viewmodels,
+            model_bias: self.model_bias,
             aim: demand::Aim::new(sight.first().clip),
             boxes: (sight.views().len() == 1).then(|| crate::rig::BoxTest::new(sight.first())),
             sun: self.sun_frustums,
@@ -4758,6 +4763,8 @@ impl Visuals {
     pub(crate) fn haze_draws(&self) -> &[Draw] {
         &self.planner.haze.draws
     }
+    /// Live whole-model detail multiplier. Reset to one for offline frames.
+    pub(crate) fn set_model_bias(&mut self, bias: f32) { self.planner.model_bias = bias; }
     /// Where the map of soft shadows stands, for the next `update`. Without one, see-through
     /// pieces that only cast shadows leave grain in the others.
     pub(crate) fn set_haze(&mut self, frustum: Option<crate::cascades::Frustum>) {

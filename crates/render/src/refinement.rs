@@ -436,10 +436,10 @@ impl Readback{
             if newest&&page<pages{self.requests.push((key,page as u32))}
         }
     }
-    fn pending(&self,pages:&BTreeSet<u32>,offsets:&[[u32;2]],out:&mut Vec<(u32,u32)>){
+    fn pending(&self,pages:&[bool],offsets:&[[u32;2]],out:&mut Vec<(u32,u32)>){
         // Residency can change after the readback, even between two requests.
         for &(key,page) in &self.requests{
-            if offsets[page as usize][1]==0&&pages.contains(&page){out.push((key,page))}
+            if offsets[page as usize][1]==0&&pages[page as usize]{out.push((key,page))}
         }
     }
 }
@@ -455,6 +455,8 @@ pub(crate) struct Cuts{
     moving:Option<tables::Move>,
     moves:u32,
     pub pages:BTreeSet<u32>,
+    // The same address space as offsets. Membership never changes after construction.
+    included:Vec<bool>,
     pub offsets:Vec<[u32;2]>,
     pub committed:Vec<[u32;2]>,
     /// Indices each page's live allocation holds, beside `offsets`. The
@@ -671,7 +673,9 @@ impl Cuts{
         let ring=std::array::from_fn(|_|empty(device,"cluster demand readback",B::MAP_READ|B::COPY_DST,2*feedback.size()as usize));
         let skinned_gpu=SkinnedGpu::new(device,groups,&used,jobs,start);
         let rest=used.iter().map(|&i|&groups[i]).filter(|g|!g.bones.is_empty()).map(|g|((g.slot,g.piece),(tables::records(g,0,0)[..g.nodes.len()].to_vec(),joints(g)))).collect();
-        let mut out=Self{prototype,bytes:0,nodes_end:records.len(),room,limits:(limits,max_storage,budget),moving:None,moves:0,elements,pages,committed:offsets.clone(),offsets,committed_extent:extent.clone(),extent,nodes,blocks,placements,addresses,floors,grants,sw_queue,
+        let mut included=vec![false;offsets.len()];
+        for &id in &pages{included[id as usize]=true}
+        let mut out=Self{included,prototype,bytes:0,nodes_end:records.len(),room,limits:(limits,max_storage,budget),moving:None,moves:0,elements,pages,committed:offsets.clone(),offsets,committed_extent:extent.clone(),extent,nodes,blocks,placements,addresses,floors,grants,sw_queue,
             sizing,rest,skinned_gpu,floor_rows,posed:vec![],output,cap:output,limited:None,valve:Valve::default(),sight:0.,crowd:[0.;2],cpu_ms:0.,status,commands,compacted,again:None,apart:Default::default(),feedback,
             pipelines,bindings:RefCell::new(vec![]),ring,readback:Arc::default(),upload:Vec::new(),walk:Default::default(),sieve:walk::Sieve::new(device,kept_levels.room),kept:kept_levels,clumps,#[cfg(test)]slow:false,frame:0,pixels:-1.,version:0,pace:Default::default(),casters:None};
         out.bytes=out.weigh();
@@ -1091,7 +1095,7 @@ impl Cuts{
         }
     }
     fn append_demand(&self,out:&mut Vec<(u32,u32)>){
-        self.readback.lock().unwrap().pending(&self.pages,&self.offsets,out);
+        self.readback.lock().unwrap().pending(&self.included,&self.offsets,out);
     }
     pub fn demand(&self)->Vec<(u32,u32)>{
         let mut out=Vec::new();
@@ -1214,7 +1218,7 @@ mod tests{
     #[test]
     fn sparse_requests_follow_the_newest_cut_and_live_residency(){
         let mut read=super::Readback{missed:vec![0;8],..Default::default()};
-        let pages=std::collections::BTreeSet::from([1,3,5,6]);
+        let pages=[false,true,false,true,false,true,true];
         let mut offsets=[[0;2];7];
         let keys=[0,super::SPARE,100,0,0,124,143,200];
         read.note_requests(&keys,7,10);
@@ -1463,6 +1467,18 @@ impl crate::stream::Resources{
         if requested.is_empty()&&models.is_empty()&&later.is_empty()&&handy.is_empty(){return self.requests.clone()}
         requested.sort_unstable_by_key(|&(priority,page)|(std::cmp::Reverse(priority),page));
         let mut out=Vec::with_capacity(requested.len()+self.requests.len());
+        // A large feedback set may mention each page several times. Seed a
+        // bounded direct index for the common case. Sparse IDs fall back to
+        // ordinary set membership so no untrusted ID controls allocation.
+        let count = if requested.len()+self.requests.len()+handy.len()>96 {
+            self.manifest.pages.last().map_or(0,|p|p.id.min(65535)as usize+1)
+        }else{0};
+        let mut touched=vec![false;count];
+        if count>0{
+            for &id in &self.resident{
+                if let Some(t)=touched.get_mut(id as usize){*t=true}
+            }
+        }
         let mut seen=BTreeSet::new();
         // The pages wanted most share the room there is. The others wait until
         // the cut lets a resident page go, instead of being fetched and refused.
@@ -1472,7 +1488,10 @@ impl crate::stream::Resources{
         let mut pool=self.visuals.as_ref().and_then(|v|v.vacancy());
         enum Priority{Draw,Replacement,Spare}
         use Priority::*;
-        let mut add=|id,priority|if !self.resident.contains(&id)&&seen.insert(id){
+        let mut add=|id,priority|{
+            if let Some(t)=touched.get_mut(id as usize){
+                if std::mem::replace(t,true){return}
+            }else if self.resident.contains(&id)||!seen.insert(id){return}
             if let Some((r,[vacancy,staged,free]))=&mut pool&&let Some(&size)=r.sizes.get(&id){
                 let fits=match priority{
                     Draw=>vacancy.holds(size),
