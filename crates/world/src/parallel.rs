@@ -750,8 +750,10 @@ where
 /// Take a large value apart on a thread of its own, so that nobody waits for its memory to be
 /// freed. When that thread is behind, or can't start, the caller does it.
 pub fn discard<T: Send + 'static>(value: T) {
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
     drop(value);
+    #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+    retire::submit(&retire::BIN, value);
     #[cfg(not(target_arch = "wasm32"))]
     {
         use std::sync::mpsc::{SyncSender, sync_channel};
@@ -765,6 +767,46 @@ pub fn discard<T: Send + 'static>(value: T) {
             // What does not fit comes back and is dropped here.
             let _ = bin.try_send(Box::new(value));
         }
+    }
+}
+
+/// The first thinning of the replay cache may release many snapshots on a
+/// single frame. Do not put this work on the simulation queue. Its current
+/// job may run indefinitely while the player keeps sending commands.
+#[cfg(any(test, all(target_arch = "wasm32", target_feature = "atomics")))]
+mod retire {
+    use std::sync::{OnceLock, mpsc::SyncSender};
+
+    type Sender = SyncSender<Box<dyn Send>>;
+
+    #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+    pub(super) static BIN: OnceLock<Sender> = OnceLock::new();
+
+    pub(super) fn submit(bin: &OnceLock<Sender>, value: impl Send + 'static) {
+        if let Some(tx) = bin.get() {
+            // A full or disconnected queue returns the value for a local drop.
+            let _ = tx.try_send(Box::new(value));
+        }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn a_busy_or_absent_worker_releases_the_value_on_the_caller() {
+        use std::sync::{Arc, mpsc::sync_channel};
+        let bin = OnceLock::new();
+        let value = Arc::new(());
+        submit(&bin, value.clone());
+        assert_eq!(Arc::strong_count(&value), 1);
+
+        let (tx, rx) = sync_channel(1);
+        assert!(bin.set(tx).is_ok());
+        submit(&bin, value.clone());
+        submit(&bin, value.clone());
+        assert_eq!(Arc::strong_count(&value), 2);
+        drop(rx.recv().unwrap());
+        drop(rx);
+        submit(&bin, value.clone());
+        assert_eq!(Arc::strong_count(&value), 1);
     }
 }
 
@@ -788,6 +830,15 @@ pub mod background {
         }
         for work in rx {
             work();
+        }
+    }
+
+    /// Only owned, thread-safe snapshots and states ever cross this channel.
+    /// As with the native discard thread, bound the queue to four values.
+    pub fn run_discard() {
+        let (tx, rx) = sync_channel(4);
+        if super::retire::BIN.set(tx).is_ok() {
+            rx.into_iter().for_each(drop);
         }
     }
 

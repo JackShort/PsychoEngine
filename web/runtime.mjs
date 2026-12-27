@@ -1524,7 +1524,7 @@ async function openPageStore(){
 }
 const readerURL=new URL('./runtime.mjs?geometry-reads',import.meta.url)
 const readWorker=new URL(import.meta.url).search===readerURL.search
-let ticks,tickRuntime,tickWorker,pageWorker
+let ticks,tickRuntime,tickWorker,pageWorker,discardWorker
 const drawWorkers=[]
 function startDrawWorkers(bindings,module,memory){
   if(!bindings.pe_prepare_run || drawWorkers.length)return
@@ -1558,10 +1558,20 @@ function startTicks(bindings,module,memory){
     tickRuntime=bindings
     ticks=new bindings.PendingTick()
     startDrawWorkers(bindings,module,memory)
+    if(bindings.pe_discard_run && navigator.hardwareConcurrency>=4)startDiscard(module,memory)
     if(bindings.pe_page_run && navigator.hardwareConcurrency>=4)startPages(module,memory)
   }catch{
     tickWorker?.terminate()
     ticks=null
+  }
+}
+function startDiscard(module,memory){
+  try{
+    discardWorker=new Worker(new URL('./runtime.mjs?discard',import.meta.url),{type:'module',name:'PsychoEngine snapshot cleanup'})
+    discardWorker.onerror=discardWorker.onmessageerror=()=>console.warn('Snapshot worker unavailable. Releasing snapshots locally.')
+    discardWorker.postMessage({op:'discard-worker',module,memory})
+  }catch{
+    discardWorker?.terminate()
   }
 }
 function startPages(module,memory){
@@ -1575,6 +1585,7 @@ async function runTicks({module,memory,op}){
   const bindings=await import('./player.js')
   bindings.initSync({module,memory,thread_stack_size:2097152})
   if(op==='prepare-worker')bindings.pe_prepare_run()
+  else if(op==='discard-worker')bindings.pe_discard_run()
   else if(op==='page-worker')bindings.pe_page_run()
   else bindings.pe_cpu_run()
 }
@@ -1583,7 +1594,7 @@ self.onmessage=e=>{
     fetchPages(e.data).catch(e=>{setTimeout(()=>{throw e},0)})
     return
   }
-  if(e.data.op==='tick-worker'||e.data.op==='page-worker'||e.data.op==='prepare-worker'){
+  if(e.data.op==='tick-worker'||e.data.op==='page-worker'||e.data.op==='prepare-worker'||e.data.op==='discard-worker'){
     runTicks(e.data).catch(reason=>{setTimeout(()=>{throw reason})})
     return
   }

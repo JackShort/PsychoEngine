@@ -9,6 +9,11 @@ pub fn pe_cpu_run() {
 }
 
 #[wasm_bindgen]
+pub fn pe_discard_run() {
+    world::parallel::background::run_discard()
+}
+
+#[wasm_bindgen]
 pub fn pe_cpu_async() -> bool {
     world::parallel::background::available()
 }
