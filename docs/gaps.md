@@ -4,7 +4,7 @@ Open work on the engine: requests from the games, follow-ups from finished work,
 
 - **Taking an item.** Write who has it in its first line. Delete it when the change is on `main`.
 - **Adding an item.** Say what happens, how to see it, where it is in the code, and how to check a fix.
-- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-144. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
+- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-145. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
 - **Paths.** `forest/…` is in the game project (Stillwater and Dreadnaught), not in this repository. Its `work/` folder holds generated evidence that may exist on one machine only, so each item says how to see the problem again.
 - **Size.** Small is about one file, medium is one subsystem with tests, large needs a design first.
 
@@ -17,6 +17,12 @@ Items marked *optional* have a workaround or an accepted limit.
 3. [Shadow specks and trails](#shadow-specks-and-trails-behind-moving-things) once somebody can compare them in Dreadnaught or Meridian. The drawn scenes show little more.
 
 ## Rendering
+
+### ER-144 · Codex (Heralds of Destruction) · Large unsupported floor stacks drop as one block
+
+PsychoEngine 0.2.2 at 69260bf43. In the Washington siege, observe the 58.5 m, 177-part building t444 from the west. A lower-storey hit leaves a hole, then the number of standing parts drops from 93 to 1 over four ticks. Upper floors can move together almost vertically until ground contact. The contact dust in the game now follows actual landings, but the intact moving block is still visible.
+
+In `plugins/destruction/src/wreck/fall.rs`, `settle` and `settle_unions` release connected unsupported components with a small seeded lean. Reserve, propagation and strain can weaken standing connections. None gives a detached stack an initial turn from the support it lost or separates large unsupported spans at a stressed joint before collision. Investigating an opt-in bounded split with off-centre rotation. Check an asymmetric support failure, determinism, legacy behavior, landing contacts and both players. No fix on main yet.
 
 ### ER-143 · Codex (Meridian) · Cost of copying and checking game state in large matches
 
