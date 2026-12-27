@@ -30,14 +30,6 @@ PsychoEngine 0.2.2 at bcc5d9c1a. Fly through Capital District with continuous ro
 
 In `crates/render/src/lighting.rs` and `lighting/field.rs`, lamp changes can reduce held samples but a full work list can consume all ray capacity before bright regions receive more work. Investigate bounded priority for sudden local changes, including expiration. Keep the ray budget, deterministic frame selection, fair background progress, scrolling and film passes. Verify response on an intentionally saturated field and in the live players.
 
-### ER-137 · Codex (Meridian) · Focus indirect light on receivers independently of the shadow focus
-
-PsychoEngine 0.2.2, da058a3b. In the Meridian Capital District compact flythrough, the camera target stays close to keep detailed shadows under foreground actors. With the eye high above the snow and an oblique view, that same point floats several storeys up. The fine and coarse grids then give no coverage to sampled streets in the lower centre of the image. The hottest impacts can only use the wide grid or edge fallback there. This is a placement issue. Response time of probes inside the volume is a separate investigation.
-
-Reproduce with a tall camera at a shallow downward angle, eye about 79 m up, pitch 0.308 radians, target 93 m ahead, street near 5 m. Compare the receiver height with the three grids in `crates/render/src/lighting.rs`. Single-view `render.rs` passes `lens::anchor` to both shadow matrices and `Transport::begin`, which calls `field.follow` and `place` at that location. Changing the camera target to the street displaces the foreground shadow cascades as well.
-
-Plan an optional world-space probe target on the live camera. Verify interpolation, origin changes, unchanged placement when absent, separation from the shadow and light cluster centres, and the moving city in the native and WebGPU players. No engine fix on main yet.
-
 ### Glossy reflections
 
 *What is left of the [pass for glossy surfaces](mesh-tracing.md#a-pass-for-glossy-surfaces), `glossy.rs`.*
