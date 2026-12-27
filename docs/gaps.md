@@ -4,7 +4,7 @@ Open work on the engine: requests from the games, follow-ups from finished work,
 
 - **Taking an item.** Write who has it in its first line. Delete it when the change is on `main`.
 - **Adding an item.** Say what happens, how to see it, where it is in the code, and how to check a fix.
-- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-125. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
+- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-126. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
 - **Paths.** `forest/…` is in the game project (Stillwater and Dreadnaught), not in this repository. Its `work/` folder holds generated evidence that may exist on one machine only, so each item says how to see the problem again.
 - **Size.** Small is about one file, medium is one subsystem with tests, large needs a design first.
 
@@ -83,6 +83,8 @@ Items marked *optional* have a workaround or an accepted limit.
 ## Streaming and materials
 
 ### ER-51 · More than 256 distinct materials in a browser
+
+**Sparse slots.** In the 3ebafbff Washington build, 122 unique layers requested a 2,002-slice array because two authored surfaces had slots 2000 and 2001. The array length in `crates/render/src/materials.rs` follows the highest slot plus one. Inspect `scenery.json` as well as the unique count before diagnosing an adapter limit. Reimporting the two maps into free slots 12 and 13 kept the revised scene under 256 with room for the armor finish. Check the slot in the MAT1 file and its metadata together. This case has a content fix and is separate from scenes with over 256 distinct maps.
 
 *Large, optional.* An export holds 2,016 distinct texture layers (`MAX_LAYERS` in `crates/art/src/material.rs`). The browser player asks for as many as the adapter supplies up to that limit (`web_model_limits` in `crates/render/src/render.rs`). WebGPU guarantees only 256. A game that exceeds the adapter's limit still stops at startup. `build.plan`, the build and `export.web` [warn about the portability risk](delivery.md#check-the-asset-and-texture-budget-before-a-build). Four forest regions use 187. Memory budgets, eviction and fallback are already on `main` (see [graphics memory](graphics-memory.md)).
 
@@ -257,6 +259,13 @@ Run `scripts/with-env cargo test --locked --lib --release --config 'profile.rele
 - **How to see it.** Fly the 100-walker, 300-defender Washington battle at 1280 × 800 Compact and stop around 8–11 seconds facing the offices. Intact cornices, windows and floors turn into skewed triangular panels. The image remains wrong with motion stopped. Switching to Standard with 176 MiB geometry and a 14.6M cut restored the facade in one test but the full profile ran at only 42 FPS.
 - **Investigation.** Watch the top of crates/art/src/refinement/builder.rs's hierarchy and the fallback cut. Compare the reduction of disconnected walls and recesses with the source. See crates/render/src/tier.rs and crates/render/src/refinement.rs (Valve, adapt). Compact keeps a 48 MiB pool. One test forcing 1 px saturated it with 1,068 resident pages and still reported 9.4 px missing error. A 28 s pilot prioritizing intact over broken and ground pages had ~16k evictions. This experiment demonstrates pressure, not a recommended setting.
 - **Workaround and verification in progress.** Author exterior geometry that retains planar openings at the resident level. Compare fixed cameras, moving near and far views, visible damage and collapse, first load, streaming churn and frame-time tails in both players. A tighter numeric tolerance alone is insufficient.
+
+### ER-125 · Keep a few high-resolution skins on the compact renderer · Owner: Codex (Meridian)
+
+*Optional.* PsychoEngine 0.2.2, 3ebafbff city player with the Meridian fixes through 88b883db3. In the Washington flythrough, look across the walking column around five seconds. Snow and scraped paint on a 54 m walker merge into a smooth gray surface on Compact, even with a 4096 source and surface detail set to medium. Standard reveals the seams and streaks. On a Chrome 150 WebGPU run at 1280 × 800 on an M3 Max, Compact averaged 80.4 fps and Standard at the same render dimensions averaged 45.9. The tiers change other effects and geometry too, so this comparison cannot assign the cost to textures alone.
+
+- **Confirmed limit.** See `crates/render/src/tier.rs`, `materials.rs`, `web/runtime.mjs` and `crates/desktop/src/runtime.rs`. Compact requests 256 px maps and no detail pages. The surface detail switch controls shading features. The authored workaround splits one close-range skin into overlapping pages shared by all copies, using ordinary material slots and a master material. Distance models retain their own UV bakes. Local build acbbcbea50d95c6279ec displays the weathering in Chrome on Compact. A 35 s flythrough including capture averaged 84.36 fps with a 15.25 ms p95. That build also packs the two sparse weather slots, so this is a test of the combination.
+- **Possible improvement.** Allow an explicit, bounded resident detail budget for selected surfaces independent of the main tier. Keep default Compact and Mobile memory use unchanged. Verify a cold load, zoom in, rotate, switch profiles and check both players for resident bytes, missing pages, speed and seams. Compare Unreal's texture group limits independent of effects quality.
 
 - **Loops that compare each with each, behind limits that rose on 23 December.** *Free to take, each on its own. Small.* The one that held up games for 24 s with 9,000 strands of hair is [solved](cloth.md#hair-strands-and-their-guides) (Claude, Windows, 25 December). Marks on characters find their actor by a map since the same day. The rest, of which only the lamps were measured:
   - **What is left when hair arrives.** The frame that takes the ties makes the buffers of all placements of the model. With three heads of 9,000 strands that frame took 26 ms on the processor on Direct3D 12, on a busy PC, and stood out on Vulkan not at all. One placement a frame would spread it.
