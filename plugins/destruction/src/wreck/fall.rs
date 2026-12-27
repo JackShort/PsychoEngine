@@ -1,7 +1,7 @@
 //! Damage, falling, breaking up and coming to rest.
 use super::*;
 use glam::Vec3Swizzles;
-use world::physics::{BodyAction, BodyKind, ContactPhase, Physics, Remains, Shape, Solid, Solids};
+use world::physics::{BodyAction, BodyKind, ContactEvent, ContactPhase, Physics, Remains, Shape, Solid, Solids};
 use world::shared::Along;
 
 /// Ticks in which a loose lump passes through the building it came off, until it is clear of it.
@@ -17,6 +17,10 @@ const LONGEST: u32 = 60 * 30;
 /// Speeds in metres per second from which a lump comes apart and its lowest pieces are crushed.
 const CRACKS: f32 = 3.;
 const CRUSHES: f32 = 6.;
+
+fn crush_speed(t: &Table, i: usize) -> f32 {
+    CRUSHES * (1.35 - 0.6 * t.part_matter(i).brittleness)
+}
 
 /// One blow. `to` is not `from` for a shot that goes through.
 #[derive(Clone, Copy, Debug)]
@@ -325,7 +329,7 @@ impl Wreck {
     }
 
     /// Break the joins that bear too much and let go of what nothing holds any more.
-    fn settle(&mut self, s: &mut Scene<'_>) {
+    fn settle(&mut self, s: &mut Scene<'_>, gravity: Vec3) {
         let t = s.def.table.clone();
         self.unsure = false;
         let count = t.parts.len();
@@ -389,16 +393,39 @@ impl Wreck {
             self.unsure = true;
         }
         let loose: Vec<u32> = (0..count).filter(|&i| self.stands(i) && !carried.held[i]).map(|i| i as u32).collect();
-        for lump in self.lumps(&t, &loose) {
-            // It leans to the side that lost its hold first.
-            let k = lump[0] as usize;
-            let lean = Vec3::new(s.roll(k, 10) - 0.5, 0., s.roll(k, 11) - 0.5) * 0.12;
-            self.release(s, lump, Motion::STILL, Vec3::ZERO, lean, false);
-        }
+        self.detach(s, &loose, gravity);
         self.change();
     }
+    /// At most one additional body per support pass. Small fragments retain
+    /// the ordinary tumble even when a large failure is being examined.
+    fn detach(&mut self, s: &mut Scene<'_>, loose: &[u32], gravity: Vec3) {
+        let lumps = self.lumps(&s.def.table, loose);
+        let candidate = if s.def.traits.fracture_on_release {
+            lumps.iter().enumerate().filter(|(_, g)| g.len() >= 24).max_by_key(|(_, g)| g.len()).map(|(i, _)| i)
+        } else {
+            None
+        };
+        for (i, lump) in lumps.into_iter().enumerate() {
+            if candidate == Some(i) {
+                // Table coordinates are local. Rigid body velocities are world-space.
+                let turn = s.base.turn();
+                let pull = (turn.conjugate() * gravity.as_dvec3()).as_vec3();
+                if let Some(groups) = self.fracture(s.def, loose, &lump, pull) {
+                    for (parts, spin) in groups {
+                        self.release(s, parts, Motion::STILL, Vec3::ZERO, (turn * spin.as_dvec3()).as_vec3(), false);
+                    }
+                } else {
+                    self.release(s, lump, Motion::STILL, Vec3::ZERO, Vec3::ZERO, false);
+                }
+            } else {
+                let k = lump[0] as usize;
+                let lean = Vec3::new(s.roll(k, 10) - 0.5, 0., s.roll(k, 11) - 0.5) * 0.12;
+                self.release(s, lump, Motion::STILL, Vec3::ZERO, lean, false);
+            }
+        }
+    }
     /// Sort pieces into those that still hold on to each other.
-    fn lumps(&self, t: &Table, parts: &[u32]) -> Vec<Vec<u32>> {
+    pub(super) fn lumps(&self, t: &Table, parts: &[u32]) -> Vec<Vec<u32>> {
         let mut open: BTreeSet<u32> = parts.iter().copied().collect();
         let mut out = vec![];
         while let Some(first) = open.pop_first() {
@@ -431,7 +458,7 @@ impl Wreck {
         let (mut gone, mut rest) = (0., vec![]);
         for &p in g.parts.iter() {
             let i = p as usize;
-            let crushes = CRUSHES * (1.35 - 0.6 * t.part_matter(i).brittleness);
+            let crushes = crush_speed(&t, i);
             let chance = if hit < crushes { 0. } else { (0.45 + (hit - crushes) / 9.).min(0.95) };
             if chance > 0. && reach(p) >= front - t.pitch * 0.45 && s.roll(i, 20) < chance {
                 self.cut.extend(&t.touch[i]);
@@ -722,14 +749,39 @@ struct Hit<'a> {
     point: Vec3,
     on: Option<&'a str>,
 }
-/// The hardest hit on each body in this tick.
-fn hits(physics: &Physics) -> BTreeMap<&str, Hit<'_>> {
-    let mut out: BTreeMap<&str, Hit<'_>> = BTreeMap::new();
-    for e in physics.events().iter().filter(|e| !e.sensor && e.phase != ContactPhase::End && e.closing_speed >= CRACKS) {
+#[derive(Default)]
+struct Impacts<'a> {
+    hard: BTreeMap<&'a str, Hit<'a>>,
+    trapped: BTreeMap<&'a str, &'a ContactEvent>,
+}
+
+/// The hardest hit and deepest new contact with a falling compound from the same model.
+/// When collision resumes after clearance a thrown piece may already be inside it. A
+/// solver impulse can then be large even at a low relative closing speed.
+fn hits(physics: &Physics) -> Impacts<'_> {
+    let mut out = Impacts::default();
+    for e in physics.events().iter().filter(|e| !e.sensor && e.phase != ContactPhase::End) {
+        if e.phase == ContactPhase::Begin && e.penetration > 0. && e.impulse > 0. {
+            let pair = match (e.part_a, e.part_b) {
+                (None, Some(_)) => Some((e.a.as_str(), e.b.as_str())),
+                (Some(_), None) => Some((e.b.as_str(), e.a.as_str())),
+                _ => None,
+            };
+            if let Some((single, compound)) = pair
+                && let Some(owner) = physics.piece_owner(single)
+                && owner != compound && physics.piece_owner(compound) == Some(owner)
+                && out.trapped.get(single).is_none_or(|old| old.penetration < e.penetration)
+            {
+                out.trapped.insert(single, e);
+            }
+        }
+        if e.closing_speed < CRACKS {
+            continue;
+        }
         for (id, on, side) in [(&e.a, &e.b, 1.), (&e.b, &e.a, -1.)] {
-            if physics.piece_owner(id).is_some() && out.get(id.as_str()).is_none_or(|h| h.speed < e.closing_speed) {
+            if physics.piece_owner(id).is_some() && out.hard.get(id.as_str()).is_none_or(|h| h.speed < e.closing_speed) {
                 let hit = Hit { speed: e.closing_speed, normal: Vec3::from_array(e.normal) * side, point: e.point.into(), on: Some(on) };
-                out.insert(id, hit);
+                out.hard.insert(id, hit);
             }
         }
     }
@@ -965,11 +1017,7 @@ impl Wrecks {
                     w.cut.extend(per_entity_over[ei].iter().filter(|o| o.0 >= worst * 0.8).map(|o| o.1 as u32));
                     w.unsure = true;
                 }
-                for lump in w.lumps(t, &loose) {
-                    let k = lump[0] as usize;
-                    let lean = Vec3::new(s.roll(k, 10) - 0.5, 0., s.roll(k, 11) - 0.5) * 0.12;
-                    w.release(&mut s, lump, Motion::STILL, Vec3::ZERO, lean, false);
-                }
+                w.detach(&mut s, &loose, Vec3::from_array(ctx.physics.config().gravity));
                 if !loose.is_empty() {
                     w.unsure = true;
                 }
@@ -1024,8 +1072,9 @@ impl Wrecks {
                 due.push((id, w, def, base, Log::default()));
             }
         }
+        let gravity = Vec3::from_array(ctx.physics.config().gravity);
         world::parallel::par_for_each_mut_dynamic(&mut due, 2, |_, (id, w, def, base, log)| {
-            w.settle(&mut Scene { id, def, base: *base, terrain, tick, log });
+            w.settle(&mut Scene { id, def, base: *base, terrain, tick, log }, gravity);
         });
         due.into_iter().for_each(|(.., log)| self.log.append(log));
         // Copy moving models in parallel where possible. With one worker the
@@ -1292,7 +1341,20 @@ impl Wrecks {
                     g.at = home.after(&Motion { t: pose.translation, q: pose.rotation });
                     (g.speed, g.spin) = (pose.velocity, pose.angular_velocity);
                     asleep = pose.sleeping;
-                    hit = struck.get(body).copied();
+                    if g.thrown && g.age <= THROWN + 1 && g.parts.len() == 1
+                        && let Some(e) = struck.trapped.get(body)
+                    {
+                        let i = g.parts[0] as usize;
+                        let mass = def.table.mass[i].clamp(0.1, 1e6);
+                        if e.penetration >= def.table.parts[i].half.min_element()
+                            && e.impulse >= mass * crush_speed(&def.table, i)
+                        {
+                            w.crumble(&mut s, i, g.motion(&g.at), e.closing_speed);
+                            gone.insert(body.to_owned());
+                            continue;
+                        }
+                    }
+                    hit = struck.hard.get(body).copied();
                 } else {
                     // No room among the bodies: it falls by itself onto the ground.
                     let dt = ctx.dt;

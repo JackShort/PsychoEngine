@@ -8,6 +8,7 @@
 //! own physics. They break up where they land, come to rest and then cost nothing again.
 mod cache;
 mod fall;
+mod fracture;
 pub mod hull;
 mod live;
 mod script;

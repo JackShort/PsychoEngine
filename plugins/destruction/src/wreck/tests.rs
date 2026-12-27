@@ -286,6 +286,40 @@ fn a_piece_flies_off_lands_and_then_costs_nothing() {
 }
 
 #[test]
+fn an_ejected_block_trapped_in_a_falling_section_crumbles_on_contact() {
+    let mut t = tower(json!({"collapse": 0.4}));
+    t.strike(Some("house"), [100., 12., 50.], 30., 500.);
+    t.step(10);
+    t.strike(Some("house"), [100., 12., 50.], 30., 200.);
+    for _ in 0..60 {
+        t.tick += 1;
+        t.with(|s, ctx| s.wrecks.before(ctx, 160)).unwrap();
+        t.physics.step(&t.stage.terrain, -100.).unwrap();
+        // Observe the actual solver contact before the destruction plugin consumes it.
+        let groups = &t.wrecks().live["house"].groups;
+        let trapped = groups.iter().filter(|g| g.thrown).find_map(|g| {
+            let name = g.body("house");
+            let mass = t.physics.body(&name)?.mass;
+            let buried = t.physics.events().iter().any(|e| {
+                if e.phase != world::physics::ContactPhase::Begin || e.penetration < 2. || e.impulse < mass * 6. {
+                    return false;
+                }
+                let other = if e.a == name { &e.b } else if e.b == name { &e.a } else { return false };
+                groups.iter().any(|h| h.parts.len() > 1 && h.body("house") == *other)
+            });
+            buried.then(|| (g.parts[0] as usize, name))
+        });
+        t.with(|s, ctx| s.wrecks.after(ctx)).unwrap();
+        if let Some((part, body)) = trapped {
+            assert!(matches!(t.wrecks().live["house"].place[part], Place::Crumbles(_)));
+            assert!(t.physics.body(&body).is_none());
+            return;
+        }
+    }
+    panic!("no ejected block was trapped in a falling section");
+}
+
+#[test]
 fn what_loses_its_support_falls_and_a_worn_out_tower_comes_down() {
     let mut t = tower(json!({"collapse": 0.}));
     // The whole ground floor goes: nothing carries the rest.
@@ -776,4 +810,46 @@ fn inspect_breakable_reports_stress_ratios_clusters_lumps_and_debug_lines() {
     assert!(broken["joins"].as_array().unwrap().iter().any(|j| j["cut"] == true));
     assert!(!broken["lumps"].as_array().unwrap().is_empty(), "{broken}");
     assert!(broken["debugLines"].as_array().unwrap().iter().any(|l| l["kind"] == "hull"));
+}
+
+#[test]
+fn fracture_on_release_is_opt_in_and_keeps_connected_heavy_sections() {
+    let raw = json!({"model": "house.broken"});
+    let legacy = BreakableComponent::read(&raw).unwrap();
+    assert!(!legacy.fracture_on_release);
+    assert!(serde_json::to_value(legacy).unwrap().get("fractureOnRelease").is_none());
+
+    let town = tower(json!({"reserve": 1., "fractureOnRelease": true}));
+    let def = &town.wrecks().defs["house"];
+    assert!(def.traits.fracture_on_release);
+    let t = &def.table;
+    let mut w = Wreck::new(t);
+    let mut upper = vec![];
+    for (i, p) in t.parts.iter().enumerate() {
+        if p.foot {
+            // The remaining corner was the last footing. Its connection failed too.
+            if i != 0 {
+                w.place[i] = Place::Gone;
+            }
+            w.cut.extend(&t.touch[i]);
+        } else {
+            upper.push(i as u32);
+            w.worn[i] = 0.55;
+        }
+    }
+    let mut again = w.clone();
+    let gravity = -9.81 * Vec3::Y;
+    let groups = w.fracture(def, &upper, &upper, gravity).unwrap();
+    assert_eq!(groups, again.fracture(def, &upper, &upper, gravity).unwrap());
+    assert_eq!(groups.len(), 2);
+    assert_eq!(w.lumps(t, &upper).len(), 2);
+    let mut all = vec![];
+    for (parts, spin) in groups {
+        assert!(parts.len() >= 8 && w.lumps(t, &parts).len() == 1);
+        assert!(spin.x > 0. && spin.z < 0. && spin.y == 0.);
+        assert!(spin.length() <= 0.401);
+        all.extend(parts);
+    }
+    all.sort_unstable();
+    assert_eq!(all, upper);
 }

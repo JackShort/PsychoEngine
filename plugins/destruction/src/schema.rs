@@ -1191,6 +1191,10 @@ pub struct BreakableComponent {
     /// Strength multiplier applied per hierarchy cluster level (default `1`).
     #[serde(default = "default_one_f32", skip_serializing_if = "is_one_f32")]
     pub cluster_strength: f32,
+    /// Tip a large unsupported section away from its last footing and let an
+    /// overloaded, weakened seam split it into two connected rigid bodies.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub fracture_on_release: bool,
     /// Optional ticks after which isolated resting single pieces dissolve into rubble (`0` = keep).
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub remove_after_ticks: u32,
@@ -1214,6 +1218,7 @@ impl Default for BreakableComponent {
             debris: true,
             propagation: 0.0,
             cluster_strength: 1.0,
+            fracture_on_release: false,
             remove_after_ticks: 0,
             cluster_group: None,
         }
