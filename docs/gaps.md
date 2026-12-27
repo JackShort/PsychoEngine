@@ -4,7 +4,7 @@ Open work on the engine: requests from the games, follow-ups from finished work,
 
 - **Taking an item.** Write who has it in its first line. Delete it when the change is on `main`.
 - **Adding an item.** Say what happens, how to see it, where it is in the code, and how to check a fix.
-- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-142. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
+- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-143. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
 - **Paths.** `forest/…` is in the game project (Stillwater and Dreadnaught), not in this repository. Its `work/` folder holds generated evidence that may exist on one machine only, so each item says how to see the problem again.
 - **Size.** Small is about one file, medium is one subsystem with tests, large needs a design first.
 
@@ -17,6 +17,12 @@ Items marked *optional* have a workaround or an accepted limit.
 3. [Shadow specks and trails](#shadow-specks-and-trails-behind-moving-things) once somebody can compare them in Dreadnaught or Meridian. The drawn scenes show little more.
 
 ## Rendering
+
+### ER-142 · Codex (Meridian) · Keep a billboard on a weapon axis as the camera turns
+
+PsychoEngine 0.2.2 at c57b62c98. Attach a translucent muzzle sprite at a gun barrel, then orbit the camera and advance its animation. A regular billboard keeps both axes in the screen plane. A fixed quad goes edge-on. Keeping local Y on the barrel and rotating X toward the viewer currently requires a new pose from the game on each tick, which also misses intervening rendered camera angles. See `Billboard` in `world/src/arcade.rs` and `Facing::place` in `render/src/visual_billboard.rs`.
+
+Meridian currently computes a basis, perspective clearance and sort distance in PsychoScript. A 1,400-tick offline replay with retained axial poses reduced muzzle patches from 122,799 to 22,028. This measures submissions only. Add an optional world axis with a stable end-on fallback, validate attachment and sort distance across camera turns, and check in the native and web players. No fix on main yet.
 
 ### ER-141 · Codex (Meridian) · Avoid rebuilding spent emitter trails and their render data
 
