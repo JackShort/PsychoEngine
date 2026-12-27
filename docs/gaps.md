@@ -4,7 +4,7 @@ Open work on the engine: requests from the games, follow-ups from finished work,
 
 - **Taking an item.** Write who has it in its first line. Delete it when the change is on `main`.
 - **Adding an item.** Say what happens, how to see it, where it is in the code, and how to check a fix.
-- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-153. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
+- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-155. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
 - **Paths.** `forest/…` is in the game project (Stillwater and Dreadnaught), not in this repository. Its `work/` folder holds generated evidence that may exist on one machine only, so each item says how to see the problem again.
 - **Size.** Small is about one file, medium is one subsystem with tests, large needs a design first.
 
@@ -171,6 +171,18 @@ For single-piece, rigid, unskinned haze casters, test reusing eligibility and pa
 - **Votes to skip in a mesh of servers.** With `skipBy`, a room and a split screen say which seats have a person. A shard doesn't: it knows which seats have an actor, but not whose connection has ended (`seat_to_actor` in `plugins/network/src/mesh/shard_server.rs`), so only seat 0 counts. The proxy knows both and would have to pass it on. Then `Run::name_voters` before the tick does the rest, as in `authority.rs`. *Small, no game has asked.*
 
 ## Characters, navigation and physics
+
+### ER-153 · Codex (Heralds of Destruction) · Destruction snapshot cannot reload its own settled pieces
+
+PsychoEngine 0.2.2 at 566d0c3d7. In a destruction fixture, fracture a house and let at least one piece reach rest. Save the wrecks and call load on those same bytes. Both tuple and object payloads can return “data did not match any variant of untagged enum Saved”. `plugins/destruction/src/wreck/mod.rs` buffers JSON through an untagged enum before numeric piece keys in `lies`, `rest_age` and `anchors` can use the JSON map-key decoder. Direct typed JSON decoding of the same save succeeds.
+
+Select the existing format before decoding, preserve validation and never modify live state on a rejected save. A scratch fixture now round-trips both formats byte for byte. Test both players' plugin build and the crate suite before retiring.
+
+### ER-154 · Codex (Heralds of Destruction) · Repeated work for already settled rubble on long siege turns
+
+PsychoEngine 0.2.2 at 566d0c3d7. Run the 1,000-unit Capital flythrough in Chrome 150 on M3 Max, sample seconds 5–21 in the simulation worker, and let several buildings fall. `Wrecks::before` takes roughly 0.93 ms per displayed frame as the 60 Hz simulation falls behind. A separate settling fixture shows repeated rebuilds of unchanged resting geometry and copies of cut indices. These are contributors, not a diagnosis of the whole frame.
+
+Investigate compact per-instance cut history in `plugins/destruction/src/wreck/mod.rs`, `cache.rs` and pose-dependent reuse of collider data in `fall.rs`. Keep wake events, collision order, saved layouts, pressure, damage and all airborne debris. Compare exact per-tick saves and physics on fractured floor and tower cases, then measure the two live players.
 
 ### Smaller character items
 
