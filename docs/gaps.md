@@ -4,7 +4,7 @@ Open work on the engine: requests from the games, follow-ups from finished work,
 
 - **Taking an item.** Write who has it in its first line. Delete it when the change is on `main`.
 - **Adding an item.** Say what happens, how to see it, where it is in the code, and how to check a fix.
-- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-133. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
+- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-134. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
 - **Paths.** `forest/…` is in the game project (Stillwater and Dreadnaught), not in this repository. Its `work/` folder holds generated evidence that may exist on one machine only, so each item says how to see the problem again.
 - **Size.** Small is about one file, medium is one subsystem with tests, large needs a design first.
 
@@ -17,6 +17,14 @@ Items marked *optional* have a workaround or an accepted limit.
 3. [Shadow specks and trails](#shadow-specks-and-trails-behind-moving-things) once somebody can compare them in Dreadnaught or Meridian. The drawn scenes show little more.
 
 ## Rendering
+
+### ER-133 · Codex (Meridian) · Attached decals sample every moving fragment for each mark
+
+Confirmed on `263ce223d`. On the Chrome WebGPU Capital District flight with 100 walkers and 300 defenders, adding about 500 building-local scorch marks raised median lighting CPU time from about 1.5 to 2.65 ms. This includes the real work of projecting the new decals. The avoidable fraction is under investigation.
+
+- Reproduce by adding many `attach` / `localSpace` decals to the same collapsing model. Count calls to the destruction plugin's `pieces` while rendering the decals with several pieces in motion.
+- `crates/render/src/render.rs` calls the preview's full `State::presentation` for each attachment in `decals.rs`. In `crates/world/src/arcade.rs` this calls `native_states.pieces`, rebuilding interpolated joints in `plugins/destruction/src/wreck/mod.rs` for each mark on a moving wreck. Decals read only transform, visibility and opacity here. Bone overrides use a separate render lookup.
+- Fewer marks reduce this cost at the expense of visible damage. Use the sampled actor root with all preview overrides for decals. Keep piece poses for rendering the model itself. Verify no extra piece reads, correct disabled/interpolated/preview poses and the same localized impacts on desktop and Chrome with the full workload.
 
 ### Glossy reflections
 
