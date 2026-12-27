@@ -62,9 +62,6 @@ pub(super) struct Stand {
     pub driven: bool,
 }
 impl Root {
-    pub(super) fn stand(&self, seconds: f32, lookup: &impl Fn(&str) -> Option<Presentation>) -> Stand {
-        self.placed_stand(seconds, self.controller.as_deref().and_then(lookup))
-    }
     pub(super) fn placed_stand(&self, seconds: f32, pose: Option<Presentation>) -> Stand {
         let mut stand = match pose {
             Some(state) => Stand { parent: placement::driven(&state, self.relative), state, driven: true },
@@ -201,11 +198,10 @@ impl Ready {
         roots: &mut [Root],
         models: &mut [SourceModel],
         keys: &Tracks,
-        seconds: f32,
         joints: Option<(&History, f32)>,
         viewmodel_preview: Option<Mat4>,
         skips: impl Fn(usize) -> bool,
-        lookup: &impl Fn(&str) -> Option<Presentation>,
+        lookup: &impl Fn(&mut Root) -> Stand,
     ) {
         self.actors.clear();
         self.work.clear();
@@ -214,12 +210,12 @@ impl Ready {
         {
             self.ahead = 0;
         }
-        if std::mem::take(&mut self.weight) < self.least() || world::parallel::configured_threads() <= 1 {
+        if std::mem::take(&mut self.weight) < self.least() || !crate::prepare::parallel() {
             return;
         }
         for &index in self.rigged.iter().filter(|&&i| !skips(i)) {
             let root = &mut roots[index];
-            let stand = root.stand(seconds, lookup);
+            let stand = lookup(root);
             if !root.absent(&stand) {
                 let direct = root.direct();
                 for i in 0..root.parts.len() {
@@ -274,7 +270,7 @@ impl Ready {
                 );
             }
         };
-        world::parallel::par_for_each_mut_or_alone(&mut self.work, 2, evaluate);
+        crate::prepare::fill(&mut self.work, 2, evaluate);
         for work in &mut self.work {
             (work.made.clock, work.made.reused) = models[work.slot].samples.clips.settle(work.source, &mut work.pose);
             std::mem::swap(&mut roots[work.root].parts[work.part].pose, &mut work.pose);
@@ -342,6 +338,61 @@ mod tests {
             model.rig.clips.push(Clip { name: clip.into(), length: 1., channels });
         }
     }
+    /// Multiple sections of one skin share a transform, but have distinct
+    /// shadow stamps, culling, material and GI occupancy. Compare the audit
+    /// path (staged) to direct submission at both sides of the split limit.
+    #[test]
+    fn direct_skin_submission_has_identical_sections_proxies_and_history() {
+        let p = project(json!([
+            {"id":"one","name":"One","components":{"Driver":{},"Visual":{"kind":"model","asset":"rig"}}},
+            {"id":"two","name":"Two","components":{"Driver":{},"Visual":{"kind":"model","asset":"rig"}}}
+        ]));
+        let (mut m, mut g) = (Manifest::default(), Stream::default());
+        chain(&mut m, &mut g, "rig", 4);
+        m.visuals.slots = vec![0, 0];
+        for x in [2., 6., 25.] {
+            let first = g.indices.len();
+            for bone in 0..3 {
+                for pos in [Vec3::NEG_X, Vec3::X, Vec3::Y] {
+                    let mut v = ModelVertex::new(pos + vec3(x, bone as f32 * 0.25, 0.), Vec3::Z, Vec2::ZERO);
+                    v.joints[0] = bone;
+                    g.indices.push(g.vertices.len() as u32);
+                    g.vertices.push(v);
+                }
+            }
+            let mut piece = Piece::measure(&g, first).unwrap();
+            piece.skin = Some(0);
+            m.visuals.models[0].pieces.push(piece);
+        }
+        let keys = g.keys.clone();
+        let mut run = |audit| {
+            g.keys.clone_from(&keys);
+            let mut plan = Planner::new(&p, &m, &mut g).unwrap();
+            plan.shadow_keys = Some(vec![]);
+            let mut frames = vec![];
+            for (frame, budget) in [0, 5, 40, 2, 0, 10].into_iter().enumerate() {
+                let seconds = frame as f32 / 60.;
+                let mut view = camera();
+                view.compact = frame % 2 == 0;
+                with_threads(1, || plan.extract(&m.visuals, &view, seconds, frame == 0, audit, budget, None, |id| {
+                    let first = id == "one";
+                    Some(Presentation {
+                        translation: [if first { seconds } else { 1. + seconds }, 0., 0.],
+                        clip: Some("walk".into()),
+                        seconds: if first || frame == 1 { seconds } else { 0.25 + seconds },
+                        section_mask: if first && frame == 2 { 0b1011 } else { u32::MAX },
+                        visible: first || frame != 3,
+                        ..Default::default()
+                    })
+                }));
+                assert!(plan.stats.skinned > 0);
+                frames.push((bytemuck::cast_slice::<_, u32>(&plan.joints).to_vec(), handed_on(&plan)));
+            }
+            frames
+        };
+        assert_eq!(run(false), run(true));
+    }
+
     const KINDS: usize = 9;
     /// What actor `i` does in a frame. It changes now and then.
     fn state(i: usize, frame: usize) -> Presentation {

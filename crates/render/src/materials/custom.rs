@@ -342,16 +342,22 @@ fn collect_prioritized_ids<'a>(
 
 /// Resident GPU runtime state for programmable custom materials.
 pub(crate) struct CustomMaterials {
+    pub buffer: w::Buffer,
+    pub parameters: Parameters,
+}
+
+/// The CPU-only portion of the material store. Worker threads can read
+/// slots and record their use without borrowing any WebGPU handles.
+pub(crate) struct Parameters {
     pub enabled: bool,
     pub master_ids: BTreeMap<String, u32>,
     pub layouts: BTreeMap<String, ParamLayout>,
-    pub buffer: w::Buffer,
     pub terrain_master_id: u32,
     #[cfg(test)]
     pub shader_fingerprint: [u8; 32],
     master_row_counts: BTreeMap<u32, u32>,
     /// Row and lane of each surface parameter of the masters that have any.
-    surface_lanes: BTreeMap<u32, Vec<(u32, u32)>>,
+    surface_lanes: Vec<Vec<(u32, u32)>>,
     packer: ParamPacker,
     own: Own,
     override_rows: Vec<[f32; 4]>,
@@ -364,6 +370,14 @@ pub(crate) struct CustomMaterials {
     epoch: u64,
 }
 
+impl std::ops::Deref for CustomMaterials {
+    type Target = Parameters;
+    fn deref(&self) -> &Parameters { &self.parameters }
+}
+impl std::ops::DerefMut for CustomMaterials {
+    fn deref_mut(&mut self) -> &mut Parameters { &mut self.parameters }
+}
+
 impl CustomMaterials {
     pub fn new(device: &w::Device, project: &world::Project) -> Self {
         let buffer = crate::gpu::empty(
@@ -374,16 +388,15 @@ impl CustomMaterials {
         );
         let limits = device.limits();
         let most = limits.max_buffer_size.min(limits.max_storage_buffer_binding_size as u64);
-        let mut out = Self {
+        let mut parameters = Parameters {
             enabled: false,
             master_ids: BTreeMap::new(),
             layouts: BTreeMap::new(),
-            buffer,
             terrain_master_id: 0,
             #[cfg(test)]
             shader_fingerprint: [0u8; 32],
             master_row_counts: BTreeMap::new(),
-            surface_lanes: BTreeMap::new(),
+            surface_lanes: Vec::new(),
             packer: ParamPacker::new((most / ROW_BYTES as u64).min(u32::MAX as u64) as usize),
             own: Own::default(),
             override_rows: Vec::new(),
@@ -392,10 +405,13 @@ impl CustomMaterials {
             scene_readers: Default::default(),
             epoch: 0,
         };
-        out.refresh(project);
-        out
+        parameters.refresh(project);
+        Self { buffer, parameters }
     }
 
+}
+
+impl Parameters {
     /// Whether the surface of `master` shifts what lies behind it.
     pub(crate) fn bends_scene(&self, master: u32) -> bool {
         self.scene_readers.get(&master).is_some_and(|reads| reads & BENDS_SCENE != 0)
@@ -412,7 +428,10 @@ impl CustomMaterials {
         self.master_ids = master_indices(project);
         self.layouts.clear();
         self.master_row_counts.clear();
+        // master_indices assigns consecutive IDs from one. The same surface
+        // slots are looked up on every visible prop, in every camera.
         self.surface_lanes.clear();
+        self.surface_lanes.resize_with(self.master_ids.len() + 1, Vec::new);
         self.scene_readers.clear();
         for (id, &master_id) in &self.master_ids {
             if let Some(mat) = project.materials.get(id) {
@@ -424,9 +443,7 @@ impl CustomMaterials {
                     .filter(|e| e.kind == ParamKind::Surface)
                     .map(|e| (e.vec4_index, e.lane))
                     .collect();
-                if !lanes.is_empty() {
-                    self.surface_lanes.insert(master_id, lanes);
-                }
+                self.surface_lanes[master_id as usize] = lanes;
                 let reads = scene_flags(project, mat);
                 if reads != 0 {
                     self.scene_readers.insert(master_id, reads);
@@ -664,11 +681,12 @@ impl CustomMaterials {
     /// Layers bound to the surface parameters of a resolved slot. The hooks sample them with
     /// `oe_sample`, so they are on screen wherever the piece is.
     pub fn surfaces(&self, master_id: u32, param_base: u32) -> impl Iterator<Item = u32> + '_ {
-        self.surface_lanes
-            .get(&master_id)
-            .filter(|_| param_base >= FIRST_SLOT)
-            .into_iter()
-            .flatten()
+        let lanes = if param_base < FIRST_SLOT {
+            &[][..]
+        } else {
+            self.surface_lanes.get(master_id as usize).map_or(&[][..], Vec::as_slice)
+        };
+        lanes.iter()
             .filter_map(move |&(row, lane)| self.row((param_base + row) as usize).map(|r| r[lane as usize].to_bits()))
             .filter(|&slot| slot < UNBOUND_SURFACE_SLOT)
     }
@@ -692,6 +710,9 @@ impl CustomMaterials {
         h
     }
 
+}
+
+impl CustomMaterials {
     /// Uploads the rows in use when enabled. Returns `true` when they needed a larger
     /// buffer: every bind group that holds the old one must be made again.
     #[must_use]

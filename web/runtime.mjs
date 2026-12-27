@@ -1525,6 +1525,24 @@ async function openPageStore(){
 const readerURL=new URL('./runtime.mjs?geometry-reads',import.meta.url)
 const readWorker=new URL(import.meta.url).search===readerURL.search
 let ticks,tickRuntime,tickWorker,pageWorker
+const drawWorkers=[]
+function startDrawWorkers(bindings,module,memory){
+  if(!bindings.pe_prepare_run || drawWorkers.length)return
+  // Leave cores for the presenter, the simulation, the browser and streaming.
+  const count=Math.min(4,Math.floor(navigator.hardwareConcurrency/2)-1)
+  for(let i=0;i<count;i++){
+    let worker
+    try{
+      worker=new Worker(new URL('./runtime.mjs?prepare',import.meta.url),{type:'module',name:'PsychoEngine draw lists '+(i+1)})
+      worker.onerror=worker.onmessageerror=()=>console.warn('Draw-list worker unavailable')
+      worker.postMessage({op:'prepare-worker',module,memory})
+      drawWorkers.push(worker)
+    }catch{
+      worker?.terminate()
+      break
+    }
+  }
+}
 function startTicks(bindings,module,memory){
   if(!bindings.pe_cpu_run||tickWorker||navigator.hardwareConcurrency<2)return
   try{
@@ -1539,6 +1557,7 @@ function startTicks(bindings,module,memory){
     tickWorker.postMessage({op:'tick-worker',module,memory})
     tickRuntime=bindings
     ticks=new bindings.PendingTick()
+    startDrawWorkers(bindings,module,memory)
     if(bindings.pe_page_run && navigator.hardwareConcurrency>=4)startPages(module,memory)
   }catch{
     tickWorker?.terminate()
@@ -1555,7 +1574,8 @@ function startPages(module,memory){
 async function runTicks({module,memory,op}){
   const bindings=await import('./player.js')
   bindings.initSync({module,memory,thread_stack_size:2097152})
-  if(op==='page-worker')bindings.pe_page_run()
+  if(op==='prepare-worker')bindings.pe_prepare_run()
+  else if(op==='page-worker')bindings.pe_page_run()
   else bindings.pe_cpu_run()
 }
 self.onmessage=e=>{
@@ -1563,7 +1583,7 @@ self.onmessage=e=>{
     fetchPages(e.data).catch(e=>{setTimeout(()=>{throw e},0)})
     return
   }
-  if(e.data.op==='tick-worker'||e.data.op==='page-worker'){
+  if(e.data.op==='tick-worker'||e.data.op==='page-worker'||e.data.op==='prepare-worker'){
     runTicks(e.data).catch(reason=>{setTimeout(()=>{throw reason})})
     return
   }

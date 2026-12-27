@@ -23,6 +23,8 @@ mod billboard;
 mod demand;
 #[path = "visual_samples.rs"]
 mod samples;
+#[path = "visual_scenery.rs"]
+mod scenery;
 pub(crate) use samples::Fold;
 #[path = "visual_morph.rs"]
 mod morph;
@@ -834,6 +836,7 @@ struct Part {
     pose: Pose,
     clock: Option<ClipTime>,
     previous_joints: Vec<Mat4>,
+    debris: Option<scenery::Slot>,
     previous_morphs: MorphWeights,
     previous: Vec<Mat4>,
     glow: Vec<GlowWatch>,
@@ -1237,6 +1240,7 @@ impl Root {
                 pose: Pose::default(),
                 clock: None,
                 previous_joints: vec![],
+                debris: None,
                 previous_morphs: Default::default(),
                 previous: vec![Mat4::IDENTITY; model.pieces.len()],
                 glow: vec![GlowWatch::default(); model.pieces.len()],
@@ -1892,6 +1896,7 @@ struct Planner {
     /// The compact traversal only applies to fixed scene slots on a single worker.
     props: lists::Props,
     joints: Vec<Joint>,
+    scenery: scenery::Scenery,
     stamps: samples::Stamps,
     morphs: MorphRows,
     pres_sim: crate::gpu_sim::PresentationSim,
@@ -2243,6 +2248,7 @@ impl Planner {
             props: lists::Props::default(),
             groups: vec![],
             joints: vec![],
+            scenery: scenery::Scenery::default(),
             stamps: Default::default(),
             morphs,
             pres_sim,
@@ -2367,7 +2373,15 @@ impl Planner {
             }
             pose
         };
-        let lookup = |id: &str| lookup(id).map(place);
+        // Each root knows where its controller was last frame. Parallel
+        // groups can use that index without competing for the shared hint.
+        let lookup = |root: &mut Root| {
+            let pose = root.controller.as_deref().and_then(|id| match dormant {
+                Some(shown) => shown.get_at(id, &mut root.pose_hint),
+                None => lookup(id),
+            });
+            root.placed_stand(seconds, pose.map(place))
+        };
         #[cfg(any(test, feature = "path-tracer"))]
         {
             self.gathered = std::mem::take(&mut self.gather_next).then(Vec::new);
@@ -2381,6 +2395,7 @@ impl Planner {
         self.objects.clear();
         self.boxes.clear();
         self.joints.clear();
+        self.scenery.clear();
         self.stamps.clear();
         for model in &mut self.models{model.samples.reset();}
         self.morphs.rows.clear();
@@ -2451,10 +2466,10 @@ impl Planner {
         } else {
             self.beats.plan(&mut self.roots, paced, seconds, reset || audit || self.filming || gathers);
         }
-        self.ready.pose(catalog, &mut self.roots, &mut self.models, &self.keys, seconds, joints, self.viewmodel_preview, skipped, &lookup);
+        self.ready.pose(catalog, &mut self.roots, &mut self.models, &self.keys, joints, self.viewmodel_preview, skipped, &lookup);
         let (simulated, fitting, tying) = if has_any_pres_sim {
             let sim = &self.pres_sim;
-            ((0..self.roots.len()).map(|i| sim.moves_root(i)).collect(), (0..self.models.len()).map(|i| sim.is_fitting(i)).collect(), (0..self.models.len()).map(|i| sim.is_tying(i)).collect())
+            (sim.moving_roots(self.roots.len()), (0..self.models.len()).map(|i| sim.is_fitting(i)).collect(), (0..self.models.len()).map(|i| sim.is_tying(i)).collect())
         } else {
             (vec![], vec![], vec![])
         };
@@ -2508,16 +2523,16 @@ impl Planner {
         };
         // Reports, the path tracer and what the player holds need more than the groups know.
         let alone = advancing || audit || gathers || env.attributes || env.has_viewmodels || self.viewmodel_preview.is_some();
-        let direct_lists = !alone && world::parallel::configured_threads() == 1;
+        let direct_lists = !alone && !crate::prepare::parallel();
         // Only the ordered, inline evaluator may borrow earlier poses. If
         // Ready preplanned a sample, all cache rows still belong to it.
         let serial = (alone || direct_lists) && self.ready.inline();
-        self.props.fit(if direct_lists { &self.roots[..self.cells.shared] } else { &[] }, catalog);
+        self.props.fit(if direct_lists || (!alone && split_limit == 0) { &self.roots[..self.cells.shared] } else { &[] }, catalog);
         let mut saved = lists::Reuse::default();
         let mut turns = if alone || direct_lists {
             lists::Turns::alone(self.roots.len())
         } else {
-            lists::gather(&mut groups, &mut self.roots, has_keys, &env, &self.models, &self.ahead, custom.as_deref(), &lookup);
+            lists::gather(&mut groups, &mut self.roots, &mut self.props, has_keys, &env, &self.models, &self.ahead, custom.as_deref().map(|m| &m.parameters), &lookup);
             lists::Turns::of(&mut groups)
         };
         let tables = paint::Tables {
@@ -2531,7 +2546,7 @@ impl Planner {
         };
         loop {
             let (root_index, known) = if direct_lists {
-                let Some(index) = turns.simple(&mut out, &mut self.roots, &mut self.props, &env, &self.models, custom.as_deref()) else { break };
+                let Some(index) = turns.simple(&mut out, &mut self.roots, &mut self.props, &env, &self.models, custom.as_deref().map(|m| &m.parameters)) else { break };
                 (index, None)
             } else {
                 let Some(next) = turns.next(&mut out, &self.roots, split_limit) else { break };
@@ -2542,14 +2557,7 @@ impl Planner {
             if advancing && !self.sim_obstacles && !self.pres_sim.needs_pose(root_index) {
                 continue;
             }
-            let stand = known.or_else(|| self.ready.stand(root_index)).unwrap_or_else(|| {
-                if let Some(shown) = dormant {
-                    let pose = root.controller.as_deref().and_then(|id| shown.get_at(id, &mut root.pose_hint));
-                    root.placed_stand(seconds, pose.map(place))
-                } else {
-                    root.stand(seconds, &lookup)
-                }
-            });
+            let stand = known.or_else(|| self.ready.stand(root_index)).unwrap_or_else(|| lookup(root));
             if root.absent(&stand) {
                 root.withdraw(stand.parent, self.traced_sent, &mut out);
                 if audit {
@@ -2558,7 +2566,7 @@ impl Planner {
                 }
                 continue;
             }
-            if direct_lists && !root.rigged && saved.draw(&mut out, root_index, root, &stand, &env, &self.models, &self.ahead, custom.as_deref(), None) {
+            if direct_lists && !root.rigged && saved.draw(&mut out, root_index, root, &stand, &env, &self.models, &self.ahead, custom.as_deref().map(|m| &m.parameters), None) {
                 continue;
             }
             out.flush(&env);
@@ -2573,7 +2581,7 @@ impl Planner {
             let rests = look.is_some() && root.look == look;
             root.look = look;
             let worn = !advancing && paint::Dress::worn(&mut root.dress, &state);
-            let simulated = has_any_pres_sim && self.pres_sim.moves_root(root_index);
+            let simulated = has_any_pres_sim && simulated[root_index];
             let before = out.stats.submitted;
             let mut clips = vec![];
             let mut shape_weights = vec![];
@@ -2738,6 +2746,10 @@ impl Planner {
                 out.stats.logical_joints += part.pose.joints.len();
                 // The joints go to the graphics card with the first piece that something sees.
                 let mut joint_base = None;
+                // All skinned pieces use the part's transform. Per-piece
+                // material, joint, morph, LOD, and history still vary.
+                let mut skin_rows = None;
+                let mut skin_prefix = None;
                 // Where each joint moves things in the world. One of no size hides them.
                 placed.clear();
                 if moved.is_none() {
@@ -2870,6 +2882,12 @@ impl Planner {
                 let tint = Vec3::from_slice(&part.finish.color[..3]) * Vec3::from_array(state.tint);
                 // First work out the pieces that are not known from the last frame.
                 fresh.clear();
+                // With no retained rows, pieces already arrive in submission
+                // order. Avoid staging a large Sent and its leaves for each
+                // mesh and walking them again. Programmable materials still
+                // finish preparing their parameter tables before submission.
+                let immediate = kept.is_none() && !advancing && !simulated && !audit && !gathers
+                    && !part.piece_materials.iter().flatten().any(|m| m.programmable);
                 if let Some(k) = &mut kept {
                     k.fit(base, if part.high { gpu.loaded.map(|page| (page, part.step)) } else { None }, now.traced_active);
                 }
@@ -2877,7 +2895,7 @@ impl Planner {
                 let mut paints = if advancing { Default::default() } else { std::mem::take(&mut part.paints) };
                 paints.fit((worn && kept.is_none()).then_some((part.high, part.step)), model.pieces.len());
                 for (i, piece) in model.pieces.iter().enumerate() {
-                    if kept.as_mut().is_some_and(|k| k.rows[i].holds(custom.as_deref(), part.program(i).flatten())) {
+                    if kept.as_mut().is_some_and(|k| k.rows[i].holds(custom.as_deref().map(|m| &m.parameters), part.program(i).flatten())) {
                         continue;
                     }
                     let (matrix, b, offset, reach, solid) = match &kept {
@@ -2901,11 +2919,11 @@ impl Planner {
                         Some(Tress::Cards) | None => (true, true),
                     };
                     let made;
-                    let paint = match paints.get(i, custom.as_deref(), program) {
+                    let paint = match paints.get(i, custom.as_deref().map(|m| &m.parameters), program) {
                         Some(paint) => paint,
                         None => {
                             made = paint::Paint::of(part, i, piece, &gpu.volume[i], &state, tint, tables, custom.as_deref_mut());
-                            paints.keep(i, &made, rest::Stamp::of(custom.as_deref(), program, made.custom[1]));
+                            paints.keep(i, &made, rest::Stamp::of(custom.as_deref().map(|m| &m.parameters), program, made.custom[1]));
                             &made
                         }
                     };
@@ -2918,7 +2936,7 @@ impl Planner {
                     let own = paint.bulges || paint.slab.is_some();
                     let mut row = kept.as_mut().map(|k| &mut k.rows[i]).filter(|_| !own);
                     if let Some(row) = &mut row {
-                        row.program = rest::Stamp::of(custom.as_deref(), program, paint.custom[1]);
+                        row.program = rest::Stamp::of(custom.as_deref().map(|m| &m.parameters), program, paint.custom[1]);
                     }
                     if paint.unseen {
                         if let Some(row) = row {
@@ -3054,6 +3072,10 @@ impl Planner {
                         fresh.push(rest::Fresh { index: i, leaves, held, made: None });
                         continue;
                     }
+                    if immediate {
+                        let retained = part.held.as_ref().filter(|_| held).and_then(|h| h.rows[i].leaves.as_ref());
+                        out.leaves(retained, leaves.as_ref(), None, moved.as_ref(), split_limit);
+                    }
                     let haze = now.is_haze(&env, paint.blend, paint.custom[0]);
                     let hits = {
                         let shadows = if casts { now.casts(&env, b, reach, false, haze) } else { Default::default() };
@@ -3061,11 +3083,19 @@ impl Planner {
                     };
                     if row.is_none() && !hits.any() && !gathers {
                         out.stats.culled += 1;
-                        fresh.push(rest::Fresh { index: i, leaves, held, made: None });
+                        if !immediate {
+                            fresh.push(rest::Fresh { index: i, leaves, held, made: None });
+                        }
                         continue;
                     }
                     let joint_base = piece.skin.map(|k| part.pose.starts[k] + *joint_base.get_or_insert_with(|| {
-                        gpu.samples.upload(clocks, &part.pose.joints, &part.previous_joints, reset || keeps, &mut self.joints, &mut out.stats)
+                        if let (Some(pieces), Some(slot)) = (broken, part.debris.as_mut()) {
+                            // A repeated fracture version has identical matrices even on
+                            // the first resting frame, before the bounds cache is warm.
+                            self.scenery.changed(slot, pieces.version, &part.pose.joints, &part.previous_joints, reset || keeps || lies)
+                        } else {
+                            gpu.samples.upload(clocks, &part.pose.joints, &part.previous_joints, reset || keeps, &mut self.joints, &mut out.stats)
+                        }
                     }));
                     let joints = joint_base.map_or(0, |first| first as u32 + 1);
                     let mut morph = if let Some(shapes) = &gpu.volume[i].shapes {
@@ -3176,9 +3206,14 @@ impl Planner {
                     let mut custom_mat = paint.custom;
                     let (meta2, meta3, cm2) = pack_material_slots(paint.texture.unwrap_or(NO_LAYER), paint.glow_map, paint.bits, meta, custom_mat[2]);
                     custom_mat[2] = cm2 | if part.decals { 0 } else { NO_DECALS } | if piece.one_joint { ONE_JOINT } else { 0 };
+                    let transform_rows = if piece.skin.is_some() {
+                        *skin_rows.get_or_insert_with(|| rows(matrix))
+                    } else {
+                        rows(matrix)
+                    };
                     let object = Object {
-                        current: rows(matrix),
-                        previous: rows(matrix),
+                        current: transform_rows,
+                        previous: transform_rows,
                         tint: paint.color.extend(opacity),
                         glow: paint.glow.extend(cutoff),
                         response: vec4(
@@ -3214,17 +3249,25 @@ impl Planner {
                         // alpha testing and LOD. A previous matrix never
                         // influences the current shadow.
                         use std::hash::Hasher;
-                        let mut hash = samples::Fold::default();
-                        match self.frame {
-                            None => hash.write(bytemuck::bytes_of(&object.current)),
-                            // Its place in the world, to 4 mm, which the frame does not change.
-                            Some(origin) => {
-                                for (row, from) in object.current.iter().zip(origin) {
-                                    hash.write(bytemuck::bytes_of(&row.truncate()));
-                                    hash.write_i64(((f64::from(row.w) + from) * 256.).round() as i64);
+                        let prefix = || {
+                            let mut hash = samples::Fold::default();
+                            match self.frame {
+                                None => hash.write(bytemuck::bytes_of(&object.current)),
+                                // Its place in the world, to 4 mm, which the frame does not change.
+                                Some(origin) => {
+                                    for (row, from) in object.current.iter().zip(origin) {
+                                        hash.write(bytemuck::bytes_of(&row.truncate()));
+                                        hash.write_i64(((f64::from(row.w) + from) * 256.).round() as i64);
+                                    }
                                 }
                             }
-                        }
+                            hash.finish()
+                        };
+                        let mut hash = samples::Fold::after(if piece.skin.is_some() {
+                            *skin_prefix.get_or_insert_with(prefix)
+                        } else {
+                            prefix()
+                        });
                         // Storage offsets can change when an unrelated object
                         // is hidden. Only hash the data the shadow shader reads.
                         hash.write_u32(object.meta[2]);
@@ -3315,26 +3358,31 @@ impl Planner {
                     if let Some(row) = &mut row {
                         (row.ready, row.prepared) = (true, Some(std::sync::Arc::new(rest::Prepared { made, leaves })));
                     } else {
-                        let made = Some(rest::Sent { made, hits, matrix, old, bounds: b, reach, joints, morph, sim: has_pres_sim });
-                        fresh.push(rest::Fresh { index: i, leaves, held, made });
+                        let sent = rest::Sent { made, hits, matrix, old, bounds: b, reach, joints, morph, sim: has_pres_sim };
+                        if immediate {
+                            out.piece(&env, &who, &now, custom.as_deref().map(|m| &m.parameters), part, model, gpu, i, sent);
+                        } else {
+                            fresh.push(rest::Fresh { index: i, leaves, held, made: Some(sent) });
+                        }
                     }
                 }
                 if !advancing {
                     part.paints = paints;
                 }
-                // Then draw all of them, in the order of the model.
+                if immediate {
+                    debug_assert!(fresh.is_empty() && part.rest.is_none());
+                    part.drawn = visible;
+                    continue;
+                }
+                // Merge the retained and newly prepared pieces in model order.
                 let mut fresh = fresh.drain(..).peekable();
                 for i in 0..model.pieces.len() {
                     // Most pieces are kept, so this looks before it takes.
                     let new = if fresh.peek().is_some_and(|f| f.index == i) { fresh.next() } else { None };
                     let row = kept.as_ref().map(|k| &k.rows[i]).filter(|r| r.ready);
                     let held = part.held.as_ref().filter(|_| new.as_ref().is_some_and(|n| n.held)).and_then(|h| h.rows[i].leaves.as_ref());
-                    if let Some(leaves) = held {
-                        let of = leaves.boxes(leaves.splits(out.proxies.len(), split_limit));
-                        out.proxies.extend(of.iter().map(|&proxy| moved.map_or(proxy, |m| m.leaf(proxy))));
-                    } else if let Some(leaves) = new.as_ref().map_or_else(|| row.and_then(rest::Row::leaves), |n| n.leaves.as_ref()) {
-                        out.stand(leaves, row, split_limit);
-                    }
+                    let leaves = new.as_ref().map_or_else(|| row.and_then(rest::Row::leaves), |n| n.leaves.as_ref());
+                    out.leaves(held, leaves, row, moved.as_ref(), split_limit);
                     let sent = match (new, row) {
                         (Some(new), _) => new.made,
                         (None, Some(rest::Row { prepared: Some(piece), bounds, reach, .. })) => {
@@ -3345,7 +3393,7 @@ impl Planner {
                         _ => None,
                     };
                     let Some(sent) = sent else { continue };
-                    out.piece(&env, &who, &now, custom.as_deref(), part, model, gpu, i, sent);
+                    out.piece(&env, &who, &now, custom.as_deref().map(|m| &m.parameters), part, model, gpu, i, sent);
                 }
                 part.rest = kept;
                 part.drawn = visible;
@@ -3756,6 +3804,7 @@ impl Visuals {
         let delta_bytes = (stream.deltas.len() + manifest.visuals.detail_deltas()) * size_of::<MorphDelta>();
         let morph_room = (limits.max_storage_buffer_binding_size as usize).saturating_sub(delta_bytes);
         let mut planner = Box::new(Planner::within(p, manifest, &mut stream, morph_room)?);
+        planner.scenery.reserve(&mut planner.roots[..planner.cells.shared], &manifest.visuals, bones)?;
         // Each body of a piece of glass can draw its far and its near faces.
         let bodies = planner.roots.iter().flat_map(|r| &r.parts).flat_map(|part| &planner.models[part.slot].volume).map(|v| v.bodies.len()).sum::<usize>();
         let instance_cap = (instance_cap + bodies * 2).min(storage_limit as usize / size_of::<Object>());
@@ -4148,6 +4197,9 @@ impl Visuals {
         if !frame.joints.is_empty() {
             q.write(&self.joints, 0, bytemuck::cast_slice(&frame.joints));
         }
+        frame.scenery.send(frame.joints.len(), |at, rows| {
+            q.write(&self.joints, (at * std::mem::size_of::<Joint>()) as u64, bytemuck::cast_slice(rows));
+        });
         if !frame.morphs.rows.is_empty() {
             q.write_buffer(&self.deltas, 0, bytemuck::cast_slice(&frame.morphs.rows));
         }
@@ -5056,8 +5108,9 @@ impl Visuals {
         report["sharedPoses"]=json!(s.reused);
         report["heldPoses"]=json!(s.held);
         report["sharedPalettes"]=json!(s.shared_palettes);
-        report["paletteJoints"]=json!(p.joints.len());
-        report["paletteUpload"]=json!(std::mem::size_of_val(p.joints.as_slice()));
+        let sent = p.joints.len() + p.scenery.count();
+        report["paletteJoints"]=json!(sent);
+        report["paletteUpload"]=json!(sent * std::mem::size_of::<Joint>());
         if p.sun_frustums.is_some() {
             let names = ["near", "far", "distant0", "distant1", "detail"];
             report["shadowCascades"] = json!((0..crate::cascades::CASCADES).map(|k| {

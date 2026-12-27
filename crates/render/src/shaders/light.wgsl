@@ -270,7 +270,7 @@ fn sun_pair_sample(i:u32,p:vec3f,n:vec3f,sun:vec3f,wide:bool,clip:mat4x4f,spacin
 }
 // `wide` asks for the profile's filtered lookup. Probe updates pass false.
 fn sun_cascade(i:u32,p:vec3f,n:vec3f,plane:vec3f,wide:bool,px:vec2f)->f32{
-   let filtered=wide&&f.settings.x==0u;
+   let filtered=wide&&!oe_compact();
    let soft=filtered&&f.cascade.z>0u;
    if i<2u&&!soft{
       return sun_pair_sample(i,p,n,f.sun.xyz,filtered,sun_clip(i),f.cascade_pitch[i]);

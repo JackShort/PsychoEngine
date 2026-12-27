@@ -13,6 +13,7 @@ const LAMPS: u32 = 32;
 const LAMP_SHAPES: u32 = 64;
 const TRACED: u32 = 128;
 const LIT: u32 = 256;
+const STANDARD: u32 = 512;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct ForwardFeatures(u32);
@@ -70,9 +71,10 @@ impl ForwardFeatures {
     pub fn with_lamps(self, lit: bool, shaped: bool) -> Self {
         Self(self.0 & !(if lit { LAMPS } else { 0 } | if shaped { LAMP_SHAPES } else { 0 }))
     }
-    /// The compact profile casts no rays at models, whatever a game asks for.
+    /// The profile is fixed at renderer construction. Drop Standard-only shader
+    /// branches in Compact as well as triangle tracing, independent of quality settings.
     pub fn for_profile(self, compact: bool) -> Self {
-        Self(if compact { self.0 | TRACED } else { self.0 })
+        Self(if compact { self.0 | TRACED | STANDARD } else { self.0 })
     }
     /// What `other` has as well as what these have.
     pub fn union(self, other: Self) -> Self {
@@ -248,6 +250,7 @@ mod tests {
             ("lamps", LAMPS),
             ("lamp_shapes", LAMP_SHAPES),
             ("traced", TRACED),
+            ("standard", STANDARD),
         ] {
             assert!(global.contains(&format!("const oe_{name}:u32={bit}u;")));
         }
@@ -260,6 +263,11 @@ mod tests {
         assert_eq!((dark.lamps(), dark.with_lamps(true, false).lamps()), ((false, false), (true, false)));
         assert_eq!(dark.union(ForwardFeatures(AIR_CELLS | LAMPS)).0, AIR_CELLS | LAMPS);
         // Levels change everything but the profile.
-        assert_eq!([true, false].map(|c| ForwardFeatures::new(&empty(), true).for_profile(c).0), [TRACED, 0]);
+        let compact = ForwardFeatures::new(&empty(), true).for_profile(true);
+        assert_eq!(compact.0, TRACED | STANDARD);
+        assert_eq!(compact.with_lamps(true, true).0, TRACED | STANDARD);
+        assert_eq!(compact.union(dark.for_profile(true)).0, TRACED | STANDARD);
+        assert_eq!(compact.union(dark.for_profile(false)).0, 0);
+        assert_eq!(ForwardFeatures::new(&empty(), true).for_profile(false).0, 0);
     }
 }

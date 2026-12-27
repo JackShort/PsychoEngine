@@ -457,6 +457,8 @@ pub(crate) mod live_shader_tests {
             "solid_depth:Fragment",
             "visual_cutout:Fragment",
             "custom_gbuf_model:Fragment",
+            "visual_surface:Vertex",
+            "custom_gbuf_surface:Fragment",
             "custom_layer_model:Fragment",
         ];
 
@@ -494,6 +496,13 @@ pub(crate) mod live_shader_tests {
                 assert!(map.contains_key(ep), "{master_id}: missing entry {ep}");
             }
             let cg = &map["custom_gbuf_model:Fragment"];
+            // Reading instance data in the fragment stage adds exactly the same
+            // row already bound for the vertex stage. No new resources or formats.
+            let surface = &map["custom_gbuf_surface:Fragment"];
+            assert_eq!(map["visual_surface:Vertex"].slots, map["visual:Vertex"].slots);
+            assert_eq!(surface.storage, cg.storage + 1);
+            assert!(surface.slots.contains(&15));
+            assert_eq!(surface.slots.iter().copied().filter(|&s| s != 15).collect::<Vec<_>>(), cg.slots);
             assert!(cg.storage <= 3, "{master_id} custom_gbuf_model storage > 3: {cg:?}");
             assert!(cg.sampled <= 6, "{master_id} custom_gbuf_model sampled > 6: {cg:?}");
             assert_eq!(cg.storage_textures, 0, "{master_id}: {cg:?}");

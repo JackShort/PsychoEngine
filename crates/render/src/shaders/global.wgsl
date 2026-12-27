@@ -11,6 +11,7 @@ const oe_lamp_shapes:u32=64u;
 const oe_traced:u32=128u;
 // Absent from the program of unlit see-through surfaces alone.
 const oe_lit:u32=256u;
+const oe_standard:u32=512u;
 fn oe_has(flag:u32)->bool{return (oe_forward_absent&flag)==0u;}
 // Linear light in metres, world Y up. Textures are top left, Reverse-Z clip Z in [0,1] (near=1, far=0).
 struct AirCell {
@@ -126,6 +127,10 @@ struct Frame {
     air_reach:vec4f,     // where the grid of the air begins, now and in the frame before, in metres from the eye. It ends at air_counts.z
 }
 @group(0) @binding(0) var<uniform> f: Frame;
+// A Compact renderer always sets settings.x to one. Its fragment pipelines
+// can discard the other branch at compile time. Shared pipelines keep the
+// dynamic check, including all code compiled without overrides.
+fn oe_compact()->bool{return !oe_has(oe_standard)||f.settings.x!=0u;}
 @group(0) @binding(22) var sky_image:texture_2d<f32>;
 @group(0) @binding(23) var sky_sampler:sampler;
 @group(0) @binding(47) var cloud_shadow_map:texture_2d<f32>;

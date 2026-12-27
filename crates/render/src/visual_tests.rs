@@ -823,10 +823,27 @@ fn a_breaking_model_shows_its_whole_or_its_pieces_and_never_both() {
     model.rig.skins.push(Skin { joints: vec![0, 1], inverse: vec![Mat4::IDENTITY.to_cols_array(); 2] });
     manifest.visuals.models.push(model);
     let mut plan = Planner::new(&p, &manifest, &mut stream).unwrap();
+    // Compare the resident buffer to the ordinary contiguous upload after
+    // *every* frame, including the last movement and the first settled pose.
+    let mut reserved = Planner::new(&p, &manifest, &mut stream).unwrap();
+    reserved.scenery.reserve(&mut reserved.roots, &manifest.visuals, 11).unwrap();
+    let mut gpu = [Joint::zeroed(); 11];
+    let mut writes = vec![];
     let mut state = Presentation::default();
     let mut lit = vec![];
     let mut look = |state: &Presentation, reset| {
         plan.extract(&manifest.visuals, &camera(), 0., reset, false, 32, None, |_| Some(state.clone()));
+        reserved.extract(&manifest.visuals, &camera(), 0., reset, false, 32, None, |_| Some(state.clone()));
+        assert!(reserved.joints.is_empty());
+        assert_eq!(reserved.stats.skinned, plan.stats.skinned);
+        writes.push(reserved.scenery.count());
+        reserved.scenery.send(0, |at, rows| {
+            assert_eq!(at, 9);
+            gpu[at..].copy_from_slice(rows);
+        });
+        if !plan.joints.is_empty() {
+            assert_eq!(bytemuck::cast_slice::<_, u8>(&gpu[9..]), bytemuck::cast_slice::<_, u8>(&plan.joints));
+        }
         let own = plan.opaque.pending.iter().map(|p| (p.reach, p.half)).collect::<Vec<_>>();
         lit.push((plan.proxies.iter().map(|b| (b.min, b.max, b.albedo)).collect::<Vec<_>>(), own));
         (plan.opaque.draws.iter().map(|d| d.instances.len()).sum::<usize>(), plan.stats.skinned, plan.joints.iter().map(|j| (j.previous, j.current)).collect::<Vec<_>>())
@@ -856,6 +873,7 @@ fn a_breaking_model_shows_its_whole_or_its_pieces_and_never_both() {
     // Put together again.
     state.pieces = None;
     assert_eq!(look(&state, false).0, 3);
+    assert_eq!(writes, [0, 2, 2, 2, 0, 0, 0, 2, 0]);
     // The frames of the second version, and the one after them.
     assert!(lit[3..7].iter().all(|l| l.0 == lit[2].0 && l.1 == lit[2].1) && !lit[2].0.is_empty());
     assert_ne!(lit[7].0, lit[2].0);

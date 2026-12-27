@@ -964,8 +964,8 @@ fn build_gbuf_pipelines(
         let (p, rec) = raster_timed(
             d,
             module,
-            "visual",
-            Some("custom_gbuf_model"),
+            "visual_surface",
+            Some("custom_gbuf_surface"),
             &CUSTOM_GBUF_FORMATS,
             true,
         );

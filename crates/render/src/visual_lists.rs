@@ -9,7 +9,7 @@
 //! those that came before and after it, so every list has the order of the
 //! actors, whoever rests, and does not depend on the number of threads.
 use super::*;
-use crate::{cascades::{CASCADES, DISTANT, Frustum, Gather}, materials::CustomMaterials, nearby::Nearby, rig::View, shadow_attribution::RawCasterSubmission, shadows::Caster, sun_tiles::Still};
+use crate::{cascades::{CASCADES, DISTANT, Frustum, Gather}, materials::custom::Parameters, nearby::Nearby, rig::View, shadow_attribution::RawCasterSubmission, shadows::Caster, sun_tiles::Still};
 use world::Presentation;
 
 /// Actors in a group. Enough for a thread to be worth its waking, and few enough
@@ -224,11 +224,11 @@ impl Prop {
             leaves: piece.leaves.is_some(),
         })
     }
-    fn draw(&mut self, out: &mut Lists, index: usize, root: &mut Root, env: &Env, models: &[SourceModel], custom: Option<&CustomMaterials>) -> bool {
+    fn draw(&mut self, out: &mut Lists, index: usize, root: &mut Root, env: &Env, models: &[SourceModel], custom: Option<&Parameters>) -> bool {
         let Some(boxes) = &env.boxes else { return false };
         let gpu = &models[self.slot];
         if gpu.base != Some(self.base)
-            || self.epoch.is_some() && self.epoch != custom.map(CustomMaterials::epoch)
+            || self.epoch.is_some() && self.epoch != custom.map(Parameters::epoch)
             || env.simulated.get(index).is_some_and(|&s| s) { return false; }
         let model = &env.catalog.models[self.slot];
         let b = self.bounds;
@@ -291,7 +291,7 @@ impl Prop {
     #[allow(clippy::too_many_arguments)]
     #[inline(never)]
     fn submit(&mut self, out: &mut Lists, index: usize, root: &mut Root, env: &Env, model: &Model,
-              gpu: &SourceModel, custom: Option<&CustomMaterials>, now: &Now, hits: rest::Hits) {
+              gpu: &SourceModel, custom: Option<&Parameters>, now: &Now, hits: rest::Hits) {
         let made = &self.made;
         let b = self.bounds;
         let part = &mut root.parts[0];
@@ -388,13 +388,17 @@ impl Now<'_> {
         let (near, cascades) = self.in_shadow(env, b, reach, still);
         rest::Hits { near, cascades, ..Default::default() }
     }
-    /// A piece that was kept, unless nothing sees it.
-    pub fn sent(&self, env: &Env, made: &rest::Made, bounds: Bounds, reach: Bounds, matrix: &Mat4) -> Option<rest::Sent> {
+    #[inline]
+    fn hits(&self, env: &Env, made: &rest::Made, bounds: Bounds, reach: Bounds) -> rest::Hits {
         let still = !self.dynamic && !made.bulges && !made.custom_masked && !(made.wind && env.bends_moving);
         let shadows = if made.shade > 0. && (made.haze || !still || env.still_casters || self.moved != 0) {
             self.casts(env, bounds, reach, still, made.haze)
         } else { Default::default() };
-        let hits = rest::Hits { visible: self.in_view(env, reach), ..shadows };
+        rest::Hits { visible: self.in_view(env, reach), ..shadows }
+    }
+    /// A piece that was kept, unless nothing sees it.
+    pub fn sent(&self, env: &Env, made: &rest::Made, bounds: Bounds, reach: Bounds, matrix: &Mat4) -> Option<rest::Sent> {
+        let hits = self.hits(env, made, bounds, reach);
         (hits.any() || env.gathers).then(|| rest::Sent { made: *made, hits, matrix: *matrix, old: *matrix, bounds, reach, joints: 0, morph: 0, sim: false })
     }
 }
@@ -473,6 +477,9 @@ pub(super) struct Lists {
     movers: Vec<Caster>,
     pub proxies: Vec<BoxProxy>,
     runs: boxes::Runs,
+    /// All rows take the unsplit bounce proxy. Their positions in the
+    /// joined frame need not be known while filling a worker's list.
+    compact_group: bool,
     planes: Vec<(usize, BoxProxy)>,
     pub traced: Vec<crate::traced::DynamicUpdate>,
     requests: Vec<u32>,
@@ -500,9 +507,6 @@ struct Stretch {
 /// The places of one stretch in the joined lists.
 struct Places<'l> {
     stretch: Stretch,
-    objects: &'l mut [Object],
-    instances: &'l mut [Object],
-    boxes: &'l mut [crate::behind::Piece],
     opaque: &'l mut [Pending],
     transparent: &'l mut [Pending],
     surface_layers: &'l mut [Pending],
@@ -511,12 +515,9 @@ struct Places<'l> {
     sun_static: [&'l mut [Pending]; CASCADES],
     sun_dynamic: [&'l mut [Pending]; CASCADES],
     stills: [&'l mut [Still]; DISTANT],
-    sun_piece_masks: &'l mut [(u8, u8)],
     placed: &'l mut [Placed],
     cut_casters: &'l mut [CutCaster],
     keys: &'l mut [Caster],
-    movers: &'l mut [Caster],
-    traced: &'l mut [crate::traced::DynamicUpdate],
     proxies: &'l mut [BoxProxy],
     planes: &'l mut [(usize, BoxProxy)],
 }
@@ -533,9 +534,6 @@ impl Places<'_> {
                 *to = Pending { object: p.object.wrapping_add(objects), ..*p };
             }
         };
-        self.objects.copy_from_slice(&from.objects[a.objects..b.objects]);
-        self.instances.copy_from_slice(&from.instances[a.instances..b.instances]);
-        self.boxes.copy_from_slice(&from.boxes[a.boxes..b.boxes]);
         moved(self.opaque, &from.opaque[a.opaque..b.opaque]);
         self.opaque.iter_mut().for_each(|p| p.boxed = p.boxed.wrapping_add(boxed));
         moved(self.transparent, &from.transparent[a.transparent..b.transparent]);
@@ -549,7 +547,6 @@ impl Places<'_> {
         for k in 0..DISTANT {
             self.stills[k].copy_from_slice(&from.stills[k][a.stills[k]..b.stills[k]]);
         }
-        self.sun_piece_masks.copy_from_slice(&from.sun_piece_masks[a.sun_piece_masks..b.sun_piece_masks]);
         for (to, p) in self.placed.iter_mut().zip(&mut from.placed[a.placed..b.placed]) {
             *to = std::mem::take(p);
             to.instance = to.instance.map(|i| i.wrapping_add(instances));
@@ -560,10 +557,7 @@ impl Places<'_> {
         if let Some(from) = from.keys.as_ref().filter(|_| !self.keys.is_empty()) {
             self.keys.copy_from_slice(&from[a.keys..b.keys]);
         }
-        self.movers.copy_from_slice(&from.movers[a.movers..b.movers]);
-        self.traced.copy_from_slice(&from.traced[a.traced..b.traced]);
         if self.stretch.whole {
-            self.proxies.copy_from_slice(&from.proxies[a.proxies..b.proxies]);
             for (to, &(row, plane)) in self.planes.iter_mut().zip(&from.planes[a.planes..b.planes]) {
                 *to = (row - a.proxies + at.proxies, plane);
             }
@@ -754,6 +748,8 @@ impl Lists {
         if a == b {
             return None;
         }
+        // Append unmodified arrays once. Only lists with cross-list
+        // references need a place for the parallel fixups in Places::fill.
         /// Any row holds the place of those to come.
         fn grow<T: Copy>(list: &mut Vec<T>, from: &[T], a: usize, b: usize) {
             if a < b {
@@ -762,9 +758,9 @@ impl Lists {
         }
         let from = &group.lists;
         let at = self.mark(0);
-        grow(&mut self.objects, &from.objects, a.objects, b.objects);
-        grow(&mut self.instances, &from.instances, a.instances, b.instances);
-        grow(&mut self.boxes, &from.boxes, a.boxes, b.boxes);
+        self.objects.extend_from_slice(&from.objects[a.objects..b.objects]);
+        self.instances.extend_from_slice(&from.instances[a.instances..b.instances]);
+        self.boxes.extend_from_slice(&from.boxes[a.boxes..b.boxes]);
         grow(&mut self.opaque, &from.opaque, a.opaque, b.opaque);
         grow(&mut self.transparent, &from.transparent, a.transparent, b.transparent);
         grow(&mut self.surface_layers, &from.surface_layers, a.surface_layers, b.surface_layers);
@@ -777,18 +773,18 @@ impl Lists {
         for k in 0..DISTANT {
             grow(&mut self.stills[k], &from.stills[k], a.stills[k], b.stills[k]);
         }
-        grow(&mut self.sun_piece_masks, &from.sun_piece_masks, a.sun_piece_masks, b.sun_piece_masks);
+        self.sun_piece_masks.extend_from_slice(&from.sun_piece_masks[a.sun_piece_masks..b.sun_piece_masks]);
         self.placed.resize_with(at.placed + (b.placed - a.placed), Placed::default);
         grow(&mut self.cut_casters, &from.cut_casters, a.cut_casters, b.cut_casters);
         if let (Some(keys), Some(from)) = (&mut self.keys, &from.keys) {
             grow(keys, from, a.keys, b.keys);
         }
-        grow(&mut self.movers, &from.movers, a.movers, b.movers);
-        grow(&mut self.traced, &from.traced, a.traced, b.traced);
+        self.movers.extend_from_slice(&from.movers[a.movers..b.movers]);
+        self.traced.extend_from_slice(&from.traced[a.traced..b.traced]);
         // The group took as many boxes as it wanted. That holds while there is room for all.
-        let whole = at.proxies + (b.proxies - a.proxies) + group.most <= split_limit;
+        let whole = from.compact_group || at.proxies + (b.proxies - a.proxies) + group.most <= split_limit;
         if whole {
-            grow(&mut self.proxies, &from.proxies, a.proxies, b.proxies);
+            self.proxies.extend_from_slice(&from.proxies[a.proxies..b.proxies]);
             grow(&mut self.planes, &from.planes, a.planes, b.planes);
         } else {
             let (mut proxies, mut planes) = (at.proxies, at.planes);
@@ -804,9 +800,6 @@ impl Lists {
     }
     /// Bring what the groups have into the places that `join` made for it, on all threads.
     fn fill(&mut self, groups: &mut [Group], stretches: &[Stretch], roots: &[Root]) {
-        let mut objects = cut(&mut self.objects, stretches, |m| m.objects);
-        let mut instances = cut(&mut self.instances, stretches, |m| m.instances);
-        let mut boxes = cut(&mut self.boxes, stretches, |m| m.boxes);
         let mut opaque = cut(&mut self.opaque, stretches, |m| m.opaque);
         let mut transparent = cut(&mut self.transparent, stretches, |m| m.transparent);
         let mut surface_layers = cut(&mut self.surface_layers, stretches, |m| m.surface_layers);
@@ -818,20 +811,14 @@ impl Lists {
         let mut sun_dynamic = self.sun_dynamic.each_mut().map(|list| (cut(list, stretches, |m| m.sun_dynamic[k]), k += 1).0);
         k = 0;
         let mut stills = self.stills.each_mut().map(|list| (cut(list, stretches, |m| m.stills[k]), k += 1).0);
-        let mut sun_piece_masks = cut(&mut self.sun_piece_masks, stretches, |m| m.sun_piece_masks);
         let mut placed = cut(&mut self.placed, stretches, |m| m.placed);
         let mut cut_casters = cut(&mut self.cut_casters, stretches, |m| m.cut_casters);
         let keyed = self.keys.is_some();
         let mut keys = cut(self.keys.as_deref_mut().unwrap_or_default(), stretches, |m| if keyed { m.keys } else { 0 });
-        let mut movers = cut(&mut self.movers, stretches, |m| m.movers);
-        let mut traced = cut(&mut self.traced, stretches, |m| m.traced);
         let mut proxies = cut(&mut self.proxies, stretches, |m| m.proxies);
         let mut planes = cut(&mut self.planes, stretches, |m| m.planes);
         let mut places = stretches.iter().map(|&stretch| Places {
             stretch,
-            objects: objects.next().unwrap(),
-            instances: instances.next().unwrap(),
-            boxes: boxes.next().unwrap(),
             opaque: opaque.next().unwrap(),
             transparent: transparent.next().unwrap(),
             surface_layers: surface_layers.next().unwrap(),
@@ -840,12 +827,9 @@ impl Lists {
             sun_static: sun_static.each_mut().map(|v| v.next().unwrap()),
             sun_dynamic: sun_dynamic.each_mut().map(|v| v.next().unwrap()),
             stills: stills.each_mut().map(|v| v.next().unwrap()),
-            sun_piece_masks: sun_piece_masks.next().unwrap(),
             placed: placed.next().unwrap(),
             cut_casters: cut_casters.next().unwrap(),
             keys: keys.next().unwrap(),
-            movers: movers.next().unwrap(),
-            traced: traced.next().unwrap(),
             proxies: proxies.next().unwrap(),
             planes: planes.next().unwrap(),
         }).peekable();
@@ -854,10 +838,7 @@ impl Lists {
             (group, own)
         }).collect();
         let fill = |_: usize, (group, own): &mut (&mut Group, Vec<Places>)| own.iter_mut().for_each(|p| p.fill(group, roots));
-        #[cfg(not(target_arch = "wasm32"))]
-        world::parallel::par_for_each_mut_dynamic(&mut work, 3, fill);
-        #[cfg(target_arch = "wasm32")]
-        work.iter_mut().enumerate().for_each(|(i, w)| fill(i, w));
+        crate::prepare::fill(&mut work, 3, fill);
     }
     /// What does not depend on the order, once for the whole group.
     fn add(&mut self, from: &Self) {
@@ -880,6 +861,10 @@ impl Lists {
     /// With a single worker the order and room for these boxes are known.
     /// Copy consecutive unchanged boxes in one go, including their planes.
     fn stationary(&mut self, piece: &std::sync::Arc<rest::Prepared>, env: &Env) {
+        if self.compact_group {
+            if let Some(leaves) = &piece.leaves { self.stand(leaves, None, 0); }
+            return;
+        }
         if self.runs.retains(piece, [self.proxies.len(), self.planes.len()]) {
             return;
         }
@@ -903,12 +888,29 @@ impl Lists {
             self.planes.extend(planes.iter().map(|&(i, plane)| (at + i, plane)));
         }
     }
+    /// Submit a piece's bounce boxes in model order, even when it is culled.
+    #[inline]
+    pub fn leaves(
+        &mut self,
+        held: Option<&rest::Leaves>,
+        fresh: Option<&rest::Leaves>,
+        row: Option<&rest::Row>,
+        moved: Option<&beat::Moved>,
+        limit: usize,
+    ) {
+        if let Some(leaves) = held {
+            let of = leaves.boxes(leaves.splits(self.proxies.len(), limit));
+            self.proxies.extend(of.iter().map(|&proxy| moved.map_or(proxy, |m| m.leaf(proxy))));
+        } else if let Some(leaves) = fresh {
+            self.stand(leaves, row, limit);
+        }
+    }
     /// A fixed prop with one rigid piece has no controller to sample, no
     /// moving trees to tell the traced scene about, and no second part that
     /// could make us roll this one back. Its cached pose lasts until a page,
     /// material, placement or origin change. The cameras and lights still
     /// decide what it draws every frame.
-    fn fixed(&mut self, index: usize, root: &mut Root, cached: Option<&mut Option<Prop>>, env: &Env, models: &[SourceModel], custom: Option<&CustomMaterials>) -> bool {
+    fn fixed(&mut self, index: usize, root: &mut Root, cached: Option<&mut Option<Prop>>, env: &Env, models: &[SourceModel], custom: Option<&Parameters>) -> bool {
         let mut cached = cached;
         if let Some(slot) = cached.as_deref_mut() {
             // Invalidate on placement, rebase or reload. An offscreen prop can
@@ -1215,7 +1217,7 @@ impl Lists {
             broken_traced,
         }
     }
-    fn ask(&mut self, aim: &demand::Aim, b: Bounds, made: &rest::Made, custom: Option<&CustomMaterials>) {
+    fn ask(&mut self, aim: &demand::Aim, b: Bounds, made: &rest::Made, custom: Option<&Parameters>) {
         let object = &made.object;
         let opacity = object.tint.w;
         if made.texture.is_some() || made.emissive.is_some() {
@@ -1259,22 +1261,68 @@ impl Lists {
     }
     #[allow(clippy::too_many_arguments)]
     #[inline]
-    fn ordinary(&mut self, env: &Env, b: Bounds, reach: Bounds, made: &rest::Made, custom: Option<&CustomMaterials>, distance: f32, high: bool, object: &Object) {
+    fn ordinary(&mut self, env: &Env, b: Bounds, reach: Bounds, made: &rest::Made, custom: Option<&Parameters>, distance: f32, high: bool, object: &Object) {
         self.ask(&env.aim, b, made, custom);
         let lit = env.lit && made.light != 0;
         // Only transparent draws can require separate front and back faces.
         let mut item = Self::pending(made, object, self.objects.len() as u32, lit, false, reach, false, distance);
-        item.boxed = self.boxes.len() as u32;
         self.objects.push(*object);
         if lit { self.objects.last_mut().unwrap().custom_mat[3] = made.light; }
-        self.opaque.push(item);
-        self.boxes.push(crate::behind::Piece::new(reach.lo, reach.hi));
-        self.stats.programs[made.program as usize] += 1;
+        if made.clear {
+            // Flat surface layers and ordinary alpha draws never split into panes.
+            let flags = if object.custom_mat[0] != 0 { object.custom_mat[2] } else { 0 };
+            if flags & crate::materials::custom::ON_SURFACE != 0 {
+                self.stats.surface_layers += 1;
+                self.surface_layers.push(item);
+            } else {
+                self.transparent.push(item);
+            }
+            self.stats.bending += usize::from(flags & crate::materials::custom::BENDS_SCENE != 0);
+            self.stats.transparent += 1;
+            self.stats.transparent_triangles += made.count as usize / 3;
+        } else {
+            item.boxed = self.boxes.len() as u32;
+            self.opaque.push(item);
+            self.boxes.push(crate::behind::Piece::new(reach.lo, reach.hi));
+            self.stats.programs[made.program as usize] += 1;
+            self.stats.opaque_triangles += made.count as usize / 3;
+        }
         self.stats.families[made.family] += 1;
-        self.stats.opaque_triangles += made.count as usize / 3;
         self.stats.triangles += made.count as usize / 3;
         self.stats.submitted += 1;
         self.stats.high += high as usize;
+    }
+    /// A retained piece has no skin, morph or simulation. Decide whether
+    /// it reaches any list before copying the prepared material or matrices.
+    /// For a camera-only draw write the instance straight into its final slot.
+    #[allow(clippy::too_many_arguments)]
+    fn retained(&mut self, env: &Env, who: &Who, now: &Now, custom: Option<&Parameters>, part: &mut Part,
+                model: &Model, gpu: &SourceModel, i: usize, row: &rest::Row, world: &Mat4, made: &rest::Made) {
+        let (bounds, reach) = (row.bounds, row.reach);
+        let hits = now.hits(env, made, bounds, reach);
+        if !env.gathers && !hits.near && !hits.haze && !hits.sun() {
+            if !hits.visible {
+                self.stats.culled += 1;
+                return;
+            }
+            if std::ptr::eq(now.view, env.sight.first()) && !env.audit && !part.viewmodel
+                && !made.wind && !made.bulges && !made.strand && made.family != 2 && made.family != 3
+                && !(now.dynamic && now.broken) && !part.cluster_jobs.get(i).is_some_and(Option::is_some)
+                && (!made.clear || !solid_glass(&made.object))
+            {
+                let distance = sorted_at(bounds.center().distance_squared(now.view.eye), part.sort_offset + who.sort_offset);
+                self.ordinary(env, bounds, reach, made, custom, distance, part.high, &made.object);
+                let object = self.objects.last_mut().unwrap();
+                object.previous = rows(*world);
+                let glow = object.glow.truncate();
+                if part.glow[i].live(glow, object.uv_xform, made.glow_map, world.is_nan(), env.reset) && glow.max_element() > 0. {
+                    object.response.y += LIVE_GLOW;
+                }
+                return;
+            }
+        }
+        let sent = rest::Sent { made: *made, hits, matrix: *world, old: *world, bounds, reach, joints: 0, morph: 0, sim: false };
+        self.piece(env, who, now, custom, part, model, gpu, i, sent);
     }
     /// Put a piece into every list that draws it.
     #[allow(clippy::too_many_arguments)]
@@ -1283,7 +1331,7 @@ impl Lists {
         env: &Env,
         who: &Who,
         now: &Now,
-        custom: Option<&CustomMaterials>,
+        custom: Option<&Parameters>,
         part: &mut Part,
         model: &Model,
         gpu: &SourceModel,
@@ -1866,20 +1914,29 @@ impl Group {
         &mut self,
         first: usize,
         roots: &mut [Root],
+        slots: &[usize],
+        cached: &mut [Option<Prop>],
         env: &Env,
         models: &[SourceModel],
         ahead: &ahead::Ahead,
-        custom: Option<&CustomMaterials>,
-        lookup: &(impl Fn(&str) -> Option<Presentation> + Sync),
+        custom: Option<&Parameters>,
+        lookup: &(impl Fn(&mut Root) -> ready::Stand + Sync),
     ) {
         let mut saved = Reuse::default();
+        self.lists.compact_group = env.split_limit == 0;
+        let mut cache = cached.iter_mut();
         for (root, index) in roots.iter_mut().zip(first..) {
             if root.rigged {
                 self.leave(index, None);
                 continue;
             }
+            if self.lists.compact_group {
+                // Eligible props are dense, in the order of these non-rigged roots.
+                let row = slots.get(index - first).filter(|&&i| i != usize::MAX).map(|_| cache.next().unwrap());
+                if self.lists.fixed(index, root, row, env, models, custom) { continue; }
+            }
             if root.still_hidden(env, &mut self.lists) { continue; }
-            let stand = root.stand(env.seconds, lookup);
+            let stand = lookup(root);
             if root.absent(&stand) {
                 root.withdraw(stand.parent, env.traced_sent, &mut self.lists);
                 continue;
@@ -1909,7 +1966,7 @@ impl<'a> Reuse<'a> {
         env: &Env<'a>,
         models: &[SourceModel],
         ahead: &ahead::Ahead,
-        custom: Option<&CustomMaterials>,
+        custom: Option<&Parameters>,
         mut grouped: Option<(&mut Vec<Room>, &mut usize)>,
     ) -> bool {
         let Self { before, trees, nows } = self;
@@ -1979,7 +2036,9 @@ impl<'a> Reuse<'a> {
             // Those of a hidden section are never made.
             for (i, row) in kept.rows.iter().enumerate().filter(|(_, r)| r.ready) {
                 if let Some(leaves) = row.leaves() {
-                    if let Some((rooms, most)) = grouped.as_mut() {
+                    if out.compact_group {
+                        out.stand(leaves, Some(row), 0);
+                    } else if let Some((rooms, most)) = grouped.as_mut() {
                         rooms.push(Room { of: [index, *part_index, i].map(|v| v as u32), count: leaves.count, takes: leaves.takes(), splits: false });
                         // A later join assigns room in actor order.
                         out.stand(leaves, Some(row), isize::MAX as usize);
@@ -1994,11 +2053,7 @@ impl<'a> Reuse<'a> {
                     }
                 }
                 let Some(piece) = &row.prepared else { continue };
-                let made = &piece.made;
-                match now.sent(env, made, row.bounds, row.reach, world) {
-                    Some(sent) => out.piece(env, &who, now, custom, part, model, &models[part.slot], i, sent),
-                    None => out.stats.culled += 1,
-                }
+                out.retained(env, &who, now, custom, part, model, &models[part.slot], i, row, world, &piece.made);
             }
             part.rest = Some(kept);
             (part.clock, part.held) = (None, None);
@@ -2046,25 +2101,32 @@ impl Part {
 pub(super) fn gather(
     groups: &mut Vec<Group>,
     roots: &mut [Root],
+    props: &mut Props,
     keys: bool,
     env: &Env,
     models: &[SourceModel],
     ahead: &ahead::Ahead,
-    custom: Option<&CustomMaterials>,
-    lookup: &(impl Fn(&str) -> Option<Presentation> + Sync),
+    custom: Option<&Parameters>,
+    lookup: &(impl Fn(&mut Root) -> ready::Stand + Sync),
 ) {
     groups.resize_with(roots.len().div_ceil(GROUP), Group::default);
-    let mut work: Vec<_> = roots.chunks_mut(GROUP).zip(groups).collect();
-    let fill = |i: usize, (roots, group): &mut (&mut [Root], &mut Group)| {
+    let mut slots = props.slots.as_slice();
+    let mut rows = props.rows.as_mut_slice();
+    let mut work: Vec<_> = roots.chunks_mut(GROUP).zip(groups).map(|(chunk, group)| {
+        let (span, next) = slots.split_at(chunk.len().min(slots.len()));
+        slots = next;
+        let count = span.iter().filter(|&&i| i != usize::MAX).count();
+        let (part, next) = std::mem::take(&mut rows).split_at_mut(count);
+        rows = next;
+        (chunk, group, span, part)
+    }).collect();
+    let fill = |i: usize, (roots, group, span, part): &mut (&mut [Root], &mut Group, &[usize], &mut [Option<Prop>])| {
         group.lists.clear(keys);
         (group.rooms.clear(), group.marks.clear(), group.left.clear());
         group.most = 0;
-        group.fill(i * GROUP, roots, env, models, ahead, custom, lookup);
+        group.fill(i * GROUP, roots, span, part, env, models, ahead, custom, lookup);
     };
-    #[cfg(not(target_arch = "wasm32"))]
-    world::parallel::par_for_each_mut_dynamic(&mut work, 3, fill);
-    #[cfg(target_arch = "wasm32")]
-    work.iter_mut().enumerate().for_each(|(i, w)| fill(i, w));
+    crate::prepare::fill(&mut work, 3, fill);
 }
 /// Joins the lists of the groups and hands out the actors that they left.
 pub(super) struct Turns<'g> {
@@ -2085,11 +2147,14 @@ impl<'g> Turns<'g> {
     /// Consume the common stretches of scenery without building an optional
     /// presentation per prop. Stop at the first actor requiring a full pose.
     #[inline(never)]
-    pub fn simple(&mut self, out: &mut Lists, roots: &mut [Root], props: &mut Props, env: &Env, models: &[SourceModel], custom: Option<&CustomMaterials>) -> Option<usize> {
-        self.alone.by_ref().find(|&index| {
+    pub fn simple(&mut self, out: &mut Lists, roots: &mut [Root], props: &mut Props, env: &Env, models: &[SourceModel], custom: Option<&Parameters>) -> Option<usize> {
+        while let Some(index) = self.alone.next() {
             let root = &mut roots[index];
-            !out.fixed(index, root, props.get_mut(index), env, models, custom) && !root.still_hidden(env, out)
-        })
+            if !out.fixed(index, root, props.get_mut(index), env, models, custom) && !root.still_hidden(env, out) {
+                return Some(index);
+            }
+        }
+        None
     }
     /// The next actor to work out. What comes before it has its place in `out`, but is not in it
     /// until this answers with `None`.
@@ -2259,6 +2324,45 @@ mod tests {
     }
 
     #[test]
+    fn retained_sections_keep_glow_and_alpha_draws_when_cameras_and_shadows_change() {
+        let p = project(json!([
+            {"id":"block","name":"Block","components":{"Visual":{"kind":"model","asset":"block"}}}
+        ]));
+        let (mut m, mut g) = (Manifest::default(), Stream::default());
+        triangle(&mut m, &mut g, "block");
+        m.visuals.slots = vec![0];
+        let pieces = &mut m.visuals.models[0].pieces;
+        let first = g.indices.len();
+        for pos in [Vec3::NEG_X, Vec3::X, Vec3::Y] {
+            g.indices.push(g.vertices.len() as u32);
+            g.vertices.push(ModelVertex::new(pos + Vec3::Z, Vec3::Z, Vec2::ZERO));
+        }
+        let mut layer = Piece::measure(&g, first).unwrap();
+        layer.material.blend = true;
+        layer.material.color[3] = 0.5;
+        pieces.push(layer);
+        pieces[0].material.glow = [0.7; 3];
+        let [mut fast, mut slow] = [(); 2].map(|_| Planner::new(&p, &m, &mut g).unwrap());
+        for frame in 0..36 {
+            let shift = if (12..16).contains(&frame) { -48. } else { 0. };
+            let clip = camera().clip * Mat4::from_translation(vec3(shift, 0., 0.));
+            let eye = View { clip, eye: vec3(frame as f32 * 0.25, 0., 10.), ..camera() };
+            for (plan, audit) in [(&mut fast, false), (&mut slow, true)] {
+                plan.sun_frustums = Some(std::array::from_fn(|_| if (20..23).contains(&frame) {
+                    Frustum::from_clip(clip)
+                } else {
+                    Frustum::between(clip, 1)
+                }));
+                plan.shadow_keys = (9..13).contains(&frame).then(Vec::new);
+                if frame == 25 { plan.forget(); }
+                with_threads(1, || plan.extract(&m.visuals, &eye, frame as f32 / 60., frame == 0 || frame == 28,
+                    audit, 32, None, |_| unreachable!()));
+            }
+            assert_eq!(everything(&fast), everything(&slow), "frame {frame}");
+        }
+    }
+
+    #[test]
     fn retained_draws_refresh_on_detail_changes_and_repaint_at_the_same_address() {
         let p = project(json!([
             {"id":"wall","name":"Wall","components":{"Visual":{"kind":"model","asset":"wall"}}}
@@ -2327,6 +2431,48 @@ mod tests {
         assert!(plan.props.get(1).is_some());
         plan.forget();
         assert!(plan.props.rows.is_empty());
+    }
+
+    #[test]
+    fn prop_lists_match_with_a_moving_actor_before_them() {
+        let mut actors = vec![json!({"id":"first","name":"First","components":{
+            "Driver":{},"Visual":{"kind":"model","asset":"post"}}})];
+        actors.extend((1..192).map(|i| json!({"id":format!("post{i}"),"name":"Post","components":{
+            "Transform":{"translation":[if i % 11 == 0 { 40 } else { i % 8 },0,0]},
+            "Visual":{"kind":"model","asset":"post"}}})));
+        let p = project(Value::Array(actors));
+        let (mut m, mut g) = (Manifest::default(), Stream::default());
+        triangle(&mut m, &mut g, "post");
+        m.visuals.slots = vec![0; 192];
+        let model = &mut m.visuals.models[0];
+        model.pieces[0].material.glow = [0.1; 3];
+        model.pieces[0].boxes = vec![[[-1., 0., -0.1], [0., 1., 0.1]], [[0., 0., -0.1], [1., 1., 0.1]]];
+        model.detail = Some(Detail { page: 32, threshold: 100., ranges: vec![[0, 3]] });
+        m.pages.push(art::scene::Page { id: 32, visual_vertices: 3, visual_indices: 3, ..Default::default() });
+        let [mut fast, mut slow] = [(); 2].map(|_| Planner::new(&p, &m, &mut g).unwrap());
+        for frame in 0..52 {
+            let x = if (32..38).contains(&frame) { (frame - 31) as f32 * 7. } else { 0. };
+            let clip = camera().clip * Mat4::from_translation(vec3(-x + 0.01 * (frame % 3) as f32, 0., 0.));
+            let eye = View { clip, eye: vec3(x, 0., 10.), compact: frame >= 24, ..camera() };
+            for (plan, audit) in [(&mut fast, false), (&mut slow, true)] {
+                plan.sun_frustums = Some(std::array::from_fn(|_| if frame == 20 {
+                    Frustum::from_clip(clip)
+                } else {
+                    Frustum::between(clip, 1)
+                }));
+                plan.shadow_keys = (frame == 21).then(Vec::new);
+                plan.model_bias = if (25..29).contains(&frame) { 3. } else { 1. };
+                if frame == 23 { plan.models[0].loaded = Some(12); }
+                if frame == 30 { plan.models[0].loaded = Some(18); }
+                if frame == 43 { plan.forget_model(0); }
+                if frame == 48 { plan.set_origin(vec3(6., 0., 0.)); }
+                with_threads(1, || plan.extract(&m.visuals, &eye, frame as f32 / 60., frame == 0,
+                    audit, 140 + frame % 4, None, |_| Some(world::Presentation {
+                        visible: frame % 2 == 0, ..Default::default()
+                    })));
+            }
+            assert_eq!(everything(&fast), everything(&slow), "frame {frame}");
+        }
     }
 
     #[test]

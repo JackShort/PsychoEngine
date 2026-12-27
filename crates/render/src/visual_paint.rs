@@ -9,7 +9,7 @@
 //! - the program or a parameter of its material has changed,
 //! - `Planner::forget` runs: materials were read again or a mesh has loaded.
 use super::*;
-use crate::materials::custom::{CustomMaterials, FALLBACK_ZERO_SLOT, UNBOUND_SURFACE_SLOT};
+use crate::materials::custom::{CustomMaterials, Parameters, FALLBACK_ZERO_SLOT, UNBOUND_SURFACE_SLOT};
 use world::materials::BlendMode;
 use world::shading::{CoatSlab, Family, SheenSlab};
 
@@ -362,7 +362,7 @@ impl Paints {
         }
     }
     /// The paint of a piece whose material has the program `id`, if it has one.
-    pub fn get(&mut self, i: usize, custom: Option<&CustomMaterials>, id: Option<Option<&str>>) -> Option<&Paint> {
+    pub fn get(&mut self, i: usize, custom: Option<&Parameters>, id: Option<Option<&str>>) -> Option<&Paint> {
         let (paint, stamp) = self.rows.get_mut(i)?.as_mut()?;
         stamp.holds(custom, id.flatten()).then_some(&*paint)
     }

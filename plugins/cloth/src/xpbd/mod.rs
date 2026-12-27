@@ -4411,6 +4411,15 @@ impl PresentationSimHandle for PresentationSim {
         PresentationSim::advancing(self)
     }
 
+    fn mark_roots(&self, moving: &mut [bool]) {
+        moving.fill(false);
+        for key in self.lookup.keys() {
+            if let Some(mark) = moving.get_mut(key.root_index) {
+                *mark = true;
+            }
+        }
+    }
+
     fn moves_root(&self, root_index: usize) -> bool {
         PresentationSim::moves_root(self, root_index)
     }

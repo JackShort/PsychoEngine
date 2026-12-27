@@ -4,7 +4,8 @@
 //! WebAssembly boundary. DOM input and audio live on the page. This instance runs in a worker.
 //! The desktop player links the same crate natively. See docs/native-player.md.
 mod materials;
-#[cfg(all(target_arch="wasm32",not(target_feature="atomics")))]mod memory;
+mod prepare;
+#[cfg(target_arch="wasm32")]mod memory;
 /// Headless GPU baker for programmable `MaterialAsset` and `MaterialInstance` assets.
 pub mod material_bake;
 mod audio;

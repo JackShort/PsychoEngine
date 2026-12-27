@@ -224,7 +224,7 @@ fn raster_now(d:&Device,module:&ShaderModule,vs:&str,fs:Option<&str>,formats:&[F
  let depth_only=fs==Some("solid_depth");
  let vis_resolve=fs==Some("vis_resolve");
  let custom_resolve=fs==Some("custom_resolve");
- let custom_gbuf=fs==Some("custom_gbuf_model");
+ let custom_gbuf=matches!(fs,Some("custom_gbuf_model"|"custom_gbuf_surface"));
  let tells=matches!(fs,Some("custom_shade"|"custom_bounce"|"custom_lamps"));
  // Layers on surfaces gather colour times opacity, and in alpha what still shows through.
  let gathers=fs==Some("custom_layer_model");

@@ -191,7 +191,7 @@ pub(super) struct Fresh {
 pub(super) struct Stamp(Option<(u64, Option<u64>)>, Option<(u32, u64)>);
 impl Stamp {
     /// `program`: that of the material, if it has one, by its name. Its values are in the rows from `base` on.
-    pub fn of(custom: Option<&crate::materials::custom::CustomMaterials>, program: Option<Option<&str>>, base: u32) -> Self {
+    pub fn of(custom: Option<&crate::materials::custom::Parameters>, program: Option<Option<&str>>, base: u32) -> Self {
         let stamp = program.map(|id| custom.map_or((0, None), |c| (c.epoch(), id.and_then(|id| c.stamp(id)))));
         Self(stamp, program.and(custom).and_then(|c| c.own(base)))
     }
@@ -201,7 +201,7 @@ impl Stamp {
         self.1.is_none().then_some(self.0.map(|(epoch, _)| epoch))
     }
     /// Whether the material has not changed since.
-    pub fn holds(&mut self, custom: Option<&crate::materials::custom::CustomMaterials>, id: Option<&str>) -> bool {
+    pub fn holds(&mut self, custom: Option<&crate::materials::custom::Parameters>, id: Option<&str>) -> bool {
         let Some((epoch, stamp)) = &mut self.0 else { return true };
         let Some(custom) = custom else { return false };
         let before = std::mem::replace(epoch, custom.epoch());
@@ -232,7 +232,7 @@ impl Row {
         self.prepared.as_ref()?.leaves.as_ref()
     }
     /// Whether the row is known and its material has not changed since.
-    pub fn holds(&mut self, custom: Option<&crate::materials::custom::CustomMaterials>, id: Option<&str>) -> bool {
+    pub fn holds(&mut self, custom: Option<&crate::materials::custom::Parameters>, id: Option<&str>) -> bool {
         self.ready = self.ready && self.program.holds(custom, id);
         self.ready
     }

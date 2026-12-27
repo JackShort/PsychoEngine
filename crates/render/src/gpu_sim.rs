@@ -168,6 +168,13 @@ pub trait PresentationSimHandle: w::WasmNotSendSync {
     fn set_origin(&mut self, origin: Vec3);
     fn advancing(&self) -> bool;
     fn moves_root(&self, root_index: usize) -> bool;
+    /// Mark all roots with simulated pieces. A sparse implementation
+    /// can visit its entries once instead of searching for every prop.
+    fn mark_roots(&self, moving: &mut [bool]) {
+        for (index, mark) in moving.iter_mut().enumerate() {
+            *mark = self.moves_root(index);
+        }
+    }
     /// Whether the simulation needs the pose of this root, for the root's own pieces or its limbs.
     fn needs_pose(&self, root_index: usize) -> bool;
     fn hold(&self) -> Held;
@@ -403,6 +410,14 @@ impl PresentationSim {
             return true;
         }
         self.inner.as_ref().is_some_and(|s| s.advancing())
+    }
+
+    pub fn moving_roots(&self, count: usize) -> Vec<bool> {
+        let mut moving = vec![false; count];
+        if let Some(sim) = &self.inner {
+            sim.mark_roots(&mut moving);
+        }
+        moving
     }
 
     pub fn moves_root(&self, root_index: usize) -> bool {

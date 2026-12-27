@@ -373,6 +373,9 @@ fn metal_and_glow(y:f32)->u32{
 fn visual_alike(o:ptr<function,Varying>,inst:u32){
     let instance=model_instances[inst];
     (*o).slab=slab_for(instance.refs.w);
+    model_fields(o,instance);
+}
+fn model_fields(o:ptr<function,Varying>,instance:ModelInstance){
     (*o).custom_mat=instance.custom_mat;
     (*o).dye=instance.glow;
     let rough_u8=u32(round((1.-sat(instance.response.x))*255.));
@@ -383,6 +386,9 @@ fn visual_alike(o:ptr<function,Varying>,inst:u32){
     (*o).data=vec4f(f32(instance.refs.x&0x00ffffffu),instance.response.w,wetness_scale,0.);
 }
 @vertex fn visual(@location(6) inst:u32,@builtin(vertex_index) corner:u32)->Varying{
+    return visual_point(inst,corner);
+}
+fn visual_point(inst:u32,corner:u32)->Varying{
     let v=model_vertex(corner);
     let index=model_vertex_number(corner);
     let instance=model_instances[inst];
@@ -792,7 +798,37 @@ fn told_surface(v:Varying,by:Slopes)->Told{
 
 // Thin 256-bit G-buffer fragment entry point for opaque/masked programmable
 // custom Master Materials. Resolved in `main.wgsl::custom_resolve`.
+// The G-buffer needs fewer fields than masks and surface layers. Keep every
+// varying it interpolates at the original precision. The identical parameters
+// of a model come from the same instance row once a pixel survives depth.
+struct SurfacePoint{
+    @invariant @builtin(position) pos:vec4f,
+    @location(0) p:vec3f,
+    @location(1) n:vec3f,
+    @location(2) albedo:vec4f,
+    @location(3) uv:vec2f,
+    @location(4) @interpolate(flat) model:vec3u,
+    @location(5) old:vec4f,
+    @location(6) tangent:vec4f,
+    @location(7) local_p:vec3f,
+    @location(8) local_n:vec3f,
+}
+@vertex fn visual_surface(@location(6) inst:u32,@builtin(vertex_index) corner:u32)->SurfacePoint{
+    let v=visual_point(inst,corner);
+    return SurfacePoint(v.pos,v.p,v.n,v.albedo,v.uv,vec3u(inst,v.slab.xy),v.old,v.tangent,v.local_p,v.local_n);
+}
+@fragment fn custom_gbuf_surface(at:SurfacePoint)->CustomGbufOut{
+    var v:Varying;
+    model_fields(&v,model_instances[at.model.x]);
+    v.slab=vec4u(at.model.yz,0u,0u);
+    v.pos=at.pos;v.p=at.p;v.n=at.n;v.albedo=at.albedo;v.uv=at.uv;
+    v.old=at.old;v.tangent=at.tangent;v.local_p=at.local_p;v.local_n=at.local_n;
+    return material_words(v);
+}
 @fragment fn custom_gbuf_model(v:Varying)->CustomGbufOut{
+    return material_words(v);
+}
+fn material_words(v:Varying)->CustomGbufOut{
     let t=told_surface(v,slopes(v));
     return gbuf_words(v,t,dpdx(t.n),dpdy(t.n));
 }
