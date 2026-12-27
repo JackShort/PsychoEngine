@@ -227,7 +227,7 @@ impl<'a> Tracer<'a> {
         Self { index: self.index.clone(), rays: 0, ..*self }
     }
     fn index(&mut self) -> &QueryIndex<'a> {
-        self.index.get_or_insert_with(|| Arc::new(self.physics.query_index()))
+        self.index.get_or_insert_with(|| Arc::new(self.physics.probe_index()))
     }
     /// Fold every new collider between two points into `out`. Hits within
     /// `near` of the start or `far` of the end are not obstacles.

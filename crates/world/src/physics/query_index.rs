@@ -165,6 +165,58 @@ impl Fixed {
             })
             && rows.next().is_none()
     }
+    /// Match the saved static bodies while collecting the mobile bodies.
+    /// A changed or new wall joins the latter, with its current bounds.
+    fn for_probes<'a>(self: std::sync::Arc<Self>, p: &'a Physics) -> Option<QueryIndex<'a>> {
+        use std::cmp::Ordering;
+        if self.plane != p.config().plane {
+            return None;
+        }
+        // Limit both the size of the temporary tree and the number of
+        // defunct walls retained by the old one. Rebuild after larger edits.
+        let limit = self.rows.len() / 8;
+        let mut old = self.rows.as_slice();
+        let mut moving = Vec::new();
+        let mut changed = Vec::new();
+        let mut gone = 0;
+        for (id, e) in &p.0.bodies {
+            if !e.pose.enabled {
+                continue;
+            }
+            if e.body.kind == BodyKind::Static {
+                let same = loop {
+                    let Some(((key, body, at, turn), rest)) = old.split_first() else { break false };
+                    match key.cmp(id) {
+                        Ordering::Less => {
+                            old = rest;
+                            gone += 1;
+                        }
+                        Ordering::Equal => {
+                            old = rest;
+                            break *at == e.pose.translation && *turn == e.pose.rotation && *body == e.body;
+                        }
+                        Ordering::Greater => break false,
+                    }
+                };
+                if same {
+                    continue;
+                }
+                changed.push(id.as_str());
+                if gone + changed.len() > limit {
+                    return None;
+                }
+            }
+            moving.push((id, e));
+        }
+        let edits = gone + changed.len() + old.len();
+        if edits > limit {
+            return None;
+        }
+        let mut index = p.index_for(moving.into_iter());
+        index.fixed = Some(self);
+        index.changed = (edits != 0).then_some(changed);
+        Some(index)
+    }
 }
 /// The last tree of what is fixed. It follows from the bodies alone, so it is
 /// neither saved nor compared, and copies of a world share it.
@@ -177,6 +229,9 @@ impl FixedCache {
             Some(tree) if tree.holds(p) => tree.clone(),
             _ => last.insert(std::sync::Arc::new(Fixed::build(p))).clone(),
         }
+    }
+    fn last(&self) -> Option<std::sync::Arc<Fixed>> {
+        self.0.lock().unwrap().clone()
     }
 }
 impl Clone for FixedCache {
@@ -200,12 +255,20 @@ impl std::fmt::Debug for FixedCache {
 pub struct QueryIndex<'a> {
     pub(in crate::physics) physics: &'a Physics,
     fixed: Option<std::sync::Arc<Fixed>>,
+    /// When the fixed tree is older, these static bodies have new bounds in
+    /// the small tree. The list is empty if bodies only went away.
+    changed: Option<Vec<&'a str>>,
     items: Vec<Item<(&'a str, &'a Entry)>>,
     root: Option<Node>,
 }
 impl Physics {
     pub fn query_index(&self) -> QueryIndex<'_> {
         self.query_index_with(|_, _, _| true)
+    }
+    /// Sound probes can follow a town losing a few walls every tick. Put
+    /// replacements with the mobile bodies instead of rebuilding the town.
+    pub(crate) fn probe_index(&self) -> QueryIndex<'_> {
+        self.0.fixed.last().and_then(|tree| tree.for_probes(self)).unwrap_or_else(|| self.query_index())
     }
     /// Every fixed body, and of the others what `include` picks. The tree over the fixed ones is
     /// kept from tick to tick, so this costs far less in a town than `query_index_where`. The
@@ -222,11 +285,10 @@ impl Physics {
         &self,
         include: impl Fn(&str, &Body, &Pose) -> bool,
     ) -> QueryIndex<'_> {
-        let mut items = self
-            .0
-            .bodies
-            .iter()
-            .filter(|(id, e)| e.pose.enabled && include(id, &e.body, &e.pose))
+        self.index_for(self.0.bodies.iter().filter(|(id, e)| e.pose.enabled && include(id, &e.body, &e.pose)))
+    }
+    fn index_for<'a>(&'a self, bodies: impl Iterator<Item = (&'a String, &'a Entry)>) -> QueryIndex<'a> {
+        let mut items = bodies
             .map(|(id, e)| Item {
                 data: (id.as_str(), e),
                 bounds: Collider::from_entry(e).bounds_in(self.config().plane),
@@ -235,6 +297,7 @@ impl Physics {
         QueryIndex {
             physics: self,
             fixed: None,
+            changed: None,
             root: root(&mut items),
             items,
         }
@@ -270,7 +333,17 @@ impl QueryIndex<'_> {
         if let Some(fixed) = &self.fixed
             && let Some(root) = &fixed.root
         {
-            root.visit_if(&fixed.items, &meets, &mut |id| f(id, &self.physics.0.bodies[id]));
+            root.visit_if(&fixed.items, &meets, &mut |id| {
+                // A probe's fixed tree may predate removal, disablement, a
+                // change to mobile, or replacement under the same ID.
+                let Some(changed) = &self.changed else { return f(id, &self.physics.0.bodies[id]) };
+                if let Some(e) = self.physics.0.bodies.get(id)
+                    && e.pose.enabled && e.body.kind == BodyKind::Static
+                    && changed.binary_search(&id.as_str()).is_err()
+                {
+                    f(id, e)
+                }
+            });
         }
         if let Some(root) = &self.root {
             root.visit_if(&self.items, &meets, &mut |&(id, body)| f(id, body));
@@ -536,6 +609,62 @@ impl FrameQueries {
 #[cfg(test)]
 mod ray_tests {
     use super::*;
+
+    #[test]
+    fn probe_rays_follow_sparse_changes_to_fixed_bodies() {
+        let t = Terrain { form: crate::Landform::Void, ..Default::default() };
+        let mut p = Physics::default();
+        let wall = Body { kind: BodyKind::Static, shape: Shape::Box { half_extents: [0.5; 3] }, ..Default::default() };
+        for k in 0..160 {
+            p.insert(&format!("w{k:03}"), &wall, [k as f32 * 2., 0., 0.], IDENTITY).unwrap();
+        }
+        let initial = p.probe_index().fixed.unwrap();
+        let original = p.clone();
+        assert!(p.probe_index().changed.is_none());
+        p.remove("w000").unwrap();
+        // No replacement bounds to add, but the old wall must be skipped.
+        let removed = p.probe_index();
+        let ray = PhysicsQuery::Ray {
+            origin: [-1., 0., 0.],
+            direction: [1., 0., 0.],
+            distance: 5.,
+            filter: QueryFilter::default(),
+        };
+        assert!(removed.changed.as_ref().unwrap().is_empty());
+        assert_eq!(removed.query(&t, &ray).unwrap(), p.query(&t, &ray).unwrap());
+        p.apply("w001", BodyAction::Enabled(false)).unwrap();
+        p.apply("w002", BodyAction::Teleport { translation: [4., 0., 10.], rotation: IDENTITY }).unwrap();
+        p.remove("w003").unwrap();
+        p.insert("w003", &Body { kind: BodyKind::Kinematic, ..wall.clone() }, [6., 0., 0.], IDENTITY).unwrap();
+        p.remove("w004").unwrap();
+        p.insert("w004", &Body { shape: Shape::Box { half_extents: [1., 1., 3.] }, ..wall.clone() }, [8., 0., 0.], IDENTITY).unwrap();
+        // An extra wall at the exact same distance as one in the old tree.
+        p.insert("new", &wall, [10., 0., 0.], IDENTITY).unwrap();
+        p.remove("w159").unwrap();
+        let index = p.probe_index();
+        assert!(std::sync::Arc::ptr_eq(&initial, index.fixed.as_ref().unwrap()));
+        assert_eq!(index.changed.as_ref().unwrap().as_slice(), ["new", "w002", "w004"]);
+        for (origin, direction) in [
+            ([-1., 0., 0.], [1., 0., 0.]),
+            ([9.25, 0., 0.], [1., 0., 0.]), // The equal-distance walls straddle a limit of one.
+            ([321., 0., 0.], [-1., 0., 0.]),
+            ([-1., 0., 10.], [1., 0., 0.]),
+            ([8., 0., -4.], [0., 0., 1.]),
+            ([-1., 0., 3.], [1., 0., -0.2]),
+        ] {
+            for limit in [1, 8, 200] {
+                let q = PhysicsQuery::Ray { origin, direction, distance: 330., filter: QueryFilter { limit, ..Default::default() } };
+                assert_eq!(index.query(&t, &q).unwrap(), p.query(&t, &q).unwrap(), "{q:?}");
+            }
+        }
+        for k in 10..30 {
+            p.apply(&format!("w{k:03}"), BodyAction::Enabled(false)).unwrap();
+        }
+        let rebuilt = p.probe_index();
+        assert!(rebuilt.changed.is_none());
+        assert!(!std::sync::Arc::ptr_eq(&initial, rebuilt.fixed.as_ref().unwrap()));
+        assert!(std::sync::Arc::ptr_eq(&initial, original.probe_index().fixed.as_ref().unwrap()));
+    }
 
     #[test]
     fn a_diagonal_tests_only_the_bodies_on_its_way() {
