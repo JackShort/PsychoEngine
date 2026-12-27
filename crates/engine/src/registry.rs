@@ -357,7 +357,7 @@ impl Command{
                 "path"|"project"=>json!("/work/game"),
                 "id"|"entity"=>json!("hero"),"route"=>json!("opening"),
                 "requestKey"=>json!("light-review-01"),"base"=>json!("r_…"),"session"=>json!("s_…"),
-                "source"=>json!("return await call('scene.query', { tag: 'actor', fields: ['name'] })"),
+                "source" if input["properties"][k].opt("type")==Some("string")=>json!("return await call('scene.query', { tag: 'actor', fields: ['name'] })"),
                 "ops"=>json!([{"op":"game.set","field":"environment.sunStrength","value":3.2}]),
                 "command"=>json!({"id":"first","action":"input","input":{"moveX":1},"seat":0}),
                 _=>match input["properties"][k].opt("type"){
@@ -884,6 +884,14 @@ pub fn parse_cli(raw: Vec<String>, op: &mut String, pretty: &mut bool) -> Result
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn source_examples_follow_the_command_schema() {
+        let cook = Command { name: "cloth.compile", signature: "source:object", ..COMMANDS[0] };
+        assert!(cook.example()["source"].is_object());
+        let script = COMMANDS.iter().find(|c| c.name == "script.run").unwrap();
+        assert!(script.example()["source"].as_str().is_some_and(|s| !s.is_empty()));
+    }
+
     #[test] fn an_oversized_input_names_its_largest_operation(){
         let op=|id:&str,n:usize|json!({"op":"create","id":id,"pad":"x".repeat(n)});
         let refused=|v:Value|read_input("scene.patch",v.to_string().as_bytes()).unwrap_err().to_string();
