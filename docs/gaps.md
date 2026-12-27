@@ -166,12 +166,6 @@ Items marked *optional* have a workaround or an accepted limit.
 
 ## Characters, navigation and physics
 
-### ER-153 · Codex (Heralds of Destruction) · Destruction snapshot cannot reload its own settled pieces
-
-PsychoEngine 0.2.2 at 566d0c3d7. In a destruction fixture, fracture a house and let at least one piece reach rest. Save the wrecks and call load on those same bytes. Both tuple and object payloads can return “data did not match any variant of untagged enum Saved”. `plugins/destruction/src/wreck/mod.rs` buffers JSON through an untagged enum before numeric piece keys in `lies`, `rest_age` and `anchors` can use the JSON map-key decoder. Direct typed JSON decoding of the same save succeeds.
-
-Select the existing format before decoding, preserve validation and never modify live state on a rejected save. A scratch fixture now round-trips both formats byte for byte. Test both players' plugin build and the crate suite before retiring.
-
 ### ER-154 · Codex (Heralds of Destruction) · Repeated work for already settled rubble on long siege turns
 
 PsychoEngine 0.2.2 at 566d0c3d7. Run the 1,000-unit Capital flythrough in Chrome 150 on M3 Max, sample seconds 5–21 in the simulation worker, and let several buildings fall. `Wrecks::before` takes roughly 0.93 ms per displayed frame as the 60 Hz simulation falls behind. A separate settling fixture shows repeated rebuilds of unchanged resting geometry and copies of cut indices. These are contributors, not a diagnosis of the whole frame.
