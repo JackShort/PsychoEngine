@@ -4,7 +4,7 @@ Open work on the engine: requests from the games, follow-ups from finished work,
 
 - **Taking an item.** Write who has it in its first line. Delete it when the change is on `main`.
 - **Adding an item.** Say what happens, how to see it, where it is in the code, and how to check a fix.
-- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-137. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
+- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-138. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
 - **Paths.** `forest/…` is in the game project (Stillwater and Dreadnaught), not in this repository. Its `work/` folder holds generated evidence that may exist on one machine only, so each item says how to see the problem again.
 - **Size.** Small is about one file, medium is one subsystem with tests, large needs a design first.
 
@@ -17,6 +17,14 @@ Items marked *optional* have a workaround or an accepted limit.
 3. [Shadow specks and trails](#shadow-specks-and-trails-behind-moving-things) once somebody can compare them in Dreadnaught or Meridian. The drawn scenes show little more.
 
 ## Rendering
+
+### ER-137 · Codex (Meridian) · Focus indirect light on receivers independently of the shadow focus
+
+PsychoEngine 0.2.2, da058a3b. In the Meridian Capital District compact flythrough, the camera target stays close to keep detailed shadows under foreground actors. With the eye high above the snow and an oblique view, that same point floats several storeys up. The fine and coarse grids then give no coverage to sampled streets in the lower centre of the image. The hottest impacts can only use the wide grid or edge fallback there. This is a placement issue. Response time of probes inside the volume is a separate investigation.
+
+Reproduce with a tall camera at a shallow downward angle, eye about 79 m up, pitch 0.308 radians, target 93 m ahead, street near 5 m. Compare the receiver height with the three grids in `crates/render/src/lighting.rs`. Single-view `render.rs` passes `lens::anchor` to both shadow matrices and `Transport::begin`, which calls `field.follow` and `place` at that location. Changing the camera target to the street displaces the foreground shadow cascades as well.
+
+Plan an optional world-space probe target on the live camera. Verify interpolation, origin changes, unchanged placement when absent, separation from the shadow and light cluster centres, and the moving city in the native and WebGPU players. No engine fix on main yet.
 
 ### Glossy reflections
 
