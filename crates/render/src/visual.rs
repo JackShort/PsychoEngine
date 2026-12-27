@@ -3183,8 +3183,10 @@ impl Planner {
                     // Warm a simple moving draw even if it enters off camera. Otherwise
                     // it must repeat the entire ordered walk on each turn until it
                     // crosses the frustum. These templates can't reserve a palette,
-                    // a slab or morph rows and never participate in shadows or GI.
-                    let moving = mobile && immediate && !part.casts && !part.gi
+                    // a slab or morph rows and never participate in GI. A haze-only
+                    // caster still uses its own shadow frustum, even off camera.
+                    let moving = mobile && immediate && !part.gi
+                        && ((!part.casts && !part.shadow_only) || (haze && paint.shade == 1.))
                         && lists::Moving::accepts(part, model, paint);
                     if row.is_none() && !hits.any() && !gathers && !moving {
                         out.stats.culled += 1;

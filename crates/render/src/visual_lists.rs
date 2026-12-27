@@ -2165,7 +2165,7 @@ impl Moving {
     pub fn accepts(part: &Part, model: &Model, paint: &paint::Paint) -> bool {
         let [piece] = model.pieces.as_slice() else { return false };
         model.rig.is_empty() && model.detail.is_none() && !part.high && part.form.is_none()
-            && part.trees.is_empty() && part.broken_traced.is_empty() && !part.viewmodel && !part.shadow_only
+            && part.trees.is_empty() && part.broken_traced.is_empty() && !part.viewmodel && model.strand_pixels <= 0.
             && part.place == 0 && piece.skin.is_none() && piece.node.is_none() && piece.morph.is_none()
             && piece.tress.is_none() && piece.material.wind.is_none() && paint.slab.is_none() && !paint.bulges
             && !matches!(paint.family as usize, 2 | 3) && paint.transmission <= 0.
@@ -2197,13 +2197,15 @@ impl Lists {
         }
         for part in &root.parts {
             let Some(cached) = &part.paints.moving else { return false };
-            if !part.stands(state) || part.rest.is_some() || part.gi || part.casts || part.shadow_only
+            let haze = cached.made.haze && env.haze.is_some();
+            if !part.stands(state) || part.rest.is_some() || part.gi || part.casts && !haze || part.shadow_only != haze
                 || part.viewmodel || !part.trees.is_empty() || !part.broken_traced.is_empty()
                 || models[part.slot].base != Some(cached.base)
             {
                 return false;
             }
         }
+        let rests = refresh.is_none() && stand.parent == root.last_parent;
         let custom = if let Some((parameters, tables)) = refresh {
             let [part] = root.parts.as_mut_slice() else { return false };
             let id = part.piece_materials.first().and_then(Option::as_ref).filter(|m| m.programmable).and_then(|m| m.id.as_deref());
@@ -2236,12 +2238,40 @@ impl Lists {
             custom
         };
         let mut submitted = false;
-        for part in &mut root.parts {
-            let cached = part.paints.moving.as_mut().unwrap();
+        let driven = root.wanders();
+        for (index_in_actor, part) in root.parts.iter_mut().enumerate() {
             let gpu = &models[part.slot];
             let world = stand.parent * part.local;
             let old = if env.reset || !part.drawn { world } else { part.previous[0] };
             let b = gpu.volume[0].in_world(world, None, None);
+            if part.shadow_only {
+                // The smoke can cast a shadow in the play area without the
+                // card being visible. Keep cascade motion history for a
+                // switch back to conventional shadows as well.
+                let who = Who {
+                    root: index, part: index_in_actor, id: &root.id, tag: root.tag,
+                    driven, breaks: root.breaks, animated: root.movable, sort_offset: state.sort_offset,
+                };
+                let model = &env.catalog.models[part.slot];
+                part.stamped &= rests;
+                let now = self.choose(env, &who, part, model, gpu.loaded, state, world, [b, b], &[], rests, true, None);
+                part.previous[0] = world;
+                part.drawn = now.visible;
+                part.gone = None;
+                let hits = now.casts(env, b, b, false, true);
+                if !hits.haze {
+                    self.stats.culled += 1;
+                    continue;
+                }
+                let mut made = part.paints.moving.as_ref().unwrap().made;
+                made.object.current = rows(world);
+                let sent = rest::Sent {
+                    made, hits, matrix: world, old, bounds: b, reach: b, joints: 0, morph: 0, sim: false,
+                };
+                self.piece(env, &who, &now, custom, part, model, gpu, 0, sent);
+                continue;
+            }
+            let cached = part.paints.moving.as_mut().unwrap();
             let view = env.sight.first();
             let seen = part.drawn && boxes.visible(b.lo, b.hi, 0.04);
             let visible = seen || boxes.visible(b.lo, b.hi, 0.05);
@@ -2961,6 +2991,49 @@ mod tests {
         assert!(kept.parameters(&state, Some("ink")).is_none());
         paint::Dress::worn(&mut dress, &state);
         assert!(dress.as_ref().unwrap().parameters(&old, Some("ink")).is_none());
+    }
+
+
+    #[test]
+    fn shadow_only_cards_follow_the_soft_shadow_map_even_outside_the_view() {
+        let mut p = project(json!([{"id":"shade","name":"Shade","components":{"Driver":{},
+            "Visual":{"kind":"model","asset":"shade","material":"veil","gi":false,"shadowOnly":true}}}]));
+        p.materials.insert("veil".into(), world::materials::MaterialAsset {
+            blend: world::materials::BlendMode::Translucent,
+            surface: Some("var o = oe_surface(p); return o;".into()),
+            ..Default::default()
+        });
+        let (mut m, mut g) = (Manifest::default(), Stream::default());
+        triangle(&mut m, &mut g, "shade");
+        m.visuals.slots = vec![0];
+        // Programmable materials require a live epoch to reuse a draw.
+        let Some((device, _queue)) = crate::test_card::device() else { return };
+        let mut materials = crate::materials::CustomMaterials::new(&device, &p);
+        let eye = camera();
+        for threads in [1, 3] {
+            let [mut fast, mut fresh] = [(); 2].map(|_| Planner::new(&p, &m, &mut g).unwrap());
+            for frame in 0..32 {
+                let x = [90., 92., 36., 38., 4., 2., 0., 1.][frame % 8];
+                let pose = world::Presentation {
+                    translation: [x, 0., 0.], visible: frame != 11, ..Default::default()
+                };
+                for (plan, audit) in [(&mut fast, false), (&mut fresh, true)] {
+                    let shift = if frame % 8 < 4 { -36. } else { 0. };
+                    let map = Frustum::from_clip(eye.clip * Mat4::from_translation(vec3(shift, 0., 0.)));
+                    plan.haze_frustum = (!(14..19).contains(&frame)).then_some(map);
+                    plan.sun_frustums = Some([map; CASCADES]);
+                    with_threads(threads, || plan.extract_with_custom(&m.visuals, &eye, frame as f32 / 60.,
+                        frame == 0 || frame == 10, audit, 16, None, Some(&mut materials), |_| Some(pose.clone())));
+                }
+                assert_eq!(everything(&fast), everything(&fresh), "frame {frame}, threads {threads}");
+                assert_eq!(fast.stats.haze, fresh.stats.haze);
+                if frame == 2 {
+                    assert_eq!(fast.stats.haze, 1);
+                    assert!(fast.roots[0].parts[0].paints.moving.as_ref().is_some_and(|m| m.made.haze));
+                    assert_eq!(fast.left(), 0);
+                }
+            }
+        }
     }
 
 
