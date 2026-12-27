@@ -172,35 +172,50 @@ impl Default for Presentation{
 pub struct Shown<'a>{
     frame:Option<&'a Arcade>,
     alpha:f32,
-    rows:Vec<(&'a str,&'a Presentation,&'a Presentation)>,
+    rows:Vec<ShownRow<'a>>,
     /// The row after the one that was found last. Threads may disturb each other here, which costs them a search.
     next:std::sync::atomic::AtomicUsize,
 }
+struct ShownRow<'a>{
+    id:&'a str,
+    current:&'a Presentation,
+    previous:&'a Presentation,
+    enabled:bool,
+}
 impl Shown<'_>{
+ fn find(&self,id:&str,from:usize)->Option<usize>{
+    use std::cmp::Ordering::*;
+    let mut end=self.rows.len();
+    let mut start=if from==end{0}else{from};
+    // Compare a nearby id just once. A jump back or ahead only needs
+    // a search of the part of the table that could still hold it.
+    for row in self.rows[start..].iter().take(8){
+        match row.id.cmp(id){
+            Equal=>return Some(start),
+            Less=>start+=1,
+            Greater if start==from=>{end=start;start=0;break}
+            Greater=>return None,
+        }
+    }
+    self.rows[start..end].binary_search_by(|r|r.id.cmp(id)).ok().map(|i|start+i)
+ }
  pub fn get(&self,id:&str)->Option<Presentation>{
     use std::sync::atomic::Ordering::Relaxed;
-    // Only a few others lie between two that somebody asks for one after the other.
-    let from=self.next.load(Relaxed);
-    let near=self.rows.iter().skip(from).take(8).position(|r|r.0>=id).filter(|&i|i>0||self.rows[from].0==id);
-    let at=match near{
-        Some(i) if self.rows[from+i].0==id=>from+i,
-        _=>self.rows.binary_search_by(|r|r.0.cmp(id)).ok()?,
-    };
+    let at=self.find(id,self.next.load(Relaxed))?;
     self.next.store(at+1,Relaxed);
-    let (id,current,previous)=self.rows[at];
+    let ShownRow{id,current,previous,enabled}=self.rows[at];
     // Many games keep more actors ready than they show. There is nothing to tell of those but their place.
     if !current.visible{
         let (translation,rotation,scale)=(current.translation,current.rotation,current.scale);
         return Some(Presentation{translation,rotation,scale,visible:false,..Default::default()})
     }
-    Some(self.frame?.shown(id,current,previous,self.alpha))
+    Some(self.frame?.shown(id,current,previous,self.alpha,enabled))
  }
 }
 impl Arcade{
- fn shown(&self,id:&str,current:&Presentation,previous:&Presentation,alpha:f32)->Presentation{
-    let alpha=alpha.clamp(0.,1.);
+ fn shown(&self,id:&str,current:&Presentation,previous:&Presentation,alpha:f32,enabled:bool)->Presentation{
     let mut pose=current.sample(previous,alpha);
-    pose.visible&=self.physics.pose(id).is_none_or(|b|b.enabled);
+    pose.visible&=enabled;
     pose.pieces=self.native_states.pieces(id,alpha);
     pose
  }
@@ -209,15 +224,29 @@ impl State {
  pub fn presentation(&self,id:&str,alpha:f32)->Option<Presentation>{
     let frame=self.play.as_ref()?;
     let current=frame.poses.get(id)?;
-    Some(frame.shown(id,current,frame.previous.get(id).unwrap_or(current),alpha))
+    let enabled=frame.physics.pose(id).is_none_or(|b|b.enabled);
+    Some(frame.shown(id,current,frame.previous.get(id).unwrap_or(current),alpha.clamp(0.,1.),enabled))
  }
  /// The same for all actors of a picture. See [`Shown`].
  pub fn shown(&self,alpha:f32)->Shown<'_>{
+    let alpha=alpha.clamp(0.,1.);
     let frame=self.play.as_ref();
     let mut rows=Vec::with_capacity(frame.map_or(0,|f|f.poses.len()));
     if let Some(f)=frame{
         let mut previous=f.previous.along("");
-        rows.extend(f.poses.iter().map(|(id,current)|(id.as_str(),current,previous(id).unwrap_or(current))));
+        let current_only=alpha>=1.||f.previous.shares(&f.poses);
+        // Poses and bodies have the same order. Walk the disabled bodies
+        // once, avoiding a separate physics search for every visible actor.
+        let mut disabled=f.physics.poses().filter_map(|(id,p)|(!p.enabled).then_some(id)).peekable();
+        rows.extend(f.poses.iter().map(|(id,current)|{
+            let id=id.as_str();
+            let old=if current_only||!current.visible{current}else{previous(id).unwrap_or(current)};
+            let enabled=!current.visible||{
+                while disabled.next_if(|&key|key<id).is_some(){}
+                disabled.peek()!=Some(&id)
+            };
+            ShownRow{id,current,previous:old,enabled}
+        }));
     }
     Shown{frame,alpha,rows,next:Default::default()}
  }
@@ -962,6 +991,8 @@ impl Presentation{
         let rotation=if old.rotation==self.rotation{self.rotation}else{Quat::from_array(old.rotation).slerp(Quat::from_array(self.rotation),t).to_array()};
         let jumped=self.animation.as_ref().and_then(|a|a.locomotion.as_ref()).is_some_and(|g|g.jumped);
         let sec=if !jumped&&self.clip==old.clip&&self.seconds>=old.seconds{old.seconds+(self.seconds-old.seconds)*t}else{self.seconds};
+        // Clone only what carries over. In particular, interpolation already
+        // makes its own copy of the animation, light and material overrides.
         let mut shown=Self{light:self.light.as_ref().map(|v|v.interpolate(old.light.as_ref().unwrap_or(v),t)),animation:crate::visual::interpolate(self,old,t),translation:mix(old.translation,self.translation),rotation,scale:mix(old.scale,self.scale),
             seconds:sec,tint:mix(old.tint,self.tint),emission:old.emission+(self.emission-old.emission)*t,
             opacity:old.opacity+(self.opacity-old.opacity)*t,
@@ -972,7 +1003,8 @@ impl Presentation{
             layer_blend:opt_lerp(old.layer_blend,self.layer_blend),
             layer_blend_offset:opt_lerp(old.layer_blend_offset,self.layer_blend_offset),
             materials:crate::visual::interpolate_material_overrides(&self.materials,&old.materials,t),
-            ..self.clone()};
+            emitter:self.emitter.clone(),staged:self.staged.clone(),visible:self.visible,section_mask:self.section_mask,
+            clip:self.clip.clone(),billboard:self.billboard,wetness_direct:self.wetness_direct,pieces:self.pieces.clone()};
         shown.stage(old.staged.as_deref(),t);
         shown
     }
@@ -2464,11 +2496,20 @@ mod tests{
         game.poses.insert(format!("n{i}"),p.clone());
         if i==6{game.poses.get_mut("n6").unwrap().visible=false}
         // One of them is new in this tick.
-        if i!=4{p.translation[2]+=1.;game.previous.insert(format!("n{i}"),p);}
+        if i!=4{p.translation[2]+=1.;p.visible=i!=5;game.previous.insert(format!("n{i}"),p);}
     }
-    let names=["camera","mover","n0","n1","n2","n3","n4","n5","n6","n7","n8","nobody"];
-    for alpha in [0.,0.3,1.]{
+    for id in ["before","n1","n2","n4a","n6","n8","z"]{
+        game.physics.insert(id,&Body{enabled:id=="n2",..Default::default()},[0.;3],[0.,0.,0.,1.]).unwrap();
+    }
+    let names=["camera","mover","n0","n1","n2","n3","n4","n4a","n5","n6","n7","n8","nobody"];
+    for alpha in [-0.25,0.,0.3,1.,1.5]{
         let shown=run.state.shown(alpha);
+        // The hint might have come from any other worker.
+        for from in 0..=shown.rows.len(){
+            for id in names{
+                assert_eq!(shown.find(id,from),shown.rows.iter().position(|r|r.id==id));
+            }
+        }
         for id in names.iter().chain(names.iter().rev()).chain(["n3","n3","n7","","n0"].iter()){
             let (seen,found)=(shown.get(id),run.state.presentation(id,alpha));
             if *id=="n6"{
@@ -2478,6 +2519,11 @@ mod tests{
             }
             assert_eq!(seen,found,"{id} at {alpha}");
         }
+        // A disabled body still supplies its interpolated display fields.
+        let disabled=shown.get("n1").unwrap();
+        assert!(!disabled.visible&&!disabled.materials.is_empty());
+        assert_eq!(disabled.translation[2],2.-alpha.clamp(0.,1.));
+        assert_eq!(shown.get("n5").unwrap().translation[2],5.);
     }
     run.state.play=None;
     assert!(run.state.shown(0.5).get("n1").is_none());
