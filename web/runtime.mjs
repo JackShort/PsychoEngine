@@ -404,6 +404,7 @@ async function asset(name, module = false, signal, pending, nearingEnd, into) {
 }
 
 function nextGeneration(){
+  stopReader(false)
   streamAbort.abort()
   streamAbort=new AbortController()
   // Discard partial detail alongside completed jobs. Its GPU upload state
@@ -914,6 +915,92 @@ function startEarly(){
     loadMaterial(materialRequests.splice(next,1)[0])
   }
 }
+// Geometry reads can finish by the dozen between pictures. Keep network
+// callbacks and the original integrity checks off the WebGPU worker. One
+// bounded set of reads is shared by the local and background paths.
+let pageReader, localReads=false
+const pageReads=new Map()
+function readLocal({id,file,url}) {
+  const job=loadGeneration
+  asset(url,false,streamAbort.signal)
+    .then(bytes=>{ if(job===loadGeneration)complete.push({id,bytes}) })
+    .catch(e=>{ if(job===loadGeneration)lostPage(id,file,url,e) })
+    .finally(()=>activePages--)
+}
+function stopReader(retry){
+  pageReader?.terminate()
+  pageReader=null
+  if(retry){
+    localReads=true
+    for(const item of pageReads.values())readLocal(item)
+  }else activePages-=pageReads.size
+  pageReads.clear()
+}
+function startReader(){
+  if(localReads||pageReader||!pageWorker)return
+  try{
+    const reader=pageReader=new Worker(readerURL,{type:'module',name:'PsychoEngine page reads'})
+    reader.onerror=reader.onmessageerror=event=>{
+      if(reader!==pageReader)return
+      event.preventDefault?.()
+      stopReader(true)
+    }
+    reader.onmessage=({data})=>{
+      if(reader!==pageReader)return
+      for(const {id,bytes,error,sum,url} of data){
+        if(sum){kept?.add(sum,url);continue}
+        const read=pageReads.get(id)
+        if(!read)continue
+        pageReads.delete(id)
+        activePages--
+        if(bytes)complete.push({id,bytes})
+        else lostPage(id,read.file,read.url,Error(error))
+      }
+    }
+  }catch{stopReader(true)}
+}
+function readPages(items){
+  if(!items.length)return
+  startReader()
+  if(!pageReader){for(const item of items)readLocal(item);return}
+  for(const item of items)pageReads.set(item.id,item)
+  try{
+    pageReader.postMessage({
+      files:items.map(({id,url})=>({id,url,pin:manifest.files[url]})),
+      decoder:!!manifest.files['transfer.mjs'],direct:!!explicitTransfer,store:!!kept,
+    })
+  }catch{stopReader(true)}
+}
+// This worker loads only the requested files. A change of scene terminates
+// it, cancelling all pending reads before another generation can see them.
+const replies=[]
+function returnPage(row){
+  replies.push(row)
+  if(replies.length===1)setTimeout(()=>{
+    const batch=replies.splice(0)
+    postMessage(batch,batch.filter(r=>r.bytes).map(r=>r.bytes.buffer))
+  },0)
+}
+let readerStore
+async function fetchPages({files,decoder,direct,store}){
+  // A hosted build may use the cross-build store. Read its old responses
+  // here. Keep the rate-limited writer and quota accounting on one worker.
+  if(store){
+    readerStore??=openPageStore().then(cache=>{
+      if(cache)cache.add=(sum,url)=>returnPage({sum,url})
+      return cache
+    }).catch(()=>null)
+    kept=await readerStore
+  }
+  manifest??={files:Object.create(null)}
+  if(decoder)manifest.files['transfer.mjs']=true
+  if(direct)explicitTransfer=loadTransfer()
+  for(const {id,url,pin} of files){
+    manifest.files[url]=pin
+    asset(url).then(bytes=>returnPage({id,bytes}),e=>returnPage({id,error:message(e)}))
+    delete manifest.files[url]
+  }
+}
 function stream(earlyOnly=false) {
   // Leave bandwidth and memory to the maps the menu waits for, then use the
   // normal camera-driven stream.
@@ -931,7 +1018,7 @@ function stream(earlyOnly=false) {
     let count=0,bytes=0
     for(const item of complete){
       if(!isPage(item)||item.background)continue
-      if(++count>8||(bytes+=item.bytes.byteLength)>12*1024*1024)break
+      if(++count>24||(bytes+=item.bytes.byteLength)>12*1024*1024)break
       if(!item.decode){
         item.decode=renderer.preparePage(item.id,item.bytes)
         item.sent=now()
@@ -940,7 +1027,8 @@ function stream(earlyOnly=false) {
     }
   }
   const copy=item=>isPage(item)||!item.background&&encoded(item.bytes)
-  while(upload()&&now()-begin<playUploadMs&&complete.length&&copy(complete[0]));
+  const budget=pageWorker&&complete.length&&isPage(complete[0])?1:playUploadMs
+  while(upload()&&now()-begin<budget&&complete.length&&copy(complete[0]));
   // A graphics card without block formats takes a 2048 pair as 42.7 MiB with
   // mips. Then one map starts a frame, detail waits for an idle queue, and at
   // most one large packet is in flight. In blocks a pair is a quarter of that,
@@ -986,6 +1074,7 @@ function stream(earlyOnly=false) {
   if (renderer.released) for (const id of renderer.released()) held.delete(id)
   let pages = activePages+complete.filter(isPage).length
   if (pages >= playPages) return
+  const batch=[]
   for (const id of renderer.requests()) {
     if (pages >= playPages) break
     if (held.has(id) || failed.has(id)) continue
@@ -994,14 +1083,9 @@ function stream(earlyOnly=false) {
     held.add(id)
     pages++
     activePages++
-    const job = loadGeneration
-    const url = levelPrefix+'scenery/'+file.name+'.mesh'
-    asset(url,false,streamAbort.signal)
-     .then(bytes=>{ if (job===loadGeneration) complete.push({id,bytes}) })
-     .catch(e=>{
-       if (job===loadGeneration) lostPage(id,file,url,e)
-     }).finally(()=>activePages--)
+    batch.push({id,file,url:levelPrefix+'scenery/'+file.name+'.mesh'})
   }
+  readPages(batch)
 }
 // Maps load with the frames, which stop while the tab is hidden. The ones the
 // menu waits for go on loading here, at the loading screen's pace.
@@ -1109,7 +1193,7 @@ async function render(data) {
       carry-=steps
     }
   }
-  if(predict&&!g.ended()&&tickRuntime.pe_cpu_async())ticks.start(g,2)
+  if(predict&&!g.ended()&&tickRuntime.pe_cpu_async())ticks.start(g,4)
   const advanced=Math.max(0,g.tick()-tickBefore)
   let uncommittedLook=[0,0]
   if(data.menu||!rate||g.ended()||timeline){
@@ -1428,6 +1512,12 @@ function turn(step){
 // This worker keeps all WebGPU objects. An opt-in atomic build can run the
 // simulation on another worker with the same module and memory and its own
 // stack. The default module has no dependency on shared memory or isolation.
+async function openPageStore(){
+  const {openKept}=await import('./keep.mjs')
+  return openKept(true,import.meta.url)
+}
+const readerURL=new URL('./runtime.mjs?geometry-reads',import.meta.url)
+const readWorker=new URL(import.meta.url).search===readerURL.search
 let ticks,tickRuntime,tickWorker,pageWorker
 function startTicks(bindings,module,memory){
   if(!bindings.pe_cpu_run||tickWorker||navigator.hardwareConcurrency<2)return
@@ -1463,6 +1553,10 @@ async function runTicks({module,memory,op}){
   else bindings.pe_cpu_run()
 }
 self.onmessage=e=>{
+  if(readWorker){
+    fetchPages(e.data).catch(e=>{setTimeout(()=>{throw e},0)})
+    return
+  }
   if(e.data.op==='tick-worker'||e.data.op==='page-worker'){
     runTicks(e.data).catch(reason=>{setTimeout(()=>{throw reason})})
     return

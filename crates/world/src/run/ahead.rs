@@ -86,14 +86,20 @@ impl Run{
             let _=more.send(row);
         }
     }
+    /// Does the next outstanding step still describe this run and its inputs?
+    /// This is non-consuming so a player can avoid waiting for stale work.
+    pub fn can_take_ahead(&self,ahead:&Ahead)->bool{
+        self.state.tick<ahead.until&&self.state.result.is_none()&&self.paused_error.is_none()
+            &&ahead.until-self.state.tick==ahead.read.len() as u32
+            &&ahead.read.front().copied()==Some(self.inputs.get(&(self.state.tick+1)).map_or(0,Vec::len))
+    }
     /// Commit the next of these ticks, and wait for it if it is not finished. False when none is
     /// left, or when the run is elsewhere or has got another command since. The run then goes on
     /// from where it is.
     pub fn take_ahead(&mut self,ahead:&mut Ahead)->Result<bool>{
-        if self.state.tick>=ahead.until||self.state.result.is_some()||self.paused_error.is_some(){return Ok(false)}
+        if !self.can_take_ahead(ahead){return Ok(false)}
         let next=self.state.tick+1;
-        let read=ahead.read.pop_front();
-        if ahead.until-next!=ahead.read.len()as u32||read!=Some(self.inputs.get(&next).map_or(0,Vec::len)){return Ok(false)}
+        ahead.read.pop_front();
         let done=ahead.next.take().or_else(||ahead.done.recv().ok())
             .unwrap_or_else(||Done{result:Err("the thread of the simulation ended".into()),elapsed:[0.;7],calls:[0;2]});
         self.temp.elapsed=done.elapsed;
@@ -211,10 +217,13 @@ mod tests{
         let mut run=Run::new(&p,&code,9,0).unwrap();
         run.advance(5).unwrap();
         let mut ahead=run.begin_ahead(3).unwrap();
+        assert!(run.can_take_ahead(&ahead));
         push(&mut run,1);
+        assert!(!run.can_take_ahead(&ahead));
         assert!(!run.take_ahead(&mut ahead).unwrap());
         let mut ahead=run.begin_ahead(3).unwrap();
         run.step().unwrap();
+        assert!(!run.can_take_ahead(&ahead));
         assert!(!run.take_ahead(&mut ahead).unwrap());
         let mut serial=Run::new(&p,&code,9,0).unwrap();
         serial.advance(5).unwrap();push(&mut serial,1);serial.step().unwrap();

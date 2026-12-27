@@ -26,7 +26,7 @@ pub(super) struct Pages {
     /// Frame of the pool in which a page was last wanted.
     last: BTreeMap<u32, u64>,
     /// Frames of a pool without clusters, whose cut counts them otherwise.
-    clock: u64,
+    pub(super) clock: u64,
     /// Times that a page came or left.
     pub changes: u64,
 }

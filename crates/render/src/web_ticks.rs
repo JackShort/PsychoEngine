@@ -44,7 +44,7 @@ impl PendingTick {
             return false;
         }
         // Short lookahead bounds the cost of a new input or a camera cut.
-        let count = count.clamp(1, 2);
+        let count = count.clamp(1, 4);
         if let Some(ahead) = self.pending.as_mut() {
             while ahead.until.saturating_sub(game.tick()) < count {
                 if !game.extend_ahead(ahead) {
@@ -68,8 +68,22 @@ impl PendingTick {
     pub fn advance(&mut self, game: &mut Game, n: u32) -> JsResult<u32> {
         let mut left = n.min(30);
         if self.epoch == game.renderer_epoch && self.tick == game.tick() {
+            // One late result used to discard the entire queue. Recomputing
+            // two steps while the worker finishes the very same work can make
+            // the next picture late as well. Give a *valid* in-flight result a
+            // little slack, shared by all steps of this advance. Only the
+            // renderer worker calls this, never the page's main thread.
+            let mut deadline = None;
             while left > 0 && !game.ended() {
                 let Some(ahead) = self.pending.as_mut() else { break };
+                if !ahead.ready() && game.run.can_take_ahead(ahead) {
+                    let until = *deadline.get_or_insert_with(|| {
+                        super::timestamp() + if n > 1 { 15.0 } else { 5.0 }
+                    });
+                    while super::timestamp() < until && !ahead.ready() {
+                        std::thread::sleep(std::time::Duration::from_micros(200));
+                    }
+                }
                 if !ahead.ready() || !game.take_ahead(ahead)? {
                     break;
                 }

@@ -15,7 +15,7 @@ static QUEUE: OnceLock<SyncSender<Decode>> = OnceLock::new();
 
 #[wasm_bindgen]
 pub fn pe_page_run() {
-    let (tx, rx) = sync_channel::<Decode>(8);
+    let (tx, rx) = sync_channel::<Decode>(24);
     if QUEUE.set(tx).is_err() {
         return;
     }
