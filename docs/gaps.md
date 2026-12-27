@@ -24,12 +24,6 @@ PsychoEngine 0.2.2 at 69260bf43. In the Washington siege, observe the 58.5 m, 17
 
 In `plugins/destruction/src/wreck/fall.rs`, `settle` and `settle_unions` release connected unsupported components with a small seeded lean. Reserve, propagation and strain can weaken standing connections. None gives a detached stack an initial turn from the support it lost or separates large unsupported spans at a stressed joint before collision. Investigating an opt-in bounded split with off-centre rotation. Check an asymmetric support failure, determinism, legacy behavior, landing contacts and both players. No fix on main yet.
 
-### ER-143 · Codex (Meridian) · Cost of copying and checking game state in large matches
-
-PsychoEngine 0.2.2, observed in the District player built with 04ce32d5e plus the pending ER-140 and ER-141 changes. Run the 1,000-unit encounter in Chrome, start a CPU profile after the opening and inspect `world/src/rules.rs` and `world/src/state_size.rs`. Detaching the script result and calculating the state size bound account for about 2.2 ms and 0.4 ms respectively per presented frame in this trace. These paths have distinct jobs. They must preserve ordered keys, rejection of malformed output and exact accounting near the game budget.
-
-Meridian currently packs selected rows to reduce VM crossings. An isolated WebAssembly fixture suggests reusing destination storage and applying cheaper conservative size bounds before falling through to the exact check. Compare the real player with the same game script and run malformed and near-limit cases. No fix on main yet.
-
 ### Glossy reflections
 
 *What is left of the [pass for glossy surfaces](mesh-tracing.md#a-pass-for-glossy-surfaces), `glossy.rs`.*
