@@ -323,6 +323,11 @@ impl Ready {
         let begin = self.work.partition_point(|w| w.root < first);
         self.work[begin..].iter().map(|w| (w.root, w.model))
     }
+    /// The placements of freshly sampled and held rigs, in root order.
+    pub fn stands(&self, first: usize) -> impl Iterator<Item = (usize, &Stand)> + '_ {
+        let begin = self.actors.partition_point(|a| a.root < first);
+        self.actors[begin..].iter().filter_map(|a| Some((a.root, a.stand.as_ref()?)))
+    }
     pub fn walk(&mut self) -> Walk<'_> {
         Walk { actors: &self.actors, work: &self.work, weight: &mut self.weight }
     }
@@ -484,6 +489,76 @@ mod tests {
         let serial = run(true, 1);
         assert_eq!(run(false, 1), serial);
         assert_eq!(run(false, 3), serial);
+    }
+
+    #[test]
+    fn projected_crowds_keep_palette_order_shadow_rows_and_held_light() {
+        // Large enough for several draw groups. Many consecutive entries
+        // share a palette while each has its own transform and cull result.
+        const N: usize = 540;
+        let p = project(Value::Array((0..N).map(|i| json!({
+            "id":format!("actor{i}"),"name":"Crowd",
+            "components":{"Driver":{},"Visual":{"kind":"model","asset":"rig"}}
+        })).collect()));
+        let (mut m, mut g) = (Manifest::default(), Stream::default());
+        chain(&mut m, &mut g, "rig", 4);
+        m.visuals.slots = vec![0; N];
+        for x in [2., 17.] {
+            let start = g.indices.len();
+            for bone in 0..3 {
+                for v in [Vec3::NEG_X, Vec3::X, Vec3::Y] {
+                    let mut vertex = ModelVertex::new(v + vec3(x, bone as f32 * 0.25, 0.), Vec3::Z, Vec2::ZERO);
+                    vertex.joints[0] = bone;
+                    g.indices.push(g.vertices.len() as u32);
+                    g.vertices.push(vertex);
+                }
+            }
+            let mut piece = Piece::measure(&g, start).unwrap();
+            piece.skin = Some(0);
+            m.visuals.models[0].pieces.push(piece);
+        }
+        let keys = g.keys.clone();
+        let [mut fast, mut reference] = [(); 2].map(|_| {
+            g.keys.clone_from(&keys);
+            let mut plan = Planner::new(&p, &m, &mut g).unwrap();
+            plan.ready.least = Some(0);
+            plan.beats.budget = Some(1);
+            plan
+        });
+        let mut held = 0;
+        let mut prepared = 0;
+        for frame in 0..19 {
+            let time = frame as f32 / 90.;
+            let mut eye = camera();
+            eye.px = 18.;
+            eye.compact = frame % 2 == 0;
+            for (plan, threads) in [(&mut fast, 4), (&mut reference, 1)] {
+                plan.model_bias = if (4..11).contains(&frame) { 3. } else { 1. };
+                plan.shadow_keys = (frame % 4 != 1).then(Vec::new);
+                plan.sun_frustums = (frame % 4 != 3).then(|| {
+                    std::array::from_fn(|_| crate::cascades::Frustum::from_clip(eye.clip))
+                });
+                let limit = [0, 15, 8000, 1001][frame % 4];
+                with_threads(threads, || plan.extract(&m.visuals, &eye, time, frame == 0 || frame == 14, false, limit, None, |id| {
+                    let i: usize = id.strip_prefix("actor").unwrap().parse().unwrap();
+                    Some(Presentation {
+                        translation: [(i % 42) as f32 + time, 0., 0.],
+                        clip: Some("walk".into()), seconds: time + (i % 8) as f32 * 0.1,
+                        visible: (i + frame) % 29 != 7,
+                        opacity: if (i + frame) % 31 == 8 { 0.82 } else { 1. },
+                        section_mask: if (i + frame) % 13 == 1 { 0b101 } else { u32::MAX },
+                        ..Default::default()
+                    })
+                }));
+            }
+            held += fast.stats.held;
+            prepared += fast.groups.iter().map(|g| g.prepared()).sum::<usize>();
+            assert_eq!(fast.stats.held, reference.stats.held);
+            assert_eq!(fast.stats.shared_palettes, reference.stats.shared_palettes);
+            assert_eq!(bytemuck::cast_slice::<_, u32>(&fast.joints), bytemuck::cast_slice::<_, u32>(&reference.joints));
+            assert_eq!(handed_on(&fast), handed_on(&reference), "frame {frame}");
+        }
+        assert!(held > N && prepared > N);
     }
 
     const KINDS: usize = 9;

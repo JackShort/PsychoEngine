@@ -408,6 +408,15 @@ impl Paints {
         let (paint, stamp) = self.rows.get_mut(i)?.as_mut()?;
         stamp.holds(custom, id.flatten()).then_some(&*paint)
     }
+    /// A worker must not claim a dynamic shader slot out of order.
+    pub(super) fn fixed(&self, level: (bool, u8), i: usize, custom: Option<&Parameters>) -> Option<&Paint> {
+        if self.level != level { return None; }
+        let (paint, stamp) = self.rows.get(i)?.as_ref()?;
+        if stamp.stationary()?.is_some_and(|epoch| custom.map(Parameters::epoch) != Some(epoch)) {
+            return None;
+        }
+        Some(paint)
+    }
     #[cfg(test)]
     pub fn known(&self) -> usize {
         self.rows.iter().flatten().count()

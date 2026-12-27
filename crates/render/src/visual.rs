@@ -386,6 +386,200 @@ fn both_sides() -> bool {
 const fn both_sides() -> bool {
     false
 }
+/// Material, geometry and shadow data that do not depend on submission
+/// order. A projected skin on a worker supplies a local palette offset.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn make_draw(
+    model: &Model, gpu: &SourceModel, part: &Part, i: usize, tag: u32, matrix: Mat4,
+    level: (bool, u8), sight: Sight<'_>, paint: &paint::Paint, shade: f32, cutoff: f32,
+    strand: bool, haze: bool, meta: u32, morph: u32, has_morph: bool, epoch: Option<u32>,
+    hashed: bool, frame: Option<[f64; 3]>, broken: Option<u64>, joint_base: Option<usize>,
+    skin_rows: &mut Option<[Vec4; 3]>, skin_prefix: &mut Option<u64>, stamps: &mut samples::Stamps,
+) -> rest::Made {
+    let (high, step) = level;
+    let piece = &model.pieces[i];
+    let base = gpu.base.unwrap();
+    let opacity = paint.opacity;
+    let has_pres_sim = epoch.is_some();
+    let joints = joint_base.map_or(0, |first| first as u32 + 1);
+    let depth = if paint.transmission > 0. {
+        let size = gpu.volume[i].rest.hi - gpu.volume[i].rest.lo;
+        let scale = vec3(matrix.x_axis.length(), matrix.y_axis.length(), matrix.z_axis.length());
+        let bounds = (size * scale).min_element();
+        gpu.volume[i].glass.map_or(bounds, |g| g.at(scale)).clamp(0., 1.)
+    } else {
+        0.
+    };
+    // The near side of a thin pane can draw both, since they
+    // get the same light. A picture on the glass differs from
+    // side to side, and glass that bends is no flat pane.
+    let flat = paint.transmission > 0.
+        && !both_sides()
+        && paint.slab.is_none()
+        && !part.viewmodel
+        && piece.skin.is_none()
+        && morph == 0
+        && !has_pres_sim
+        && paint.custom[0] == 0
+        && paint.texture.is_none()
+        && paint.emissive.is_none()
+        && !paint.screen;
+    let pane = thin_pane(gpu.volume[i].panes.as_ref().filter(|_| flat), &matrix, sight);
+    let glass = pane.map_or(0.25 * depth, |p| 0.25 * p.depth + PANE);
+    // Without a texture nothing reads its coordinates. They
+    // say where on the pane a pixel is, and the repeat along
+    // which axis the pane is thin.
+    let (repeat, uv_xform) = pane.map_or((paint.repeat, paint.uv), |p| (p.axis as f32, Vec4::from_array(p.frame())));
+    let mut custom_mat = paint.custom;
+    let (meta2, meta3, cm2) = pack_material_slots(paint.texture.unwrap_or(NO_LAYER), paint.glow_map, paint.bits, meta, custom_mat[2]);
+    custom_mat[2] = cm2 | if part.decals { 0 } else { NO_DECALS } | if piece.one_joint { ONE_JOINT } else { 0 };
+    let transform_rows = if piece.skin.is_some() {
+        *skin_rows.get_or_insert_with(|| rows(matrix))
+    } else {
+        rows(matrix)
+    };
+    let object = Object {
+        current: transform_rows,
+        previous: transform_rows,
+        tint: paint.color.extend(opacity),
+        glow: paint.glow.extend(cutoff),
+        response: vec4(
+            paint.roughness,
+            paint.metallic,
+            repeat,
+            // Glass adds its depth in metres, for
+            // refraction: a quarter per metre keeps the
+            // blend flag readable on either side of one half.
+            // An opaque model below zero casts no shadow.
+            if (!part.casts || paint.shadowless) && !paint.blend && paint.transmission <= 0. { -1. } else if paint.blend { 1. } else { 0. } + glass,
+        ),
+        meta: [
+            pack_tag_wetness(tag, paint.wetness),
+            pack_joints_material(joints, paint.flags),
+            meta2,
+            meta3,
+        ],
+        uv_xform,
+        custom_mat,
+    };
+    let (start, count) = if high {
+        let [idx, n] = model.range(step, i);
+        (gpu.loaded.unwrap() + idx, n)
+    } else {
+        (base + piece.first, piece.count)
+    };
+    let shadow_master = if paint.bulges || paint.custom_masked { custom_mat[0] } else { 0 };
+    let shadow_masked = paint.custom_masked
+        || (paint.bulges && (cutoff != 0. || gpu.volume[i].has_low_alpha || paint.blend || opacity < 0.9999));
+    let (place, stamp) = if hashed {
+        // Track draw data that can affect depth, including
+        // alpha testing and LOD. A previous matrix never
+        // influences the current shadow.
+        use std::hash::Hasher;
+        let prefix = || {
+            let mut hash = samples::Fold::default();
+            match frame {
+                None => hash.write(bytemuck::bytes_of(&object.current)),
+                // Its place in the world, to 4 mm, which the frame does not change.
+                Some(origin) => {
+                    for (row, from) in object.current.iter().zip(origin) {
+                        hash.write(bytemuck::bytes_of(&row.truncate()));
+                        hash.write_i64(((f64::from(row.w) + from) * 256.).round() as i64);
+                    }
+                }
+            }
+            hash.finish()
+        };
+        let mut hash = samples::Fold::after(if piece.skin.is_some() {
+            *skin_prefix.get_or_insert_with(prefix)
+        } else {
+            prefix()
+        });
+        // Storage offsets can change when an unrelated object
+        // is hidden. Only hash the data the shadow shader reads.
+        hash.write_u32(object.meta[2]);
+        hash.write_u32((object.custom_mat[2] >> PRIMARY_SLOT_HI_SHIFT) & 0xf);
+        if has_pres_sim {
+            hash.write_u32(epoch.unwrap());
+        }
+        if let Some(version) = broken {
+            hash.write_u64(version);
+        } else if let (Some(skin), Some(first)) = (piece.skin, joint_base) {
+            let a = part.pose.starts[skin];
+            let n = model.rig.skins[skin].joints.len();
+            hash.write_u64(stamps.skin(first, &part.pose.joints[a..a + n]));
+        }
+        if has_morph {
+            hash.write(bytemuck::cast_slice(part.pose.weights(piece.node)));
+        }
+        if let Some(slab_words) = &paint.slab {
+            hash.write(bytemuck::cast_slice(slab_words));
+        }
+        for v in [opacity * shade, cutoff, repeat, object.response.w] {
+            hash.write_u32(v.to_bits());
+        }
+        if object.custom_mat[0] != 0 {
+            for w in object.custom_mat {
+                hash.write_u32(w);
+            }
+            if paint.bulges || paint.custom_masked {
+                hash.write_u64(paint.params);
+            }
+        }
+        // The mesh of its detail level comes last.
+        let place = hash.finish();
+        hash.write_u32(start);
+        hash.write_u32(count);
+        (place, hash.finish())
+    } else {
+        (0, 0)
+    };
+    // Baked light holds where the part stands as it stood
+    // then, and as solid. Everything else reads live light.
+    let baked = part.place != 0
+        && !paint.bulges
+        && !paint.blend
+        && opacity >= 0.9999
+        && paint.transmission <= 0.
+        && !paint.screen
+        && part.baked_at.get(i).is_some_and(|m| m.abs_diff_eq(matrix, 1e-3));
+    rest::Made {
+        object,
+        light: if baked { part.place } else { 0 },
+        start,
+        count,
+        program: paint.program,
+        masked: cutoff != 0. || gpu.volume[i].has_low_alpha || paint.masked_blend,
+        deferred: paint.deferred,
+        clear: paint.blend || opacity < 0.9999 || paint.transmission > 0.,
+        flat,
+        foliage: cutoff != 0. || paint.family == world::shading::Family::Foliage,
+        strand,
+        slab: paint.slab.is_some(),
+        wind: paint.wind,
+        bulges: paint.bulges,
+        haze,
+        custom_masked: paint.custom_masked,
+        shadow_masked,
+        shadow_master,
+        #[cfg(any(test, feature = "path-tracer"))]
+        traced: part.casts && !strand && (!paint.shadowless || paint.transmission > 0.),
+        #[cfg(any(test, feature = "path-tracer"))]
+        blend: paint.blend,
+        family: paint.family as usize,
+        weight: paint.weight,
+        roughness: paint.lobe,
+        shade,
+        glow_map: paint.glow_map,
+        texture: paint.texture,
+        emissive: paint.emissive.filter(|_| !paint.screen && paint.glow.max_element() > 0.),
+        relief: paint.relief,
+        second: paint.second,
+        place,
+        stamp,
+    }
+}
 /// The pane that a mesh is where it stands, if one side may draw both.
 fn thin_pane(panes: Option<&art::visual::pane::Panes>, place: &Mat4, sight: Sight<'_>) -> Option<art::visual::pane::Pane> {
     panes?.at(place).filter(|p| clear_of(p, place, sight))
@@ -2553,6 +2747,8 @@ impl Planner {
             turn: self.cut_detail.turn,
             traced_sent: self.traced_sent,
             split_limit,
+            available,
+            frame: self.frame,
             previous: self.proxies.previous(),
             dormant,
             simulated: &simulated,
@@ -2584,9 +2780,9 @@ impl Planner {
         };
         let mut poses = self.ready.walk();
         loop {
-            let (root_index, known, skinned, skin_view) = if direct_lists {
+            let (root_index, known, skinned, skin_view, sections) = if direct_lists {
                 let Some(index) = turns.simple(&mut out, &mut self.roots, &mut self.props, &env, &self.models, custom.as_deref().map(|m| &m.parameters)) else { break };
-                (index, None, &[][..], None)
+                (index, None, &[][..], None, &mut [][..])
             } else {
                 let Some(next) = turns.next(&mut out, &self.roots, split_limit) else { break };
                 next
@@ -2821,15 +3017,19 @@ impl Planner {
                 let mut seen = Bounds::default();
                 current.clear();
                 if let Some(view) = skin_view {
-                    debug_assert!(kept.is_none() && moved.is_none() && !advancing && !simulated);
+                    debug_assert!(kept.is_none() && !advancing && !simulated);
                     debug_assert_eq!(skinned.len(), model.pieces.len());
                     (bounds, seen) = (view.bounds, view.bounds);
                     #[cfg(test)]
                     {
                         let mut check = Bounds::default();
                         for (i, piece) in model.pieces.iter().enumerate() {
-                            let start = part.pose.starts[piece.skin.unwrap()];
-                            let b = gpu.volume[i].in_world(world, Some(&placed[start..]), None);
+                            let b = if let Some(m) = &moved {
+                                m.around(part.held.as_ref().unwrap().rows[i].bounds)
+                            } else {
+                                let start = part.pose.starts[piece.skin.unwrap()];
+                                gpu.volume[i].in_world(world, Some(&placed[start..]), None)
+                            };
                             assert_eq!(b, skinned[i]);
                             check.union(b);
                         }
@@ -2838,7 +3038,7 @@ impl Planner {
                 } else if let Some(k) = &mut kept {
                     (bounds, seen) = k.blow(self.wind, &self.bends);
                 }
-                if let (Some(moved), Some(held)) = (&moved, &part.held) {
+                if skin_view.is_none() && let (Some(moved), Some(held)) = (&moved, &part.held) {
                     for (row, piece) in held.rows.iter().zip(&model.pieces) {
                         let matrix = piece.node.filter(|_| piece.skin.is_none()).map_or(world, |i| world * part.pose.world[i]);
                         let b = moved.around(row.bounds);
@@ -2967,6 +3167,37 @@ impl Planner {
                     root.beat.px = root.beat.px.max(now.px);
                 }
                 let tint = Vec3::from_slice(&part.finish.color[..3]) * Vec3::from_array(state.tint);
+                if !sections.is_empty() {
+                    // Every section was prepared from the current projection
+                    // and a stable paint. Global palette and light budgets,
+                    // history and shadow submission stay in their exact order.
+                    debug_assert!(skin_view.is_some() && worn && kept.is_none());
+                    for (i, section) in sections.iter_mut().enumerate() {
+                        let old = if reset { world } else { part.previous[i] };
+                        part.previous[i] = world;
+                        if saves {
+                            part.held.as_mut().unwrap().rows[i].leaves = section.light.take();
+                        }
+                        let held = (saves || section.held)
+                            .then(|| part.held.as_ref().unwrap().rows[i].leaves.as_ref()).flatten();
+                        out.leaves(held, section.light.as_ref(), None, moved.as_ref(), section.limit);
+                        let Some((mut made, hits)) = section.made else {
+                            out.stats.culled += usize::from(section.culled);
+                            continue;
+                        };
+                        let palette = *joint_base.get_or_insert_with(|| {
+                            gpu.samples.upload(clocks, &part.pose.joints, &part.previous_joints, reset || keeps, &mut self.joints, &mut out.stats)
+                        });
+                        let slot = &mut made.object.meta[1];
+                        let joints = palette as u32 + (*slot & JOINT_MASK);
+                        *slot = pack_joints_material(joints, *slot >> 20);
+                        let b = skinned[i];
+                        let sent = rest::Sent { made, hits, matrix: world, old, bounds: b, reach: b, joints, morph: 0, sim: false };
+                        out.piece(&env, &who, &now, custom.as_deref().map(|m| &m.parameters), part, model, gpu, i, sent);
+                    }
+                    part.drawn = visible;
+                    continue;
+                }
                 // First work out the pieces that are not known from the last frame.
                 fresh.clear();
                 // With no retained rows, pieces already arrive in submission
@@ -2987,7 +3218,10 @@ impl Planner {
                     }
                     let (matrix, b, offset, reach, solid) = match &kept {
                         Some(k) => (world, k.rows[i].bounds, None, k.rows[i].reach, k.rows[i].solid),
-                        None if skin_view.is_some() => (world, skinned[i], None, skinned[i], skinned[i]),
+                        None if skin_view.is_some() => {
+                            let solid = moved.map_or(skinned[i], |m| m.along(part.held.as_ref().unwrap().rows[i].solid));
+                            (world, skinned[i], None, skinned[i], solid)
+                        }
                         None => current[i],
                     };
                     let old = if reset { matrix } else { part.previous[i] };
@@ -3017,8 +3251,6 @@ impl Planner {
                     };
                     // Traced light crosses glass and takes its colour, so a
                     // traced picture keeps the shadow that a map cannot hold.
-                    #[cfg(any(test, feature = "path-tracer"))]
-                    let traced_casts = casts && (!paint.shadowless || paint.transmission > 0.);
                     // A vertex program moves on the GPU. Its parameters are
                     // checked by Stamp, and its depth clocks run at submission.
                     // Slabs take rows in a table that is filled every frame.
@@ -3282,182 +3514,12 @@ impl Planner {
                             }
                         }
                     }
-                    let depth = if paint.transmission > 0. {
-                        let size = gpu.volume[i].rest.hi - gpu.volume[i].rest.lo;
-                        let scale = vec3(matrix.x_axis.length(), matrix.y_axis.length(), matrix.z_axis.length());
-                        let bounds = (size * scale).min_element();
-                        gpu.volume[i].glass.map_or(bounds, |g| g.at(scale)).clamp(0., 1.)
-                    } else {
-                        0.
-                    };
-                    // The near side of a thin pane can draw both, since they
-                    // get the same light. A picture on the glass differs from
-                    // side to side, and glass that bends is no flat pane.
-                    let flat = paint.transmission > 0.
-                        && !both_sides()
-                        && paint.slab.is_none()
-                        && !part.viewmodel
-                        && piece.skin.is_none()
-                        && morph == 0
-                        && !has_pres_sim
-                        && paint.custom[0] == 0
-                        && paint.texture.is_none()
-                        && paint.emissive.is_none()
-                        && !paint.screen;
-                    let pane = thin_pane(gpu.volume[i].panes.as_ref().filter(|_| flat), &matrix, sight);
-                    let glass = pane.map_or(0.25 * depth, |p| 0.25 * p.depth + PANE);
-                    // Without a texture nothing reads its coordinates. They
-                    // say where on the pane a pixel is, and the repeat along
-                    // which axis the pane is thin.
-                    let (repeat, uv_xform) = pane.map_or((paint.repeat, paint.uv), |p| (p.axis as f32, Vec4::from_array(p.frame())));
-                    let mut custom_mat = paint.custom;
-                    let (meta2, meta3, cm2) = pack_material_slots(paint.texture.unwrap_or(NO_LAYER), paint.glow_map, paint.bits, meta, custom_mat[2]);
-                    custom_mat[2] = cm2 | if part.decals { 0 } else { NO_DECALS } | if piece.one_joint { ONE_JOINT } else { 0 };
-                    let transform_rows = if piece.skin.is_some() {
-                        *skin_rows.get_or_insert_with(|| rows(matrix))
-                    } else {
-                        rows(matrix)
-                    };
-                    let object = Object {
-                        current: transform_rows,
-                        previous: transform_rows,
-                        tint: paint.color.extend(opacity),
-                        glow: paint.glow.extend(cutoff),
-                        response: vec4(
-                            paint.roughness,
-                            paint.metallic,
-                            repeat,
-                            // Glass adds its depth in metres, for
-                            // refraction: a quarter per metre keeps the
-                            // blend flag readable on either side of one half.
-                            // An opaque model below zero casts no shadow.
-                            if (!part.casts || paint.shadowless) && !paint.blend && paint.transmission <= 0. { -1. } else if paint.blend { 1. } else { 0. } + glass,
-                        ),
-                        meta: [
-                            pack_tag_wetness(root.tag, paint.wetness),
-                            pack_joints_material(joints, paint.flags),
-                            meta2,
-                            meta3,
-                        ],
-                        uv_xform,
-                        custom_mat,
-                    };
-                    let (start, count) = if part.high {
-                        let [idx, n] = model.range(part.step, i);
-                        (gpu.loaded.unwrap() + idx, n)
-                    } else {
-                        (base + piece.first, piece.count)
-                    };
-                    let shadow_master = if paint.bulges || paint.custom_masked { custom_mat[0] } else { 0 };
-                    let shadow_masked = paint.custom_masked
-                        || (paint.bulges && (cutoff != 0. || gpu.volume[i].has_low_alpha || paint.blend || opacity < 0.9999));
-                    let (place, stamp) = if row.is_some() || hits.near || hits.sun() {
-                        // Track draw data that can affect depth, including
-                        // alpha testing and LOD. A previous matrix never
-                        // influences the current shadow.
-                        use std::hash::Hasher;
-                        let prefix = || {
-                            let mut hash = samples::Fold::default();
-                            match self.frame {
-                                None => hash.write(bytemuck::bytes_of(&object.current)),
-                                // Its place in the world, to 4 mm, which the frame does not change.
-                                Some(origin) => {
-                                    for (row, from) in object.current.iter().zip(origin) {
-                                        hash.write(bytemuck::bytes_of(&row.truncate()));
-                                        hash.write_i64(((f64::from(row.w) + from) * 256.).round() as i64);
-                                    }
-                                }
-                            }
-                            hash.finish()
-                        };
-                        let mut hash = samples::Fold::after(if piece.skin.is_some() {
-                            *skin_prefix.get_or_insert_with(prefix)
-                        } else {
-                            prefix()
-                        });
-                        // Storage offsets can change when an unrelated object
-                        // is hidden. Only hash the data the shadow shader reads.
-                        hash.write_u32(object.meta[2]);
-                        hash.write_u32((object.custom_mat[2] >> PRIMARY_SLOT_HI_SHIFT) & 0xf);
-                        if has_pres_sim {
-                            hash.write_u32(self.pres_sim.epoch());
-                        }
-                        if let Some(pieces) = broken {
-                            hash.write_u64(pieces.version);
-                        } else if let (Some(skin), Some(first)) = (piece.skin, joint_base) {
-                            let a = part.pose.starts[skin];
-                            let n = model.rig.skins[skin].joints.len();
-                            hash.write_u64(self.stamps.skin(first, &part.pose.joints[a..a + n]));
-                        }
-                        if has_morph {
-                            hash.write(bytemuck::cast_slice(part.pose.weights(piece.node)));
-                        }
-                        if let Some(slab_words) = &paint.slab {
-                            hash.write(bytemuck::cast_slice(slab_words));
-                        }
-                        for v in [opacity * shade, cutoff, repeat, object.response.w] {
-                            hash.write_u32(v.to_bits());
-                        }
-                        if object.custom_mat[0] != 0 {
-                            for w in object.custom_mat {
-                                hash.write_u32(w);
-                            }
-                            if paint.bulges || paint.custom_masked {
-                                hash.write_u64(paint.params);
-                            }
-                        }
-                        // The mesh of its detail level comes last.
-                        let place = hash.finish();
-                        hash.write_u32(start);
-                        hash.write_u32(count);
-                        (place, hash.finish())
-                    } else {
-                        (0, 0)
-                    };
-                    // Baked light holds where the part stands as it stood
-                    // then, and as solid. Everything else reads live light.
-                    let baked = part.place != 0
-                        && !paint.bulges
-                        && !paint.blend
-                        && opacity >= 0.9999
-                        && paint.transmission <= 0.
-                        && !paint.screen
-                        && part.baked_at.get(i).is_some_and(|m| m.abs_diff_eq(matrix, 1e-3));
-                    let made = rest::Made {
-                        object,
-                        light: if baked { part.place } else { 0 },
-                        start,
-                        count,
-                        program: paint.program,
-                        masked: cutoff != 0. || gpu.volume[i].has_low_alpha || paint.masked_blend,
-                        deferred: paint.deferred,
-                        clear: paint.blend || opacity < 0.9999 || paint.transmission > 0.,
-                        flat,
-                        foliage: cutoff != 0. || paint.family == world::shading::Family::Foliage,
-                        strand,
-                        slab: paint.slab.is_some(),
-                        wind: paint.wind,
-                        bulges: paint.bulges,
-                        haze,
-                        custom_masked: paint.custom_masked,
-                        shadow_masked,
-                        shadow_master,
-                        #[cfg(any(test, feature = "path-tracer"))]
-                        traced: part.casts && traced_casts,
-                        #[cfg(any(test, feature = "path-tracer"))]
-                        blend: paint.blend,
-                        family: paint.family as usize,
-                        weight: paint.weight,
-                        roughness: paint.lobe,
-                        shade,
-                        glow_map: paint.glow_map,
-                        texture: paint.texture,
-                        emissive: paint.emissive.filter(|_| !paint.screen && paint.glow.max_element() > 0.),
-                        relief: paint.relief,
-                        second: paint.second,
-                        place,
-                        stamp,
-                    };
+                    let made = make_draw(
+                        model, gpu, part, i, root.tag, matrix, (part.high, part.step), sight, paint, shade,
+                        cutoff, strand, haze, meta, morph, has_morph, has_pres_sim.then(|| self.pres_sim.epoch()),
+                        row.is_some() || hits.near || hits.sun(), self.frame, broken.map(|p| p.version), joint_base,
+                        &mut skin_rows, &mut skin_prefix, &mut self.stamps,
+                    );
                     if let Some(row) = &mut row {
                         (row.ready, row.prepared) = (true, Some(std::sync::Arc::new(rest::Prepared { made, leaves })));
                     } else {
