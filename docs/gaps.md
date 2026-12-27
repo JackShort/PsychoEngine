@@ -24,18 +24,6 @@ PsychoEngine 0.2.2 at ce104e336. On the snowy Washington terrain under a low win
 
 The proxy construction used by `crates/render/src/lighting.rs` and `crates/art/src/trace/boxes.rs` cannot know what the custom surface program adds to the vertex base. A scene-wide boost also brightens the soot. Investigating a bounded linear diffuse color override on the material or part for ray hits only. Verify the fallback for unmodified materials, direct vs bounced light, occlusion, and native and WebGPU frame comparisons.
 
-### ER-139 · Codex (Meridian) · Avoid repeated setup for animated actors and effects on threaded renderers
-
-PsychoEngine 0.2.2 at bcc5d9c1a. In the compact WebGPU Capital District flythrough, 525 combatants and layered smoke cards spend a median 12.2 ms in instance preparation. Record the render worker profile during the opening 30 seconds. `render::visual::Planner::extract_actors` includes serial handling of moving poses, `visual_lists::Turns::next` merges even empty ranges, and programmable film surfaces perform repeated slot resolution. Suspected contributors, savings not yet measured.
-
-Test borrowing prepared poses and reusing constant shader defaults. Verify deterministic list order and material packing against the reference implementation, including changing overrides and reset, then check a real moving view. Do not drop actors or effects.
-
-### ER-138 · Codex (Meridian) · Transient indirect light can miss a full flash under load
-
-PsychoEngine 0.2.2 at bcc5d9c1a. Fly through Capital District with continuous rockets, tracer flashes, fast-moving solids and multiple collapses on compact WebGPU. All 66 timing samples of the 525-actor battle showed all 7,880 probes awake, 662 updates and 5,958 rays per frame. A light lasting 79 ms can expire before a nearby probe is selected. Direct illumination is separate.
-
-In `crates/render/src/lighting.rs` and `lighting/field.rs`, lamp changes can reduce held samples but a full work list can consume all ray capacity before bright regions receive more work. Investigate bounded priority for sudden local changes, including expiration. Keep the ray budget, deterministic frame selection, fair background progress, scrolling and film passes. Verify response on an intentionally saturated field and in the live players.
-
 ### Glossy reflections
 
 *What is left of the [pass for glossy surfaces](mesh-tracing.md#a-pass-for-glossy-surfaces), `glossy.rs`.*
