@@ -18,18 +18,6 @@ Items marked *optional* have a workaround or an accepted limit.
 
 ## Rendering
 
-### ER-147 · Codex (Heralds of Destruction) · Large moving rosters miss the CPU frame budget and queued rigs can stall behind an unloaded page
-
-PsychoEngine 0.2.2 at a5accf0c5, Apple M3 Max, Chrome 150 WebGPU. Play the 1,000-unit Capital flight at 1280 × 800 for 33 seconds, with 22,775 scene entities. Median and p95 actor preparation are 14.0 and 19.2 ms plus 3.4 and 4.8 ms for lighting. Simulation is separately over budget. On the previous controlled run roughly 10 ms were spent extracting actors. In `crates/render/src/visual_ready.rs` and `visual_lists.rs` the workers and merge repeat pose, visibility, material and list work. A synthetic test with the first skinned model missing a base page blocked all 1,010 later poses because planning included a root skipped by the consumer. This last condition was not observed on the real flight.
-
-Test preparation in parallel with stable order, avoid duplicate material and transform work, and align residency checks. Keep original poses, screen coverage and shadow tests. Verify full renderer and compare the same flight in browser and native players.
-
-### ER-146 · Codex (Heralds of Destruction) · Material passes authoring checks and prevents native pipeline creation
-
-PsychoEngine 0.2.2 at a5accf0c5. The Capital build ff6ee700c917c01c0ab4 passed validation and reached gameplay in Chrome, but native Metal rejected oe_custom_surface in the visual pipeline during specialization. Affected path in `crates/world/src/materials/shader.rs` validates isolated shaders without reproducing the override pass in `crates/render/src/shaders/global.wgsl`.
-
-Reproduced in Naga with the material stdlib, validation stubs, the ground contact film and an entry point with an override. Declare `let foot = vec2f(0.5, 1.0 - 0.267);` and read both the vector and foot.y in the surface. Original validation succeeds. process_overrides reports ExpressionAlreadyInScope on the constructor. Changing the folded local to a const restores specialization and the native flight. Check constant specialization during authoring and provide the source span and an actionable diagnostic before sealing.
-
 ### Glossy reflections
 
 *What is left of the [pass for glossy surfaces](mesh-tracing.md#a-pass-for-glossy-surfaces), `glossy.rs`.*
