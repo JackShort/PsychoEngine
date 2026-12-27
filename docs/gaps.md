@@ -10,14 +10,6 @@ Open work on the engine: requests from the games, follow-ups from finished work,
 
 Items marked *optional* have a workaround or an accepted limit.
 
-### ER-132 · Codex (Meridian) · Solid walls cast stippled shadows through baked grime
-
-Confirmed on `d142770c1` in Meridian Capital District. An opaque architectural model uses `vertexColors: "rgba"` and reads `p.vertex_color.a` for soot. Its wall is opaque in the camera, but the shadow pass uses the soot values as fractional opacity and punches holes in the sun shadow. In the same Chrome camera at the bank, setting only vertex alpha to 255 cleared the speckles and also lost the soot. Disabling smoke shadows left the speckles in place.
-
-- Reproduce with a solid model, opaque paint, no cutoff and vertex alpha 128 under the sun. Compare its shadow against the same model with vertex alpha 255. Check the receiver close up during a pan.
-- Compare camera coverage and `model_shadow` / `visual_cutout` in `crates/render/src/shaders/main.wgsl` and `custom_gbuf.wgsl`. A solid surface needs the same near-zero alpha rejection as the depth pass. Keep material and instance fades, blended glass and explicit alpha tests separate.
-- Check opaque, transparent, masked and faded casters on a GPU, then leave the original grime data in the game and verify the close shot in both players.
-
 ## Suggested order
 
 1. The [smaller character items](#smaller-character-items).
