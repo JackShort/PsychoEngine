@@ -24,12 +24,6 @@ PsychoEngine 0.2.2 at 23a6ccbbf. On M3 Max, Chrome 150 at 1280 × 800, launch th
 
 For single-piece, rigid, unskinned haze casters, test reusing eligibility and paint while retaining independent shadow-frustum culling, camera cuts, material changes and regular shadow fallback. Verify in renderer tests and the two players, particularly when the visible card leaves the view while still casting on the city.
 
-### ER-149 · Codex (Heralds of Destruction) · Copying live particle history and replaying it for the renderer
-
-PsychoEngine 0.2.2, e9646e286, Chrome 150 WebGPU on M3 Max. Run The Capital at 1280 × 800 with 1,000 units and 2,036 emitters, including 285 engine wakes attached to animated outlets. Profile 5–21 seconds in the simulation and render workers separately. `Arcade::record_emitter_trails` in `crates/world/src/arcade.rs` is about 1.4 ms per displayed frame with substantial copy-on-write costs, and the particle prepare pass in `plugins/vfx/src/particles/emission.rs` another 1.18 ms in a separate worker. Both worker budgets are exceeded during the first wave of motion and building destruction.
-
-Investigate reusing the history storage and batching replay for GPU presentation. Keep fixed-step births, public trail history, turn discontinuities, hidden/disabled events, snapshots and exact seeds. Compare deterministic fixtures and live players before landing any change.
-
 ### Glossy reflections
 
 *What is left of the [pass for glossy surfaces](mesh-tracing.md#a-pass-for-glossy-surfaces), `glossy.rs`.*
