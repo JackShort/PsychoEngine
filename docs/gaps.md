@@ -18,12 +18,6 @@ Items marked *optional* have a workaround or an accepted limit.
 
 ## Rendering
 
-### ER-152 · Codex (Heralds of Destruction) · Rebuild of every moving haze shadow during actor extraction
-
-PsychoEngine 0.2.2 at 23a6ccbbf. On M3 Max, Chrome 150 at 1280 × 800, launch the 1,000-unit Capital flythrough and profile the rendering worker from seconds 5–21. The latest moving-part cache excludes shadow-only haze cards in `crates/render/src/visual.rs` and `visual_lists.rs`. Every active explosion/dust shadow goes through the general setup again, among 2,064 potential shadow cards. Actor extraction took 7.44 ms/frame in the sample. This is the whole pass, not a measurement of the incremental cost of these cards.
-
-For single-piece, rigid, unskinned haze casters, test reusing eligibility and paint while retaining independent shadow-frustum culling, camera cuts, material changes and regular shadow fallback. Verify in renderer tests and the two players, particularly when the visible card leaves the view while still casting on the city.
-
 ### Glossy reflections
 
 *What is left of the [pass for glossy surfaces](mesh-tracing.md#a-pass-for-glossy-surfaces), `glossy.rs`.*
