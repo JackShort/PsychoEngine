@@ -4,7 +4,7 @@ Open work on the engine: requests from the games, follow-ups from finished work,
 
 - **Taking an item.** Write who has it in its first line. Delete it when the change is on `main`.
 - **Adding an item.** Say what happens, how to see it, where it is in the code, and how to check a fix.
-- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-148. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
+- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-149. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
 - **Paths.** `forest/…` is in the game project (Stillwater and Dreadnaught), not in this repository. Its `work/` folder holds generated evidence that may exist on one machine only, so each item says how to see the problem again.
 - **Size.** Small is about one file, medium is one subsystem with tests, large needs a design first.
 
@@ -17,6 +17,12 @@ Items marked *optional* have a workaround or an accepted limit.
 3. [Shadow specks and trails](#shadow-specks-and-trails-behind-moving-things) once somebody can compare them in Dreadnaught or Meridian. The drawn scenes show little more.
 
 ## Rendering
+
+### ER-148 · Codex (Heralds of Destruction) · Light transport and surface marks exceed the city frame budget
+
+PsychoEngine 0.2.2 at 8d8194c87 on M3 Max, Chrome 150 on WebGPU. Run the Capital 1,000-unit flythrough at 1280 × 800 for 33s with 1,028 lamps, 2,048 live decals, opaque debris, and changing ordnance. CPU preparation for lighting alone is 3.4 ms median and 4.8 ms p95. In a focused profile of the same scene the wake step in `crates/render/src/lighting.rs` takes 1.19 ms, `decals.rs` 0.79 ms, and the separate source sampling loop in `lamps.rs` 0.64 ms. Identical vacant slots in the lamp list and repeated local decal projections amplify this work.
+
+Test equivalent wake order with a smaller nearby candidate search, parallelize pose sampling in a threaded player and cache local projections against exact pose bits. Validate moving attachments, restoration, freshly fired lamps, and unchanged light and mark lists. Do not reduce GI or mark counts as a workaround.
 
 ### Glossy reflections
 
