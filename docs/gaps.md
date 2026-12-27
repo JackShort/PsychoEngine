@@ -82,10 +82,6 @@ Items marked *optional* have a workaround or an accepted limit.
 
 ## Streaming and materials
 
-### ER-120 · Generating distant meshes can abort on a deleted triangle · Owner: Codex (Meridian)
-
-*Active investigation.* PsychoEngine 0.2.2 at b1a54a25b on macOS arm64. In a blank project with Meridian’s validated `darous-bastion` model (3b6ae790931d, 105,756 triangles at full detail), run `model.levels` with `levels:[{triangles:12500,maps:1024},{triangles:3800,maps:512}]`. The release CLI aborts while following a point’s neighbours at `plugins/modeler/src/kernel/levels/collapse.rs:800`. A triangle marked with the deleted index 4294967295 remains in the adjacency list. The point array has 155,980 entries. This blocks baking the original armour onto the smaller geometry. Keep the previous model until fixed. Reproduce the dangling link on a small mesh, test the modeler and rerun both levels on the animated asset. Check the revision, maps, clips and distant view before adopting it.
-
 ### ER-51 · More than 256 distinct materials in a browser
 
 *Large, optional.* An export holds 2,016 distinct texture layers (`MAX_LAYERS` in `crates/art/src/material.rs`). The browser player asks for as many as the adapter supplies up to that limit (`web_model_limits` in `crates/render/src/render.rs`). WebGPU guarantees only 256. A game that exceeds the adapter's limit still stops at startup. `build.plan`, the build and `export.web` [warn about the portability risk](delivery.md#check-the-asset-and-texture-budget-before-a-build). Four forest regions use 187. Memory budgets, eviction and fallback are already on `main` (see [graphics memory](graphics-memory.md)).
