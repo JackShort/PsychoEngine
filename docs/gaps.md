@@ -166,12 +166,6 @@ Items marked *optional* have a workaround or an accepted limit.
 
 ## Characters, navigation and physics
 
-### ER-154 · Codex (Heralds of Destruction) · Repeated work for already settled rubble on long siege turns
-
-PsychoEngine 0.2.2 at 566d0c3d7. Run the 1,000-unit Capital flythrough in Chrome 150 on M3 Max, sample seconds 5–21 in the simulation worker, and let several buildings fall. `Wrecks::before` takes roughly 0.93 ms per displayed frame as the 60 Hz simulation falls behind. A separate settling fixture shows repeated rebuilds of unchanged resting geometry and copies of cut indices. These are contributors, not a diagnosis of the whole frame.
-
-Investigate compact per-instance cut history in `plugins/destruction/src/wreck/mod.rs`, `cache.rs` and pose-dependent reuse of collider data in `fall.rs`. Keep wake events, collision order, saved layouts, pressure, damage and all airborne debris. Compare exact per-tick saves and physics on fractured floor and tower cases, then measure the two live players.
-
 ### Smaller character items
 
 - **What is left of the cost of a crowd in the simulation.** Avoidance, perception and followers without avoidance no longer compare everybody with everybody. In ms a tick on a Windows laptop whose speed drifts, 1,000 characters before and now, measured in turns, and 3,000 now. Differences under about a third can be the drift:
