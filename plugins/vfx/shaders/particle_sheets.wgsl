@@ -45,17 +45,17 @@ fn sheet_card(a:Sprite,t:vec2f,blank:Billboard)->Billboard{
     return out;
 }
 struct SheetTexel{color:vec4f,heat:f32,bright:f32,motion:vec2f}
-fn sheet_texel(slot:u32,config:vec4f,uv:vec2f,lod:f32)->SheetTexel{
+fn sheet_texel(slot:u32,config:vec4f,uv:vec2f,lod:f32,need_response:bool)->SheetTexel{
     var color:vec4f;
-    var response:vec4f;
+    var response=vec4f(0.);
     /*OE_SHEET_DETAIL_PAIR*/{
         color=textureSampleLevel(surface_colors,tile,uv,i32(slot),lod);
-        response=textureSampleLevel(surface_responses,tile,uv,i32(slot),lod);
+        if need_response{response=textureSampleLevel(surface_responses,tile,uv,i32(slot),lod);}
     }
     return SheetTexel(vec4f(rgb(color.rgb),color.a),response.w,response.z,response.xy);
 }
 // `way` is a way on the frame, in shares of it, right and down.
-fn sheet_picture(s:Sheet,config:vec4f,frame:f32,width:f32,p:vec2f,way:vec2f,lod:f32)->SheetTexel{
+fn sheet_picture(s:Sheet,config:vec4f,frame:f32,width:f32,p:vec2f,way:vec2f,lod:f32,need_response:bool)->SheetTexel{
     // Frames filmed through a lens that pulls back show the same place at another size.
     let foot=vec2f(0.,2.*s.form.y-1.);
     let q=foot+(p-foot)*(width/sheet_width(s,frame));
@@ -63,7 +63,7 @@ fn sheet_picture(s:Sheet,config:vec4f,frame:f32,width:f32,p:vec2f,way:vec2f,lod:
     let at=clamp(vec2f(.5+.5*q.x,.5-.5*q.y)+way,min(edge,vec2f(.5)),max(1.-edge,vec2f(.5)));
     let row=floor((frame+.5)/s.cells.x);
     let cell=vec2f(round(frame-row*s.cells.x),row);
-    return sheet_texel(s.ids.x-1u,config,(cell+at)/s.cells.xy,lod);
+    return sheet_texel(s.ids.x-1u,config,(cell+at)/s.cells.xy,lod,need_response);
 }
 fn sheet_color(v:Billboard)->vec4f{
     let s=sheets.at[(u32(v.form.x)>>SHEET_SHIFT)-1u];
@@ -79,20 +79,24 @@ fn sheet_color(v:Billboard)->vec4f{
     // little farther on the next.
     var way=vec2f(0.);
     if blends&&s.ids.y>=65536u{
-        let m=sheet_picture(s,config,now,width,v.local,vec2f(0.),v.form.z).motion;
+        let m=sheet_picture(s,config,now,width,v.local,vec2f(0.),v.form.z,true).motion;
         way=(m*255.-128.)/127.*(f32(s.ids.y>>16u)/65535.);
     }
-    var picture=sheet_picture(s,config,now,width,v.local,-part*way,v.form.z);
+    // The response map carries motion (read above), heat and brightness.
+    // Cold gas and ordinary colour sheets need only the colour map here.
+    let fire=sheet_flag(s,SHEET_GAS)&&s.fire.w!=0.;
+    var picture=sheet_picture(s,config,now,width,v.local,-part*way,v.form.z,fire);
     if blends{
         let next=select(min(now+1.,last),select(now+1.,0.,now>=last),sheet_flag(s,SHEET_LOOP));
         let on=(1.-part)*way*(sheet_width(s,now)/sheet_width(s,next));
-        let other=sheet_picture(s,config,next,width,v.local,on,v.form.z);
+        let other=sheet_picture(s,config,next,width,v.local,on,v.form.z,fire);
         picture=SheetTexel(mix(picture.color,other.color,part),mix(picture.heat,other.heat,part),
             mix(picture.bright,other.bright,part),vec2f(0.));
     }
     if !sheet_flag(s,SHEET_GAS){return vec4f(v.rgba.rgb*picture.color.rgb,v.rgba.a*picture.color.a);}
     let cover=picture.color.a;
     let lit=v.key*picture.color.r+v.rgba.rgb*picture.color.b;
+    if !fire{return vec4f((lit*cover)/max(cover,.02),v.rgba.a*cover);}
     // Cooler gas is deeper and purer in colour, the hottest nearly white.
     let c=s.fire.rgb;
     let h=picture.heat;

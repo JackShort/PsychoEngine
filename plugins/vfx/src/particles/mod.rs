@@ -65,10 +65,10 @@ pub fn particle_shader(look: ParticleLook) -> String {
         let layer=i32(u32(config.z)>>8u)*2;
         if config.x==1024.{
             color=textureSampleLevel(surface_1024,tile,uv,layer,lod);
-            response=textureSampleLevel(surface_1024,tile,uv,layer+1,lod);
+            if need_response{response=textureSampleLevel(surface_1024,tile,uv,layer+1,lod);}
         }else{
             color=textureSampleLevel(surface_2048,tile,uv,layer,lod);
-            response=textureSampleLevel(surface_2048,tile,uv,layer+1,lod);
+            if need_response{response=textureSampleLevel(surface_2048,tile,uv,layer+1,lod);}
         }
     }else"#,
             );
@@ -220,6 +220,11 @@ impl ParticleSystemHandle for VfxParticleSystem {
 
     fn arguments(&self) -> &Buffer {
         &self.effects.drawn.arguments
+    }
+
+    fn draw(&self, pass: &mut w::RenderPass<'_>) {
+        pass.set_index_buffer(self.effects.drawn.quad.slice(..), w::IndexFormat::Uint16);
+        pass.draw_indexed_indirect(self.arguments(), 0);
     }
 
     fn has_sheets(&self) -> bool {
@@ -455,11 +460,11 @@ impl ParticleSystemHandle for VfxParticleSystem {
         // One pass for all steps. A pass of its own takes the graphics card longer to begin and
         // to end than most of the steps.
         let mut pass = encoder.begin_compute_pass(&w::ComputePassDescriptor { label: Some("particle order"), timestamp_writes: None });
+        let [table, ranks] = simulation.sheet_order();
+        drawn.record(device, &mut pass, &programs.gather, [table, ranks, buffer], places);
         if simulation.has_sheets() {
             simulation.record_order(device, &mut pass, programs.order(device), uniform, buffer, drawn);
         }
-        let [table, ranks] = simulation.sheet_order();
-        drawn.record(device, &mut pass, &programs.gather, [table, ranks, buffer], places);
     }
 }
 
@@ -617,6 +622,7 @@ mod tests {
     fn particle_wgsl_shaders_parse_and_validate() {
         let emission = gpu::shader_source::link(EMISSION_WGSL, false);
         let order = gpu::shader_source::link(PARTICLE_ORDER_WGSL, false);
+        let gather = gpu::shader_source::link(PARTICLE_GATHER_WGSL, false);
         let draws: Vec<_> = looks().into_iter().map(|(n, look)| (n, particle_shader(look))).collect();
         assert_eq!(draws[0].1, gpu::shader_source::link(PARTICLES_WGSL, false));
         let entries = ["particle", "particle_layer", "dust", "dust_layer"];
@@ -633,6 +639,7 @@ mod tests {
                 ][..],
             ),
             ("particle_order.wgsl", &order, &["rank", "merge_far", "merge_near", "write_order"][..]),
+            ("particle_gather.wgsl", &gather, &["tally", "place", "gather"][..]),
         ]
         .into_iter()
         .chain(draws)
@@ -662,6 +669,10 @@ mod tests {
         all.extend(survey(
             "order",
             &gpu::shader_source::link(PARTICLE_ORDER_WGSL, false),
+        ));
+        all.extend(survey(
+            "gather",
+            &gpu::shader_source::link(PARTICLE_GATHER_WGSL, false),
         ));
         for (name, look) in looks() {
             all.extend(survey(name, &particle_shader(look)));
@@ -1039,7 +1050,7 @@ mod tests {
                     pass.set_pipeline(pipelines.scene_pipeline(device, look));
                     pass.set_bind_group(0, &groups.scene, &[]);
                     assert!(sys.sprites() as usize >= cards, "{} of {cards} cards", sys.sprites());
-                    pass.draw_indirect(sys.arguments(), 0);
+                    sys.draw(&mut pass);
                 }
                 queue.submit([enc.finish()]);
             }

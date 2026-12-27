@@ -186,15 +186,13 @@ fn merges(count: u32) -> Vec<[u32; 2]> {
 struct Sheets {
     surfaces: Vec<String>,
     rows: Vec<SheetGpu>,
-    /// Unsorted sprites: the first, how many, and how many come before them in all runs.
-    runs: Vec<[u32; 4]>,
+    /// Upper bound on visible sheet sprites, for the dispatch sizes.
     count: u32,
     /// Places of all particles, those that play no sheet too.
     places: u32,
     /// Sorted copies that fit.
     capacity: u32,
     table: Buffer,
-    runs_buf: Buffer,
     ranks: Buffer,
     /// The steps of `merges`, `STEP` bytes apart.
     steps: Buffer,
@@ -212,37 +210,30 @@ impl Sheets {
             .collect();
         Self {
             table: storage("particle sheets", 16 + rows.len().max(1) * row),
-            runs_buf: storage("particle sheet runs", rows.len().max(1) * 16),
             ranks: storage("particle sheet order", capacity.max(1) as usize * 8),
             steps: gpu::upload(d, "particle sheet merges", Usage::UNIFORM, &steps),
             surfaces,
             rows,
-            runs: Vec::new(),
             count: 0,
             places: 0,
             capacity,
         }
     }
     fn begin(&mut self) {
-        self.runs.clear();
         self.count = 0;
     }
-    fn run(&mut self, sheet: u32, first: u32, count: u32) {
-        let count = count.min(self.capacity - self.count);
-        if sheet == 0 || count == 0 {
-            return;
+    fn include(&mut self, sheet: u32, count: u32) {
+        if sheet != 0 {
+            self.count += count.min(self.capacity - self.count);
         }
-        self.runs.push([first, count, self.count, 0]);
-        self.count += count;
     }
     fn write(&self, q: &dyn render::post::Mail) {
-        let head = [0, self.count, self.runs.len() as u32, self.places];
+        let head = [0, self.count, 0, self.places];
         q.write_late(&self.table, 0, bytemuck::bytes_of(&head));
         q.write_late(&self.table, 16, bytemuck::cast_slice(&self.rows));
-        q.write_late(&self.runs_buf, 0, bytemuck::cast_slice(&self.runs));
     }
     fn bytes(&self) -> u64 {
-        [&self.table, &self.runs_buf, &self.ranks, &self.steps].iter().map(|b| b.size()).sum()
+        [&self.table, &self.ranks, &self.steps].iter().map(|b| b.size()).sum()
     }
     /// Copy the particles of this frame to the first places of `drawn`, from the farthest to the nearest.
     fn sort(
@@ -258,7 +249,7 @@ impl Sheets {
         if self.count == 0 {
             return;
         }
-        let (table, runs, ranks) = (buf(9, &self.table), buf(10, &self.runs_buf), buf(11, &self.ranks));
+        let (ranges, ranks) = (buf(14, &drawn.stretches), buf(11, &self.ranks));
         let sprites = buf(2, sprites);
         let mut run = |pipeline: &w::ComputePipeline, inputs: &[w::BindGroupEntry<'_>], groups| {
             pass.set_pipeline(pipeline);
@@ -266,13 +257,9 @@ impl Sheets {
             pass.dispatch_workgroups(groups, 1, 1);
         };
         let stretches = self.count.div_ceil(STRETCH);
-        let inputs = [buf(0, uniform), sprites.clone(), table.clone(), runs.clone(), ranks.clone()];
+        let inputs = [buf(0, uniform), sprites.clone(), ranges.clone(), ranks.clone()];
         run(&passes.rank, &inputs, stretches);
         for (i, [block, gap]) in merges(self.count).into_iter().enumerate() {
-            if gap == 0 {
-                run(&passes.merge_near, &[table.clone(), ranks.clone()], stretches);
-                continue;
-            }
             let step = w::BindGroupEntry {
                 binding: 12,
                 resource: w::BindingResource::Buffer(w::BufferBinding {
@@ -281,11 +268,15 @@ impl Sheets {
                     size: w::BufferSize::new(16),
                 }),
             };
-            let pairs = self.count.next_multiple_of(block) / 2;
-            let inputs = [table.clone(), ranks.clone(), step];
-            run(&passes.merge_far, &inputs, pairs.div_ceil(256));
+            let inputs = [ranges.clone(), ranks.clone(), step];
+            if gap == 0 {
+                run(&passes.merge_near, &inputs, stretches);
+            } else {
+                let pairs = self.count.next_multiple_of(block) / 2;
+                run(&passes.merge_far, &inputs, pairs.div_ceil(256));
+            }
         }
-        let inputs = [sprites, table, runs, ranks, buf(13, &drawn.sprites)];
+        let inputs = [sprites, ranges, ranks, buf(13, &drawn.sprites)];
         run(&passes.write, &inputs, self.count.div_ceil(256));
     }
 }
@@ -1511,7 +1502,7 @@ impl Simulation {
                 };
                 self.packed.push(block);
             }
-            self.sheets.run(site.sheet, offset + self.analytic_count, w.active);
+            self.sheets.include(site.sheet, w.active);
             self.analytic_count += w.active;
         }
         if self.analytic_count > 0 {
@@ -1651,7 +1642,7 @@ impl Simulation {
                 };
                 let kind = sprite_kind(&s.site.source, c) | s.site.sheet;
                 if enabled {
-                    self.sheets.run(s.site.sheet, running_sprite, s.sprite_slots);
+                    self.sheets.include(s.site.sheet, s.sprite_slots);
                 }
                 let mut flags = 0u32;
                 if s.site.enabled {
@@ -3152,7 +3143,8 @@ mod tests {
         frame.eye = vec4(3., -2., 5., 1.);
         let uniform = gpu::upload(&device, "frame", Usage::UNIFORM, &[frame]);
         for (count, emitters) in
-            [(1u32, 1u32), (2, 1), (3, 2), (300, 7), (2047, 1), (2048, 5), (2049, 5), (4097, 129), (10_000, 700), (70_001, 3)]
+            [(1u32, 1u32), (2, 1), (3, 2), (300, 7), (2047, 1), (2048, 5), (2049, 5), (4097, 129), (10_000, 700), (70_001, 3),
+             (71, 7), (70_003, 600)]
         {
             assert!(u64::from(count) * 96 < u64::from(limit));
             let label = format!("{count} particles of {emitters} emitters");
@@ -3176,11 +3168,16 @@ mod tests {
             let mut live = Vec::new();
             for n in 0..emitters {
                 let (start, len) = (n * share, share.min(count.saturating_sub(n * share)));
-                sheets.run((n + 1) << SHEET_SHIFT, start + n, len);
+                sheets.include((n + 1) << SHEET_SHIFT, len);
                 for place in start..start + len {
                     let roll = |k: u32| (world::mix(place * 4 + k) % 4001) as f32 * 0.05 - 100.;
-                    let radius = if world::mix(place ^ 77) % 9 == 0 { 0. } else { 1. };
-                    let pos = [roll(0), roll(1), roll(2), radius];
+                    let pos = match count {
+                        // Empty, then sparse sheets all tied at the same distance across stretches.
+                        71 => [0.; 4],
+                        70_003 => [1., 1., 1., if place % 29 == 0 { 1. } else { 0. }],
+                        _ => [roll(0), roll(1), roll(2), if world::mix(place ^ 77) % 9 == 0 { 0. } else { 1. }],
+                    };
+                    let radius = pos[3];
                     sprites[(place + n) as usize] = SpriteOut { pos, color: [1.; 4], shape: [16., place as f32, 0., 0.] };
                     if radius > 0. {
                         live.push((Vec3::from_slice(&pos).distance(frame.eye.truncate()), place));
@@ -3196,15 +3193,15 @@ mod tests {
             }
             let buffer = gpu::upload(&device, "sprites", Usage::STORAGE, &sprites);
             let drawn = Drawn::new(&device, sprites.len());
-            let out = gpu::empty(&device, "out", Usage::COPY_DST | Usage::MAP_READ, sprites.len() * 48 + 16);
+            let out = gpu::empty(&device, "out", Usage::COPY_DST | Usage::MAP_READ, sprites.len() * 48 + 20);
             sheets.write(&queue);
             let mut enc = device.create_command_encoder(&Default::default());
             let mut pass = enc.begin_compute_pass(&Default::default());
-            sheets.sort(&device, &mut pass, &passes, &uniform, &buffer, &drawn);
             drawn.record(&device, &mut pass, &gather, [&sheets.table, &sheets.ranks, &buffer], places);
+            sheets.sort(&device, &mut pass, &passes, &uniform, &buffer, &drawn);
             drop(pass);
-            enc.copy_buffer_to_buffer(&drawn.arguments, 0, &out, 0, 16);
-            enc.copy_buffer_to_buffer(&drawn.sprites, 0, &out, 16, out.size() - 16);
+            enc.copy_buffer_to_buffer(&drawn.arguments, 0, &out, 0, 20);
+            enc.copy_buffer_to_buffer(&drawn.sprites, 0, &out, 20, out.size() - 20);
             queue.submit([enc.finish()]);
             let done = Arc::new(Mutex::new(None));
             let slot = done.clone();
@@ -3215,14 +3212,17 @@ mod tests {
             )
             .unwrap();
             let bytes = out.slice(..).get_mapped_range().unwrap().to_vec();
-            let arguments: [u32; 4] = bytemuck::pod_read_unaligned(&bytes[..16]);
-            assert_eq!(arguments, [6, (live.len() + others.len()) as u32, 0, 0], "{label}");
-            let sorted: Vec<SpriteOut> = bytemuck::pod_collect_to_vec(&bytes[16..]);
+            let arguments: [u32; 5] = bytemuck::pod_read_unaligned(&bytes[..20]);
+            assert_eq!(arguments, [6, (live.len() + others.len()) as u32, 0, 0, 0], "{label}");
+            let sorted: Vec<SpriteOut> = bytemuck::pod_collect_to_vec(&bytes[20..]);
             let far = |s: &SpriteOut| Vec3::from_slice(&s.pos).distance(frame.eye.truncate());
             for (i, pair) in sorted[..live.len()].windows(2).enumerate() {
                 assert!(far(&pair[0]) >= far(&pair[1]) - 1e-3, "{label}: {i} is nearer than the next");
             }
             let mut places: Vec<u32> = sorted[..live.len()].iter().map(|s| s.shape[1] as u32).collect();
+            if count == 70_003 {
+                assert!(places.iter().eq(live.iter().map(|(_, place)| place)), "{label}: ties reordered");
+            }
             places.sort_unstable();
             assert!(places.iter().eq(live.iter().map(|(_, place)| place)), "{label}: some are lost or double");
             assert!(sorted[live.len()..][..others.len()] == others[..], "{label}: the others are not in order");

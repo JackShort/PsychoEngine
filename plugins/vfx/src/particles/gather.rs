@@ -27,7 +27,8 @@ pub(crate) struct Drawn {
     pub sprites: Buffer,
     /// Of an indirect draw of them all.
     pub arguments: Buffer,
-    stretches: Buffer,
+    pub quad: Buffer,
+    pub(crate) stretches: Buffer,
 }
 
 impl Drawn {
@@ -36,15 +37,19 @@ impl Drawn {
         let storage = |name, usage, bytes| gpu::empty(d, name, Usage::STORAGE | usage, bytes);
         Self {
             sprites: storage("drawn particles", Usage::COPY_SRC, slots.max(1) * SPRITE),
-            arguments: storage("particle draw", Usage::INDIRECT | Usage::COPY_DST | Usage::COPY_SRC, 16),
+            // The two triangles use identical vertices at corners 2/3 and 1/4 of
+            // billboard(). Keep both their winding and the first corner of each
+            // triangle (the ribbons light the two ends separately).
+            quad: gpu::upload(d, "particle corners", Usage::INDEX, &[0u16, 1, 2, 2, 1, 5]),
+            arguments: storage("particle draw", Usage::INDIRECT | Usage::COPY_DST | Usage::COPY_SRC, 20),
             stretches: storage("particle stretches", Usage::empty(), slots.div_ceil(STRETCH as usize).max(1) * 8),
         }
     }
     pub fn bytes(&self) -> u64 {
-        [&self.sprites, &self.arguments, &self.stretches].iter().map(|b| b.size()).sum()
+        [&self.sprites, &self.arguments, &self.stretches, &self.quad].iter().map(|b| b.size()).sum()
     }
-    /// Collect the particles among the first `count` places of `sprites`, at least one. `table` and `ranks`
-    /// belong to those that play a sheet.
+    /// Compact the first `count` places. Sheet slots go to `ranks` for sorting,
+    /// other sprites go directly behind them in the draw.
     pub fn record(
         &self,
         d: &Device,
@@ -62,7 +67,7 @@ impl Drawn {
             pass.dispatch_workgroups(groups, 1, 1);
         };
         run(&passes.tally, &[table.clone(), sprites.clone(), stretches.clone()], groups);
-        run(&passes.place, &[table.clone(), ranks, stretches.clone(), buf(15, &self.arguments)], 1);
-        run(&passes.gather, &[table, sprites, drawn, stretches], groups);
+        run(&passes.place, &[table.clone(), stretches.clone(), buf(15, &self.arguments)], 1);
+        run(&passes.gather, &[table, sprites, ranks, drawn, stretches], groups);
     }
 }

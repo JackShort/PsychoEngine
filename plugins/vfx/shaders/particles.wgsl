@@ -179,6 +179,17 @@ struct Layered{
     @location(1) hidden:vec4f,
 }
 @fragment fn dust_layer(v:Billboard)->Layered{
+    // A fully transparent texel contributes to neither attachment.
+    let c=surface(v);
+    let a=sat(c.a)*unveiled(v);
+    if a==0.{return Layered(vec4f(0.),vec4f(0.));}
+    let here=vec2i(v.pos.xy);
+    let mesh=textureLoad(composed,here,0).w<0.;
+    // Ground that a sprite sinks into fades it and is no outline. Only what stands
+    // clear in front counts as hiding it.
+    if mesh{return Layered(vec4f(0.),vec4f(a));}
+    let gap=clearance(camera_axial(textureLoad(opaque,here,0))-1./v.pos.w,v);
+    if gap<=0.{return Layered(vec4f(0.),vec4f(a*sat(-gap-.5)));}
     // The scene moves with the jitter and the layer does not. The fade near a surface
     // blends the four texels around this point. What hides the sprite is read at one
     // texel, and the overlay undoes the jitter there, which keeps outlines narrow.
@@ -188,18 +199,9 @@ struct Layered{
     for(var n=0;n<4;n++){
         let o=vec2i(n&1,n>>1);
         let w=select(1.-part,part,o==vec2i(1));
-        let gap=clearance(camera_axial(textureLoad(opaque,clamp(base+o,vec2i(0),last),0))-1./v.pos.w,v);
-        if gap>0.{fade+=w.x*w.y*sat(gap);weight+=w.x*w.y;}
+        let contact=clearance(camera_axial(textureLoad(opaque,clamp(base+o,vec2i(0),last),0))-1./v.pos.w,v);
+        if contact>0.{fade+=w.x*w.y*sat(contact);weight+=w.x*w.y;}
     }
-    let here=vec2i(v.pos.xy);
-    let mesh=textureLoad(composed,here,0).w<0.;
-    let gap=clearance(camera_axial(textureLoad(opaque,here,0))-1./v.pos.w,v);
-    let c=surface(v);
-    let a=sat(c.a)*unveiled(v);
-    // Ground that a sprite sinks into fades it and is no outline. Only what stands
-    // clear in front counts as hiding it.
-    if mesh{return Layered(vec4f(0.),vec4f(a));}
-    if gap<=0.{return Layered(vec4f(0.),vec4f(a*sat(-gap-.5)));}
     return Layered(vec4f(c.rgb,a*select(sat(gap),fade/weight,weight>.01)),vec4f(0.));
 }
 // Colour and opacity of an airborne sprite before the scene hides any of it.

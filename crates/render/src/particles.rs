@@ -123,6 +123,10 @@ pub trait ParticleSystemHandle: w::WasmNotSendSync {
     /// Of the indirect draw that `record_order` prepares: all particles that are there, those that
     /// play a sheet from back to front and the others over them.
     fn arguments(&self) -> &Buffer;
+    /// The host has selected the pipeline and set the particle bind group.
+    fn draw(&self, pass: &mut w::RenderPass<'_>) {
+        pass.draw_indirect(self.arguments(), 0);
+    }
     fn has_sheets(&self) -> bool;
     /// Tell the sheets the material layers of their surfaces.
     fn place_sheets(&mut self, slot: &dyn Fn(&str) -> Option<u32>);
@@ -296,7 +300,7 @@ impl Effects {
     /// Draw the airborne particles with the pipeline and inputs already set.
     pub(crate) fn draw(&self, pass: &mut wgpu::RenderPass<'_>) {
         if let Some(s) = &self.inner {
-            pass.draw_indirect(s.arguments(), 0);
+            s.draw(pass);
         }
     }
     pub(crate) fn record_order(

@@ -401,6 +401,17 @@ fn find_emitter_for_primary(gid:u32)->u32{
     return low;
 }
 
+// Births and the last step both leave the owner in state_meta.x, even for dead
+// slots. Check the current range before using the hint. Fresh or reset buffers
+// can start with every owner set to zero.
+fn primary_owner(pid:u32,hint:u32)->u32{
+    if hint<sim_params.offsets.y{
+        let slots=sim_emitters[hint].slot_info;
+        if pid>=slots.x&&pid-slots.x<slots.y{return hint;}
+    }
+    return find_emitter_for_primary(pid);
+}
+
 // Three draws of a particle that no other of its attributes uses.
 fn sheet_sprite(s:Sheet,kind:u32,center:vec3f,radius:f32,color:vec4f,age:f32,life:f32,seed:u32,spin:f32)->Simulated{
     let draw=.5+.5*noise3_id(seed+12u);
@@ -672,7 +683,8 @@ fn simulate_sub_particles(@builtin(global_invocation_id) gid:vec3u){
 fn simulate_particles(@builtin(global_invocation_id) gid:vec3u){
     let pid=gid.x;
     if pid>=sim_params.counts.x{return;}
-    let em_idx=find_emitter_for_primary(pid);
+    var st=state_in[pid];
+    let em_idx=primary_owner(pid,st.state_meta.x);
     let em=sim_emitters[em_idx];
     let local_slot=pid-em.slot_info.x;
     let flags=em.ribbon_info.w;
@@ -689,7 +701,6 @@ fn simulate_particles(@builtin(global_invocation_id) gid:vec3u){
     // The CPU schedules every birth and writes it into this step's input slot, already
     // turned and placed by the emitter's pose at that birth. A birth carries its own age, so
     // particles born between two presented frames stay evenly spaced along their path.
-    var st=state_in[pid];
     let just_spawned=(st.state_meta.z&PARTICLE_FLAG_BORN)!=0u;
     if (do_reset||(flags&SIM_FLAG_CLEAR)!=0u)&&!just_spawned{
         st=ParticleState(vec4f(em.origin_life.xyz,-1.),vec4f(0.,0.,0.,1.),vec4f(0.),vec4u(em_idx,0u,0u,local_slot),vec4f(0.));
