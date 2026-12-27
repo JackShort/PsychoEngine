@@ -3751,7 +3751,7 @@ impl Runtime {
         news();
         let frame = view.frame_number();
         let shown = matches!(drawn, Ok(true)) && !holding;
-        self.times.draw(start, Instant::now(), view.take_handoff(), shown.then_some(frame));
+        self.times.draw(start, Instant::now(), view.take_handoff(), shown.then_some(frame), tick);
         if !drawn? {
             self.load_unseen()?;
             return Ok(None);

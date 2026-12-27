@@ -15,6 +15,7 @@ use std::{
 
 /// Frames kept. GPU times arrive up to about a hundred frames late.
 const KEPT: usize = 1024;
+const MAX_KEPT: usize = 8192;
 /// Long frames listed in one report.
 const LISTED: usize = 32;
 /// A frame is long past this multiple of its target interval.
@@ -55,6 +56,7 @@ struct Frame {
     begin: Instant,
     /// `None` when the draw put nothing on a surface.
     id: Option<u32>,
+    tick: Option<u32>,
     /// Which renderer drew it. A replaced one counts from 1 again.
     renderer: u32,
     ms: f64,
@@ -101,6 +103,7 @@ fn source(whole: bool) -> &'static str {
 pub struct FrameTimes {
     open: Option<Frame>,
     done: VecDeque<Frame>,
+    history: Option<usize>,
     idle: Option<Instant>,
     woke: Option<Instant>,
     callback: Option<Instant>,
@@ -116,6 +119,18 @@ fn ms(from: Instant, to: Instant) -> f64 {
     to.saturating_duration_since(from).as_secs_f64() * 1000.
 }
 impl FrameTimes {
+    /// A script can opt into a longer trace before measuring a run. Writing
+    /// partial traces during the run adds their cost to the next frame.
+    pub fn trace_frames(&mut self, count: &Value) -> Result<(), String> {
+        let n = count.as_u64().filter(|n| (KEPT as u64..=MAX_KEPT as u64).contains(n))
+            .ok_or_else(|| format!("traceFrames must be an integer between {KEPT} and {MAX_KEPT}"))? as usize;
+        self.history = Some(n);
+        if self.done.len() > n {
+            self.done.drain(..self.done.len() - n);
+        }
+        self.done.reserve(n - self.done.len());
+        Ok(())
+    }
     fn add(&mut self, part: Part, ms: f64) {
         if let Some(open) = &mut self.open {
             open.add(part, ms);
@@ -148,7 +163,7 @@ impl FrameTimes {
         let Some(begin) = self.callback.take() else { return };
         if let Some(mut last) = self.open.take() {
             last.ms = ms(last.begin, begin);
-            if self.done.len() == KEPT {
+            if self.done.len() >= self.history.unwrap_or(KEPT) {
                 self.done.pop_front();
             }
             self.done.push_back(last);
@@ -156,6 +171,7 @@ impl FrameTimes {
         self.open = Some(Frame {
             begin,
             id: None,
+            tick: None,
             renderer: self.renderer,
             ms: 0.,
             target,
@@ -168,7 +184,7 @@ impl FrameTimes {
         });
     }
     /// The draw ran from `start` to `end`. `id` is the submitted frame, if any.
-    pub fn draw(&mut self, start: Instant, end: Instant, handoff: Option<Handoff>, id: Option<u32>) {
+    pub fn draw(&mut self, start: Instant, end: Instant, handoff: Option<Handoff>, id: Option<u32>, tick: u32) {
         if let Some(id) = id {
             if id <= self.last_id {
                 self.renderer += 1;
@@ -178,6 +194,7 @@ impl FrameTimes {
         }
         let Some(open) = &mut self.open else { return };
         open.id = id;
+        open.tick = id.map(|_| tick);
         open.renderer = self.renderer;
         open.add(Part::Update, ms(open.begin, start));
         let steps = handoff.unwrap_or_default();
@@ -289,8 +306,18 @@ impl FrameTimes {
             events.push(json!({"ph":"X","pid":pid,"tid":1,"cat":kind,"name":name,"ts":from,"dur":to - from,"args":args}));
         };
         let mut at = 0.;
-        for (n, frame) in self.done.iter().enumerate() {
-            let args = json!({"frame":frame.id,"targetMs":round3(frame.target)});
+        let mut renderer = None;
+        let mut before = 0.;
+        let mut first_gpu_start = None;
+        for frame in &self.done {
+            // A renderer owns one continuous run of frames, including the
+            // ones where GPU results were unavailable or arrived too late.
+            if renderer != Some(frame.renderer) {
+                renderer = Some(frame.renderer);
+                before = at;
+                first_gpu_start = None;
+            }
+            let args = json!({"frame":frame.id,"tick":frame.tick,"targetMs":round3(frame.target)});
             span(1, "cpu", "Frame".into(), at, frame.ms, args.clone());
             let mut part_at = at;
             for (name, ms) in PARTS.iter().zip(frame.parts).filter_map(|(name, ms)| Some((name, ms?))) {
@@ -300,8 +327,7 @@ impl FrameTimes {
             at += frame.ms;
             // A new device has a clock of its own.
             let Some(row) = &frame.shares else { continue };
-            let zero = self.done.iter().find(|f| f.renderer == frame.renderer && f.shares.is_some()).and_then(|f| f.shares.as_ref()).map_or(0., |s| s.start);
-            let before = self.done.iter().take(n).filter(|f| f.renderer != frame.renderer).map(|f| f.ms).sum::<f64>();
+            let zero = *first_gpu_start.get_or_insert(row.start);
             let start = before + row.start - zero;
             span(2, "gpu", "Device frame".into(), start, row.span as f64, json!({"frame":frame.id,"timed":source(row.whole),"aheadMs":round3(row.ahead as f64),"unnamedMs":round3(row.unnamed as f64)}));
             let mut done = f64::MIN;
@@ -365,11 +391,38 @@ mod tests {
         let start = step(2.);
         let end = step(5. + acquire);
         let steps = Handoff { acquire: Some(acquire), submit: Some(1.), present: Some(0.), offscreen: false };
-        times.draw(start, end, Some(steps), Some(id));
+        times.draw(start, end, Some(steps), Some(id), id / 2);
         times.returned(step(1.));
         times.idle(step(gap));
         times.woke(step(4.));
         step(0.5);
+    }
+
+    #[test]
+    fn longer_scripted_run_keeps_the_presented_ticks_and_has_a_bound() {
+        let (mut times, mut at) = (FrameTimes::default(), Instant::now());
+        for id in 1..=1100 {
+            frame(&mut times, &mut at, id, 0., 0.);
+        }
+        assert_eq!(times.done.len(), KEPT);
+        for bad in [json!(-1), json!(1023), json!(8193), json!("4096"), json!(4096.5)] {
+            assert!(times.trace_frames(&bad).is_err());
+        }
+        times.trace_frames(&json!(2048)).unwrap();
+        for id in 1101..=3200 {
+            frame(&mut times, &mut at, id, 0., 0.);
+        }
+        let trace = times.trace();
+        let args = trace["traceEvents"].as_array().unwrap().iter()
+            .filter(|e| e["name"] == "Frame").map(|e| &e["args"]).collect::<Vec<_>>();
+        assert_eq!(args.len(), 2048);
+        for (n, arg) in args.iter().enumerate() {
+            assert_eq!(arg["frame"], 1152 + n);
+            assert_eq!(arg["tick"], (1152 + n) / 2);
+        }
+        times.trace_frames(&json!(KEPT)).unwrap();
+        assert_eq!(times.done.len(), KEPT);
+        assert_eq!(times.done.back().unwrap().id, Some(3199));
     }
 
     #[test]
@@ -399,7 +452,7 @@ mod tests {
         times.callback(step(0));
         times.begin(16.);
         let (start, end) = (step(2), step(5));
-        times.draw(start, end, None, Some(1));
+        times.draw(start, end, None, Some(1), 0);
         // Saving a picture after the draw.
         let (start, end) = (step(3), step(900));
         times.script(start, end);
@@ -489,7 +542,7 @@ mod tests {
         times.callback(step(0));
         times.begin(16.);
         let (start, end) = (step(1), step(1000));
-        times.draw(start, end, Some(Handoff { acquire: Some(1000.), ..Default::default() }), None);
+        times.draw(start, end, Some(Handoff { acquire: Some(1000.), ..Default::default() }), None, 0);
         times.returned(step(0));
         // Declined by the pacing policy.
         times.callback(step(0));

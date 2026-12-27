@@ -585,6 +585,9 @@ impl Host {
             if let Some(path) = file(&step["import"]) {
                 live.shell.import(&path);
             }
+            if let Some(count) = step.get("traceFrames") {
+                live.shell.runtime.times.trace_frames(count)?;
+            }
             if let Some(path) = file(&step["inspect"]) {
                 let mut state = live.shell.inspect();
                 state["icon"] = json!(live.icon);
