@@ -409,6 +409,13 @@ fn sheet_sprite(s:Sheet,kind:u32,center:vec3f,radius:f32,color:vec4f,age:f32,lif
 }
 // Random size of a particle around one. `Birth::size` in emission.rs draws the same.
 fn size_draw(seed:u32,spread:f32)->f32{return 1.+spread*noise3_id(seed+9u).x;}
+// The cull at one radius keeps a passing billboard from covering the
+// entire view. Reach zero opacity *before* culling, over two radii of
+// travel. This changes shading only, never the simulation or trail history.
+fn near_fade(depth:f32,radius:f32)->f32{
+    let edge=max(camera_near(),radius);
+    return smoothstep(edge,edge+max(2.*radius,.0001),depth);
+}
 fn sprite_visible(center:vec3f,radius:f32,aspect:f32,opacity:f32)->bool{
     let clip=f.clip*vec4f(center,1.);
     let margin=radius*max(1.,aspect)*2.*f.lens.x/max(f.screen.xy,vec2f(1.));
@@ -553,8 +560,8 @@ fn emit_particles(@builtin(workgroup_id) group_id:vec3u,@builtin(local_invocatio
         fade=sheet_fade(sheets.at[row-1u],relative);
         reach=sheets.at[row-1u].play.w;
     }
-    let opacity=tint_color.a*fade*sat(1.-src.response.z*f.weather.z);
     let clip=f.clip*vec4f(center,1.);
+    let opacity=tint_color.a*fade*sat(1.-src.response.z*f.weather.z)*near_fade(clip.w,radius);
     let margin=radius*reach*2.*f.lens.x/f.screen.xy;
     atomicAdd(&stats.evaluated,1u);
     var visible=clip.w>max(camera_near(),radius)&&clip.z>=0.&&clip.z<=clip.w&&
@@ -835,6 +842,9 @@ fn simulate_particles(@builtin(global_invocation_id) gid:vec3u){
     var fade=smoothstep(0.,.04,rel)*(1.-smoothstep(.66,1.,rel));
     if row>0u{fade=sheet_fade(sheets.at[row-1u],rel);}
     let shown=select(0.,1.,alive&&enabled);
+    if ribbon_segs==0u{
+        fade*=near_fade((f.clip*vec4f(pos,1.)).w,radius);
+    }
     let opacity=st.color_alpha.a*fade*sat(1.-em.accel_rain.w*f.weather.z)*shown;
     atomicAdd(&stats.evaluated,1u);
 

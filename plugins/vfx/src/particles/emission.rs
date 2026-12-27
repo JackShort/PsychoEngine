@@ -2426,6 +2426,24 @@ mod tests {
             "paused render must match bit-identically regardless of wall clock"
         );
 
+        // Move the lens straight through one puff while the trail is
+        // paused. A hard near-plane cut used to flash a screenful of smoke.
+        let i = out60.iter().position(|p| p.color[3] > 0.9).unwrap();
+        let puff = out60[i];
+        let p = vec3(puff.pos[0], puff.pos[1], puff.pos[2]);
+        let edge = near.max(puff.pos[3]);
+        for (t, opacity) in [(0., 0.), (0.25, 0.15625), (0.5, 0.5), (0.75, 0.84375), (1., 1.), (2., 1.)] {
+            let at = p + Vec3::Z * (edge + t * 2. * puff.pos[3]);
+            let mut close = frame;
+            close.clip = proj * Mat4::look_at_rh(at, p, Vec3::Y);
+            close.eye = at.extend(1.);
+            q.write_buffer(&uniform, 0, bytemuck::bytes_of(&close));
+            let image = eval(&mut sim, &run.state, 99.5, 1.);
+            assert!((image[i].color[3] - opacity * puff.color[3]).abs() < 0.001, "depth {t} {:?}", image[i]);
+        }
+        q.write_buffer(&uniform, 0, bytemuck::bytes_of(&frame));
+        assert_eq!(eval(&mut sim, &run.state, 99.5, 1.), out60);
+
         run.advance(30).unwrap();
         let out90 = eval(&mut sim, &run.state, 1.5, 1.0);
         assert_eq!(out90.len(), 60);
