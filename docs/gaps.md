@@ -4,7 +4,7 @@ Open work on the engine: requests from the games, follow-ups from finished work,
 
 - **Taking an item.** Write who has it in its first line. Delete it when the change is on `main`.
 - **Adding an item.** Say what happens, how to see it, where it is in the code, and how to check a fix.
-- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-146. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
+- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-147. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
 - **Paths.** `forest/…` is in the game project (Stillwater and Dreadnaught), not in this repository. Its `work/` folder holds generated evidence that may exist on one machine only, so each item says how to see the problem again.
 - **Size.** Small is about one file, medium is one subsystem with tests, large needs a design first.
 
@@ -17,6 +17,12 @@ Items marked *optional* have a workaround or an accepted limit.
 3. [Shadow specks and trails](#shadow-specks-and-trails-behind-moving-things) once somebody can compare them in Dreadnaught or Meridian. The drawn scenes show little more.
 
 ## Rendering
+
+### ER-146 · Codex (Heralds of Destruction) · Material passes authoring checks and prevents native pipeline creation
+
+PsychoEngine 0.2.2 at a5accf0c5. The Capital build ff6ee700c917c01c0ab4 passed validation and reached gameplay in Chrome, but native Metal rejected oe_custom_surface in the visual pipeline during specialization. Affected path in `crates/world/src/materials/shader.rs` validates isolated shaders without reproducing the override pass in `crates/render/src/shaders/global.wgsl`.
+
+Reproduced in Naga with the material stdlib, validation stubs, the ground contact film and an entry point with an override. Declare `let foot = vec2f(0.5, 1.0 - 0.267);` and read both the vector and foot.y in the surface. Original validation succeeds. process_overrides reports ExpressionAlreadyInScope on the constructor. Changing the folded local to a const restores specialization and the native flight. Check constant specialization during authoring and provide the source span and an actionable diagnostic before sealing.
 
 ### Glossy reflections
 
