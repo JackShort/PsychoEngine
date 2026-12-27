@@ -242,7 +242,7 @@ impl Lamps {
             }
             let pose = match preview {
                 Some(p) if !p.is_empty() => p.lookup(state, &source.mount.root, alpha),
-                _ => state.presentation(&source.mount.root, alpha),
+                _ => state.root_presentation(&source.mount.root, alpha),
             };
             let mut lamp = if let Some(pose) = pose {
                 let changed = if source.mount.direct {

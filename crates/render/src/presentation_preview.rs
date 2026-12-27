@@ -269,8 +269,10 @@ impl PresentationPreview {
         self.viewmodel_mat.is_none() && self.actors.is_empty()
     }
 
+    /// A light or decal reads the actor pose. Mesh and bone transforms
+    /// come from the visual pass, which has already sampled any fragments.
     pub(crate) fn lookup(&self, state: &world::State, id: &str, alpha: f32) -> Option<world::Presentation> {
-        Some(self.over(id, state.presentation(id, alpha)?))
+        Some(self.over(id, state.root_presentation(id, alpha)?))
     }
     /// The pose of an actor, moved if the preview moves it.
     pub(crate) fn over(&self, id: &str, mut pose: world::Presentation) -> world::Presentation {

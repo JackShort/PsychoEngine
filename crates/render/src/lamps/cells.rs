@@ -110,7 +110,7 @@ impl Lit {
     fn live(&self, state: &State, alpha: f32, frame: impl Fn(Cell) -> Vec3) -> Option<Radiance> {
         let Some(id) = &self.controller else { return Some(self.resting(frame(self.home))) };
         // An actor that is not there has no light either.
-        let pose = state.presentation(id, alpha).filter(|p| p.visible)?;
+        let pose = state.root_presentation(id, alpha).filter(|p| p.visible)?;
         let own = pose.light.as_ref().filter(|_| *id == self.id);
         Some(self.at(own.unwrap_or(&self.light), placement::driven(&pose, self.relative)))
     }

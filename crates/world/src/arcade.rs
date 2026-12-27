@@ -235,23 +235,38 @@ impl Shown<'_>{
         let (translation,rotation,scale)=(current.translation,current.rotation,current.scale);
         return Some(Presentation{translation,rotation,scale,visible:false,..Default::default()})
     }
-    Some(self.frame?.shown(id,current,previous,self.alpha,enabled))
+    let root=current.sample_root(previous,self.alpha,enabled);
+    Some(self.frame?.with_pieces(id,root,self.alpha))
+ }
+}
+impl Presentation{
+ fn sample_root(&self,previous:&Self,alpha:f32,enabled:bool)->Self{
+    let mut pose=self.sample(previous,alpha);
+    pose.visible&=enabled;
+    pose.pieces=None;
+    pose
  }
 }
 impl Arcade{
- fn shown(&self,id:&str,current:&Presentation,previous:&Presentation,alpha:f32,enabled:bool)->Presentation{
-    let mut pose=current.sample(previous,alpha);
-    pose.visible&=enabled;
+ fn with_pieces(&self,id:&str,mut pose:Presentation,alpha:f32)->Presentation{
     pose.pieces=self.native_states.pieces(id,alpha);
     pose
  }
 }
 impl State {
  pub fn presentation(&self,id:&str,alpha:f32)->Option<Presentation>{
+    let alpha=alpha.clamp(0.,1.);
+    let root=self.root_presentation(id,alpha)?;
+    Some(self.play.as_ref()?.with_pieces(id,root,alpha))
+ }
+ /// Sample the actor without asking its plugin to interpolate each fragment.
+ /// Attached lights and decals need only this pose. Use [Self::presentation]
+ /// to draw the model itself.
+ pub fn root_presentation(&self,id:&str,alpha:f32)->Option<Presentation>{
     let frame=self.play.as_ref()?;
     let current=frame.poses.get(id)?;
     let enabled=frame.physics.pose(id).is_none_or(|b|b.enabled);
-    Some(frame.shown(id,current,frame.previous.get(id).unwrap_or(current),alpha.clamp(0.,1.),enabled))
+    Some(current.sample_root(frame.previous.get(id).unwrap_or(current),alpha.clamp(0.,1.),enabled))
  }
  /// The same for all actors of a picture. See [`Shown`].
  pub fn shown(&self,alpha:f32)->Shown<'_>{
@@ -2511,6 +2526,35 @@ mod tests{
     assert!(restored.materials.is_empty());
     assert!(Presentation::default().materials.shares(&restored.materials));
  }
+ #[test]fn actor_root_never_requests_fracture_joints(){
+    use std::sync::{Arc,atomic::{AtomicUsize,Ordering}};
+    #[derive(Clone)] struct Count(Arc<AtomicUsize>);
+    impl crate::plugin::PluginState for Count{
+        fn as_any(&self)->&dyn std::any::Any{self}
+        fn as_any_mut(&mut self)->&mut dyn std::any::Any{self}
+        fn clone_box(&self)->Box<dyn crate::plugin::PluginState>{Box::new(self.clone())}
+        fn snapshot(&self)->Vec<u8>{vec![]}
+        fn restore(&mut self,_:&[u8])->crate::Result<()>{Ok(())}
+        fn pieces(&self,id:&str,_:f32)->Option<crate::visual::Pieces>{
+            if id=="mover"{self.0.fetch_add(1,Ordering::Relaxed);}
+            None
+        }
+    }
+    let mut run=start("return {step(f){return {actors:{mover:{translation:[f.tick,1,0]}}}}}");
+    run.advance(3).unwrap();
+    let reads=Arc::new(AtomicUsize::new(0));
+    let game=run.state.play.as_mut().unwrap();
+    game.native_states.insert("counter".into(),Box::new(Count(reads.clone())));
+    for _ in 0..16{
+        let root=run.state.root_presentation("mover",0.5).unwrap();
+        assert_eq!(root.translation,[2.5,1.,0.]);
+        assert!(root.pieces.is_none());
+    }
+    assert_eq!(reads.load(Ordering::Relaxed),0);
+    assert!(run.state.presentation("mover",0.5).is_some());
+    assert!(run.state.shown(0.5).get("mover").is_some());
+    assert_eq!(reads.load(Ordering::Relaxed),2);
+ }
  #[test]fn a_picture_shows_every_actor_as_a_search_for_it_does(){
     let mut run=start("return {step(f){return {actors:{mover:{translation:[f.tick,1,0]}}}}}");
     run.advance(3).unwrap();
@@ -2538,6 +2582,7 @@ mod tests{
         }
         for id in names.iter().chain(names.iter().rev()).chain(["n3","n3","n7","","n0"].iter()){
             let (seen,found)=(shown.get(id),run.state.presentation(id,alpha));
+            assert_eq!(run.state.root_presentation(id,alpha),found);
             if *id=="n6"{
                 let seen=seen.unwrap();
                 assert!(!seen.visible&&!found.unwrap().visible&&seen.translation[2]==6.);
