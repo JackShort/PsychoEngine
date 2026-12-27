@@ -125,6 +125,31 @@ fn tower(traits: Value) -> Town {
 }
 
 #[test]
+fn both_save_formats_restore_piece_numbers_and_reject_bad_joins() {
+    let mut t = tower(json!({}));
+    let field = Field { mode: FieldMode::Crumble, point: [94., 22., 56.], extent: [1.; 3], ..Default::default() };
+    t.with(|s, ctx| s.wrecks.submit_field(ctx, Some("house"), field)).unwrap();
+    let mut source = t.wrecks().clone();
+    let w = source.live.get_mut("house").unwrap();
+    assert!(!w.lies.is_empty());
+    w.anchors.insert(2, true);
+    w.rest_age.insert(3, 10);
+    for (version, start) in [(0, b'['), (1, b'{')] {
+        source.next_field = version;
+        let save = source.save();
+        assert_eq!(save[0], start);
+        let mut loaded = t.wrecks().clone();
+        loaded.clear();
+        loaded.load(&save).unwrap();
+        assert_eq!(loaded.save(), save);
+        let mut bad = source.clone();
+        bad.live.get_mut("house").unwrap().cut.insert(u32::MAX);
+        assert!(loaded.load(&bad.save()).is_err());
+        assert_eq!(loaded.save(), save);
+    }
+}
+
+#[test]
 fn drawing_uses_current_wrecks_in_each_snapshot_and_preserves_save_order() {
     let mut live = live::Live::default();
     let mut ordered = BTreeMap::new();

@@ -582,33 +582,33 @@ impl Wrecks {
         }
     }
     pub fn load(&mut self, bytes: &[u8]) -> Result<()> {
-        #[derive(Deserialize)]
-        #[serde(untagged)]
-        enum Saved {
-            V1(BTreeMap<String, Lent<Wreck>>, Log),
-            V2 {
-                live: BTreeMap<String, Lent<Wreck>>,
-                log: Log,
-                #[serde(default)]
-                fields: Vec<ScheduledField>,
-                #[serde(default, rename = "nextField")]
-                next_field: u32,
-                #[serde(default)]
-                unions: Option<BTreeMap<String, BTreeSet<String>>>,
-                #[serde(default)]
-                caches: BTreeMap<String, cache::CacheTrack>,
-                #[serde(default)]
-                recorders: BTreeMap<String, cache::Recorder>,
-                #[serde(default)]
-                playbacks: BTreeMap<String, cache::Playback>,
-            },
+        #[derive(Default, Deserialize)]
+        struct Saved {
+            live: BTreeMap<String, Lent<Wreck>>,
+            log: Log,
+            #[serde(default)]
+            fields: Vec<ScheduledField>,
+            #[serde(default, rename = "nextField")]
+            next_field: u32,
+            #[serde(default)]
+            unions: Option<BTreeMap<String, BTreeSet<String>>>,
+            #[serde(default)]
+            caches: BTreeMap<String, cache::CacheTrack>,
+            #[serde(default)]
+            recorders: BTreeMap<String, cache::Recorder>,
+            #[serde(default)]
+            playbacks: BTreeMap<String, cache::Playback>,
         }
-        let (live, log, fields, next_field, saved_unions, caches, recorders, playbacks) =
-            match serde_json::from_slice::<Saved>(bytes).map_err(|e| format!("breakable models: {e}"))? {
-                Saved::V1(live, log) => (live, log, Vec::new(), 0, None, BTreeMap::new(), BTreeMap::new(), BTreeMap::new()),
-                Saved::V2 { live, log, fields, next_field, unions, caches, recorders, playbacks } => {
-                    (live, log, fields, next_field, unions, caches, recorders, playbacks)
-                }
+        // Decode directly from JSON so numeric piece keys in lies, anchors and
+        // rest_age reach serde_json's map-key decoder. An untagged enum buffers
+        // them as ordinary strings before trying its alternatives.
+        let bad = |e| format!("breakable models: {e}");
+        let Saved { live, log, fields, next_field, unions: saved_unions, caches, recorders, playbacks } =
+            if bytes.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'[') {
+                let (live, log) = serde_json::from_slice(bytes).map_err(bad)?;
+                Saved { live, log, ..Default::default() }
+            } else {
+                serde_json::from_slice(bytes).map_err(bad)?
             };
         for (id, w) in &live {
             let t = &self.defs.get(id).ok_or_else(|| format!("{id} does not break in this scene"))?.table;
