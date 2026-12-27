@@ -566,6 +566,12 @@ function command(c,list){
       break
     case 'cursor':{
       const mode=d.mode==='default'?cursorDefault:d.mode
+      if(d.untilRelease!==undefined){
+        if(mode!=='captured'||d.persist||!Number.isInteger(d.untilRelease)||d.untilRelease<0||d.untilRelease>4){
+          sample(errors,'Expected temporary mouse capture with button 0 through 4',24)
+        }else if(inGame())cursor.drag(d.untilRelease)
+        break
+      }
       const leavingLock=cursor.locked&&mode!=='captured'
       if(!cursor.set(mode)){sample(errors,'Expected visible, hidden, captured or default cursor',24);break}
       if(leavingLock)resetInput()
@@ -761,10 +767,17 @@ function actions(){
   // mouse events also include every button in a chord. Never route the
   // frozen screen position into the active UI under the cursor.
   document.addEventListener('mousemove',e=>{
-    if(cursor.locked&&inGame()&&controls.look)look(e)
+    if(!cursor.locked||!inGame())return
+    const drag=cursor.dragBy(e.movementX,e.movementY)
+    if(drag)route({type:'pointermove',device:'mouse',...drag,...pointerFlags(e)})
+    else if(controls.look)look(e)
   })
   for(const name of ['mousedown','mouseup'])document.addEventListener(name,e=>{
     if(!cursor.locked||!inGame())return
+    if(name==='mouseup'){
+      const up=cursor.endDrag(e.button)
+      if(up){route({type:'pointerup',device:'mouse',...up,...pointerFlags(e)});return}
+    }
     if(name==='mousedown'){
       sound()
       if(lastTickTimeMs!==null)rules?.setSubtick?.(Math.max(0,Math.min(0.999,((e.timeStamp||now())-lastTickTimeMs)/(1000/60))))
@@ -776,6 +789,7 @@ function actions(){
   function point(e){
      const {clientX:x,clientY:y,button,pointerType:device,type}=e
      if(device==='mouse'&&cursor.locked)return
+     cursor.press(e)
      let clicks
      if(type==='pointerdown'){
        if(bindingState.listening&&device==='mouse'&&(e.shiftKey||systemKey(e))){

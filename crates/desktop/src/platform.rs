@@ -77,6 +77,14 @@ impl Mods {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Drag {
+    id: i64,
+    button: i64,
+    at: [f64; 2],
+    mods: Mods,
+}
+
 /// What the page asks of pointer lock, on a window.
 pub struct Cursor {
     // Scripted input owns a virtual pointer. A real grab on macOS can
@@ -87,10 +95,12 @@ pub struct Cursor {
     pub locked: bool,
     error: Option<String>,
     attempts: u32,
+    held: Option<Drag>,
+    restore: Option<String>,
 }
 impl Cursor {
     fn new(window: Option<Arc<Window>>) -> Self {
-        Self { window, mode: "visible".into(), active: false, locked: false, error: None, attempts: 0 }
+        Self { window, mode: "visible".into(), active: false, locked: false, error: None, attempts: 0, held: None, restore: None }
     }
     fn read(&self) -> Value {
         let actual = if self.locked { "captured" } else if self.active && self.mode != "visible" { "hidden" } else { "visible" };
@@ -104,10 +114,54 @@ impl Cursor {
             self.locked = false;
         }
     }
+    fn observe(&mut self, kind: &str, button: i64, id: i64, at: [f64; 2], mods: Mods) {
+        if !self.locked {
+            if kind == "pointerdown" {
+                self.held = Some(Drag { button, id, at, mods });
+            } else if let Some(held) = &mut self.held {
+                if held.id == id {
+                    if kind == "pointermove" {
+                        held.at = at;
+                    } else if matches!(kind, "pointerup" | "pointercancel") {
+                        self.held = None;
+                    }
+                }
+            }
+        }
+    }
+    // A viewport can request an unbounded drag from UI feedback. A tap
+    // released before that feedback arrives cannot start a grab.
+    fn drag(&mut self, button: i64) {
+        if !self.active || self.mode == "captured" || !self.held.is_some_and(|held| held.button == button) {
+            return;
+        }
+        let mode = self.mode.clone();
+        self.set("captured");
+        if self.locked {
+            self.restore = Some(mode);
+        } else {
+            self.set(&mode);
+        }
+    }
+    fn drag_by(&mut self, dx: f64, dy: f64) -> Option<Drag> {
+        self.restore.as_ref()?;
+        let held = self.held.as_mut()?;
+        held.at[0] += dx;
+        held.at[1] += dy;
+        Some(*held)
+    }
+    fn end_drag(&mut self, button: i64) -> Option<Drag> {
+        let held = self.held.filter(|held| held.button == button)?;
+        let mode = self.restore.take()?;
+        self.held = None;
+        self.set(&mode);
+        Some(held)
+    }
     fn set(&mut self, mode: &str) -> bool {
         if !["visible", "hidden", "captured"].contains(&mode) {
             return false;
         }
+        self.restore = None;
         if mode != self.mode {
             if self.mode == "captured" {
                 self.unlock();
@@ -119,6 +173,10 @@ impl Cursor {
         true
     }
     pub fn release(&mut self) {
+        self.held = None;
+        if let Some(mode) = self.restore.take() {
+            self.mode = mode;
+        }
         self.unlock();
         if let (Some(window), true) = (&self.window, self.active) {
             window.set_cursor_visible(true);
@@ -173,6 +231,41 @@ fn scripted_capture_tracks_focus_without_grabbing_the_desktop() {
     assert_eq!(cursor.attempts, 2);
     cursor.release();
     assert_eq!(cursor.read()["actual"], "visible");
+}
+
+#[test]
+fn viewport_drag_tracks_virtual_position_until_its_own_release() {
+    let mut c = Cursor::new(None);
+    c.sync(true);
+    let press = |c: &mut Cursor| c.observe("pointerdown", 2, 7, [34., 18.], Mods::default());
+    press(&mut c);
+    c.observe("pointerup", 2, 7, [34., 18.], Mods::default());
+    c.drag(2);
+    assert!(!c.locked);
+    c.set("hidden");
+    press(&mut c);
+    c.observe("pointermove", -1, 7, [40., 29.], Mods::default());
+    c.drag(1);
+    assert!(!c.locked);
+    c.drag(2);
+    assert!(c.locked);
+    assert_eq!(c.drag_by(-700., 35.).unwrap().at, [-660., 64.]);
+    assert!(c.end_drag(1).is_none());
+    let end = c.end_drag(2).unwrap();
+    assert_eq!(end.at, [-660., 64.]);
+    assert_eq!(end.id, 7);
+    assert_eq!(c.read()["actual"], "hidden");
+    press(&mut c);
+    c.drag(2);
+    c.sync(false);
+    c.sync(true);
+    assert!(!c.locked);
+    assert_eq!(c.read()["actual"], "hidden");
+    c.set("captured");
+    assert!(c.locked);
+    assert!(c.drag_by(2., 1.).is_none());
+    assert!(c.end_drag(2).is_none());
+    assert!(c.locked);
 }
 
 #[test]
@@ -1014,6 +1107,17 @@ impl Platform {
             "cursor" => {
                 let wanted = d["mode"].as_str().unwrap_or_default();
                 let mode = if wanted == "default" { self.cursor_default.clone() } else { wanted.to_string() };
+                if let Some(hold) = d.get("untilRelease") {
+                    match hold.as_i64() {
+                        Some(button @ 0..=4) if mode == "captured" && d["persist"] != true => {
+                            if self.in_game() {
+                                self.cursor.drag(button);
+                            }
+                        }
+                        _ => self.note("Expected temporary mouse capture with button 0 through 4"),
+                    }
+                    return;
+                }
                 let leaving = self.cursor.locked && mode != "captured";
                 if !self.cursor.set(&mode) {
                     self.note("Expected visible, hidden, captured or default cursor");
@@ -1531,9 +1635,14 @@ impl Platform {
     }
     /// Relative mouse motion from the device, used while the pointer is held.
     pub fn motion(&mut self, dx: f64, dy: f64) {
-        if self.cursor.locked && self.in_game() && self.input.controls.look {
+        if self.cursor.locked && self.in_game() {
             self.screen.used(std::time::Instant::now(), false);
-            self.input.look(dx, dy, Motion::Captured, true);
+            if let Some(d) = self.cursor.drag_by(dx, dy) {
+                self.route(d.mods.pointer(json!({"type":"pointermove","device":"mouse","id":d.id,
+                    "button":d.button,"x":d.at[0],"y":d.at[1]})));
+            } else if self.input.controls.look {
+                self.input.look(dx, dy, Motion::Captured, true);
+            }
         }
     }
     /// Whether an interactive part of the game's interface is at this point.
@@ -1551,6 +1660,17 @@ impl Platform {
         if self.listening() && kind == "pointerdown" && device == "mouse" && held.count() > 0 {
             self.capture_key(&format!("Mouse{button}"), true, mods);
             return;
+        }
+        if device == "mouse" {
+            self.cursor.observe(kind, button, id, [x, y], mods);
+            if kind == "pointerup" {
+                if let Some(d) = self.cursor.end_drag(button) {
+                    self.last_pointer = Some([x, y]);
+                    self.route(mods.pointer(json!({"type":"pointerup","device":"mouse","id":d.id,
+                        "button":d.button,"x":d.at[0],"y":d.at[1]})));
+                    return;
+                }
+            }
         }
         if device == "mouse" && self.cursor.locked {
             // Never route the frozen screen position into the UI under it.
