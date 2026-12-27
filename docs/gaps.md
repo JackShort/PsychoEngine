@@ -4,7 +4,7 @@ Open work on the engine: requests from the games, follow-ups from finished work,
 
 - **Taking an item.** Write who has it in its first line. Delete it when the change is on `main`.
 - **Adding an item.** Say what happens, how to see it, where it is in the code, and how to check a fix.
-- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-116. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
+- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-117. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
 - **Paths.** `forest/…` is in the game project (Stillwater and Dreadnaught), not in this repository. Its `work/` folder holds generated evidence that may exist on one machine only, so each item says how to see the problem again.
 - **Size.** Small is about one file, medium is one subsystem with tests, large needs a design first.
 
@@ -97,6 +97,10 @@ Items marked *optional* have a workaround or an accepted limit.
 **Wide shot, 27 Dec.** The compact geometry setting now applies to whole models and limits bounce geometry to one proxy per piece. Geometry feedback reuses a bounded membership index. The audio occlusion query reuses unchanged static bounds across small edits. At the same 1280×800 and 0.75 scale the 50-walker check reached 79.00 FPS in the native window (wide 73.18) and 66.59 in visible Chrome (wide 59.21). The offscreen Chrome wide shot measured 61.09. The visible browser still misses the per-shot gate. Verify 138 visual tests, 40 refinement tests and 38 audio/physics tests. Recheck the wide shot and both players with 100 attacking infantry and a moving camera through a collapsing district before closing.
 
 **March and battle, 27 Dec, 497b59631.** The 50-walker cycle now clears 60 in every shot (79.38 native, 68.51 visible Chromium 151, lowest shots 73.53 and 60.71). Add 100 shooting Coalition defenders to the same streets. Native reached 72.29 but a late frame in the browser could exhaust both predicted ticks. The renderer discarded pending work, duplicated it and had to catch up on subsequent frames (23.27 FPS wide, 28.4 ms in simulation per frame). Local changes in crates/render/src/visual_lists.rs retain compact prop rows. In web_ticks.rs and web/runtime.mjs a third queued step and bounded wait for valid predictions brought this run to 63.84 FPS (lowest shot 61.29, p95 interval 20.18 ms). A 3,900-tick replay and separate control changes matched serial state. Repeat on both backends with a continuous camera flight before closing.
+
+### ER-116 · Smoke disappears at the near edge of a camera flight · Owner: Codex (Meridian)
+
+*Investigating.* In the 0.2.2 player based on e77e122da, fly the Washington camera through the rocket barrage. Capture 92 consecutive frames at 60 Hz from tick 1422, particularly frames 17–26 over the snow-covered roof. Foreground exhaust suddenly appears and vanishes as the camera passes through it. In plugins/vfx/shaders/emission.wgsl, procedural and simulated billboards are culled outright when their centre depth reaches their radius. The cutoff is confirmed in the shader. Check whether tapering opacity on the approaching side resolves the recorded flash, leave ordinary distant smoke unchanged, and check the result in both players. Keeping the camera out of trails avoids the symptom but limits this flight.
 
 ## Streaming and materials
 
