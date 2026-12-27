@@ -124,7 +124,7 @@ impl<'a> Projection<'a> {
         let (mut high, mut step) = if clear { (false, 0) } else { (high, step) };
         let (mut request, mut finer) = (None, None);
         if let Some(detail) = &model.detail {
-            let compact = if view.compact { 1.23 * env.model_bias } else { 1. };
+            let compact = model_threshold(view, env.model_bias);
             let limit = detail.threshold * compact;
             let near = visible && px >= limit * 0.65;
             request = (near && loaded.is_none()).then_some(detail.page);
@@ -281,7 +281,7 @@ impl Prop {
     }
     fn now<'a>(&self, env: &Env<'a>, visible: bool, px: f32, shadow: bool) -> Now<'a> {
         Now {
-            view: env.sight.first(), sight: Some(env.sight), visible, shadow_only: self.shadow_only, px,
+            view: env.sight.first(), sight: Some(env.sight), visible, shadow_only: self.shadow_only, px, diameter: self.radius * 2.,
             cascades: [self.casts; CASCADES], shadow,
             section_mask: u32::MAX, rigged: false, dynamic: false, moved: self.moved, broken: false,
             rests: true, traced_active: self.traced, broken_traced: false,
@@ -331,6 +331,7 @@ pub(super) struct Now<'a> {
     shadow_only: bool,
     /// Its size on screen in pixels.
     pub px: f32,
+    diameter: f32,
     cascades: [bool; CASCADES],
     shadow: bool,
     pub section_mask: u32,
@@ -344,7 +345,38 @@ pub(super) struct Now<'a> {
     pub traced_active: bool,
     pub broken_traced: bool,
 }
+/// Authored conventional shadow geometry at the light's sampling density.
+/// The camera's choice is an upper bound. Use the part's diameter, never an
+/// individual wheel or hand: all sections of the model change together.
+fn sun_range(
+    model: &Model, piece: usize, camera_step: u8, pixels: f32,
+    base: Option<u32>, loaded: Option<u32>, camera_count: u32,
+) -> Option<(u32, u32, bool)> {
+    let detail = model.detail.as_ref()?;
+    if !pixels.is_finite() || pixels <= 0. {
+        return None;
+    }
+    let coarse = pixels < detail.threshold;
+    let (start, count) = if coarse {
+        let p = &model.pieces[piece];
+        (base? + p.first, p.count)
+    } else {
+        let step = model.step(pixels, u8::MAX);
+        if step <= camera_step {
+            return None;
+        }
+        let [first, n] = model.range(step, piece);
+        (loaded? + first, n)
+    };
+    // Never remove a caster because a section lacks a simpler mesh.
+    (count > 0 && count < camera_count).then_some((start, count, coarse))
+}
+
 const PAD: f32 = 0.02;
+
+fn model_threshold(view: &View, bias: f32) -> f32 {
+    if view.compact { 1.23 * bias } else { 1. }
+}
 impl Now<'_> {
     /// Whether a piece belongs to a section that is not shown.
     pub fn hides(&self, i: usize) -> bool {
@@ -967,6 +999,7 @@ impl Lists {
                 visible: projection.visible,
                 shadow_only: part.shadow_only,
                 px: projection.px,
+                diameter: bounds.radius() * 2.,
                 cascades: [part.casts; CASCADES],
                 shadow: part.casts && (env.sun.is_none() || self.keys.is_some()),
                 section_mask: part.section_mask,
@@ -1205,6 +1238,7 @@ impl Lists {
             visible,
             shadow_only: part.shadow_only,
             px,
+            diameter: 2. * r,
             cascades,
             shadow,
             section_mask,
@@ -1638,11 +1672,11 @@ impl Lists {
                     || custom_masked_prog
                     || has_wpo;
                 // Differs between a cascade where plants sway and a calm one.
-                let attribution = |piece_dynamic: bool, wind_moving: bool| {
+                let attribution = |piece_dynamic: bool, wind_moving: bool, coarse: bool| {
                     use crate::shadow_attribution::{
                         BoundsAabb, CasterBucket, CasterLod, CasterReasons,
                     };
-                    let lod = if part.high {
+                    let lod = if part.high && !coarse {
                         CasterLod::Fine
                     } else if cut.is_some() {
                         CasterLod::Cut
@@ -1698,6 +1732,12 @@ impl Lists {
                 let mut static_mask = 0u8;
                 let mut dynamic_mask = 0u8;
                 let piece_dist = bc.distance_squared(now.view.eye);
+                // A cluster cut, alpha-tested silhouette or vertex deformation
+                // must use the geometry and bindings chosen for this frame.
+                let can_reduce = part.high && cut.is_none() && !made.masked && !shadow_masked
+                    && !has_wpo && !custom_masked_prog && !has_pres_sim && morph == 0
+                    && !made.clear && !made.foliage && !made.strand && !made.wind
+                    && !part.cluster_jobs.get(i).is_some_and(Option::is_some);
                 for (k, &hit) in piece_cascades.iter().enumerate() {
                     if !hit {
                         continue;
@@ -1725,7 +1765,24 @@ impl Lists {
                         let turn = if cut.is_some() { env.turn.wrapping_mul(0xd6e8_feb8_6659_fd93) } else { 0 };
                         sun_stamps[calm as usize] = (stamp ^ id_mix ^ turn).max(1);
                     }
-                    let sun_stamp = sun_stamps[calm as usize];
+                    let mut sun_stamp = sun_stamps[calm as usize];
+                    let (mut start, mut count, mut coarse) = (start, count, false);
+                    if can_reduce && frustum.caster_texels_per_m > 0.
+                        && let Some(range) = sun_range(
+                            model, i, part.step,
+                            now.diameter * frustum.caster_texels_per_m / model_threshold(now.view, env.model_bias),
+                            gpu.base, gpu.loaded, count,
+                        )
+                    {
+                        use std::hash::Hasher;
+                        (start, count, coarse) = range;
+                        // Continue the same depth hash as the camera with the
+                        // submitted range. The placement key is unchanged.
+                        let mut hash = samples::Fold::after(made.place);
+                        hash.write_u32(start);
+                        hash.write_u32(count);
+                        sun_stamp = (compute_stamp(hash.finish(), false) ^ id_mix).max(1);
+                    }
                     let item = Pending {
                         start,
                         count,
@@ -1758,7 +1815,7 @@ impl Lists {
                             self.sun.non_wind_dynamic_hash[k] = self.sun.non_wind_dynamic_hash[k].wrapping_add(spread(sun_stamp));
                         }
                         if env.attributes {
-                            let (lod, bucket, reasons, instance_key, bounds) = attribution(true, wind_moving);
+                            let (lod, bucket, reasons, instance_key, bounds) = attribution(true, wind_moving, coarse);
                             self.sun_dynamic_attr[k].push(crate::shadow_attribution::RawCasterSubmission {
                                 cascade: k,
                                 source: crate::shadow_attribution::CasterSource::Visual,
@@ -1788,7 +1845,7 @@ impl Lists {
                         }
                         self.sun.static_count[k] += 1;
                         if env.attributes {
-                            let (lod, bucket, reasons, instance_key, bounds) = attribution(false, wind_moving);
+                            let (lod, bucket, reasons, instance_key, bounds) = attribution(false, wind_moving, coarse);
                             self.sun_static_attr[k].push(crate::shadow_attribution::RawCasterSubmission {
                                 cascade: k,
                                 source: crate::shadow_attribution::CasterSource::Visual,
@@ -2267,6 +2324,77 @@ mod tests {
             }
             assert_eq!(everything(&fast), everything(&slow), "frame {frame}");
         }
+    }
+
+    #[test]
+    fn distant_sun_keeps_camera_and_near_ranges_and_hashes_the_actual_mesh() {
+        let p = project(json!([{"id":"post","name":"Post","components":{"Visual":{"kind":"model","asset":"prop"}}}]));
+        let (mut m, mut g) = (Manifest::default(), Stream::default());
+        triangle(&mut m, &mut g, "prop");
+        m.visuals.slots = vec![0];
+        let model = &mut m.visuals.models[0];
+        model.detail = Some(Detail { page: 32, threshold: 18., ranges: vec![[0, 12]] });
+        model.steps.push(Step { below: 65., ranges: vec![[12, 6]] });
+        m.pages.push(art::scene::Page { id: 32, visual_vertices: 6, visual_indices: 18, ..Default::default() });
+        let mut plan = Planner::new(&p, &m, &mut g).unwrap();
+        plan.models[0].loaded = Some(30);
+        let eye = camera();
+        let mut hashes = Vec::new();
+        for frame in 0..6 {
+            // One live coarse layer, one intermediate layer, the rest at camera detail.
+            let on = matches!(frame, 1..=4);
+            if frame == 3 {
+                plan.models[0].loaded = Some(60);
+            }
+            let mut layers = [Frustum::from_clip(eye.clip); CASCADES];
+            if on {
+                layers[2].caster_texels_per_m = 10.;
+                layers[3].caster_texels_per_m = 1.;
+            }
+            plan.sun_frustums = Some(layers);
+            with_threads(1, || plan.extract(&m.visuals, &eye, frame as f32 / 60., frame == 0, false,
+                0, None, |_| unreachable!()));
+            assert!(plan.roots[0].parts[0].high);
+            let start = if frame >= 3 { 60 } else { 30 };
+            for k in 0..CASCADES {
+                let item = &plan.sun_static[k].pending[0];
+                let want = match (on, k) {
+                    (true, 2) => (start + 12, 6),
+                    (true, 3) => (0, 3),
+                    _ => (start, 12),
+                };
+                assert_eq!((item.start, item.count), want, "frame {frame}, layer {k}");
+            }
+            hashes.push(plan.sun_static_hash);
+        }
+        assert_eq!(hashes[0][0], hashes[1][0]);
+        assert_ne!(hashes[0][2], hashes[1][2]);
+        assert_ne!(hashes[0][3], hashes[1][3]);
+        assert_eq!(hashes[1], hashes[2]);
+        assert_ne!(hashes[2][2], hashes[3][2]);
+        assert_eq!(hashes[2][3], hashes[3][3]);
+        assert_eq!(hashes[3], hashes[4]);
+        assert_ne!(hashes[4][3], hashes[5][3]);
+    }
+
+    #[test]
+    fn sun_ranges_never_upgrade_the_camera_or_erase_a_piece() {
+        let (mut m, mut g) = (Manifest::default(), Stream::default());
+        triangle(&mut m, &mut g, "prop");
+        let model = &mut m.visuals.models[0];
+        model.detail = Some(Detail { page: 32, threshold: 18., ranges: vec![[0, 12]] });
+        model.steps.push(Step { below: 65., ranges: vec![[12, 6]] });
+        let choose = |px, step, count| sun_range(model, 0, step, px, Some(17), Some(32), count);
+        assert_eq!(choose(90., 1, 6), None);
+        assert_eq!(choose(64., 1, 6), None);
+        assert_eq!(choose(64., 0, 12), Some((44, 6, false)));
+        assert_eq!(choose(10., 1, 6), Some((17, 3, true)));
+        assert_eq!(choose(10., 1, 3), None);
+        assert_eq!(choose(f32::NAN, 0, 12), None);
+        model.pieces[0].count = 0;
+        assert_eq!(sun_range(model, 0, 0, 8., Some(17), Some(32), 12), None);
+        model.steps[0].ranges[0][1] = 0;
+        assert_eq!(sun_range(model, 0, 0, 48., Some(17), Some(32), 12), None);
     }
 
     #[test]

@@ -124,6 +124,7 @@ pub struct Overrides {
     pub shadow_cascades: Option<bool>,
     /// Independently choose the 1,024 m sun layer when distant shadows are active.
     pub outer_sun_cascade: Option<bool>,
+    pub distant_caster_lod: Option<bool>,
     pub refraction: Option<bool>,
     pub decals: Option<bool>,
     pub subsurface: Option<bool>,
@@ -169,6 +170,8 @@ pub struct Quality {
     /// Fade start and end in metres, largest footprint in internal pixels.
     pub occlusion_range: [f32; 4],
     pub cascades: crate::cascades::Plan,
+    /// Match conventional mesh detail to distant sun texels during play.
+    pub distant_caster_lod: bool,
     /// Scene taps per pixel of rough glass, smallest thickness in metres, how
     /// far half of the light may spread as a fraction of the frame height,
     /// largest thickness.
@@ -305,6 +308,7 @@ impl Quality {
         }
         cascades.detail = features & SUN_DETAIL != 0;
         Self {
+            distant_caster_lod: !offline && cascades.distant > 0 && request.distant_caster_lod == Some(true),
             cascades,
             features,
             anti_aliasing: if offline { AntiAliasing::Off } else { AntiAliasing::Tsr },
@@ -380,6 +384,8 @@ impl Quality {
             "localShadowMaps":{"enabled":self.has(LOCAL_MAPS),"appliesTo":"lights with shadow map; proxies when off"},
             "lightProfiles":{"enabled":self.has(LIGHT_PROFILES),"taps":if self.has(LIGHT_PROFILES){1}else{0},
                 "appliesTo":"spot lights with a photometric or projected profile; the plain cone when off"},
+            "distantCasterLod":{"enabled":self.distant_caster_lod,
+                "appliesTo":"opaque conventional geometry on distant sun layers during play"},
             "sunDetail":{"enabled":self.has(SUN_DETAIL),"widthM":crate::cascades::DETAIL_WIDTH,
                 "appliesTo":"sunlit surfaces near the camera, inside the detail cascade; the near cascade when off"},
             "visBuffer":{"enabled":self.has(VIS_BUFFER),"method":"lock-free reverse-z compute visibility buffer",

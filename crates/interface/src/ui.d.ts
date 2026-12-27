@@ -41,6 +41,7 @@ interface GraphicsSettingsState {
   motionBlur: ToggleSetting
   depthOfField: ToggleSetting
   outerSunCascade: ToggleSetting
+  distantCasterLod: ToggleSetting
   tsrSharpening: ToggleSetting
   customized: boolean
 }
@@ -55,6 +56,7 @@ interface GraphicsSettingsPatch {
   motionBlur?: ToggleSetting | boolean
   depthOfField?: ToggleSetting | boolean
   outerSunCascade?: ToggleSetting | boolean
+  distantCasterLod?: ToggleSetting | boolean
   tsrSharpening?: ToggleSetting | boolean
   reset?: boolean
 }

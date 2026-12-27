@@ -534,6 +534,7 @@ export function installStudio() {
       ['motionBlur', 'Motion blur', () => ['auto', 'off', 'on']],
       ['depthOfField', 'Depth of field', () => ['auto', 'off', 'on']],
       ['outerSunCascade', 'Outer sun cascade', () => ['auto', 'off', 'on']],
+      ['distantCasterLod', 'Distant shadow mesh detail', () => ['auto', 'off', 'on']],
       ['tsrSharpening', 'TSR sharpen', () => ['auto', 'off', 'on']],
     ]
     for (const [key, label] of GFX_CONTROLS) {

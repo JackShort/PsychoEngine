@@ -47,6 +47,8 @@ pub struct Frustum {
     /// sets it, because there they sway by less than a texel or little more,
     /// and its depth can then be kept.
     pub calm: bool,
+    /// Zero follows the camera. Positive only on requested live distant sun layers.
+    pub(crate) caster_texels_per_m: f32,
     pub gather: Gather,
     /// The frame that gathered the still casters of the kept depth. It counts from one.
     pub kept: u32,
@@ -65,6 +67,7 @@ impl Frustum {
             ),
             active: true,
             calm: false,
+            caster_texels_per_m: 0.,
             gather: Gather::All,
             kept: 0,
         }

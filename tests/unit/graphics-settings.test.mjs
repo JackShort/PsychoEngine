@@ -237,6 +237,18 @@ test('live displayControl applies session-scoped settings without polluting loca
   assert.match(saved.get('game.renderer.graphics'), /"shadows":"low"/)
 })
 
+test('distant caster detail round-trips without changing the shadow profile', () => {
+  const g = new GraphicsSettings()
+  assert.equal(g.model().distantCasterLod, 'auto')
+  g.applyPatch({distantCasterLod:true})
+  assert.deepEqual(JSON.parse(g.toStored()), {distantCasterLod:'on'})
+  assert.deepEqual(GraphicsSettings.fromStored(g.toStored()).compile().shading, {distantCasterLod:true})
+  g.applyPatch({distantCasterLod:'off'})
+  assert.equal(g.compile({distantCasterLod:true}).shading.distantCasterLod, false)
+  g.applyPatch({reset:true})
+  assert.equal(g.compile().shading, null)
+})
+
 test('the outer sun cascade is optional across storage, relief and reset', () => {
   const g = new GraphicsSettings()
   assert.equal(g.model().outerSunCascade, 'auto')

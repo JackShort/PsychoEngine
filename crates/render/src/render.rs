@@ -2546,7 +2546,14 @@ pub fn draw_beside(&mut self,game:&Game,options:&str,meanwhile:&mut dyn FnMut())
       // From one, so that what never moved is older than any depth.
       let look=self.frames.wrapping_add(1).max(1);
       frustum_plan.bind(&mut f,shadows);
-      let frustums=frustum_plan.frustums;
+      let mut frustums=frustum_plan.frustums;
+      if quality.distant_caster_lod{
+          for (layer,frustum) in frustums[2..2+crate::cascades::DISTANT].iter_mut().enumerate(){
+              if frustum.active{
+                  frustum.caster_texels_per_m=r.distant.image.width as f32/crate::cascades::Plan::width(layer);
+              }
+          }
+      }
       // A path traced picture follows the rays through the smoke itself.
       r.haze.view=(!skip_maps).then(||crate::haze_shadow::View::new(center,sun_position,eye.distance(focus),r.haze.side));
       let haze_view=r.haze.view.map(|v|v.frustum);
