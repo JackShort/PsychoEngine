@@ -264,7 +264,15 @@ fn apart<'a>(old:&'a [Radiance],now:&'a [Radiance],same:impl Fn(&Radiance,&Radia
         else if index&&l.pos_radius[0].is_finite(){
             let all=strips.get_or_insert_with(||{
                 let mut all=LampStrips::new(old.len());
-                for o in old{all.push(o.pos_radius[0]);}
+                // A shared dispatch list can contain hundreds of identical
+                // blank slots. Keep their original indices for the near-row
+                // test, but only the first copy can win a fallback search.
+                for o in old{
+                    let x=o.pos_radius[0];
+                    let prev=all.last[LampStrips::key(x)as usize];
+                    if prev!=usize::MAX&&*o==old[prev]{all.prior.push(usize::MAX);}
+                    else{all.push(x);}
+                }
                 all
             });
             // Both equality and alike require positions within 5 cm. The
@@ -317,17 +325,29 @@ fn bright_positions(hot:&mut Vec<Vec4>,lights:&[Radiance],changed:&[&Radiance]){
 // flicker cannot repeatedly jump ahead of the rest of the scene.
 const FLASH_STEP:f32=96.;
 fn wake_lamps(field:&mut field::Field,lamps:&[&Radiance],leaving:usize){
-    let mut done:Vec<(Vec4,u8)>=vec![];
+    // Pair only nearby lamps. Use metre-wide strips for this half-metre
+    // test so a rounded distance at a strip boundary cannot lose a pair.
+    // The unindexed path handles small lists and nonfinite inputs.
+    let strips=(lamps.len()>=32&&lamps.iter().all(|l|l.pos_radius[0].is_finite())).then(||{
+        let mut index=LampStrips::new(lamps.len());
+        for l in lamps{index.push(0.5*l.pos_radius[0]);}
+        index
+    });
+    let mut done=Vec::with_capacity(lamps.len());
     let strength=|l:&Radiance|{let c=Vec4::from_array(l.color_watts);c.truncate()*c.w};
     for (i,lamp) in lamps.iter().enumerate(){
         let src=Vec4::from_array(lamp.pos_radius);
         let power=strength(lamp);
         let mut flash=power.max_element()>=FLASH_STEP;
         let mut samples=field::CHANGED;
-        for (k,l) in lamps.iter().enumerate(){
-            if k==i{continue}
-            let d=src.distance_squared(Vec4::from_array(l.pos_radius));
-            if d>0.25{continue}
+        let mut previous=u8::MAX;
+        let mut visit=|k:usize|{
+            if k==i{return false}
+            let l=lamps[k];
+            let p=Vec4::from_array(l.pos_radius);
+            if k<i&&src==p{previous=previous.min(done[k]);}
+            let d=src.distance_squared(p);
+            if d>0.25{return false}
             let fade=d<0.0025&&same_light(l,lamp,LAMP_FADE);
             if fade{samples=field::DRIFT;}
             // Ordinary flame sway still wakes the grid. Reserve the urgent
@@ -338,12 +358,18 @@ fn wake_lamps(field:&mut field::Field,lamps:&[&Radiance],leaving:usize){
                 &&(power-strength(l)).abs().max_element()<FLASH_STEP{
                 flash=false;
             }
-            if !flash&&fade{break}
-        }
+            !flash&&samples==field::DRIFT&&previous<=samples
+        };
+        if let Some(index)=&strips{
+            let b=LampStrips::key(0.5*src.x);
+            for strip in [b,b.wrapping_sub(1),b.wrapping_add(1)]{
+                if index.strip(strip).any(&mut visit){break}
+            }
+        }else{(0..lamps.len()).any(visit);}
         if flash{field.flash(src.truncate());}
         // A lamp that fades is here as it was and as it is. Its probes wake once.
-        if done.iter().any(|(at,least)|*at==src&&*least<=samples){continue}
-        done.push((src,samples));
+        done.push(samples);
+        if previous<=samples{continue}
         let p=src.truncate();
         for (k,bounce) in LAMP_BOUNCE.into_iter().enumerate(){field.wake(k,p,p,src.w+bounce,samples)}
     }
@@ -1483,6 +1509,31 @@ impl Transport{
         if !expected.contains(&p){expected.push(p);}
     }
     assert_eq!(hot,expected);
+ }
+ #[test]fn lamp_strip_boundaries_keep_immediate_flash_and_fade_order(){
+    let src=|x,watts|Radiance{pos_radius:[x,1.,0.,5.],color_watts:[1.,0.2,0.1,watts],..Default::default()};
+    // Rounding makes the first and fourth positions differ by 0.5.
+    let a=[src(0.49999997,140.),src(-0.05,201.),src(2.,150.),src(1.,148.),
+        src(-0.04,198.),src(2.,143.),src(2.,143.),src(-4.,240.)];
+    let mut b=a.to_vec();
+    b.extend((0..130).map(|i|src(1024.+i as f32*256.,140.)));
+    let [mut small,mut packed]=[0;2].map(|_|field::Field::new(true));
+    for (f,v) in [(&mut small,&a[..]),(&mut packed,&b[..])]{
+        f.follow(Vec3::ZERO);
+        f.samples.fill(48);
+        wake_lamps(f,&v.iter().collect::<Vec<_>>(),3);
+    }
+    assert_eq!((small.woken,&small.samples),(packed.woken,&packed.samples));
+    for i in 0..12{
+        for f in [&mut small,&mut packed]{f.follow(Vec3::ZERO);f.schedule(i,9,false,&[]);}
+        assert_eq!((&small.list,&small.samples),(&packed.list,&packed.samples));
+    }
+    let old=vec![Radiance::default();256];
+    let now=[src(30.,50.),Radiance::default()];
+    assert_eq!(apart(&old,&now,alike).1,[None,Some(1)]);
+    let now=[src(30.,50.);256];
+    let mut more=now.to_vec();more.push(Radiance::default());
+    assert_eq!(apart(&old,&more,alike).1[256],Some(0));
  }
  #[test]fn a_moved_lamp_wakes_both_places_and_a_new_order_none(){
     let source=|x|Radiance{pos_radius:[x,1.,0.,6.],color_watts:[1.;4],..Default::default()};

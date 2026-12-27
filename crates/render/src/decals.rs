@@ -198,7 +198,41 @@ impl Columns {
         &self.words[start..start + count]
     }
 }
+/// Local projection is immutable while a footprint fades or a scar moves
+/// with a mesh. A serial only selects a cache slot. Compare the whole input
+/// bit-for-bit so restores, recycled serials and edited transforms are safe.
+struct Projection {
+    position: [u32; 3],
+    rotation: [u32; 4],
+    size: [u32; 3],
+    local: Mat4,
+    inverse: Mat4,
+}
+impl Projection {
+    fn local(d: &world::RuntimeDecal) -> Mat4 {
+        let q = Quat::from_array(d.rotation);
+        let q = if q.is_finite() && q.length_squared() > 1e-8 { q.normalize() } else { Quat::IDENTITY };
+        Mat4::from_scale_rotation_translation(
+            Vec3::from_array(d.size) * 0.5,
+            q,
+            Vec3::from_array(d.translation),
+        )
+    }
+
+    fn get<'a>(slot: &'a mut Option<Self>, d: &world::RuntimeDecal) -> &'a Self {
+        let position = d.translation.map(f32::to_bits);
+        let rotation = d.rotation.map(f32::to_bits);
+        let size = d.size.map(f32::to_bits);
+        if slot.as_ref().is_none_or(|p| p.position != position || p.rotation != rotation || p.size != size) {
+            let local = Self::local(d);
+            *slot = Some(Self { position, rotation, size, local, inverse: local.inverse() });
+        }
+        slot.as_ref().unwrap()
+    }
+}
+
 pub(crate) struct Decals {
+    projections: Vec<Option<Projection>>,
     sites: Vec<Site>,
     entity_tags: BTreeMap<String, u32>,
     grid: Columns,
@@ -283,6 +317,7 @@ impl Decals {
             sites,
             entity_tags,
             grid: Columns::default(),
+            projections: vec![],
             limit: if compact { COMPACT_CELL_LIMIT } else { CELL_LIMIT },
             rows: vec![],
             spheres: vec![],
@@ -400,6 +435,12 @@ impl Decals {
             footprints.push(shown.then_some(on_ground));
             self.active += usize::from(shown);
         }
+        if dynamic.len() > self.projections.len() {
+            self.projections.resize_with(dynamic.len().next_power_of_two(), || None);
+        }
+        // The same wall may have many scars. Resolve each actor and bone
+        // once per picture. Never carry this frame's visibility into another.
+        let mut attachments = std::collections::HashMap::new();
         for d in dynamic {
             let fade = match (d.ttl_ticks, d.fade_ticks) {
                 (Some(ttl), Some(ft)) if ft > 0 => {
@@ -412,38 +453,40 @@ impl Decals {
                 }
                 _ => 1.,
             };
-            let q = Quat::from_array(d.rotation);
-            let q = if q.is_finite() && q.length_squared() > 1e-8 { q.normalize() } else { Quat::IDENTITY };
-            let local = Mat4::from_scale_rotation_translation(
-                Vec3::from_array(d.size) * 0.5,
-                q,
-                Vec3::from_array(d.translation),
-            );
+            let projection = (d.attach.is_none() || d.local_space).then(|| {
+                let index = d.serial as usize % self.projections.len();
+                Projection::get(&mut self.projections[index], d)
+            });
+            let local = projection.map_or_else(|| Projection::local(d), |p| p.local);
             let (proj_model, cull_model, attach_opacity, target_tag) = if let Some(actor_id) = &d.attach {
-                let vis_att = attachment(actor_id, d.bone.as_deref());
-                let pres = pose(actor_id);
-                let tag = vis_att
-                    .map(|a| a.tag)
-                    .or_else(|| self.entity_tags.get(actor_id).copied())
-                    .unwrap_or(0);
-                let pres_mat = pres.as_ref().map(|p| {
-                    let pq = Quat::from_array(p.rotation);
-                    let pq = if pq.is_finite() && pq.length_squared() > 1e-8 { pq.normalize() } else { Quat::IDENTITY };
-                    Mat4::from_scale_rotation_translation(
-                        Vec3::from_array(p.scale),
-                        pq,
-                        Vec3::from_array(p.translation),
-                    )
+                let key = (actor_id.as_str(), d.bone.as_deref());
+                let (vis_att, tag, pres_mat, base_opacity) = *attachments.entry(key).or_insert_with(|| {
+                    let vis_att = attachment(actor_id, d.bone.as_deref());
+                    let pres = pose(actor_id);
+                    let tag = vis_att
+                        .map(|a| a.tag)
+                        .or_else(|| self.entity_tags.get(actor_id).copied())
+                        .unwrap_or(0);
+                    let pres_mat = pres.as_ref().map(|p| {
+                        let pq = Quat::from_array(p.rotation);
+                        let pq = if pq.is_finite() && pq.length_squared() > 1e-8 { pq.normalize() } else { Quat::IDENTITY };
+                        Mat4::from_scale_rotation_translation(
+                            Vec3::from_array(p.scale),
+                            pq,
+                            Vec3::from_array(p.translation),
+                        )
+                    });
+                    let pres_opacity = pres
+                        .as_ref()
+                        .map(|p| if p.visible { p.opacity.clamp(0., 1.) } else { 0. });
+                    let base_opacity = match (vis_att, pres_opacity) {
+                        (Some(a), Some(po)) => if a.visible { po } else { 0. },
+                        (Some(a), None) => if a.visible { 1. } else { 0. },
+                        (None, Some(po)) => po,
+                        (None, None) => 0.,
+                    };
+                    (vis_att, tag, pres_mat, base_opacity)
                 });
-                let pres_opacity = pres
-                    .as_ref()
-                    .map(|p| if p.visible { p.opacity.clamp(0., 1.) } else { 0. });
-                let base_opacity = match (vis_att, pres_opacity) {
-                    (Some(a), Some(po)) => if a.visible { po } else { 0. },
-                    (Some(a), None) => if a.visible { 1. } else { 0. },
-                    (None, Some(po)) => po,
-                    (None, None) => 0.,
-                };
                 let wants_tag = d.target_only || d.local_space;
                 let resolved_tag = if wants_tag { tag } else { 0 };
                 let tag_ok = !wants_tag || resolved_tag != 0;
@@ -480,7 +523,7 @@ impl Decals {
                 (local, local, 1., 0)
             };
             let opacity = d.opacity.clamp(0., 1.) * fade * attach_opacity;
-            let inverse = proj_model.inverse();
+            let inverse = projection.map_or_else(|| proj_model.inverse(), |p| p.inverse);
             let shown = enabled && opacity > 0. && inverse.is_finite() && cull_model.is_finite();
             for row in 0..3 {
                 push_f(&mut rows, &inverse.row(row).to_array());
@@ -905,6 +948,36 @@ mod tests {
         links[3] = [0, 0];
         assert!(d.links(&links).is_some());
     }
+    #[test]
+    fn cached_runtime_projections_follow_reused_serials_and_fresh_attachments() {
+        let mut d = Decals::new(&project(json!([])), true);
+        let mut rt = RuntimeDecals::default();
+        for (id, serial) in [("left", 1), ("right", 2)] {
+            let mark = serde_json::from_value(json!({
+                "translation":[1.,0.,0.], "size":[2.,2.,2.], "color":[1.,1.,1.],
+                "attach":"wall", "targetOnly":true, "localSpace":true,
+                "bornTick":0, "serial":serial
+            })).unwrap();
+            rt.items.insert(id.to_string(), mark);
+        }
+        for frame in 0..3 {
+            let x = 1. + frame as f32;
+            let y = 10. * frame as f32;
+            rt.items.get_mut("left").unwrap().translation[0] = x;
+            let mut calls = 0;
+            assert!(d.update_with_attachments(true, true, [0.,0.], Some(&rt), 0., |_| None, |_, _| {
+                calls += 1;
+                Some(Attachment { tag: 9, mesh_world: Mat4::from_translation(Vec3::Y * y),
+                    visible: true, bone_delta: None, bone_world: None })
+            }, |_| None));
+            assert_eq!(calls, 1);
+            assert_eq!(d.spheres[0][..3], [x,y,0.]);
+            assert_eq!(d.spheres[1][..3], [1.,y,0.]);
+            assert_eq!(f32::from_bits(d.rows[3]), -x);
+            assert_eq!(f32::from_bits(d.rows[ROW_WORDS + 3]), -1.);
+        }
+    }
+
     #[test]
     fn runtime_decals_support_indices_past_256_zero_static_fade_attach_and_demand() {
         // 1. Zero static decals + runtime decal with attach, smooth fade, and texture/emissive demand.

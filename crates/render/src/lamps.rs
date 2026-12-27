@@ -233,12 +233,11 @@ impl Lamps {
         // The current visibility bit also wins at a transition. A preview
         // can override that bit, and emissive meshes own fixed indices.
         let shared = self.rows.shared() && preview.is_none_or(|p| p.is_empty());
-        for source in &self.sources {
+        let sample = |source: &Source| {
             if shared && source.light.emissive.is_none() && state.play.as_ref()
                 .and_then(|f| f.poses.get(&source.mount.root)).is_some_and(|pose| !pose.visible)
             {
-                self.current.push(Radiance::default());
-                continue;
+                return Radiance::default();
             }
             let pose = match preview {
                 Some(p) if !p.is_empty() => p.lookup(state, &source.mount.root, alpha),
@@ -270,8 +269,22 @@ impl Lamps {
                     l.pos_radius[i] += way[i];
                 }
             }
-            let lamp = lamp.0;
-            self.current.push(lamp);
+            lamp.0
+        };
+        // Pose interpolation and flicker are independent. Fill disjoint
+        // ranges in source order so row assignment and shadows stay stable.
+        const BATCH: usize = 32;
+        if self.sources.len() >= 256 && crate::prepare::parallel() {
+            self.current.resize(self.sources.len(), Radiance::default());
+            let mut batches: Vec<_> = self.current.chunks_mut(BATCH).collect();
+            let sources = &self.sources;
+            crate::prepare::fill(&mut batches, 4, |i, batch| {
+                for (slot, source) in batch.iter_mut().zip(&sources[i * BATCH..]) {
+                    *slot = sample(source);
+                }
+            });
+        } else {
+            self.current.extend(self.sources.iter().map(sample));
         }
         self.rows.choose(&mut self.current, eyes, whole);
         self.cells.sample(state, alpha, eyes, whole, &mut self.current);
@@ -364,6 +377,24 @@ mod tests {
         );
         assert_eq!(std::mem::size_of::<Radiance>(), 64);
     }
+    #[test]
+    fn threaded_lamp_batches_keep_source_order_with_a_partial_batch() {
+        let mut project = world::fixtures::example();
+        let state = State { tick: 99, limit: 1000, seed: 1, player: 0, result: None, play: None, orders: 0 };
+        project.scene.entities = (0..281).map(|i| serde_json::from_value(json!({
+            "id":format!("lamp{i}"), "name":format!("Source {i}"),
+            "components":{"Transform":{"translation":[i,1.,2.]},
+                "Light":{"color":"#ff9933","radius":7.,"lumens":800.+i as f32}}
+        })).unwrap()).collect();
+        let sample = || {
+            let mut lamps = Lamps::new(&project, None);
+            lamps.sample(&Manifest::default(), &state, 0.48, &[Vec3::ZERO], true, None).to_vec()
+        };
+        let linear = world::parallel::with_threads(1, sample);
+        assert_eq!(linear.len(), 281);
+        assert_eq!(linear, world::parallel::with_threads(3, sample));
+    }
+
     #[test]
     fn project_entities_are_authoritative_over_stale_manifest_lights() {
         let mut project = world::fixtures::example();
