@@ -18,21 +18,6 @@ Items marked *optional* have a workaround or an accepted limit.
 
 ## Rendering
 
-### ER-135 · Codex (Meridian) · Large moving crowds repeatedly rebuild the bounce-light tree
-
-PsychoEngine 0.2.2 at 02768126d. With ER-134's local joint boxes in Capital District 72278635007d66a86422 a Chrome WebGPU flight with 100 moving walkers and 300 defenders spends about 1.17 ms per frame in `BoxTree::follow`, previously 0.19 ms. A 39 s flight averages 60.92 fps and falls to 54.51 fps over 60 consecutive frames.
-
-- Reproduce by moving about 2,800 of 10,000 boxes a short distance each frame. Try a stable count, then let a few leaves enter and leave. In `crates/art/src/trace/boxes.rs`, both `fit` and `resize` refuse a refit above a quarter. Instrumenting a separate local WebGPU build showed that condition on 335 of 352 sampled frames after warmup, even at near-original surface cost.
-- Returning to one box per walker restores throughput at the expense of darkening the entire street. Test a denser refit that preserves the surface-cost guard and the rules for changes in coverage. Verify traversal, updated GPU ranges and changing counts against fresh bounds, then profile both players with joint lighting enabled.
-
-### ER-134 · Codex (Meridian) · Tall articulated vehicles black out the street in compact indirect light
-
-PsychoEngine 0.2.2, Chrome client at a2fcfd164 (still present on 73d979f7a). In Capital District 72278635007d66a86422 a storefront, a defender and a car under a Bastion lose almost all visible detail while the space between its feet is open to daylight.
-
-- Reproduce at compact geometry low with a skinned vehicle spanning a road, the body raised high on widely spaced animated legs. Look along the pavement and at the shaded storefront under it. In the 100-walker flight use the test viewpoint at [-25.4,2.79,-103.1], yaw -0.686, pitch 0.22, at 22.9 s.
-- Confirmed in matched player captures with the same sun and exposure. Only disabling the walkers' Visual.gi restores the light and preserves direct shadows. This diagnostic also loses their indirect occlusion and reflected colour. The game needs both. Raising the whole exposure washes out the snow.
-- In crates/render/src/visual.rs, Planner::extract_actors sets split_limit to zero for model_bias >= 2. The one-box fallback includes open air under the chassis. Investigate using the existing skin regions for large articulated shapes within compact budgets. Check the supported geometry fallback, moving limbs, sun and probe continuity, bright exterior and dark street captures, and the full native and Chrome workloads.
-
 ### Glossy reflections
 
 *What is left of the [pass for glossy surfaces](mesh-tracing.md#a-pass-for-glossy-surfaces), `glossy.rs`.*
