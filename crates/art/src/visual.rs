@@ -965,6 +965,11 @@ pub struct Finish {
     pub blend: bool,
     pub repeat: f32,
     pub average: [f32; 3],
+    /// Linear mean base colour including vertex paint and procedural layers,
+    /// before part tint and metallic response. Only diffuse box proxies use
+    /// this value. Leave it unset for the ordinary vertex and texture average.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub proxy_albedo: Option<[f32; 3]>,
     /// Opt-in procedural wind sway for imported plants (bend weights in `ModelVertex.normal[3]`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub wind: Option<wind::Wind>,
@@ -1007,6 +1012,7 @@ impl Default for Finish {
             blend: false,
             repeat: 1.,
             average: [1.; 3],
+            proxy_albedo: None,
             wind: None,
             wetness: 1.,
             load_early: false,

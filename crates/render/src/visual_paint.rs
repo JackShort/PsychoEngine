@@ -252,6 +252,13 @@ impl Paint {
         let holes = piece.tress != Some(Tress::Strands) && cutoff > 0. || blend;
         let coverage = texture.filter(|_| holes).and_then(|t| tables.coverage.get(t as usize)).copied().unwrap_or(1.);
         let seen = color * volume.paint * Vec3::from_array(average);
+        // A procedural material can apply a layer a box ray never evaluates.
+        // Its cooked mean replaces vertex and texture paint together. Swapping
+        // out that surface also swaps its mean. Keep shadow opacity unchanged.
+        let diffuse = match from.proxy_albedo {
+            Some(rgb) if part.override_layer.is_none() && mat.is_none_or(|m| m.surface_layer.is_none()) => color * Vec3::from_array(rgb),
+            _ => seen,
+        };
         let emitted = if screen.is_some() {
             color * part.emission * state.emission * strength
         } else {
@@ -317,7 +324,7 @@ impl Paint {
             shade: if shadowless { 0. } else { shading.shade(seen.to_array()) },
             coverage: coverage * shading.blocked(seen.to_array()),
             power,
-            albedo: if power > 0.02 { emitted / power } else { seen * (1. - metallic * 0.25) },
+            albedo: if power > 0.02 { emitted / power } else { diffuse * (1. - metallic * 0.25) },
             sheer: mat.is_some_and(PieceMaterial::sheer) && power <= 0.02,
             leafy: shading.family == Family::Foliage || texture.is_some_and(|t| tables.leaves.get(t as usize) == Some(&true)),
         }

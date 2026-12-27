@@ -1678,6 +1678,31 @@ fn bounced_light_takes_paint_from_vertices_and_passes_through_blended_programs()
 }
 
 #[test]
+fn procedural_proxy_albedo_replaces_vertex_paint_without_tinting_visible_instances() {
+    let mut p = project(json!([
+        {"id":"road","name":"Road","components":{"Visual":{"kind":"model","asset":"shape","material":"paint"}}}
+    ]));
+    p.materials.insert("paint".into(), world::materials::MaterialAsset {
+        surface: Some("var o = oe_surface(p); o.base = vec3f(.32, .41, .52); return o;".into()),
+        ..Default::default()
+    });
+    let mut m = Manifest::default();
+    let mut g = Stream::default();
+    triangle(&mut m, &mut g, "shape");
+    for v in &mut g.vertices {
+        v.color = [12, 24, 48, 255];
+    }
+    m.visuals.slots = vec![0];
+    let rgb = [0.32, 0.41, 0.52];
+    m.visuals.models[0].pieces[0].material.proxy_albedo = Some(rgb);
+    let mut plan = Planner::new(&p, &m, &mut g).unwrap();
+    plan.extract(&m.visuals, &camera(), 0., true, false, 128, None, |_| None);
+    assert_eq!(plan.proxies.len(), 1);
+    assert_eq!(plan.proxies[0].albedo[..3], rgb);
+    assert_eq!(plan.instances[0].tint.truncate(), Vec3::ONE);
+}
+
+#[test]
 fn textured_traced_models_enrich_triangle_albedo_per_uv_region() {
     let p = project(json!([
         {"id":"wall","name":"Wall","components":{"Visual":{"kind":"model","asset":"wall"}}}

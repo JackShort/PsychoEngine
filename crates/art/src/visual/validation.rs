@@ -95,6 +95,21 @@ fn invalid_bounds(lo: &[f32; 3], hi: &[f32; 3]) -> Option<(char, f32, f32)> {
     }
     None
 }
+#[cfg(test)]
+#[test]
+fn proxy_albedo_is_optional_and_linear() {
+    let mut finish = Finish::default();
+    assert!(serde_json::to_value(&finish).unwrap().get("proxyAlbedo").is_none());
+    finish.proxy_albedo = Some([0., 0.35, 1.]);
+    assert!(finish.validate_fields().is_ok());
+    let json = serde_json::to_value(&finish).unwrap();
+    assert!(json.get("proxyAlbedo").is_some());
+    assert_eq!(serde_json::from_value::<Finish>(json).unwrap(), finish);
+    for v in [f32::NAN, -0.01, 1.01] {
+        finish.proxy_albedo = Some([v, 0., 0.]);
+        assert!(finish.validate_fields().unwrap_err().contains("proxyAlbedo"));
+    }
+}
 impl Finish {
     fn validate_fields(&self) -> Result<(), String> {
         fn range(field: &str, v: f32, lo: f32, hi: f32) -> Result<(), String> {
@@ -106,6 +121,7 @@ impl Finish {
         for (field, values, hi) in [
             ("color", &self.color[..], 1.),
             ("average", &self.average[..], 1.),
+            ("proxyAlbedo", self.proxy_albedo.as_ref().map_or(&[][..], |c| &c[..]), 1.),
             ("vertexLayers", self.vertex_layers.as_ref().map_or(&[][..], |l| l.as_flattened()), 1.),
             (
                 "emissiveAverage",
