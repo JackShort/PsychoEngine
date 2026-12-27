@@ -69,6 +69,35 @@ impl Bounds {
     }
 }
 
+/// The same barycentric test for a single column and a patch of them.
+struct FloorFace {
+    a: V,
+    u: V,
+    v: V,
+    n: V,
+}
+
+impl FloorFace {
+    fn new([a, b, c]: [V; 3]) -> Option<Self> {
+        let u = b - a;
+        let v = c - a;
+        let n = u.cross(v);
+        (n.y.abs() >= 1e-14).then_some(Self { a, u, v, n })
+    }
+
+    fn sample(&self, at: V) -> Option<(V, V)> {
+        let Self { a, u, v, n } = *self;
+        let x = (at - a).cross(v).y / n.y;
+        let y = u.cross(at - a).y / n.y;
+        if x >= -EPS && y >= -EPS && x + y <= 1. + EPS {
+            let point = a + u * x + v * y;
+            Some((dvec3(at.x, point.y, at.z), (n * n.y.signum()).normalize()))
+        } else {
+            None
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Collider<'a> {
     pub shape: &'a Shape,
@@ -261,23 +290,83 @@ impl<'a> Collider<'a> {
         }
         let at = (bounds.min + bounds.max) * 0.5;
         self.triangles(bounds, |primitive| {
-            let Primitive::Poly(Poly::Tri([a, b, c])) = primitive else {
-                return;
-            };
-            let u = b - a;
-            let v = c - a;
-            let n = u.cross(v);
-            if n.y.abs() < 1e-14 {
-                return;
-            }
-            let x = (at - a).cross(v).y / n.y;
-            let y = u.cross(at - a).y / n.y;
-            if x >= -EPS && y >= -EPS && x + y <= 1. + EPS {
-                let point = a + u * x + v * y;
-                visit(dvec3(at.x, point.y, at.z), (n * n.y.signum()).normalize())
+            if let Primitive::Poly(Poly::Tri(tri)) = primitive
+                && let Some(face) = FloorFace::new(tri)
+                && let Some((point, normal)) = face.sample(at)
+            {
+                visit(point, normal);
             }
         })
     }
+
+    /// A patch of cloth sends many nearby columns through the same few
+    /// leaves. Walk each leaf once per packet and place its triangles once.
+    /// Keep both the local leaf test and the world triangle test for each
+    /// column, including on rotated meshes and along shared edges.
+    pub(super) fn mesh_columns(
+        self,
+        mut lines: impl Iterator<Item = (usize, Bounds)>,
+        mut visit: impl FnMut(usize, V, V),
+    ) {
+        let Shape::Mesh { vertices, triangles } = self.shape else { return };
+        let tree = self.tree.expect("validated mesh index");
+        let inv = self.q.conjugate();
+        let origin = -(inv * self.p);
+        // Keep packets bounded even for a stack of thousands of coincident
+        // faces. Finish unusually deep columns one by one without buffering.
+        const MAX_HITS: usize = 256;
+        let mut columns = Vec::with_capacity(32);
+        let mut hits = Vec::with_capacity(32);
+        loop {
+            columns.clear();
+            for (index, line) in lines.by_ref().take(32) {
+                let local = line.transform(inv, origin).grow(CAST_EPS);
+                columns.push((index, line, local, (line.min + line.max) * 0.5));
+            }
+            let Some(region) = columns.iter().map(|c| c.2).reduce(Bounds::union) else { return };
+            tree.walk_leaves(
+                |bounds| bounds.intersects(region) && columns.iter().any(|c| c.2.intersects(bounds)),
+                |leaf, base, run| {
+                    let mut mask = 0u32;
+                    for (i, column) in columns.iter().enumerate() {
+                        if column.2.intersects(leaf) {
+                            mask |= 1 << i;
+                        }
+                    }
+                    for &index in run {
+                        if hits.len() >= MAX_HITS {
+                            break;
+                        }
+                        let tri = triangles[base + index as usize]
+                            .map(|i| self.p + self.q * vec(vertices[usize::from(i)]));
+                        let bounds = Bounds::point(tri[0]).with(tri[1]).with(tri[2]);
+                        let Some(face) = FloorFace::new(tri) else { continue };
+                        let mut active = mask;
+                        while active != 0 {
+                            let (k, line, _, at) = columns[active.trailing_zeros() as usize];
+                            active &= active - 1;
+                            if bounds.intersects(line) && let Some((p, n)) = face.sample(at) {
+                                hits.push((k, p, n));
+                            }
+                        }
+                    }
+                },
+            );
+            if hits.len() >= MAX_HITS {
+                hits.clear();
+                for &(k, line, ..) in &columns {
+                    self.vertical(line, |p, n| visit(k, p, n));
+                }
+                continue;
+            }
+            // Stable, so all surfaces of each column keep their BVH order.
+            hits.sort_by_key(|hit| hit.0);
+            for (k, p, n) in hits.drain(..) {
+                visit(k, p, n);
+            }
+        }
+    }
+
     fn triangles(self, filter: Bounds, mut visit: impl FnMut(Primitive)) {
         self.triangles_indexed(filter, |_, tri| visit(tri));
     }

@@ -220,18 +220,32 @@ impl Fixed {
 }
 /// The last tree of what is fixed. It follows from the bodies alone, so it is
 /// neither saved nor compared, and copies of a world share it.
+// A simulation worker may hand off the next snapshot before anyone
+// has cast a ray. Clones share even that *empty* slot, so the first
+// listener can warm the tree for subsequent frames. Every reader still
+// validates the tree against its own snapshot. A rebuild detaches only
+// this snapshot, leaving concurrent readers and old snapshots untouched.
+type SharedFixed = std::sync::Arc<Fixed>;
+type FirstTree = std::sync::Arc<std::sync::OnceLock<SharedFixed>>;
 #[derive(Default)]
-pub(in crate::physics) struct FixedCache(std::sync::Mutex<Option<std::sync::Arc<Fixed>>>);
+pub(in crate::physics) struct FixedCache(std::sync::Mutex<FirstTree>);
 impl FixedCache {
-    fn get(&self, p: &Physics) -> std::sync::Arc<Fixed> {
-        let mut last = self.0.lock().unwrap();
-        match &*last {
-            Some(tree) if tree.holds(p) => tree.clone(),
-            _ => last.insert(std::sync::Arc::new(Fixed::build(p))).clone(),
+    fn get(&self, p: &Physics) -> SharedFixed {
+        let mut slot = self.0.lock().unwrap();
+        let mut built = false;
+        let tree = slot.get_or_init(|| {
+            built = true;
+            std::sync::Arc::new(Fixed::build(p))
+        });
+        if built || tree.holds(p) {
+            return tree.clone();
         }
+        let next = std::sync::Arc::new(Fixed::build(p));
+        *slot = std::sync::Arc::new(std::sync::OnceLock::from(next.clone()));
+        next
     }
-    fn last(&self) -> Option<std::sync::Arc<Fixed>> {
-        self.0.lock().unwrap().clone()
+    fn last(&self) -> Option<SharedFixed> {
+        self.0.lock().unwrap().get().cloned()
     }
 }
 impl Clone for FixedCache {
@@ -480,9 +494,15 @@ impl<'a> Nearby<'a> {
         let Some(e) = self.physics.0.bodies.get(id).filter(|e| e.pose.enabled) else { return };
         let collider = Collider::from_entry(e);
         let all = collider.bounds_in(self.physics.config().plane);
-        for (k, [x, z]) in lines.enumerate() {
+        let many = lines.size_hint().0 >= 8 && matches!(collider.shape, Shape::Mesh { .. });
+        let columns = lines.fuse().enumerate().filter_map(|(k, [x, z])| {
             let line = Bounds { min: dvec3(f64::from(x), all.min.y, f64::from(z)), max: dvec3(f64::from(x), all.max.y, f64::from(z)) }.grow(CAST_EPS);
-            if line.intersects(all) {
+            line.intersects(all).then_some((k, line))
+        });
+        if many {
+            collider.mesh_columns(columns, |k, p, n| visit(k, arr(p), arr(n)));
+        } else {
+            for (k, line) in columns {
                 collider.vertical(line, |p, n| visit(k, arr(p), arr(n)));
             }
         }
@@ -618,7 +638,13 @@ mod ray_tests {
         for k in 0..160 {
             p.insert(&format!("w{k:03}"), &wall, [k as f32 * 2., 0., 0.], IDENTITY).unwrap();
         }
-        let initial = p.probe_index().fixed.unwrap();
+        // The renderer receives a clone while the tick worker already
+        // owns the next frame. Neither frame has needed a tree yet.
+        let mut earlier = p.clone();
+        let initial = earlier.probe_index().fixed.unwrap();
+        assert!(std::sync::Arc::ptr_eq(&initial, p.query_index().fixed.as_ref().unwrap()));
+        earlier.remove("w000").unwrap();
+        assert!(!std::sync::Arc::ptr_eq(&initial, earlier.query_index().fixed.as_ref().unwrap()));
         let original = p.clone();
         assert!(p.probe_index().changed.is_none());
         p.remove("w000").unwrap();

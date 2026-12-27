@@ -821,16 +821,36 @@ impl MeshTree {
         self.nodes[0].bounds
     }
     /// Depth-first, first child first, entering only nodes that pass.
-    pub fn walk(&self, mut enter: impl FnMut(Bounds) -> bool, visit: &mut impl FnMut(usize)) {
-        if self.solids.is_empty() {
-            return self.leaves(&mut enter, &mut |_, i| visit(i));
-        }
-        self.leaves(&mut enter, &mut |enter, i| {
-            let at = &self.solids[i];
-            at.solid.tree.leaves(enter, &mut |_, i| visit(at.triangle as usize + i));
+    pub fn walk(&self, enter: impl FnMut(Bounds) -> bool, visit: &mut impl FnMut(usize)) {
+        self.walk_leaves(enter, |_, base, run| {
+            run.iter().for_each(|&i| visit(base + i as usize));
         });
     }
-    fn leaves<E: FnMut(Bounds) -> bool>(&self, enter: &mut E, each: &mut impl FnMut(&mut E, usize)) {
+
+    /// Each leaf's local bounds and triangle indices, in the same order as a
+    /// single cast. A mesh assembled from solids has a different base for each.
+    pub fn walk_leaves(
+        &self,
+        mut enter: impl FnMut(Bounds) -> bool,
+        mut visit: impl FnMut(Bounds, usize, &[u32]),
+    ) {
+        if self.solids.is_empty() {
+            return self.leaves(&mut enter, &mut |_, bounds, run| visit(bounds, 0, run));
+        }
+        self.leaves(&mut enter, &mut |enter, _, run| {
+            for &i in run {
+                let at = &self.solids[i as usize];
+                at.solid.tree.leaves(enter, &mut |_, bounds, triangles| {
+                    visit(bounds, at.triangle as usize, triangles);
+                });
+            }
+        });
+    }
+    fn leaves<E: FnMut(Bounds) -> bool>(
+        &self,
+        enter: &mut E,
+        each: &mut impl FnMut(&mut E, Bounds, &[u32]),
+    ) {
         let mut stack = [0u32; STACK];
         let mut depth = 1;
         while depth > 0 {
@@ -842,7 +862,7 @@ impl MeshTree {
             }
             if node.count > 0 {
                 let run = node.first as usize..(node.first + node.count) as usize;
-                self.order[run].iter().for_each(|&i| each(enter, i as usize));
+                each(enter, node.bounds, &self.order[run]);
             } else {
                 stack[depth] = node.first;
                 stack[depth + 1] = index as u32 + 1;

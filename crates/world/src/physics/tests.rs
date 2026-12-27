@@ -461,6 +461,60 @@ fn friction_on_kinematic_platform_and_stable_endpoint() {
 }
 
 #[test]
+fn nearby_mesh_columns_match_single_lines_including_the_order_of_hits() {
+    // Sloping floors, a wall, shared edges, and enough triangles to split
+    // across leaves. A breakable mesh has a tree of separate sections.
+    let mut vertices = vec![];
+    let mut triangles = vec![];
+    let mut sections = vec![];
+    for i in 0..7u16 {
+        let y = f32::from(i) * 0.25;
+        let x = if i < 5 { 0. } else { 5. };
+        let k = vertices.len() as u16;
+        if i == 6 {
+            vertices.extend([[x, 0., -2.], [x, 2., -2.], [x, 2., 2.], [x, 0., 2.]]);
+        } else {
+            vertices.extend([
+                [x - 2., y, -2.], [x + 2., y, -2.],
+                [x + 2., y + 0.5, 2.], [x - 2., y, 2.],
+            ]);
+        }
+        triangles.extend([[k, k + 1, k + 2], [k + 2, k + 3, k]]);
+        sections.extend([i, i]);
+    }
+    let mut floor = solid(Shape::Mesh { vertices, triangles });
+    floor.triangle_sections = sections;
+    let tilt = (Q::from_rotation_y(0.37) * Q::from_rotation_x(-0.34))
+        .to_array().map(|v| v as f32);
+    for split in [false, true] {
+        floor.separate_sections = split;
+        for rotation in [IDENTITY, tilt] {
+            let mut w = Physics::default();
+            w.insert("floor", &floor, [1., 0.5, -1.], rotation).unwrap();
+            let near = w.nearby();
+            let mut points = vec![[1., -1.], [-1., -3.], [3., 1.], [300., 500.]];
+            points.extend((0..24 * 24).map(|i| {
+                [(i % 24) as f32 * 0.25 - 2., (i / 24) as f32 * 0.25 - 4.]
+            }));
+            // Repeated and disjoint samples like the new edge of a moving patch.
+            points.extend((0..39).map(|i| [if i % 2 == 0 { 1. } else { 6. }, -1.]));
+            // More than a packet of hits on the shared diagonal forces
+            // the scalar path for deep columns, without losing a layer.
+            points.extend([[1., -1.]; 65]);
+            let record = |k: usize, p: [f32; 3], n: [f32; 3]| (k, p.map(f32::to_bits), n.map(f32::to_bits));
+            let mut singles = vec![];
+            for (k, &point) in points.iter().enumerate() {
+                near.faces_below("floor", std::iter::once(point), |_, p, n| singles.push(record(k, p, n)));
+            }
+            assert!(singles.len() > 100);
+            let mut batch = vec![];
+            near.faces_below("floor", points.into_iter(), |k, p, n| batch.push(record(k, p, n)));
+            assert_eq!(batch, singles);
+        }
+    }
+}
+
+#[test]
 fn triangle_floor_supports_three_shape_families() {
     let mut w = Physics::default();
     put(&mut w, "mesh", solid(mesh()), [0.; 3]);
