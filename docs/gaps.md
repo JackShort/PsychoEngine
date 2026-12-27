@@ -4,7 +4,7 @@ Open work on the engine: requests from the games, follow-ups from finished work,
 
 - **Taking an item.** Write who has it in its first line. Delete it when the change is on `main`.
 - **Adding an item.** Say what happens, how to see it, where it is in the code, and how to check a fix.
-- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-149. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
+- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-150. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
 - **Paths.** `forest/…` is in the game project (Stillwater and Dreadnaught), not in this repository. Its `work/` folder holds generated evidence that may exist on one machine only, so each item says how to see the problem again.
 - **Size.** Small is about one file, medium is one subsystem with tests, large needs a design first.
 
@@ -17,6 +17,12 @@ Items marked *optional* have a workaround or an accepted limit.
 3. [Shadow specks and trails](#shadow-specks-and-trails-behind-moving-things) once somebody can compare them in Dreadnaught or Meridian. The drawn scenes show little more.
 
 ## Rendering
+
+### ER-149 · Codex (Heralds of Destruction) · Copying live particle history and replaying it for the renderer
+
+PsychoEngine 0.2.2, e9646e286, Chrome 150 WebGPU on M3 Max. Run The Capital at 1280 × 800 with 1,000 units and 2,036 emitters, including 285 engine wakes attached to animated outlets. Profile 5–21 seconds in the simulation and render workers separately. `Arcade::record_emitter_trails` in `crates/world/src/arcade.rs` is about 1.4 ms per displayed frame with substantial copy-on-write costs, and the particle prepare pass in `plugins/vfx/src/particles/emission.rs` another 1.18 ms in a separate worker. Both worker budgets are exceeded during the first wave of motion and building destruction.
+
+Investigate reusing the history storage and batching replay for GPU presentation. Keep fixed-step births, public trail history, turn discontinuities, hidden/disabled events, snapshots and exact seeds. Compare deterministic fixtures and live players before landing any change.
 
 ### Glossy reflections
 
