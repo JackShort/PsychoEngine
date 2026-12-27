@@ -4,7 +4,7 @@ Open work on the engine: requests from the games, follow-ups from finished work,
 
 - **Taking an item.** Write who has it in its first line. Delete it when the change is on `main`.
 - **Adding an item.** Say what happens, how to see it, where it is in the code, and how to check a fix.
-- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-155. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
+- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-156. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
 - **Paths.** `forest/…` is in the game project (Stillwater and Dreadnaught), not in this repository. Its `work/` folder holds generated evidence that may exist on one machine only, so each item says how to see the problem again.
 - **Size.** Small is about one file, medium is one subsystem with tests, large needs a design first.
 
@@ -17,6 +17,12 @@ Items marked *optional* have a workaround or an accepted limit.
 3. [Shadow specks and trails](#shadow-specks-and-trails-behind-moving-things) once somebody can compare them in Dreadnaught or Meridian. The drawn scenes show little more.
 
 ## Rendering
+
+### ER-155 · Codex (Heralds of Destruction) · Crowded groups leave the renderer assembling animated units serially
+
+PsychoEngine 0.2.2 at 1ee1be40b. On M3 Max, run Chrome 150 with threaded WebGPU at 1280 × 800 and sample Capital's 1,000-unit flythrough from seconds 5–21. In an earlier sample at the same actor count, actor extraction took 7.44 ms per presented frame, including 2.34 ms in group preparation. In the authored order one 256-root group contains 1,052 rigged sections. The worker path handles the pose, then repeats much of the per-section work in the ordered walk. After the latest changes, instance preparation as a whole still takes about 10.8 ms per frame.
+
+Investigate staging eligible draws and light bounds in `crates/render/src/visual.rs`, `visual_{lists,ready,paint}.rs`, and prioritizing busy groups in the pool without changing output order. Preserve moving model history, joint palettes, material updates, shadow views and GI. Check cold starts, hidden roots and visibility changes with renderer tests and compare CPU timing and rendered views in the players.
 
 ### Glossy reflections
 
