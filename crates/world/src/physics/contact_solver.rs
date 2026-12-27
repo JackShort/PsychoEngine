@@ -239,6 +239,61 @@ pub(super) struct ContactConstraint {
     pub count: usize,
 }
 
+/// A supporting edge can alternate between its two ends as the separating
+/// axis tips by a fraction of a degree. Keep load-bearing witnesses that
+/// still overlap on the same feature and have slid by less than one skin.
+/// A real, previously loaded contact must remain in the new manifold.
+fn retain_edge_support(
+    patch: &mut geometry::Patch,
+    a: &SolverBody,
+    b: &SolverBody,
+    old: &CachedManifold,
+) {
+    let c = patch.contacts()[0];
+    let feature = patch.features()[0];
+    if c.gap >= -MARGIN || c.n.dot(vec(old.normal).normalize_or_zero()) <= 0.999 {
+        return;
+    }
+    let (ao, bo) = (a.origin(), b.origin());
+    let same_surface =
+        |p: &CachedPoint| p.normal_impulse > 0.0 && p.feature >> 8 == feature.key(0) >> 8;
+    let near = |a: V, b: V| a.distance_squared(b) < FALLBACK_MATCH_DIST_SQ;
+    if !old.points.iter().any(|p| {
+        same_surface(p)
+            && near(p.world_a(ao, a.q), c.flipped().on_b())
+            && near(p.world_b(bo, b.q), c.on_b())
+    }) {
+        return;
+    }
+    for p in old.points.iter().filter(|p| same_surface(p)) {
+        if patch.contacts().len() == 4 {
+            break;
+        }
+        let pa = p.world_a(ao, a.q);
+        let pb = p.world_b(bo, b.q);
+        let delta = pa - pb;
+        let gap = delta.dot(c.n);
+        if gap >= 0.0
+            || gap < c.gap - MARGIN
+            || (delta - c.n * gap).length_squared() > MARGIN * MARGIN
+            || patch
+                .contacts()
+                .iter()
+                .any(|q| near(pa, q.flipped().on_b()) || near(pb, q.on_b()))
+        {
+            continue;
+        }
+        patch.add_feature(
+            geometry::Contact {
+                p: (pa + pb) * 0.5,
+                n: c.n,
+                gap,
+            },
+            feature,
+        );
+    }
+}
+
 impl ContactConstraint {
     /// Prepare a contact manifold constraint for a tick from a narrow-phase
     /// [`geometry::Patch`], matching per-point warm-start impulses against an
@@ -260,6 +315,18 @@ impl ContactConstraint {
         h: f64,
         cached: Option<&CachedManifold>,
     ) -> Self {
+        let mut supported;
+        let patch = if patch.contacts().len() == 1
+            && a.plane.is_none()
+            && b.plane.is_none()
+            && let Some(old) = cached.filter(|m| m.points.len() > 1)
+        {
+            supported = *patch;
+            retain_edge_support(&mut supported, a, b, old);
+            &supported
+        } else {
+            patch
+        };
         Self::prepare_contacts(
             pair,
             global_pair,
@@ -2322,6 +2389,74 @@ mod tests {
             (miss[0].body.v.y - (-0.2)).abs() < 1e-12,
             "speculative near-miss must not alter velocity"
         );
+    }
+
+    #[test]
+    fn a_loaded_edge_keeps_both_ends_until_it_slides_or_lifts() {
+        // A long box lying on one edge across a narrow support. A tiny tilt
+        // makes SAT select a single end even while both ends remain buried.
+        let half = 0.05;
+        let bottom = TestBody::static_box(
+            "base",
+            [half, half, 0.12],
+            V::ZERO,
+            Q::IDENTITY,
+            0.6,
+            0.0,
+            None,
+        );
+        let make = |tilt: f64, dx: f64, depth: f64| {
+            TestBody::dynamic_box(
+                "bar",
+                [0.12, half, half],
+                1.0,
+                dvec3(dx, f64::from(half) * (1.0 + 2.0_f64.sqrt()) - depth, 0.0),
+                Q::from_rotation_z(tilt) * Q::from_rotation_x(std::f64::consts::FRAC_PI_4),
+                0.6,
+                0.0,
+                None,
+                false,
+            )
+        };
+        let prepare = |top: &TestBody, old: Option<&CachedManifold>| {
+            let patch = geometry::contacts(top.collider(), bottom.collider(), MARGIN);
+            ContactConstraint::prepare(
+                (0, 1),
+                (0, 1),
+                0,
+                &top.body,
+                &bottom.body,
+                &patch,
+                0.6,
+                0.0,
+                30.0,
+                10.0,
+                3.0,
+                SLOP,
+                1.0 / 240.0,
+                old,
+            )
+        };
+        let flat = make(0.0, 0.0, 0.002);
+        let mut start = prepare(&flat, None);
+        assert_eq!(start.count, 2);
+        for cp in &mut start.points[..start.count] {
+            cp.normal_impulse = 0.1;
+        }
+        let old = start
+            .export_manifold("bar", "base", &flat.body, &bottom.body)
+            .unwrap();
+        for tilt in [-0.002, 0.002] {
+            let tilted = make(tilt, 0.0, 0.002);
+            let kept = prepare(&tilted, Some(&old));
+            assert_eq!(kept.count, 2);
+            assert!(kept.points[0].local_b.x * kept.points[1].local_b.x < 0.0);
+            assert!(kept.points[..2].iter().all(|cp| cp.normal_impulse > 0.0));
+            let slid = make(tilt, 2.0 * MARGIN, 0.002);
+            assert_eq!(prepare(&slid, Some(&old)).count, 1);
+            let lifted = make(tilt, 0.0, -0.002);
+            assert_eq!(prepare(&lifted, Some(&old)).count, 0);
+        }
     }
 
     #[test]

@@ -529,7 +529,7 @@ impl Patch {
             self.features[far] = Feature::NONE;
         }
     }
-    fn add_feature(&mut self, c: Contact, feature: Feature) {
+    pub(super) fn add_feature(&mut self, c: Contact, feature: Feature) {
         for (old, old_f) in self.data[..self.count]
             .iter_mut()
             .zip(&mut self.features[..self.count])
