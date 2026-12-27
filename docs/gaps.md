@@ -146,10 +146,6 @@ Items marked *optional* have a workaround or an accepted limit.
 
 ## Captures and films
 
-### ER-117 · Desktop trace writes interrupt long measured runs · Owner: Codex (Meridian)
-
-On 0.2.2, 937884a19, the native player retains 1,024 frames. A 33 s camera run at 60–90 FPS overflows this window. To reproduce, issue a desktop script with a series of 5.5 s waits and trace writes in Washington. The following frames take 29–41 ms at the write boundaries. An initial inspect also takes time. See `crates/desktop/src/frame_time.rs` and the synchronous script operations in `crates/desktop/src/lib.rs`. Joining overlapping traces preserves intervals but perturbs playback, and tick boundaries are estimates. Allow a bounded longer history with presented tick numbers, save once after playback, and verify continuous IDs, repeated ticks, correct shot boundaries and the unchanged default memory limit.
-
 ### Checks left from native captures
 
 - **The interface in captures and films** hasn't run on the injury route of Stillwater. On Windows its pixels are the same with Vulkan, Direct3D 12 and in the browser (`tests/e2e/whole_film.py`). *Check only.*
