@@ -769,13 +769,46 @@ pub fn discard<T: Send + 'static>(value: T) {
 }
 
 /// Whether `aside` has a thread to run something on.
-pub const ASIDE: bool = cfg!(not(target_arch = "wasm32"));
+pub const ASIDE: bool = cfg!(any(not(target_arch = "wasm32"), target_feature = "atomics"));
+
+/// The optional WebAssembly worker takes ownership of simulation jobs. None of
+/// the scoped passes here borrow data across JavaScript workers.
+#[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+pub mod background {
+    use std::sync::{OnceLock, mpsc::{SyncSender, sync_channel}};
+
+    type Job = Box<dyn FnOnce() + Send + 'static>;
+    static WORK: OnceLock<SyncSender<Job>> = OnceLock::new();
+
+    /// Called once on a dedicated worker with its own TLS and stack.
+    pub fn run() {
+        let (tx, rx) = sync_channel::<Job>(1);
+        if WORK.set(tx).is_err() {
+            return;
+        }
+        for work in rx {
+            work();
+        }
+    }
+
+    pub fn available() -> bool {
+        WORK.get().is_some()
+    }
+
+    pub(super) fn submit(work: impl FnOnce() + Send + 'static) -> bool {
+        WORK.get().is_some_and(|tx| tx.try_send(Box::new(work)).is_ok())
+    }
+}
 
 /// Run `work` beside the caller, after what was given here before, on a thread that lives as long
 /// as the program. Its passes have workers of their own, so neither waits for the other. False
 /// when there is no such thread.
 pub fn aside(work: impl FnOnce() + Send + 'static) -> bool {
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+    {
+        background::submit(work)
+    }
+    #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
     {
         drop(work);
         false

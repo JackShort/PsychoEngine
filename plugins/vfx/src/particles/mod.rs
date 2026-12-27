@@ -174,14 +174,6 @@ impl ParticlePipelinesHandle for VfxParticlePipelines {
 /// Cinema lead-in snapshot of stateful GPU particles owned by `pe-vfx`.
 pub struct VfxParticleHeld(pub(crate) emission::Held);
 
-// On single-threaded `wasm32-unknown-unknown` (without atomics/threads), wgpu handles
-// are single-thread-affine while `ParticleHeldHandle` requires `Send + Sync + 'static`.
-// On native targets, `emission::Held` is statically verified `Send + Sync` without `unsafe`.
-#[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
-unsafe impl Send for VfxParticleHeld {}
-#[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
-unsafe impl Sync for VfxParticleHeld {}
-
 impl ParticleHeldHandle for VfxParticleHeld {
     fn bytes(&self) -> usize {
         self.0.bytes()
@@ -264,6 +256,9 @@ impl ParticleSystemHandle for VfxParticleSystem {
 
     fn report(&self, clock: Option<&Timer>) -> Value {
         self.effects.report(clock)
+    }
+    fn frame_report(&self, clock: Option<&Timer>) -> Value {
+        self.effects.report_limited(clock, 32)
     }
 
     fn enter(&mut self, world: u32, fresh: bool, origin: Vec3) -> bool {

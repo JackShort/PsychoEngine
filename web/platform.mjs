@@ -938,7 +938,7 @@ function receive({data:d}){
          const change=resolution.update(d,cadence.selected)
          if(change){view.scale=resolution.scale;mark('game-resolution',change)}
       }
-      mark('game-passes',d);telemetry={output:d.output,virtualTexture:d.virtualTexture,level:d.level,inheritedMaterials:d.inheritedMaterials,renderer:d.renderer,plane:d.plane,interface:d.interface,internal:d.internal,upscaling:d.upscaling,shading:d.shading,jitter:d.jitter,profile:d.profile,memory:d.bytes,sky:d.sky,lighting:d.gi,lights:d.lights,grade:d.grade,optics:d.optics,localShadows:d.localShadows,localLightShadowModes:d.localLightShadowModes,sunCascadeRefresh:d.sunCascadeRefresh,sunShadows:d.sunShadows,sunShadowAttribution:d.sunShadowAttribution,opaqueTriangles:d.opaqueTriangles,overdraw:d.overdraw,timing:d.timing,probes:d.probes,terrainLayers:d.terrainLayers,effects:d.effects,budgets:d.budgets,surfaceFamilies:d.visibility?.visuals?.surfaceFamilies,presentationSim:d.visibility?.presentationSim,programs:d.programs,atmosphere:d.atmosphere,frame:d.frame,tick:d.tick};break
+      mark('game-passes',d);telemetry={output:d.output,virtualTexture:d.virtualTexture,level:d.level,inheritedMaterials:d.inheritedMaterials,renderer:d.renderer,plane:d.plane,interface:d.interface,internal:d.internal,upscaling:d.upscaling,shading:d.shading,jitter:d.jitter,profile:d.profile,memory:d.bytes,sky:d.sky,lighting:d.gi,lights:d.lights,...(d.omittedLights&&{omittedLights:d.omittedLights}),grade:d.grade,optics:d.optics,localShadows:d.localShadows,localLightShadowModes:d.localLightShadowModes,sunCascadeRefresh:d.sunCascadeRefresh,sunShadows:d.sunShadows,sunShadowAttribution:d.sunShadowAttribution,opaqueTriangles:d.opaqueTriangles,overdraw:d.overdraw,timing:d.timing,probes:d.probes,terrainLayers:d.terrainLayers,effects:d.effects,budgets:d.budgets,surfaceFamilies:d.visibility?.visuals?.surfaceFamilies,presentationSim:d.visibility?.presentationSim,programs:d.programs,atmosphere:d.atmosphere,frame:d.frame,tick:d.tick};break
    }
    case 'snapshot':{
       d.tick??=d.hud.tick;d.camera=camera;d.nextId=nextId
@@ -1031,6 +1031,10 @@ function receive({data:d}){
       timings.push([d.frame,frame.time,tick,frame.ms,d.simulation,d.encode,d.stream,...d.breakdown,
         d.worker,arrival-frame.submitted,now()-arrival,d.memory,frame.scale,frame.speed,d.alpha,d.sequence,frame.hz,frame.displayMs,frame.busyCallbacks,frame.heldCallbacks,frame.submitted-frame.time])
       if(timings.length===16){mark('game-frames',timings);timings=[]}
+      // Coalesce all missed callbacks into at most one opportunity. Sample
+      // fresh input and the actual submission time. The cadence gate still
+      // applies, even when a worker completes just before the next refresh.
+      if(busyCallbacks && !stereo && frame.phase===phase && phase==='playing') step(now(),null,true)
       break
    }
  }
@@ -1045,9 +1049,12 @@ function loop(time){
 }
 // One frame request, with headset eyes when `eyes` is given. Returns its
 // sequence number, or 0 when no frame was requested.
-function step(time,eyes){
- const scan=time-lastDisplay;lastDisplay=time
- cadence.callback(scan)
+function step(time,eyes,after=false){
+ if(!after){
+   const scan=time-lastDisplay;lastDisplay=time
+   cadence.callback(scan)
+   if(!eyes&&time<=previous)return 0
+ }
  if(!ready||!eyes&&document.hidden){busyCallbacks=heldCallbacks=0;return 0}
  if(busy){busyCallbacks++;return 0}
  // The game stands still while a save opens.

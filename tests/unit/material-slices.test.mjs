@@ -399,3 +399,34 @@ test('mesh requests index sparse IDs once per catalogue and follow live switches
   assert.equal(pageFile(a.id),a)
   assert.equal(scans,1)
 })
+
+test('a threaded reader retains page order, drops stale results and falls back after a worker error',()=>{
+  const t=stream([])
+  const {ctx,events}=t
+  const page=id=>({id,bytes:new Uint8Array([id])})
+  let ready=false
+  ctx.pageWorker={}
+  ctx.renderer.preparePage=id=>({id,free:()=>events.push(['free',id])})
+  ctx.renderer.uploadPage=job=>{
+    if(!ready)return false
+    events.push(['staged',job.id])
+    return true
+  }
+  ctx.complete.push(page(1),page(2))
+  t.tick()
+  assert.deepEqual(ctx.complete.map(p=>p.id),[1,2])
+  assert.deepEqual(events,[])
+  ready=true
+  t.tick()
+  assert.deepEqual(events,[['staged',1],['free',1],['staged',2],['free',2]])
+  ready=false
+  ctx.complete.push(page(3))
+  t.tick()
+  t.reset()
+  assert.deepEqual(events.at(-1),['free',3])
+  ctx.complete.push(page(4))
+  t.tick()
+  ctx.pageWorker=null
+  t.tick()
+  assert.deepEqual(events.slice(-2),[['page',4],['free',4]])
+})

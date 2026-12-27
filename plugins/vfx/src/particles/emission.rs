@@ -403,6 +403,7 @@ struct Inputs<'a> {
     previous: Option<&'a world::Presentation>,
     disabled: bool,
     trail: Option<&'a EmitterTrail>,
+    life: u32,
 }
 
 fn inputs<'a>(
@@ -411,6 +412,7 @@ fn inputs<'a>(
     sites: &[Site],
     stateful: &[StatefulSite],
     order: &[usize],
+    reset: bool,
 ) -> Vec<Inputs<'a>> {
     let Some(game) = &state.play else { return Vec::new() };
     if order.is_empty() {
@@ -426,18 +428,33 @@ fn inputs<'a>(
     let walk_bodies = order.len().saturating_mul(8) >= game.physics.len();
     let current_only = alpha >= 1. || game.previous.shares(&game.poses);
     for &i in order {
-        let site = if i < sites.len() { &sites[i] } else { &stateful[i - sites.len()].site };
-        let id = site.id.as_str();
         let row = &mut rows[i];
-        if site.source.simulation.as_ref().unwrap().space == world::particles::Space::World {
+        let simulated = i.checked_sub(sites.len()).map(|n| &stateful[n]);
+        let site = if let Some(s) = simulated {
+            row.life = game.emission.life(&s.site.id);
+            &s.site
+        } else {
+            &sites[i]
+        };
+        let id = site.id.as_str();
+        let c = site.source.simulation.as_ref().unwrap();
+        if c.space == world::particles::Space::World {
             row.trail = game.emission.trail(id).or_else(|| trails.get(id));
         }
         row.current = if walk_poses { poses.get(id) } else { game.poses.get(id) };
         if row.current.is_none() {
             continue;
         }
-        if !current_only {
-            row.previous = if walk_poses {
+        // World trails supply each birth's position, colour and scale. Still read
+        // the actor's visibility and settings every frame. The stateful kernel
+        // reads the interpolated origin only to clear slots or move a local attractor.
+        let on_trail = row.trail.is_some() && !reset;
+        let needs_origin = simulated.is_some_and(|s| {
+            s.births.clear || s.births.life != row.life || c.attractor.as_ref().is_some_and(|a| a.local)
+        });
+        if !current_only && (!on_trail || needs_origin) {
+            // A few local attractors should not force a walk of the entire previous scene.
+            row.previous = if walk_poses && !on_trail {
                 while previous.next_if(|(k, _)| k.as_str() < id).is_some() {}
                 previous.next_if(|(k, _)| k.as_str() == id).map(|(_, p)| p)
             } else {
@@ -1335,7 +1352,38 @@ impl Simulation {
         self.packed_trails.clear();
         self.sheets.begin();
 
-        let rows = inputs(state, alpha, &self.sites, &self.stateful_sites, &self.read_order);
+        // Settle the preceding step before deciding which emitters need an interpolated origin.
+        let mut time_reset = false;
+        if !self.stateful_sites.is_empty() {
+            if let Some(reset) = decode_recorded(self.recorded.swap(0, Ordering::Relaxed)) {
+                self.clock += f64::from(self.step);
+                self.stepped_seconds = self.last_seconds.unwrap_or(clamped_seconds);
+                for s in &mut self.stateful_sites {
+                    s.births.consumed(reset);
+                    s.left = Some(s.at);
+                }
+                self.origins[1] = self.origins[0];
+            }
+            time_reset = self.last_seconds.is_none_or(|last| {
+                !(-PAUSE_SLIP..=1.0).contains(&(clamped_seconds - last))
+                    || clamped_seconds - self.stepped_seconds > 1.0
+                    || state.tick < self.tick
+            });
+            self.tick = state.tick;
+            if time_reset {
+                // Nothing of what was drawn before may show.
+                self.reset_pending.store(true, Ordering::Relaxed);
+                self.clock = 0.;
+                self.stepped_seconds = clamped_seconds;
+                for s in &mut self.stateful_sites {
+                    s.births = Births::default();
+                    s.left = None;
+                }
+                self.origins = [self.origin; 2];
+            }
+        }
+        let do_reset = !self.stateful_sites.is_empty() && self.reset_pending.load(Ordering::Relaxed);
+        let rows = inputs(state, alpha, &self.sites, &self.stateful_sites, &self.read_order, do_reset);
         // 1. Stateless analytic emitters.
         for (i, site) in self.sites.iter_mut().enumerate() {
             let row = rows.get(i).copied().unwrap_or_default();
@@ -1475,32 +1523,6 @@ impl Simulation {
 
         // 2. Opt-in stateful ping-pong GPU compute emitters.
         if !self.stateful_sites.is_empty() {
-            if let Some(reset) = decode_recorded(self.recorded.swap(0, Ordering::Relaxed)) {
-                self.clock += f64::from(self.step);
-                self.stepped_seconds = self.last_seconds.unwrap_or(clamped_seconds);
-                for s in &mut self.stateful_sites {
-                    s.births.consumed(reset);
-                    s.left = Some(s.at);
-                }
-                self.origins[1] = self.origins[0];
-            }
-            let time_reset = self.last_seconds.is_none_or(|last| {
-                !(-PAUSE_SLIP..=1.0).contains(&(clamped_seconds - last))
-                    || clamped_seconds - self.stepped_seconds > 1.0
-                    || state.tick < self.tick
-            });
-            self.tick = state.tick;
-            if time_reset {
-                // Nothing of what was drawn before may show.
-                self.reset_pending.store(true, Ordering::Relaxed);
-                self.clock = 0.;
-                self.stepped_seconds = clamped_seconds;
-                for s in &mut self.stateful_sites {
-                    s.births = Births::default();
-                    s.left = None;
-                }
-                self.origins = [self.origin; 2];
-            }
             // The last call placed the births that wait for a step. The last step placed the rest.
             let waited = self.origin - self.origins[0];
             self.origins[0] = self.origin;
@@ -1523,7 +1545,6 @@ impl Simulation {
             let squeeze = f64::from(if elapsed > dt { dt / elapsed } else { 1. });
             let kernel_now = self.clock + f64::from(dt);
             let mut fresh = std::mem::take(&mut self.fresh);
-            let do_reset = self.reset_pending.load(Ordering::Relaxed);
             self.packed_stateful.clear();
             let mut running_sprite = offset.saturating_add(self.analytic_count);
             for (i, s) in self.stateful_sites.iter_mut().enumerate() {
@@ -1539,17 +1560,15 @@ impl Simulation {
                 }
                 let first = births.taken.is_none();
                 fresh.clear();
-                let host = state.play.as_ref();
-                let ended = host.map_or(0, |g| g.emission.life(&s.site.id));
-                if births.life != ended {
-                    births.end(ended);
+                if births.life != row.life {
+                    births.end(row.life);
                 }
                 let at = world::particles::trail_seconds(state.tick, alpha);
                 if let Some(trail) = row.trail {
                     births.from_trail(trail, c, at, f64::from(now), &mut fresh);
                 } else {
                     births.from_rate(
-                        host.and_then(|g| g.emission.rates(&s.site.id)),
+                        state.play.as_ref().and_then(|g| g.emission.rates(&s.site.id)),
                         s.site.source.rate.max(0.),
                         c,
                         [at, f64::from(now), f64::from(last)],
@@ -1948,7 +1967,11 @@ impl Simulation {
             .store(encode_recorded(Some(full_reset)), Ordering::Relaxed);
         self.schedule_readback(d, e, frame, offline);
     }
+    #[cfg(test)]
     pub fn report(&self, clock: Option<&Timer>) -> Value {
+        self.report_limited(clock, usize::MAX)
+    }
+    pub fn report_limited(&self, clock: Option<&Timer>, limit: usize) -> Value {
         if self.capacity == 0 {
             return json!({"enabled":false});
         }
@@ -1987,8 +2010,10 @@ impl Simulation {
                 v["ribbonSegments"] = json!(s.ribbon_segments);
                 v
             }))
+            .take(limit)
             .collect::<Vec<_>>();
-        json!({
+        let omitted = self.sites.len() + self.stateful_sites.len() - sources.len();
+        let mut report = json!({
             "enabled": true,
             "seconds": self.seconds,
             "capacity": self.capacity,
@@ -2002,7 +2027,11 @@ impl Simulation {
             "modeled": {"submitted": self.count, "drops": self.drops(), "sources": sources},
             "observation": self.observed.borrow().clone().unwrap_or_else(|| json!({"reason":"Awaiting a completed real-time readback"})),
             "timing": timing
-        })
+        });
+        if omitted != 0 {
+            report["modeled"]["omittedSources"] = json!(omitted);
+        }
+        report
     }
 }
 
@@ -2172,7 +2201,7 @@ mod tests {
             game.previous.follow(&game.poses);
             game.previous.insert("z".into(), world::Presentation { visible: false, ..Default::default() });
             for alpha in [-0.5, 0.25, 1., 1.5] {
-                let rows = inputs(&run.state, alpha, &sites, &[], &order);
+                let rows = inputs(&run.state, alpha, &sites, &[], &order, true);
                 for (i, site) in sites.iter_mut().enumerate() {
                     let (pos, color, opacity, scale) = site.appearance(&run.state, alpha, true, rows[i]);
                     let p = run.state.presentation(&site.mount.root, alpha).unwrap();
@@ -2189,6 +2218,74 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn world_trails_only_sample_the_actor_when_the_kernel_reads_its_origin() {
+        let project = world::fixtures::example();
+        let rules = world::cook_rules(&project.scripts["game"]).unwrap();
+        let mut run = world::Run::new(&project, &rules, 119, 0).unwrap();
+        let mut entity = project.scene.entities[0].clone();
+        entity.id = "moving".into();
+        entity.parent = None;
+        let site = Site {
+            id: entity.id.clone(),
+            source: world::Emitter {
+                kind: "motes".into(), color: "#ffffff".into(), rate: 0.,
+                simulation: Some(world::particles::Config {
+                    space: world::particles::Space::World, gpu_sim: true, ..Default::default()
+                }),
+            },
+            mount: Mount::new(&project, &entity),
+            position: Vec3::ZERO, seed: 0, sheet: 0, window: Window::default(),
+            enabled: false, trail_samples: 0,
+        };
+        let mut sites = [StatefulSite {
+            site, first_primary: 0, ribbon_segments: 0, first_trail_slot: 0, sprite_slots: 1,
+            births: Births::default(), at: Vec3::ZERO, left: None,
+        }];
+        let game = run.state.play.as_mut().unwrap();
+        game.poses.insert(entity.id.clone(), world::Presentation {
+            translation: [8.; 3],
+            emitter: Some(world::illumination::Emission {
+                color: "#dd8800".into(), rate: 7., size: 2., speed: 3.,
+            }),
+            ..Default::default()
+        });
+        game.previous.insert(entity.id.clone(), world::Presentation::default());
+        game.emitter_trails.insert(entity.id.clone(), EmitterTrail::default());
+        for (reset, clear, life, attractor, sample) in [
+            (false, false, 0, None, false),
+            (false, false, 0, Some(false), false),
+            (false, false, 0, Some(true), true),
+            (true, false, 0, None, true),
+            (false, true, 0, None, true),
+            (false, false, 1, None, true),
+        ] {
+            sites[0].births.clear = clear;
+            sites[0].births.life = life;
+            sites[0].site.source.simulation.as_mut().unwrap().attractor =
+                attractor.map(|local| world::particles::Attractor { local, ..Default::default() });
+            let row = inputs(&run.state, 0.25, &[], &sites, &[0], reset)[0];
+            assert_eq!(row.previous.is_some(), sample);
+            let (pos, _, _, _) = sites[0].site.appearance(&run.state, 0.25, true, row);
+            if sample {
+                assert_eq!(pos, Vec3::splat(2.));
+            }
+            assert!(sites[0].site.enabled);
+            assert_eq!(sites[0].site.source.rate, 7.);
+            assert_eq!(sites[0].site.source.color, "#dd8800");
+        }
+        // If the trail or the emitter override goes away, sampling resumes with
+        // the current pair of poses and the last settings seen on the actor.
+        let game = run.state.play.as_mut().unwrap();
+        game.emitter_trails.remove(&entity.id);
+        game.poses.get_mut(&entity.id).unwrap().emitter = None;
+        sites[0].births.life = 0;
+        let row = inputs(&run.state, 0.25, &[], &sites, &[0], false)[0];
+        let (pos, color, _, _) = sites[0].site.appearance(&run.state, 0.25, true, row);
+        assert_eq!(pos, Vec3::splat(2.));
+        assert_eq!(color, linear(to_rgb("#dd8800")));
     }
 
     #[test]
@@ -3155,5 +3252,12 @@ mod tests {
         assert_eq!(sim.stateful_sites[0].sprite_slots, 8 * 64);
         assert_eq!(sim.capacity, 8 * 64);
         assert_eq!(sim.report(None)["modeled"]["sources"][0]["ribbonSegments"], json!(64));
+        let brief = sim.report_limited(None, 0);
+        assert_eq!(brief["modeled"]["sources"], json!([]));
+        assert_eq!(brief["modeled"]["omittedSources"], json!(1));
+        let full = sim.report(None);
+        assert!(full["modeled"].get("omittedSources").is_none());
+        assert_eq!(brief["modeled"]["submitted"], full["modeled"]["submitted"]);
+        assert_eq!(brief["modeled"]["drops"], full["modeled"]["drops"]);
     }
 }

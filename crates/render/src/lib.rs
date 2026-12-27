@@ -183,6 +183,9 @@ fn scene_epoch()->u32{
     std::thread_local!{static NEXT:std::cell::Cell<u32>=const{std::cell::Cell::new(0)}}
     NEXT.with(|v|{let id=v.get().wrapping_add(1);v.set(id);id})
 }
+#[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+mod web_ticks;
+
 #[wasm_bindgen]
 pub struct Game{
     renderer_epoch:u32,

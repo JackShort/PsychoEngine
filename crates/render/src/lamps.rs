@@ -277,7 +277,11 @@ impl Lamps {
         v
     }
     pub fn report(&self) -> Value {
+        self.report_limited(usize::MAX).0
+    }
+    pub fn report_limited(&self, limit: usize) -> (Value, usize) {
         let mut list = vec![];
+        let mut omitted = 0;
         let shared = (0..self.rows.count(self.sources.len())).map(|row| {
             let s = &self.sources[self.rows.source(row)?];
             Some((s.id.as_str(), &s.light, Some(s.mount.root.as_str())))
@@ -287,6 +291,10 @@ impl Lamps {
             let source = rows.get(i).copied().filter(|_| !self.overridden);
             // A row that waits for the next lamp of a cell.
             if source == Some(None) {
+                continue;
+            }
+            if list.len() >= limit {
+                omitted += 1;
                 continue;
             }
             let source = source.flatten();
@@ -311,7 +319,7 @@ impl Lamps {
             }
             list.push(v)
         }
-        Value::Array(list)
+        (Value::Array(list), omitted)
     }
 }
 #[cfg(test)]
@@ -378,5 +386,10 @@ mod tests {
         for i in 0..10 {
             assert!(sampled.iter().any(|l| l.pos_radius == [i as f32, 2., 0., 25.]), "close large override light {i} must be prioritized");
         }
+        let (compact, omitted) = lamps.report_limited(32);
+        let full = lamps.report();
+        assert_eq!(omitted + 32, MAX_LAMPS);
+        assert_eq!(compact.as_array().unwrap(), &full.as_array().unwrap()[..32]);
+        assert_eq!(full.as_array().unwrap().len(), MAX_LAMPS);
     }
 }

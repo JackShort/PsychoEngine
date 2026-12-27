@@ -31,6 +31,9 @@ use crate::surfaces::{Kind,Kinds};
 use crate::behind::Share;
 #[path = "surfaces_later.rs"]
 mod later;
+#[cfg(all(target_arch="wasm32",target_feature="atomics"))]
+#[path = "web_pages.rs"]
+mod web_pages;
 use later::{cloudy,lit_ground,possible};
 #[path="level_render.rs"]
 mod level_render;
@@ -2128,8 +2131,14 @@ impl Renderer{
    pub fn cpu(&self)->Vec<f32>{self.cpu.to_vec()}
    pub fn timings(&self)->Vec<f32>{self.clock.as_ref().map(|c|c.drain()).unwrap_or_default()}
    pub fn requests(&self)->Vec<u32>{self.steady.world.pending_pages()}
-   pub fn report(&self)->String{
+   pub fn report(&self)->String{self.report_impl(false)}
+   /// Automatic web telemetry must not serialize every emitter and light on the draw thread.
+   #[wasm_bindgen(js_name=frameReport)]
+   pub fn frame_report(&self)->String{self.report_impl(true)}
+   fn report_impl(&self,bounded:bool)->String{
        let r=&self.steady;let f=*self.frame;
+       let (lights,omitted)=if bounded{r.lamps.report_limited(32)}else{(r.lamps.report(),0)};
+       let effects=if bounded{r.fx.frame_report(self.clock.as_ref())}else{r.fx.report(self.clock.as_ref())};
        let mut allocations=Vec::new();
        let cache=r.distant.static_bytes();
        let bytes=self.non_cache_bytes(Some(&mut allocations))+cache;
@@ -2142,7 +2151,7 @@ impl Renderer{
               }info
           }),"device":self.device_info,"profile":self.tier.name(),"frame":self.frames,
           "grade":self.grade,"optics":self.optics,"exposureMultiplier":f.grade.y*self.grade.stops.exp2(),"jitter":f.lens.to_array(),"grid":[f.grid0.to_array(),f.grid1.to_array(),f.grid2.to_array()],"spacingY":[f.grid_params.x,f.grid_params.y,f.grid_params.z],"exposure":f.grade.y,"reset":f.settings[1],"tick":self.last_tick,"memoryEstimate":bytes,"sky":{"background":r.dome.background_state(),"width":r.dome.width,"resident":r.dome.ready,"bytes":r.dome.bytes,"cloudSkyBytes":r.dome.cloud_sky_bytes(),"mode":if r.dome.filtered{"ggx"}else if r.dome.ready{"box"}else if f.sky.x>0.5{"constant"}else{"procedural"},"diffuseBands":if r.dome.filtered||(f.cloud_ctrl[3]&2)!=0{3}else{0}},"allocations":allocations,"terrainLayers":{"slotsPlusOne":f.ground_layers,"repeatsPerMeter":f.ground_rates,"meanLinearRgb":f.ground_albedo.map(|v|v.truncate().to_array())},"materialBytes":r.materials.bytes,"materialDetail":r.materials.detail_report(),"inheritedMaterials":r.materials.inherited,"materials":r.materials.parameters.iter().map(|q|q[0]as u32).collect::<Vec<_>>(),
-          "internal":self.targets.dimensions(),"display":[self.config.width,self.config.height],"effects":r.fx.report(self.clock.as_ref()),"geometry":r.world.report(),"lighting":r.transport.summary(),"localLights":r.lamps.report(),"cellLights":r.lamps.cells_report(),
+          "internal":self.targets.dimensions(),"display":[self.config.width,self.config.height],"effects":effects,"geometry":if bounded{r.world.frame_report()}else{r.world.report()},"lighting":r.transport.summary(),"localLights":lights,"cellLights":r.lamps.cells_report(),
           "pluginLights":Value::Null,"localShadows":r.local.report(self.clock.as_ref()),
           "matrix":f.clip.to_cols_array(),"sun":f.sun.to_array(),"target":f.view.to_array(),"eye":f.eye.to_array(),
           "mode":f.settings[3],"debug":f.settings[2]});
@@ -2150,6 +2159,7 @@ impl Renderer{
        #[cfg(not(target_arch="wasm32"))]
        ray_query_report(&self.device,&mut report["device"]);
         // A separate member keeps the literal above inside the macro's depth.
+        if omitted!=0{report["omittedLights"]=json!(omitted);}
         report["nativePlugins"]=self.native_plugins_report();
         report["gridShift"]=json!(f.grid_shift.map(|v|v.map(|n|n&0xFFFF)));
         report["geometry"]["presentationSim"]=r.world.visuals.as_ref().map_or_else(crate::gpu_sim::PresentationSim::empty_report,|v|v.presentation_sim_report());

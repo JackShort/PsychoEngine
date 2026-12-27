@@ -408,6 +408,7 @@ function nextGeneration(){
   streamAbort=new AbortController()
   // Discard partial detail alongside completed jobs. Its GPU upload state
   // belongs to the previous material set and is never inherited.
+  for(const item of complete)item.decode?.free()
   complete.length=0
   backgroundRequest=false
   virtualPages.reset()
@@ -760,7 +761,10 @@ async function start(data) {
   interfacePack=uiData
   coarseMaterials=materials
   program=module
+  if(bindings.pe_cpu_run && !self.crossOriginIsolated)
+    throw Error('This threaded player requires cross-origin isolation. Serve it with COOP same-origin and COEP require-corp, or use a standard build.')
   wasm = initSync({module})
+  startTicks(bindings,module,wasm.memory)
   g = walkTiles ? Game.with_navigation(text(world),code,walkTiles) : new Game(text(world),code)
   if(source.game.play?.levels){
     if(!levelIndex)throw Error('Missing level index')
@@ -834,7 +838,20 @@ function upload() {
      if(item.background){
         item.offset=renderer.backgroundSlice(bytes,item.offset??0)
         if(item.offset)complete.push(item)
-     }else if(id>=0)renderer.page(id,bytes)
+     }else if(id>=0){
+       // Preserve completed read order. Only uploads touch GPU memory.
+       if(item.decode){
+         let released=true
+         try{
+           if(!pageWorker||now()-item.sent>800)renderer.page(id,bytes)
+           else if(!renderer.uploadPage(item.decode)){
+             complete.unshift(item)
+             released=false
+             return false
+           }
+         }finally{if(released)item.decode.free()}
+       }else renderer.page(id,bytes)
+     }
      else if(edge>512 && renderer.materialSlice && prepared(bytes)){
         // From the decoder. Keep a single transferred packet and
         // yield to ready mesh pages between bounded whole-row uploads.
@@ -908,6 +925,20 @@ function stream(earlyOnly=false) {
   }
   // One upload a frame, and more while the next is only a copy.
   const begin=now()
+  if(renderer.preparePage&&pageWorker){
+    // Bound the number of decoded pages and their total input. Leave very
+    // large pages on the ordinary path rather than retaining a second copy.
+    let count=0,bytes=0
+    for(const item of complete){
+      if(!isPage(item)||item.background)continue
+      if(++count>8||(bytes+=item.bytes.byteLength)>12*1024*1024)break
+      if(!item.decode){
+        item.decode=renderer.preparePage(item.id,item.bytes)
+        item.sent=now()
+        if(!item.decode)break
+      }
+    }
+  }
   const copy=item=>isPage(item)||!item.background&&encoded(item.bytes)
   while(upload()&&now()-begin<playUploadMs&&complete.length&&copy(complete[0]));
   // A graphics card without block formats takes a 2048 pair as 42.7 MiB with
@@ -1048,6 +1079,10 @@ async function render(data) {
   const rate = hold?0:normal(data.speed,0,16)
   const pulseLook=[Number(data.pulse?.lookDX)||0,Number(data.pulse?.lookDY)||0]
   const tickBefore=g.tick()
+  // Levels and timelines own their stepping. Never predict a seek or a pause.
+  const predict=!!(ticks&&!levels&&rate&&!timeline&&!data.menu&&!data.stereo&&data.stopAtTick===undefined)
+  if(!predict)ticks?.stop()
+  const advance=n=>predict?ticks.advance(g,n):g.advance_profiled(n)
   if(timeline){
     const seconds=normal(data.elapsed,0,.24)*rate
     if(timeline.playing&&seconds>0){
@@ -1066,14 +1101,15 @@ async function render(data) {
         if(data.pulse){
           const before=JSON.stringify({...data.input,...data.pulse})
           g.controls(before);controlKey=null
-          g.advance_profiled(1);consumed=1
+          advance(1);consumed=1
         }
         if(steps>consumed&&key!==controlKey&&!g.ended()){g.controls(key);controlKey=key}
       }
-      if(steps>consumed&&!g.ended())g.advance_profiled(steps-consumed)
+      if(steps>consumed&&!g.ended())advance(steps-consumed)
       carry-=steps
     }
   }
+  if(predict&&!g.ended()&&tickRuntime.pe_cpu_async())ticks.start(g,2)
   const advanced=Math.max(0,g.tick()-tickBefore)
   let uncommittedLook=[0,0]
   if(data.menu||!rate||g.ended()||timeline){
@@ -1186,13 +1222,14 @@ async function render(data) {
   const breakdown=renderer.cpu()
   // The first submitted frame of a resident world owns the new lighting,
   // geometry and memory figures. A skipped surface must retain the cut.
-  if(rebuildLevel||refreshed||data.reportDisplay||data.liveEdit?.requestShadowSnapshot||(data.sequence&31)===0){
+  const fullReport=rebuildLevel||refreshed||data.reportDisplay||data.liveEdit?.requestShadowSnapshot
+  if(fullReport||(data.sequence&31)===0){
      rebuildLevel=false
      // The report reads the latest timestamp row without taking it, so it goes first.
-     const snapshot=JSON.parse(renderer.report())
+     const snapshot=JSON.parse(!fullReport&&renderer.frameReport?renderer.frameReport():renderer.report())
      const cpu=g.timings(),gpu=renderer.timings()
      const budgets = typeof g.budgetTelemetry === 'function' ? JSON.parse(g.budgetTelemetry()) : undefined
-     send('statistics',{gpu,cpu,level:levels?source.game.scene:null,inheritedMaterials:snapshot.inheritedMaterials,renderer:snapshot.mode==='planar'?'planar':'spatial',plane:snapshot.plane,interface:snapshot.interface,bytes:snapshot.memoryEstimate,memoryBudgetMiB:snapshot.tier?.gpuBudgetMiB,memoryPools:snapshot.memoryPools,scalableTargetBytes:snapshot.scalableTargetBytes,gi:snapshot.lighting.bytes,lights:snapshot.localLights,pluginLights:snapshot.pluginLights,grade:snapshot.grade,optics:snapshot.optics,localShadows:snapshot.localShadows,localLightShadowModes:snapshot.localLightShadowModes,sunCascadeRefresh:snapshot.sunCascadeRefresh,sunShadows:snapshot.shading?.sunShadows,...(snapshot.sunShadowAttribution&&{sunShadowAttribution:snapshot.sunShadowAttribution}),opaqueTriangles:snapshot.opaqueTriangles,overdraw:snapshot.overdraw,timing:snapshot.timing,probes:snapshot.lighting,
+     send('statistics',{gpu,cpu,level:levels?source.game.scene:null,inheritedMaterials:snapshot.inheritedMaterials,renderer:snapshot.mode==='planar'?'planar':'spatial',plane:snapshot.plane,interface:snapshot.interface,bytes:snapshot.memoryEstimate,memoryBudgetMiB:snapshot.tier?.gpuBudgetMiB,memoryPools:snapshot.memoryPools,scalableTargetBytes:snapshot.scalableTargetBytes,gi:snapshot.lighting.bytes,lights:snapshot.localLights,...(snapshot.omittedLights&&{omittedLights:snapshot.omittedLights}),pluginLights:snapshot.pluginLights,grade:snapshot.grade,optics:snapshot.optics,localShadows:snapshot.localShadows,localLightShadowModes:snapshot.localLightShadowModes,sunCascadeRefresh:snapshot.sunCascadeRefresh,sunShadows:snapshot.shading?.sunShadows,...(snapshot.sunShadowAttribution&&{sunShadowAttribution:snapshot.sunShadowAttribution}),opaqueTriangles:snapshot.opaqueTriangles,overdraw:snapshot.overdraw,timing:snapshot.timing,probes:snapshot.lighting,
         internal:snapshot.internal,upscaling:snapshot.shading?.upscaling,shading:snapshot.shading,jitter:snapshot.jitter,sky:snapshot.sky,terrainLayers:snapshot.terrainLayers,effects:snapshot.effects,programs:snapshot.graphics,atmosphere:snapshot.atmosphere,slots:snapshot.materials,visibility:snapshot.geometry,
         profile:snapshot.profile,device:snapshot.device,frame:snapshot.frame,tick:g.tick(),output:snapshot.output,
         ...(budgets&&{budgets}),
@@ -1232,6 +1269,8 @@ function resolveControls(proposal,init=false){
 }
 async function handle(data) {
   const {op,id}=data
+  // A load, edit or command can change a run at the same tick.
+  if(ticks&&op!=='frame'&&op!=='unseen')ticks.stop()
   switch (op) {
     case 'init': return start(data)
     case 'frame': return render(data)
@@ -1386,4 +1425,47 @@ function turn(step){
   work=done.catch(()=>{})
   return done
 }
-self.onmessage=e=>{work=work.then(()=>handle(e.data)).catch(error=>recover(error,e.data))}
+// This worker keeps all WebGPU objects. An opt-in atomic build can run the
+// simulation on another worker with the same module and memory and its own
+// stack. The default module has no dependency on shared memory or isolation.
+let ticks,tickRuntime,tickWorker,pageWorker
+function startTicks(bindings,module,memory){
+  if(!bindings.pe_cpu_run||tickWorker||navigator.hardwareConcurrency<2)return
+  try{
+    tickWorker=new Worker(new URL('./runtime.mjs?simulation',import.meta.url),{type:'module',name:'PsychoEngine simulation'})
+    const failed=()=>{
+      ticks?.free()
+      ticks=null
+      console.warn('Simulation worker unavailable. Continuing on the player worker.')
+    }
+    tickWorker.onerror=failed
+    tickWorker.onmessageerror=failed
+    tickWorker.postMessage({op:'tick-worker',module,memory})
+    tickRuntime=bindings
+    ticks=new bindings.PendingTick()
+    if(bindings.pe_page_run && navigator.hardwareConcurrency>=4)startPages(module,memory)
+  }catch{
+    tickWorker?.terminate()
+    ticks=null
+  }
+}
+function startPages(module,memory){
+  try{
+    pageWorker=new Worker(new URL('./runtime.mjs?geometry',import.meta.url),{type:'module',name:'PsychoEngine geometry'})
+    pageWorker.onerror=pageWorker.onmessageerror=()=>{pageWorker=null}
+    pageWorker.postMessage({op:'page-worker',module,memory})
+  }catch{pageWorker=null}
+}
+async function runTicks({module,memory,op}){
+  const bindings=await import('./player.js')
+  bindings.initSync({module,memory,thread_stack_size:2097152})
+  if(op==='page-worker')bindings.pe_page_run()
+  else bindings.pe_cpu_run()
+}
+self.onmessage=e=>{
+  if(e.data.op==='tick-worker'||e.data.op==='page-worker'){
+    runTicks(e.data).catch(reason=>{setTimeout(()=>{throw reason})})
+    return
+  }
+  work=work.then(()=>handle(e.data)).catch(error=>recover(error,e.data))
+}

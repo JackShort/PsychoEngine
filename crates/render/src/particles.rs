@@ -81,7 +81,8 @@ pub struct DustBindCtx<'a> {
 }
 
 /// Opaque cinema lead-in snapshot of stateful GPU particles owned by `pe-vfx`.
-pub trait ParticleHeldHandle: Send + Sync + 'static {
+/// Like the live particle system, its GPU buffers stay on their owning WebGPU worker.
+pub trait ParticleHeldHandle: w::WasmNotSendSync + 'static {
     fn bytes(&self) -> usize;
     fn as_any(&self) -> &dyn Any;
 }
@@ -132,6 +133,10 @@ pub trait ParticleSystemHandle: w::WasmNotSendSync {
     fn has_stateful(&self) -> bool;
     fn bytes(&self) -> usize;
     fn report(&self, clock: Option<&Timer>) -> Value;
+    /// Periodic telemetry may sample per-emitter rows, keeping counters exact.
+    fn frame_report(&self, clock: Option<&Timer>) -> Value {
+        self.report(clock)
+    }
     /// Before the first `prepare` of a draw. `origin` is how far the origin of the world has moved
     /// since the level opened: particles that stand in the world move along with it.
     fn enter(&mut self, world: u32, fresh: bool, origin: glam::Vec3) -> bool;
@@ -322,6 +327,9 @@ impl Effects {
     }
     pub(crate) fn bytes(&self) -> usize {
         self.inner.as_ref().map_or(0, |s| s.bytes())
+    }
+    pub(crate) fn frame_report(&self, clock: Option<&Timer>) -> Value {
+        self.inner.as_ref().map_or_else(|| self.report(clock), |s| s.frame_report(clock))
     }
     pub(crate) fn report(&self, clock: Option<&Timer>) -> Value {
         if let Some(s) = &self.inner {

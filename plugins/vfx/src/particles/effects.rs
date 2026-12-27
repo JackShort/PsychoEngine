@@ -76,8 +76,11 @@ impl Effects{
     pub fn airborne(&self)->bool{self.sprites()>0}
     pub fn bytes(&self)->usize{(self.buffer.size()+self.drawn.bytes())as usize+self.simulation.bytes()}
     pub fn report(&self,clock:Option<&Timer>)->Value{
+        self.report_limited(clock,usize::MAX)
+    }
+    pub fn report_limited(&self,clock:Option<&Timer>,limit:usize)->Value{
         json!({"active":self.count,"budget":self.capacity,"culled":self.emitted-self.data.len()-self.dropped,"drops":self.dropped,
-            "sources":self.sources.len(),"bytes":self.bytes(),"simulation":self.simulation.report(clock)})
+            "sources":self.sources.len(),"bytes":self.bytes(),"simulation":self.simulation.report_limited(clock,limit)})
     }
     #[allow(clippy::too_many_arguments)]
     fn add(&mut self,view:View,kind:u32,p:Vec3,r:f32,color:Vec3,opacity:f32,angle:f32,seed:f32,ratio:f32){

@@ -65,7 +65,7 @@ enum Body{Mesh(Geometry),Light(Vec<u8>)}
 /// A decoded page. Only its upload is left for the renderer.
 #[cfg_attr(target_arch="wasm32",allow(dead_code))]
 pub struct ReadyPage{id:u32,digest:String,data:Body}
-#[cfg(not(target_arch="wasm32"))]
+#[cfg(any(not(target_arch="wasm32"),target_feature="atomics"))]
 impl ReadyPage{
  pub(crate) fn id(&self)->u32{self.id}
 }
@@ -155,7 +155,7 @@ impl Resources{
     let light=self.visuals.as_ref().and_then(|v|v.baked.as_ref()).is_some_and(|b|b.light.page==id);
     Ok(PageReader{page:self.page(id)?.clone(),native:self.native,light})
  }
- #[cfg(not(target_arch="wasm32"))]
+ #[cfg(any(not(target_arch="wasm32"),target_feature="atomics"))]
  pub fn install_ready(&mut self,q:&w::Queue,ready:ReadyPage)->Result<(),String>{
     if self.page(ready.id)?.digest!=ready.digest{return Err(format!("geometry page {} is from another build",ready.id))}
     self.place(q,ready.id,ready.data)
@@ -405,6 +405,17 @@ impl Resources{
  }
  pub fn transparent_draws(&self)->usize{
      self.visuals.as_ref().map_or(0,|v|v.transparent_draws())
+ }
+ pub fn frame_report(&self)->Value{
+     if self.manifest.pages.len() <= 256 { return self.report() }
+     let (visual,instanced,resident)=self.opaque_triangles();
+     json!({"summary":true,"modelGeneration":self.model_generation,
+         "visuals":self.visuals.as_ref().map(|v|v.frame_totals()),
+         "pages":self.manifest.pages.len(),"residentCount":self.resident.len(),"clusters":self.ranges.len(),
+         "instances":self.instances.count,"visibleInstances":self.instances.draws,"fineInstances":self.instances.fine,
+         "opaqueTriangles":visual+instanced+resident,"transparentTriangles":self.transparent_triangles(),
+         "residentVertices":self.vertex_count,"residentIndices":self.index_count,"bytes":self.gpu_bytes(),
+         "missingCandidates":self.misses,"frames":self.checks})
  }
  pub fn report(&self)->Value{
      let visual_opaque=self.visuals.as_ref().map_or(0,|v|v.opaque_triangles());
