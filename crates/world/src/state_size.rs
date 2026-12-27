@@ -23,15 +23,27 @@ fn length(value: &Value) -> usize {
     serde_json::to_writer(&mut count, value).expect("a value is always JSON");
     count.0
 }
-/// No less than [`length`], and much faster, since it writes out no numbers.
-fn bound(value: &Value) -> usize {
-    let text = |s: &str| 2 + s.len() + 5 * s.bytes().filter(|b| *b < 0x20 || matches!(b, b'"' | b'\\')).count();
+/// No less than [`length`]. Try the lengths alone first: even the longest
+/// escape, a control byte written as `\u0000`, uses at most six bytes.
+/// Scan the text for escapes only near the limit. Numbers need no formatting
+/// until the tighter bound also fails. Saturate before a 32-bit sum can wrap.
+fn bound<const SCAN: bool>(value: &Value) -> usize {
+    let text = |s: &str| {
+        let escapes = if SCAN {
+            s.bytes().filter(|b| *b < 0x20 || matches!(b, b'"' | b'\\')).count()
+        } else {
+            s.len()
+        };
+        (s.len() + 2).saturating_add(escapes.saturating_mul(5))
+    };
     match value {
         Value::Null | Value::Bool(_) => 5,
         Value::Number(_) => 25,
         Value::String(s) => text(s),
-        Value::Array(list) => 2 + list.iter().map(|v| 1 + bound(v)).sum::<usize>(),
-        Value::Object(rows) => 2 + rows.iter().map(|(k, v)| 2 + text(k) + bound(v)).sum::<usize>(),
+        Value::Array(list) => list.iter().fold(2 + list.len(), |n, v| n.saturating_add(bound::<SCAN>(v))),
+        Value::Object(rows) => rows.iter().fold(2 + 2 * rows.len(), |n, (k, v)| {
+            n.saturating_add(text(k)).saturating_add(bound::<SCAN>(v))
+        }),
     }
 }
 /// The `count` entries with the longest JSON, with their sizes.
@@ -61,7 +73,7 @@ pub fn check(name: &str, state: &Value, kib: usize) -> crate::Result<()> {
         return Err(format!("{name} must be an object"));
     };
     let limit = kib.saturating_mul(1024);
-    if bound(state) <= limit {
+    if bound::<false>(state) <= limit || bound::<true>(state) <= limit {
         return Ok(());
     }
     let bytes = length(state);
@@ -161,8 +173,27 @@ mod tests {
         for v in numbers.map(|x| json!(x)).into_iter().chain(whole).chain(text) {
             let rows = json!({"one": v, "more": [v, v, v]});
             for v in [v, rows] {
-                assert!(bound(&v) >= length(&v), "{v}: {} < {}", bound(&v), length(&v));
+                assert!(bound::<false>(&v) >= bound::<true>(&v));
+                assert!(bound::<true>(&v) >= length(&v), "{v}: {} < {}", bound::<true>(&v), length(&v));
             }
+        }
+    }
+
+    #[test]
+    fn both_bounds_agree_with_the_writer_at_the_byte_limit() {
+        // Some strings cost six bytes per byte. Others need no escapes at all.
+        // Only the exact count can settle the last byte in these examples.
+        for text in ["\u{0}".repeat(160), "\"\\\t".repeat(150), "星🌘".repeat(120), "q".repeat(950)] {
+            let mut value = json!({"\u{0}": [null, true, {"\n": text}], "pad": ""});
+            let missing = 1024 - length(&value);
+            value["pad"] = json!("a".repeat(missing));
+            assert_eq!(length(&value), 1024);
+            assert!(bound::<false>(&value) >= bound::<true>(&value));
+            assert!(bound::<true>(&value) >= 1024);
+            check("state", &value, 1).unwrap();
+            value["pad"] = json!("a".repeat(missing + 1));
+            let message = check("state", &value, 1).unwrap_err();
+            assert!(message.contains("1 bytes over") && message.contains("Largest keys:"), "{message}");
         }
     }
     #[test]

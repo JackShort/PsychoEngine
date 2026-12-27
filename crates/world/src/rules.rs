@@ -495,7 +495,7 @@ fn container<'a>(c:&mut HostCtx<'a>,value:&serde_json::Value,depth:usize)->Resul
     })
 }
 /// Lists and objects of up to this many values need no memory of their own on their way into a script.
-const FEW:usize=8;
+const FEW:usize=16;
 fn room<'a,T:Copy>(few:&'a mut [T;FEW],many:&'a mut Vec<T>,n:usize)->&'a mut [T]{
     if n<=FEW{return few}
     *many=vec![few[0];n];
@@ -745,6 +745,35 @@ mod tests{
   };
   assert_eq!(run(true),run(false));
  }
+ #[test] fn replacing_lists_preserves_the_budget_and_error_path(){
+  use serde_json::{Value,json};
+  let mut rules=Rules::new(&cook_rules("return {step(){}}").unwrap()).unwrap();
+  rules.in_script(|c|{
+   let mut out=Value::Null;
+   for n in [FEW,FEW-1,FEW+1,99,0,FEW]{
+    let items=(0..n).map(|i|json!({"i":i,"text":"θ 🌐","values":[null,true,-2,0.25]})).collect::<Vec<_>>();
+    let input=json!({"items":items,"tail":["ä"]});
+    let v=component(c,&input,0)?;
+    let mut room=usize::MAX;
+    Detach::new(&mut room,OVERFLOW).write(c,v,0,None,&mut out)?;
+    assert_eq!(out.to_string(),input.to_string());
+    let used=usize::MAX-room;
+    let mut room=used;
+    Detach::new(&mut room,OVERFLOW).write(c,v,0,None,&mut out)?;
+    assert_eq!(room,0);
+    assert_eq!(out.to_string(),input.to_string());
+    let mut short=used-1;
+    let message=Detach::new(&mut short,OVERFLOW).write(c,v,0,None,&mut out).unwrap_err();
+    assert_eq!(message,"gameplay result overflow at tail[0]");
+    assert_eq!(short,1);
+   }
+   let v=c.array(&[Val::num(2.),Val::num(f64::NAN)]);
+   let mut room=usize::MAX;
+   let message=Detach::new(&mut room,OVERFLOW).write(c,v,0,None,&mut out).unwrap_err();
+   assert_eq!(message,"invalid gameplay number at [1]");
+   Ok(())
+  });
+ }
  #[test] fn roundtrip_arrays_and_validate_detached_records(){
   let code=cook_rules("return {step(f){return f.payload}}").unwrap();
   let mut rules=Rules::new(&code).unwrap();
@@ -880,30 +909,46 @@ impl<'a,'b> Detach<'a,'b>{
         if v.is_null(){*out=Value::Null;return Ok(())}
         self.write_heap(c,v,depth,path,out)
     }
-    // Keep the field scratch and collection iterators off the stack of primitive writes.
+    // Keep the record traversal off the stack for every nested list and
+    // string. Most lists fit the existing allocation and keep their length.
+    #[inline(never)]
+    fn list(&mut self,c:&mut HostCtx<'a>,v:Val<'a>,n:usize,depth:usize,path:Option<&PathNode<'_>>,out:&mut serde_json::Value)->Result<()>{
+        use serde_json::Value;
+        if n>65536{return Err(at_path("oversized gameplay list",path))}
+        if !out.is_array(){*out=Value::Array(Vec::with_capacity(n))}
+        let Value::Array(list)=out else{unreachable!()};
+        if list.len()>n{list.truncate(n)}
+        list.reserve(n-list.len());
+        for (i,item) in list.iter_mut().enumerate(){
+            let field=c.get_index(v,i as u32).map_err(|e|c.format_val(e))?;
+            let next=PathNode{parent:path,seg:PathSeg::Index(i)};
+            self.write(c,field,depth+1,Some(&next),item)?;
+        }
+        // Materialize additional items only after their script reads pass.
+        for i in list.len()..n{
+            let field=c.get_index(v,i as u32).map_err(|e|c.format_val(e))?;
+            let next=PathNode{parent:path,seg:PathSeg::Index(i)};
+            list.push(self.value(c,field,depth+1,Some(&next))?);
+        }
+        if list.capacity()/4>n.max(16){list.shrink_to_fit()}
+        Ok(())
+    }
     #[inline(never)]
     fn write_heap(&mut self,c:&mut HostCtx<'a>,v:Val<'a>,depth:usize,path:Option<&PathNode<'_>>,out:&mut serde_json::Value)->Result<()>{
         use serde_json::Value;
-        if let Some(s)=c.text(v){
+        if let Some(result)=c.with_str(v,|s|{
             self.charge(s.len(),path)?;
-            match out{Value::String(old)=>str::clone_into(&s,old),_=>*out=Value::String(s.into_owned())}
-            return Ok(())
-        }
+            match out{Value::String(old)=>s.clone_into(old),_=>*out=Value::String(s.to_owned())}
+            Ok(())
+        }){return result}
         if let Some(n)=c.array_len(v){
-            if n>65536{return Err(at_path("oversized gameplay list",path))}
-            let mut list=match out.take(){Value::Array(old)=>old,_=>vec![]};
-            list.truncate(n);
-            list.reserve(n-list.len());
-            for i in 0..n{
-                let field=c.get_index(v,i as u32).map_err(|e|c.format_val(e))?;
-                let next=PathNode{parent:path,seg:PathSeg::Index(i)};
-                if i==list.len(){list.push(Value::Null)}
-                self.write(c,field,depth+1,Some(&next),&mut list[i])?;
-            }
-            if list.capacity()/4>n.max(16){list.shrink_to_fit()}
-            *out=Value::Array(list);
-            return Ok(())
+            return self.list(c,v,n,depth,path,out)
         }
+        self.record(c,v,depth,path,out)
+    }
+    #[inline(never)]
+    fn record(&mut self,c:&mut HostCtx<'a>,v:Val<'a>,depth:usize,path:Option<&PathNode<'_>>,out:&mut serde_json::Value)->Result<()>{
+        use serde_json::Value;
         if c.type_of(v)!="object"{return Err(at_path(format!("gameplay output contains {}",c.type_of(v)),path))}
         if !out.is_object(){*out=Value::Object(serde_json::Map::new())}
         let Value::Object(old)=out else{unreachable!()};
@@ -957,7 +1002,8 @@ impl<'a,'b> Detach<'a,'b>{
                     kept.next().expect("the names before the first other one")
                 }else{
                     let key=std::mem::take(&mut self.names[saved+(i-changed)]);
-                    let out=rest.remove(&key).unwrap_or(Value::Null);
+                    // A fresh output object has no old fields, even on later ticks.
+                    let out=if rest.is_empty(){Value::Null}else{rest.remove(&key).unwrap_or(Value::Null)};
                     (key,out)
                 };
                 field(self,i,&key,&mut out)?;
