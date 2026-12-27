@@ -18,14 +18,6 @@ Items marked *optional* have a workaround or an accepted limit.
 
 ## Rendering
 
-### ER-133 · Codex (Meridian) · Attached decals sample every moving fragment for each mark
-
-Confirmed on `263ce223d`. On the Chrome WebGPU Capital District flight with 100 walkers and 300 defenders, adding about 500 building-local scorch marks raised median lighting CPU time from about 1.5 to 2.65 ms. This includes the real work of projecting the new decals. The avoidable fraction is under investigation.
-
-- Reproduce by adding many `attach` / `localSpace` decals to the same collapsing model. Count calls to the destruction plugin's `pieces` while rendering the decals with several pieces in motion.
-- `crates/render/src/render.rs` calls the preview's full `State::presentation` for each attachment in `decals.rs`. In `crates/world/src/arcade.rs` this calls `native_states.pieces`, rebuilding interpolated joints in `plugins/destruction/src/wreck/mod.rs` for each mark on a moving wreck. Decals read only transform, visibility and opacity here. Bone overrides use a separate render lookup.
-- Fewer marks reduce this cost at the expense of visible damage. Use the sampled actor root with all preview overrides for decals. Keep piece poses for rendering the model itself. Verify no extra piece reads, correct disabled/interpolated/preview poses and the same localized impacts on desktop and Chrome with the full workload.
-
 ### Glossy reflections
 
 *What is left of the [pass for glossy surfaces](mesh-tracing.md#a-pass-for-glossy-surfaces), `glossy.rs`.*
