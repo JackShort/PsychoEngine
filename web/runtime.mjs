@@ -1130,7 +1130,7 @@ function syncSequence(op,status){
   timeline=status.loaded?status:null
   const sample=timeline?.sample
   if(op==='load'||op==='clear'||op==='seek'){
-    carry=0;lastCommittedLook=[0,0];controlKey=null;cutTick=-1;viewCutTick=-1;rttCutTick=-1;shownTick=-1;mustRefresh=true
+    carry=0;queuedThrough=0;queuedLook.length=0;lastCommittedLook=[0,0];controlKey=null;cutTick=-1;viewCutTick=-1;rttCutTick=-1;shownTick=-1;mustRefresh=true
   }
   if(op!=='step'||!sample)return
   if(sample.shot!==prior?.sample.shot)mustRefresh=true
@@ -1155,6 +1155,28 @@ function completeLater(){
   const owner=completing=renderer
   compileLater(owner,()=>owner===renderer,turn).then(()=>{if(completing===owner)completing=null},e=>console.warn('Later pipelines:',e))
 }
+// A pointer sample for a tick already computing would invalidate all
+// outstanding work. Accept it exactly once at the first unsent tick, as on
+// desktop. Carry held inputs into further catch-up steps, never the pulse.
+function scheduleLive(data,depth){
+  const held=JSON.stringify(data.input)
+  let first=0
+  if(data.pulse||controlKey!==held){
+    const row=data.pulse?JSON.stringify({...data.input,...data.pulse}):held
+    first=ticks.queue_live(g,row,queuedThrough)
+    if(first)queuedThrough=first
+    controlKey=data.pulse?null:held
+  }
+  const count=Math.max(0,first-g.tick())
+  if(data.pulse&&count&&depth>count){
+    ticks.start(g,count)
+    const release=ticks.queue_live(g,held,queuedThrough)
+    if(release){queuedThrough=release;controlKey=held}
+  }
+  ticks.start(g,Math.max(depth,count))
+  return first
+}
+
 async function render(data) {
   // The page asked for this picture before it heard that the save is open.
   if (!renderer || suspended || data.opening&&!saveOpening.replay) { send('skip'); return }
@@ -1166,6 +1188,8 @@ async function render(data) {
   // Levels and timelines own their stepping. Never predict a seek or a pause.
   const predict=!!(ticks&&!levels&&rate&&!timeline&&!data.menu&&!data.stereo&&data.stopAtTick===undefined)
   if(!predict)ticks?.stop()
+  const pipeline=!!(predict&&ticks.publish_live&&source.game.play&&data.input!==undefined&&rate===1&&tickRuntime.pe_cpu_async())
+  let inputTick=0
   const advance=n=>predict?ticks.advance(g,n):g.advance_profiled(n)
   if(timeline){
     const seconds=normal(data.elapsed,0,.24)*rate
@@ -1178,6 +1202,14 @@ async function render(data) {
     const maxSteps = Math.max(30,Math.ceil(rate*15))
     const steps = Math.min(maxSteps,Math.floor(carry),data.stopAtTick===undefined?maxSteps:Math.max(0,data.stopAtTick-g.tick()))
     if(steps&&levels)await stepLevels(data,steps)
+    else if(steps&&pipeline){
+      ticks.publish_live(g,steps)
+      const paid=g.tick()-tickBefore
+      carry-=paid
+      if(paid&&!g.ended()){
+        inputTick=scheduleLive(data,Math.min(4,Math.max(1,Math.floor(carry+1.34))))
+      }
+    }
     else if (steps) {
       let consumed=0
       if (source.game.play && data.input !== undefined) {
@@ -1199,17 +1231,27 @@ async function render(data) {
       carry-=defer&&!g.ended()?g.tick()-tickBefore:steps
     }
   }
-  if(predict&&!g.ended()&&tickRuntime.pe_cpu_async())ticks.start(g,4)
+  if(predict&&!pipeline&&!g.ended()&&tickRuntime.pe_cpu_async())ticks.start(g,4)
   const advanced=Math.max(0,g.tick()-tickBefore)
+  // A submitted mouse delta stays in the visual preview until the camera
+  // pose contains it. The last tick contributes only its uninterpolated part.
   let uncommittedLook=[0,0]
   if(data.menu||!rate||g.ended()||timeline){
     lastCommittedLook=[0,0]
-  }else if(advanced===1){
-    lastCommittedLook=pulseLook
-  }else if(advanced>=2){
-    lastCommittedLook=[0,0]
+    queuedLook.length=0
   }else{
-    uncommittedLook=pulseLook
+    if(advanced)lastCommittedLook=[0,0]
+    if(inputTick&&(pulseLook[0]||pulseLook[1]))queuedLook.push([inputTick,pulseLook])
+    while(queuedLook.length&&queuedLook[0][0]<=g.tick()){
+      const [at,delta]=queuedLook.shift()
+      if(at===g.tick())lastCommittedLook=delta
+    }
+    if(!pipeline&&advanced===1)lastCommittedLook=pulseLook
+    if(!advanced)uncommittedLook=pulseLook
+    for(const [,delta] of queuedLook){
+      uncommittedLook[0]+=delta[0]
+      uncommittedLook[1]+=delta[1]
+    }
   }
   configureTarget(data)
   const drawn = now()
@@ -1277,7 +1319,7 @@ async function render(data) {
     }
   }
   // Surface acquisition can fail after input has already advanced the game.
-  if (!renderer.draw(g,JSON.stringify(opts))) { send('skip',{sequence:data.sequence,tick:g.tick()}); return }
+  if (!renderer.draw(g,JSON.stringify(opts))) { send('skip',{sequence:data.sequence,tick:g.tick(),...(inputTick&&{inputTick})}); return }
   if(hold){
     stream()
     hold.draws++
@@ -1285,7 +1327,7 @@ async function render(data) {
     const found=renderer.tilesFound(),ms=now()-hold.since
     if(found!==undefined)hold.until??=ms+holdMs
     if(found||ms>(hold.until??compileMs)){restored={found:!!found,draws:hold.draws,ms:Math.round(ms)};hold=null}
-    send('skip',{sequence:data.sequence,tick:g.tick()});return
+    send('skip',{sequence:data.sequence,tick:g.tick(),...(inputTick&&{inputTick})});return
   }
   shownTick=g.tick()
   // The page copies the eyes into the headset layer. Chromium 147 crashes
@@ -1329,7 +1371,7 @@ async function render(data) {
   const failedDetail=failedDetails.size?[...failedDetails.values()]:[]
   const settledNow=detail&&settled()
   completeLater()
-  send('frame',{matrix,frame:renderer.frame_number(),alpha,interface:feedback?JSON.parse(feedback):null,tick:g.tick(),simulation:drawn-before,encode:submitted-drawn,stream:streamed-submitted,
+  send('frame',{matrix,frame:renderer.frame_number(),...(inputTick&&{inputTick}),alpha,interface:feedback?JSON.parse(feedback):null,tick:g.tick(),simulation:drawn-before,encode:submitted-drawn,stream:streamed-submitted,
       ...(data.earlyOnly&&{earlyMaterials:earlyMaterials()}),
       ...(cameraArm&&{cameraArm}),...((views.length||image)&&{views:JSON.parse(renderer.viewLayout()).views.map(v=>v.port)}),...(image&&{stereo:image}),
       breakdown,worker:now()-before,memory:decoders.reduce((sum,d)=>sum+d.bytes,wasm.memory.buffer.byteLength),
@@ -1348,7 +1390,7 @@ function checkpoint(id) {
 }
 function changed() {
   armActive=false
-  carry=0;lastCommittedLook=[0,0];mustRefresh=true;controlKey=null;cutTick=-1;viewCutTick=-1;rttCutTick=-1;shownTick=-1
+  carry=0;queuedThrough=0;queuedLook.length=0;lastCommittedLook=[0,0];mustRefresh=true;controlKey=null;cutTick=-1;viewCutTick=-1;rttCutTick=-1;shownTick=-1
   state(true)
 }
 function resolveControls(proposal,init=false){
@@ -1525,6 +1567,8 @@ async function openPageStore(){
 const readerURL=new URL('./runtime.mjs?geometry-reads',import.meta.url)
 const readWorker=new URL(import.meta.url).search===readerURL.search
 let ticks,tickRuntime,tickWorker,pageWorker,discardWorker
+const queuedLook=[]
+let queuedThrough=0
 const drawWorkers=[]
 function startDrawWorkers(bindings,module,memory){
   if(!bindings.pe_prepare_run || drawWorkers.length)return

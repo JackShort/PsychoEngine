@@ -69,6 +69,32 @@ impl PendingTick {
         self.pending.is_some()
     }
 
+    /// Publish only the prefix that has already been sent to the simulation
+    /// worker. The controller below needs the first *unsent* tick, even when
+    /// several steps became due between frames.
+    pub fn publish_live(&mut self, game: &mut Game, n: u32) -> JsResult<u32> {
+        let count = self.begun(game).saturating_sub(game.tick());
+        if count == 0 {
+            // A first frame, an edit or a worker that has gone away.
+            return self.advance_live(game, n.min(1));
+        }
+        self.advance_live(game, n.min(count))
+    }
+
+    /// The desktop player's controls_after rule: queue a sample once, after
+    /// already-started work. A control packet must never cancel every tick
+    /// computed while drawing the previous picture.
+    /// A save or pause can stop speculation. Already recorded inputs still
+    /// own their place on the tape even when those steps must be recomputed.
+    pub fn queue_live(&self, game: &mut Game, text: &str, recorded: u32) -> JsResult<u32> {
+        let begun = self.begun(game).max(recorded);
+        if begun >= game.run.state.limit {
+            return Ok(0);
+        }
+        game.controls_after(begun, text)?;
+        Ok(begun + 1)
+    }
+
     /// Interactive playback can keep elapsed time due until the next frame.
     /// Discarding valid work whenever it is a few ms late otherwise makes
     /// the renderer do both jobs and causes a self-sustaining backlog.
@@ -144,5 +170,18 @@ impl PendingTick {
         } else {
             Ok(game.tick())
         }
+    }
+}
+
+impl PendingTick {
+    fn begun(&self, game: &Game) -> u32 {
+        if self.epoch == game.renderer_epoch && self.tick == game.tick() {
+            if let Some(ahead) = self.pending.as_ref() {
+                if game.run.can_take_ahead(ahead) {
+                    return ahead.until;
+                }
+            }
+        }
+        game.tick()
     }
 }

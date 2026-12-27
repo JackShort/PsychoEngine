@@ -997,7 +997,7 @@ function receive({data:d}){
         const signature=JSON.stringify(frame.values)
         if(frame.values?.xr===null)xrClearPending=false
         if(frame.pulse||signature!==sentControls){
-          sample(actionTrace,{tick:frame.tick+1,frame:d.frame,levels:frame.values,pulse:frame.pulse},64)
+          sample(actionTrace,{tick:d.inputTick??frame.tick+1,frame:d.frame,levels:frame.values,pulse:frame.pulse},64)
           sentControls=frame.pulse?'':signature
         }
         rules.commit()

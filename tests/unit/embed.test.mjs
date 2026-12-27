@@ -5,6 +5,12 @@ import {gameControls, mount} from '../../web/embed.mjs'
 
 const build = '0123456789abcdef0123'
 const manifest = {build, schema: 1, kind: 'local-webgpu', files: {'runtime.mjs': {path: 'app-' + build + '/runtime.mjs'}}}
+// The inline worker runs from a data URL. Use the real module as the base
+// for relative imports and the geometry reader's worker URL.
+async function workerSource(){
+  const url=new URL('../../web/runtime.mjs',import.meta.url)
+  return (await readFile(url,'utf8')).replaceAll('import.meta.url',JSON.stringify(url.href))
+}
 const settle = () => new Promise(resolve => setImmediate(resolve))
 
 test('direct and worker Game controls share the ABI and preserve rejected input', async () => {
@@ -34,7 +40,7 @@ test('direct and worker Game controls share the ABI and preserve rejected input'
   await control.clearParamPreview()
   assert.deepEqual(calls.slice(-3), [['preview','fuse','0.6'],['clear','fuse'],['clear','']])
 
-  const runtime = await readFile(new URL('../../web/runtime.mjs', import.meta.url),'utf8')
+  const runtime = await workerSource()
   const source = [
     'const self={},messages=[],postMessage=d=>messages.push(d)',
     runtime.replace("'./embed.mjs'",JSON.stringify(new URL('../../web/embed.mjs',import.meta.url).href)),
@@ -80,12 +86,13 @@ test('sequence requests call the corresponding Wasm exports with typed arguments
 })
 
 async function renderWorker(id){
-  const runtime=await readFile(new URL('../../web/runtime.mjs', import.meta.url),'utf8')
+  const runtime=await workerSource()
   const source=[
     '// worker-'+id,
     'const self={},messages=[],postMessage=data=>messages.push(data)',
     runtime,
     'export {syncSequence,messages,render}',
+    'export function attach(queue){ticks=queue;tickRuntime={pe_cpu_async:()=>true}}',
     'export function setup(game,draw){',
     '  const timings=()=>new Float32Array(4)',
     '  g={timings,...game}; renderer={draw,timings,matrix:()=>new Float32Array(16),cpu:()=>[],report:()=>JSON.stringify({lighting:{}}),frame_number:()=>1}',
@@ -115,6 +122,61 @@ test('skipped draws acknowledge only the simulation ticks that consumed input', 
   assert.deepEqual(worker.messages.pop(),{type:'skip',sequence:3,tick:3})
   assert.deepEqual(controls,[{lookX:-.4,lookDX:.5},{lookX:-.4}])
 })
+
+test('threaded mouse samples follow started ticks and preview only pending look', async () => {
+  const worker=await renderWorker('pointer')
+  const rows=[],draws=[]
+  let tick=0,until=0,stalled=false
+  worker.setup({tick:()=>tick,ended:()=>false,game_camera:()=>JSON.stringify({fov:65})},(_,raw)=>{
+    draws.push(JSON.parse(raw))
+    return false
+  })
+  worker.attach({
+    start(g,depth){until=Math.max(until,tick+depth)},
+    stop(){until=tick},
+    queue_live(g,raw,after){const at=Math.max(until,after)+1;rows.push([at,JSON.parse(raw)]);return at},
+    publish_live(g,n){
+      if(!stalled)tick+=Math.min(n,Math.max(1,until-tick))
+      until=Math.max(tick,until)
+    }
+  })
+  let sequence=0
+  async function frame(frames,x,pressed=1){
+    const pulse=x?{lookDX:x,uiEvents:[{action:'drag',x}]}:undefined
+    await worker.render({sequence:++sequence,speed:1,elapsed:frames/60,
+      width:320,height:180,scale:1,input:{pressed},pulse,lookPreview:{yawRad:.1}})
+    return worker.messages.pop()
+  }
+  const first=await frame(1,2)
+  assert.equal(first.tick,1)
+  assert.equal(first.inputTick,2)
+  assert.equal(draws.at(-1).lookPreview.yaw,.2)
+  stalled=true
+  assert.deepEqual(await frame(1,3),{type:'skip',sequence:2,tick:1})
+  assert.equal(rows.length,1)
+  assert.equal(draws.at(-1).lookPreview.yaw,.5)
+  stalled=false
+  // The pending sample gets sent once. The extra step receives held input.
+  assert.equal((await frame(0,3)).inputTick,3)
+  assert.equal((await frame(1,0,0)).inputTick,4)
+  assert.deepEqual(rows.map(([at,r])=>[at,r.lookDX,r.pressed]),[[2,2,1],[3,3,1],[4,undefined,0]])
+  await frame(1,0,0)
+  assert.equal(draws.at(-1).lookPreview,undefined)
+  // Catch-up must never repeat the drag for every step.
+  await frame(4,1)
+  const n=rows.length
+  assert.equal(rows[n-2][1].lookDX,1)
+  assert.deepEqual(rows[n-1],[rows[n-2][0]+1,{pressed:1}])
+  const through=until
+  const sampled=await frame(1,4)
+  assert.equal(sampled.inputTick,through+1)
+  assert.ok(sampled.inputTick>sampled.tick)
+  // Saves and menu changes drop speculative work. A new input must land
+  // after the controls already sent, even with a cold queue.
+  until=tick
+  assert.equal((await frame(1,5)).inputTick,sampled.inputTick+1)
+})
+
 
 test('worker draws native samples, advances only one clock, and emits crossed cues once', async () => {
   const worker=await renderWorker('sequence')
