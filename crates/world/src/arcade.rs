@@ -199,6 +199,17 @@ impl Shown<'_>{
     }
     self.rows[start..end].binary_search_by(|r|r.id.cmp(id)).ok().map(|i|start+i)
  }
+ /// An actor that was already hidden often stays hidden. Its last
+ /// placement still matters, but there is no reason to build a whole pose.
+ /// Disabled physics bodies still need sampling for their interpolated pose.
+ pub fn hidden(&self,id:&str)->Option<&Presentation>{
+    use std::sync::atomic::Ordering::Relaxed;
+    let at=self.find(id,self.next.load(Relaxed))?;
+    let p=self.rows[at].current;
+    if p.visible{return None}
+    self.next.store(at+1,Relaxed);
+    Some(p)
+ }
  pub fn get(&self,id:&str)->Option<Presentation>{
     use std::sync::atomic::Ordering::Relaxed;
     let at=self.find(id,self.next.load(Relaxed))?;
@@ -2519,6 +2530,10 @@ mod tests{
             }
             assert_eq!(seen,found,"{id} at {alpha}");
         }
+        assert!(shown.hidden("n5").is_none());
+        assert_eq!(shown.hidden("n6").unwrap().translation[2],6.);
+        assert!(shown.hidden("n1").is_none());
+        assert!(shown.hidden("missing").is_none());
         // A disabled body still supplies its interpolated display fields.
         let disabled=shown.get("n1").unwrap();
         assert!(!disabled.visible&&!disabled.materials.is_empty());

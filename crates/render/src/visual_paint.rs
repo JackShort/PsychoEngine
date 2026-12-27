@@ -45,10 +45,14 @@ impl Dress {
     /// Note what the actor wears now. Returns whether it wore the same before.
     pub fn worn(kept: &mut Option<Box<Self>>, state: &world::Presentation) -> bool {
         let now = Self::of(state);
-        if kept.as_ref().is_some_and(|kept| **kept == now) {
-            return true;
+        if let Some(previous) = kept {
+            if **previous == now {
+                return true;
+            }
+            **previous = now;
+        } else {
+            *kept = Some(Box::new(now));
         }
-        *kept = Some(Box::new(now));
         false
     }
 }

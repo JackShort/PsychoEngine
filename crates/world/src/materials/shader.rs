@@ -156,13 +156,27 @@ pub fn pack_instance_params(
     values: &BTreeMap<String, ParamValue>,
     surface_slot: impl Fn(&str) -> u32,
 ) -> Vec<[f32; 4]> {
-    let mut rows = vec![[0.0_f32; 4]; layout.vec4_count as usize];
+    let mut rows = Vec::new();
+    pack_instance_params_into(layout, &mut rows, |name| values.get(name), surface_slot);
+    rows
+}
+
+/// Pack into reusable storage, reading each parameter from its owner. A
+/// moving actor can override individual values without cloning a material.
+pub fn pack_instance_params_into<'a>(
+    layout: &ParamLayout,
+    rows: &mut Vec<[f32; 4]>,
+    value: impl Fn(&str) -> Option<&'a ParamValue>,
+    surface_slot: impl Fn(&str) -> u32,
+) {
+    rows.clear();
+    rows.resize(layout.vec4_count as usize, [0.; 4]);
     for slot in &layout.entries {
         let Some(row) = rows.get_mut(slot.vec4_index as usize) else {
             continue;
         };
         let lane = slot.lane as usize;
-        let val = values.get(&slot.name);
+        let val = value(&slot.name);
         match (slot.kind, val) {
             (ParamKind::Scalar, Some(ParamValue::Scalar(v))) => {
                 if lane < 4 {
@@ -214,7 +228,6 @@ pub fn pack_instance_params(
             _ => {}
         }
     }
-    rows
 }
 
 /// Assigns deterministic 1-based `u32` master indices to every programmable
@@ -2978,6 +2991,19 @@ mod tests {
         empty_surf.insert("d_surface".into(), ParamValue::Text(String::new()));
         let packed_empty = pack_instance_params(&layout, &empty_surf, |_| 5);
         assert_eq!(packed_empty[1][2].to_bits(), 2016u32);
+
+        // Packing overrides in place preserves the static lanes, including the
+        // surface reference. A later empty lookup clears every reused lane.
+        let overrides = BTreeMap::from([("a_scalar".to_owned(), ParamValue::Scalar(9.))]);
+        let mut scratch = vec![[42.; 4]; 8];
+        let storage = scratch.as_ptr();
+        pack_instance_params_into(&layout, &mut scratch, |name| overrides.get(name).or_else(|| values.get(name)), |_| 17);
+        let mut expected = packed;
+        expected[0][0] = 9.;
+        assert_eq!(scratch, expected);
+        pack_instance_params_into(&layout, &mut scratch, |_| None, |_| unreachable!());
+        assert_eq!(scratch, pack_instance_params(&layout, &BTreeMap::new(), |_| unreachable!()));
+        assert_eq!(scratch.as_ptr(), storage);
     }
 
     #[test]

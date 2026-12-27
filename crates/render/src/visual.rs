@@ -1936,6 +1936,7 @@ struct Planner {
 impl Planner {
     /// Work out every actor again in the next frame.
     fn forget(&mut self) {
+        self.props.clear();
         self.roots.iter_mut().for_each(|r| (r.look, r.dress) = (None, None));
     }
     /// A newly installed mesh changes the volumes and paint of just its own
@@ -1943,6 +1944,7 @@ impl Planner {
     /// objects in a hand come and go after them.
     fn forget_model(&mut self, slot: usize) {
         for &i in &self.models[slot].roots {
+            if let Some(prop) = self.props.get_mut(i) { *prop = None; }
             let root = &mut self.roots[i];
             (root.look, root.dress) = (None, None);
         }
@@ -1963,6 +1965,7 @@ impl Planner {
         if by == Vec3::ZERO {
             return;
         }
+        self.props.clear();
         let to = Mat4::from_translation(by);
         for (i, root) in self.roots.iter_mut().enumerate() {
             root.look = None;
@@ -2321,6 +2324,7 @@ impl Planner {
         self.extract_with_custom(catalog, sight, seconds, reset, audit, proxy_limit, joints, None, |id| lookup.lock().unwrap()(id));
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     fn extract_with_custom<'a>(
         &mut self,
@@ -2331,7 +2335,24 @@ impl Planner {
         audit: bool,
         proxy_limit: usize,
         joints: Option<(&world::visual::joints::History, f32)>,
+        custom: Option<&mut crate::materials::CustomMaterials>,
+        lookup: impl Fn(&str) -> Option<world::Presentation> + Sync,
+    ) {
+        self.extract_actors(catalog, sight, seconds, reset, audit, proxy_limit, joints, custom, None, lookup);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn extract_actors<'a>(
+        &mut self,
+        catalog: &Catalog,
+        sight: impl Into<Sight<'a>>,
+        seconds: f32,
+        reset: bool,
+        audit: bool,
+        proxy_limit: usize,
+        joints: Option<(&world::visual::joints::History, f32)>,
         mut custom: Option<&mut crate::materials::CustomMaterials>,
+        dormant: Option<&world::arcade::Shown>,
         lookup: impl Fn(&str) -> Option<world::Presentation> + Sync,
     ) {
         let sight = sight.into();
@@ -2431,7 +2452,15 @@ impl Planner {
             (vec![], vec![], vec![])
         };
         let (mut out, mut groups) = (std::mem::take(&mut self.lists), std::mem::take(&mut self.groups));
-        out.open(self);
+        out.open(self, split_limit);
+        let mut still_maps = 0;
+        if let Some(maps) = &self.sun_frustums {
+            for (k, f) in maps.iter().enumerate() {
+                if f.active && (f.gather == crate::cascades::Gather::All || f.misses(0)) {
+                    still_maps |= 1 << k;
+                }
+            }
+        }
         let env = lists::Env {
             catalog,
             sight,
@@ -2440,9 +2469,8 @@ impl Planner {
             aim: demand::Aim::new(sight.first().clip),
             boxes: (sight.views().len() == 1).then(|| crate::rig::BoxTest::new(sight.first())),
             sun: self.sun_frustums,
-            still_casters: has_keys || self.sun_frustums.as_ref().is_none_or(|maps| {
-                maps.iter().any(|f| f.active && (f.gather == crate::cascades::Gather::All || f.misses(0)))
-            }),
+            still_casters: has_keys || self.sun_frustums.is_none() || still_maps != 0,
+            still_maps,
             haze: self.haze_frustum,
             picture: self.picture,
             lamps: self.lamp_reach.as_ref(),
@@ -2459,10 +2487,13 @@ impl Planner {
             advancing,
             strands: self.strands,
             gathers,
+            audit,
             attributes: self.collect_shadow_attribution,
             turn: self.cut_detail.turn,
             traced_sent: self.traced_sent,
             split_limit,
+            previous: self.proxies.previous(),
+            dormant,
             simulated: &simulated,
             fitting: &fitting,
             tying: &tying,
@@ -2501,7 +2532,7 @@ impl Planner {
             }
             let stand = known.or_else(|| self.ready.stand(root_index)).unwrap_or_else(|| root.stand(seconds, &lookup));
             if root.absent(&stand) {
-                root.withdraw(&stand, self.traced_sent, &mut out);
+                root.withdraw(stand.parent, self.traced_sent, &mut out);
                 if audit {
                     self.marks
                         .push(json!({"id":root.id,"tag":root.tag,"status":"hidden"}))
@@ -2511,6 +2542,7 @@ impl Planner {
             if direct_lists && !root.rigged && saved.draw(&mut out, root_index, root, &stand, &env, &self.models, &self.ahead, custom.as_deref(), None) {
                 continue;
             }
+            out.flush(&env);
             root.last_parent = stand.parent;
             (root.hidden, root.gone) = (false, false);
             let ready::Stand { state, parent, driven } = stand;
@@ -2994,7 +3026,7 @@ impl Planner {
                     let haze = now.is_haze(&env, paint.blend, paint.custom[0]);
                     let hits = {
                         let shadows = if casts { now.casts(&env, b, reach, false, haze) } else { Default::default() };
-                        rest::Hits { visible: show && now.in_view(reach), ..shadows }
+                        rest::Hits { visible: show && now.in_view(&env, reach), ..shadows }
                     };
                     if row.is_none() && !hits.any() && !gathers {
                         out.stats.culled += 1;
@@ -3309,6 +3341,7 @@ impl Planner {
             }
         }
         drop(turns);
+        out.flush(&env);
         out.close(self);
         (self.lists, self.groups) = (out, groups);
         // The light picks from all of them: see `Chosen` in lighting.rs. Cut short
@@ -4062,7 +4095,11 @@ impl Visuals {
             .filter(|game| !game.joint_layers.is_empty())
             .map(|game| (&game.joint_layers,alpha));
         let shown = state.shown(alpha);
-        frame.extract_with_custom(catalog, sight, seconds, reset, audit, limit, joints, custom, |id| Some(preview.over(id, shown.get(id)?)));
+        let dormant = preview.actors.is_empty().then_some(&shown);
+        frame.extract_actors(catalog, sight, seconds, reset, audit, limit, joints, custom, dormant, |id| {
+            let pose = shown.get(id)?;
+            Some(if dormant.is_some() { pose } else { preview.over(id, pose) })
+        });
         if frame.sun_frustums.is_none() && !frame.instances.is_empty() {
             q.write(&self.instances, 0, bytemuck::cast_slice(&frame.instances));
         }
@@ -4648,6 +4685,16 @@ impl Visuals {
         let refused=self.advice["models"].as_array().into_iter().flatten().filter(|m|m["asked"]==true&&m["clustered"]==false).collect::<Vec<_>>();
         json!({"refinement":refinement,"clusterAdvice":{"models":refused},"presentationSim":self.presentation_sim_report()})
     }
+    /// The host polls these totals while playing. Detailed refinement,
+    /// demand and residency tables belong to explicit inspection reports.
+    pub fn frame_totals(&self) -> Value {
+        let p = &self.planner;
+        let s = &p.stats;
+        json!({"entities":p.roots.len(),"models":p.models.len(),"visible":s.visible,"hidden":s.hidden,
+            "surfaceFamilies":world::shading::FAMILIES.into_iter().zip(s.families).collect::<std::collections::BTreeMap<_,_>>(),
+            "partsSubmitted":s.submitted,"partsCulled":s.culled,"partsFine":s.high,"partsShadow":s.shadow,"partsTransparent":s.transparent,
+            "opaqueTriangles":self.opaque_triangles(),"transparentTriangles":s.transparent_triangles,"shadowTriangles":s.shadow_triangles})
+    }
     pub fn residency_report(&self)->Value{
         let Some(r)=&self.residency else{return Value::Null};
         let mut report=r.report(&self.need());
@@ -4987,22 +5034,25 @@ impl Visuals {
 
 /// Resolve per-piece `MaterialOverride` in priority order:
 /// `"*"` (actor-wide) -> `piece_index` (`"0"`, `"1"`, ...) -> `material_name` (exact glTF/model slot name).
-pub(crate) fn resolve_material_override(
-    map: &BTreeMap<String, world::MaterialOverride>,
+/// The usual single match can be read in place, even when the override
+/// carries an entire table of per-frame shader parameters.
+pub(crate) fn resolve_material_override<'a>(
+    map: &'a BTreeMap<String, world::MaterialOverride>,
     piece_index: usize,
     material_name: Option<&str>,
-) -> Option<world::MaterialOverride> {
+) -> Option<std::borrow::Cow<'a, world::MaterialOverride>> {
+    use std::borrow::Cow;
     if map.is_empty() {
         return None;
     }
-    let mut out: Option<world::MaterialOverride> = None;
-    let mut apply = |slot: &world::MaterialOverride| match &mut out {
-        Some(acc) => acc.merge(slot),
-        None => out = Some(slot.clone()),
-    };
-    if let Some(wild) = map.get("*") {
-        apply(wild);
+    let mut out = map.get("*").map(Cow::Borrowed);
+    if map.len() == 1 && out.is_some() && material_name != Some("*") {
+        return out;
     }
+    let mut apply = |slot: &'a world::MaterialOverride| match &mut out {
+        Some(acc) => acc.to_mut().merge(slot),
+        None => out = Some(Cow::Borrowed(slot)),
+    };
     let mut idx_buf = [0u8; 20];
     let idx_str = {
         use std::io::Write;

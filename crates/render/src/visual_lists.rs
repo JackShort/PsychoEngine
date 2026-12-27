@@ -28,6 +28,7 @@ pub(super) struct Env<'a> {
     pub sun: Option<[Frustum; CASCADES]>,
     /// A lamp or a cascade needs shadows from stationary props this frame.
     pub still_casters: bool,
+    pub still_maps: u8,
     /// What the map of soft shadows holds.
     pub haze: Option<Frustum>,
     /// See `Planner::picture`.
@@ -47,12 +48,16 @@ pub(super) struct Env<'a> {
     pub strands: bool,
     /// Whether somebody wants the pieces that nothing sees, too.
     pub gathers: bool,
+    pub audit: bool,
     pub attributes: bool,
     /// See `Detail::turn`.
     pub turn: u64,
     pub traced_sent: u64,
     /// The boxes in the bounce light beyond which a piece is one box.
     pub split_limit: usize,
+    pub previous: boxes::Previous<'a>,
+    /// Without per-actor preview overrides, a hidden actor needs only its placement.
+    pub dormant: Option<&'a world::arcade::Shown<'a>>,
     /// By actor, whether something simulated belongs to it, and by model,
     /// whether its simulated meshes are being fitted. Empty if there is nothing.
     pub simulated: &'a [bool],
@@ -198,35 +203,24 @@ impl Prop {
             let part = &mut root.parts[0];
             (part.drawn, part.step, part.refracts) = (visible, p.step, glass);
         }
-        if let Some(leaves) = &self.piece.leaves { out.stand(leaves, None, env.split_limit); }
+        out.stationary(&self.piece, env);
         let now = Now {
             view, sight: Some(env.sight), visible, shadow_only: self.shadow_only, px,
             cascades: [self.casts; CASCADES], shadow: self.casts && (env.sun.is_none() || out.keys.is_some()),
             section_mask: u32::MAX, rigged: false, dynamic: false, moved: self.moved, broken: false,
             rests: true, traced_active: self.traced, broken_traced: false,
         };
-        let shadows = if self.shade && self.casts && (env.still_casters || self.moved != 0) {
+        let shadows = if !self.shade || !self.casts {
+            rest::Hits::default()
+        } else if self.moved == 0 && !now.shadow {
+            env.stationary(b)
+        } else {
             now.casts(env, b, b, true, false)
-        } else { Default::default() };
+        };
         let hits = rest::Hits { visible: shown && !self.shadow_only, ..shadows };
         let made = &self.piece.made;
         if hits.visible && !hits.near && !hits.sun() && self.solid {
-            out.ask(&env.aim, b, made, custom);
-            let lit = env.lit && made.light != 0;
-            let mut object = made.object;
-            if lit { object.custom_mat[3] = made.light; }
-            let mut item = Lists::pending(made, &object, out.objects.len() as u32, lit, false, b, gpu.volume[0].bodies.len() == 1,
-                sorted_at(b.center().distance_squared(view.eye), self.sort));
-            item.boxed = out.boxes.len() as u32;
-            out.objects.push(object);
-            out.opaque.push(item);
-            out.boxes.push(crate::behind::Piece::new(b.lo, b.hi));
-            out.stats.programs[made.program as usize] += 1;
-            out.stats.families[made.family] += 1;
-            out.stats.opaque_triangles += made.count as usize / 3;
-            out.stats.triangles += made.count as usize / 3;
-            out.stats.submitted += 1;
-            out.stats.high += p.high as usize;
+            out.ordinary(env, b, b, made, custom, gpu.volume[0].bodies.len() == 1, self.sort, p.high, made.object);
             out.stats.visible += 1;
         } else if hits.any() {
             let part = &mut root.parts[0];
@@ -244,6 +238,22 @@ impl Prop {
     }
 }
 
+impl Env<'_> {
+    /// Only cascades that have to redraw the static depth see these pieces.
+    #[inline]
+    fn stationary(&self, reach: Bounds) -> rest::Hits {
+        let mut hits = rest::Hits::default();
+        let mut todo = self.still_maps;
+        if todo != 0 && let Some(maps) = &self.sun {
+            while todo != 0 {
+                let k = todo.trailing_zeros() as usize;
+                todo &= todo - 1;
+                hits.cascades[k] = maps[k].intersects_aabb(reach.lo, reach.hi, PAD);
+            }
+        }
+        hits
+    }
+}
 /// Where a part is seen in this frame and how it is drawn.
 pub(super) struct Now<'a> {
     pub view: &'a View,
@@ -271,8 +281,11 @@ impl Now<'_> {
     pub fn hides(&self, i: usize) -> bool {
         cfg!(not(fault = "section_mask_ignore_hide")) && i < 32 && self.section_mask & 1 << i == 0
     }
-    pub fn in_view(&self, b: Bounds) -> bool {
-        self.visible && !self.shadow_only && self.sight.is_some_and(|s| s.visible_box(b.lo, b.hi, 0.04))
+    pub fn in_view(&self, env: &Env, b: Bounds) -> bool {
+        self.visible && !self.shadow_only && match &env.boxes {
+            Some(camera) if std::ptr::eq(self.view, env.sight.first()) => camera.visible(b.lo, b.hi, 0.04),
+            _ => self.sight.is_some_and(|s| s.visible_box(b.lo, b.hi, 0.04)),
+        }
     }
     /// Whether the shadow maps of lamps see a piece, and which cascades gather it.
     /// `still` is a piece that surely doesn't move.
@@ -309,8 +322,10 @@ impl Now<'_> {
     /// A piece that was kept, unless nothing sees it.
     pub fn sent(&self, env: &Env, made: &rest::Made, bounds: Bounds, reach: Bounds, matrix: &Mat4) -> Option<rest::Sent> {
         let still = !self.dynamic && !made.bulges && !made.custom_masked && !(made.wind && env.bends_moving);
-        let shadows = if made.shade > 0. { self.casts(env, bounds, reach, still, made.haze) } else { Default::default() };
-        let hits = rest::Hits { visible: self.in_view(reach), ..shadows };
+        let shadows = if made.shade > 0. && (made.haze || !still || env.still_casters || self.moved != 0) {
+            self.casts(env, bounds, reach, still, made.haze)
+        } else { Default::default() };
+        let hits = rest::Hits { visible: self.in_view(env, reach), ..shadows };
         (hits.any() || env.gathers).then(|| rest::Sent { made: *made, hits, matrix: *matrix, old: *matrix, bounds, reach, joints: 0, morph: 0, sim: false })
     }
 }
@@ -388,6 +403,7 @@ pub(super) struct Lists {
     keys: Option<Vec<Caster>>,
     movers: Vec<Caster>,
     pub proxies: Vec<BoxProxy>,
+    runs: boxes::Runs,
     planes: Vec<(usize, BoxProxy)>,
     pub traced: Vec<crate::traced::DynamicUpdate>,
     requests: Vec<u32>,
@@ -571,14 +587,16 @@ impl Lists {
         swap(&mut self.stats, &mut p.stats);
     }
     /// Take the lists of the planner, which has cleared them.
-    pub fn open(&mut self, p: &mut Planner) {
+    pub fn open(&mut self, p: &mut Planner, limit: usize) {
+        self.runs.begin(limit);
         self.clear(p.shadow_keys.is_some());
         self.swap(p);
     }
     /// Give them back and tell it the rest.
     pub fn close(&mut self, p: &mut Planner) {
         self.swap(p);
-        p.proxies.settle();
+        self.runs.end();
+        p.proxies.settle(&self.runs);
         p.has_wind = self.has_wind;
         p.requests.extend(self.requests.drain(..));
         p.pages.finer.extend(self.finer.drain(..));
@@ -787,6 +805,21 @@ impl Lists {
         self.sun.add(&from.sun);
         self.stats.add(&from.stats);
     }
+    pub fn flush(&mut self, env: &Env) {
+        self.runs.flush(&env.previous, &mut self.proxies, &mut self.planes);
+    }
+    /// With a single worker the order and room for these boxes are known.
+    /// Copy consecutive unchanged boxes in one go, including their planes.
+    fn stationary(&mut self, piece: &std::sync::Arc<rest::Prepared>, env: &Env) {
+        if self.runs.retains(piece, [self.proxies.len(), self.planes.len()]) {
+            return;
+        }
+        let Some(leaves) = &piece.leaves else { return };
+        self.flush(env);
+        let at = [self.proxies.len(), self.planes.len()];
+        self.stand(leaves, None, env.split_limit);
+        self.runs.put(piece, at, [self.proxies.len(), self.planes.len()]);
+    }
     /// The boxes that stand for a piece in the bounce light: several while there
     /// is room for them, or else one.
     pub fn stand(&mut self, leaves: &rest::Leaves, row: Option<&rest::Row>, limit: usize) {
@@ -809,8 +842,10 @@ impl Lists {
     fn fixed(&mut self, index: usize, root: &mut Root, cached: Option<&mut Option<Prop>>, env: &Env, models: &[SourceModel], custom: Option<&CustomMaterials>) -> bool {
         let mut cached = cached;
         if let Some(slot) = cached.as_deref_mut() {
+            // Invalidate on placement, rebase or reload. An offscreen prop can
+            // then be visited without reading its much larger actor record.
+            debug_assert!(slot.is_none() || root.look.is_some() && !root.placed && root.visible);
             if let Some(prop) = slot
-                && root.look.is_some() && !root.placed && root.visible
                 && prop.draw(self, index, root, env, models, custom)
             {
                 #[cfg(test)]
@@ -850,10 +885,8 @@ impl Lists {
         if let Some(slot) = cached && !part.viewmodel {
             *slot = Prop::of(part, bounds, base, high, traced_active, row);
         }
-        if let Some(leaves) = row.leaves() {
-            self.stand(leaves, None, env.split_limit);
-        }
         if let Some(piece) = &row.prepared {
+            self.stationary(piece, env);
             let made = &piece.made;
             // Its piece and its part have identical bounds. Do the lamp and
             // cascade tests once, at the piece, where cached maps can skip them.
@@ -1132,6 +1165,7 @@ impl Lists {
         }
     }
     #[allow(clippy::too_many_arguments)]
+    #[inline]
     fn pending(made: &rest::Made, object: &Object, object_row: u32, lit: bool, glass: bool, reach: Bounds, one_body: bool, distance: f32) -> Pending {
         let rest::Made { start, count, program, .. } = *made;
         Pending {
@@ -1151,6 +1185,24 @@ impl Lists {
             boxed: 0,
             faces: solid_glass(object) && one_body,
         }
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn ordinary(&mut self, env: &Env, b: Bounds, reach: Bounds, made: &rest::Made, custom: Option<&CustomMaterials>, one_body: bool, sort: f32, high: bool, mut object: Object) {
+        self.ask(&env.aim, b, made, custom);
+        let lit = env.lit && made.light != 0;
+        if lit { object.custom_mat[3] = made.light; }
+        let mut item = Self::pending(made, &object, self.objects.len() as u32, lit, false, reach, one_body,
+            sorted_at(b.center().distance_squared(env.sight.first().eye), sort));
+        item.boxed = self.boxes.len() as u32;
+        self.objects.push(object);
+        self.opaque.push(item);
+        self.boxes.push(crate::behind::Piece::new(reach.lo, reach.hi));
+        self.stats.programs[made.program as usize] += 1;
+        self.stats.families[made.family] += 1;
+        self.stats.opaque_triangles += made.count as usize / 3;
+        self.stats.triangles += made.count as usize / 3;
+        self.stats.submitted += 1;
+        self.stats.high += high as usize;
     }
     /// Put a piece into every list that draws it.
     #[allow(clippy::too_many_arguments)]
@@ -1175,10 +1227,6 @@ impl Lists {
             self.has_wind |= made.wind;
             let wind_moving = made.wind && env.wind != 0.;
             let bent = made.wind && crate::bends::over(env.bends, reach.lo, reach.hi).next().is_some();
-            if hits.visible {
-                let aim = if std::ptr::eq(now.view, env.sight.first()) { &env.aim } else { &demand::Aim::new(now.view.clip) };
-                self.ask(aim, b, &made, custom);
-            }
             let bends = piece.skin.is_some() && now.rigged;
             let moving = matrix != old
                 || bends
@@ -1192,6 +1240,19 @@ impl Lists {
                 object.response.y += LIVE_GLOW;
             }
             object.previous = rows(old);
+            if hits.visible {
+                let first = std::ptr::eq(now.view, env.sight.first());
+                if first && !piece_shadow && !piece_any_sun && !hits.haze && !env.gathers && !env.audit && !part.viewmodel
+                    && !made.clear && !made.strand && made.family != 2 && made.family != 3
+                    && !part.cluster_jobs.get(i).is_some_and(Option::is_some)
+                {
+                    self.ordinary(env, b, reach, &made, custom, gpu.volume[i].bodies.len() == 1, part.sort_offset + who.sort_offset, part.high, object);
+                    self.stats.skinned += piece.skin.is_some() as usize;
+                    return;
+                }
+                let aim = if first { &env.aim } else { &demand::Aim::new(now.view.clip) };
+                self.ask(aim, b, &made, custom);
+            }
             let lit = env.lit && made.light != 0;
             if lit {
                 object.custom_mat[3] = made.light;
@@ -1374,6 +1435,7 @@ impl Lists {
                     self.placed.push(Placed { job, joint_base: joints, ..Default::default() });
                 }
             }
+            if !piece_shadow && !piece_any_sun { return }
             let (mut piece_stamp, mut still_stamp) = (0u64, 0u64);
             let compute_stamp = |from: u64, wind_moving: bool| {
                 use std::hash::Hasher;
@@ -1743,9 +1805,10 @@ impl Group {
                 self.leave(index, None);
                 continue;
             }
+            if root.still_hidden(env, &mut self.lists) { continue; }
             let stand = root.stand(env.seconds, lookup);
             if root.absent(&stand) {
-                root.withdraw(&stand, env.traced_sent, &mut self.lists);
+                root.withdraw(stand.parent, env.traced_sent, &mut self.lists);
                 continue;
             }
             if !saved.draw(&mut self.lists, index, root, &stand, env, models, ahead, custom, Some((&mut self.rooms, &mut self.most))) {
@@ -1850,7 +1913,10 @@ impl<'a> Reuse<'a> {
                         if leaves.count < isize::MAX as usize {
                             **most = (**most).max(leaves.count);
                         }
+                    } else if !kept.sways {
+                        out.stationary(row.prepared.as_ref().unwrap(), env);
                     } else {
+                        out.flush(env);
                         out.stand(leaves, Some(row), env.split_limit);
                     }
                 }
@@ -1870,9 +1936,22 @@ impl<'a> Reuse<'a> {
     }
 }
 impl Root {
+    /// Recheck actors in reserve without constructing a temporary presentation.
+    /// A hidden actor can move before appearing, so always keep its current place.
+    fn still_hidden(&mut self, env: &Env, out: &mut Lists) -> bool {
+        if self.hidden && !self.rigged && self.hand.is_none()
+            && let Some(shown) = env.dormant
+            && let Some(id) = &self.controller
+            && let Some(pose) = shown.hidden(id)
+        {
+            self.withdraw(placement::driven(pose, self.relative), env.traced_sent, out);
+            return true;
+        }
+        false
+    }
     /// Take it out of the frame, as nothing of it shows.
-    pub(super) fn withdraw(&mut self, stand: &ready::Stand, sent: u64, out: &mut Lists) {
-        self.last_parent = stand.parent;
+    pub(super) fn withdraw(&mut self, parent: Mat4, sent: u64, out: &mut Lists) {
+        self.last_parent = parent;
         self.hidden = true;
         self.look = None;
         out.stats.hidden += 1;
@@ -1934,7 +2013,10 @@ impl<'g> Turns<'g> {
     /// presentation per prop. Stop at the first actor requiring a full pose.
     #[inline(never)]
     pub fn simple(&mut self, out: &mut Lists, roots: &mut [Root], props: &mut [Option<Prop>], env: &Env, models: &[SourceModel], custom: Option<&CustomMaterials>) -> Option<usize> {
-        self.alone.by_ref().find(|&index| !out.fixed(index, &mut roots[index], props.get_mut(index), env, models, custom))
+        self.alone.by_ref().find(|&index| {
+            let root = &mut roots[index];
+            !out.fixed(index, root, props.get_mut(index), env, models, custom) && !root.still_hidden(env, out)
+        })
     }
     /// The next actor to work out. What comes before it has its place in `out`, but is not in it
     /// until this answers with `None`.
@@ -1972,6 +2054,7 @@ mod tests {
         let bits = |v: &[f32]| v.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
         vec![
             handed_on(plan),
+            format!("{:?}", plan.proxies.news().places),
             format!("{:?}", plan.traced_updates),
             format!("{:?} {:?} {:?}", plan.requests, plan.pages.finer, plan.ahead.pages),
             format!("{:?} {:?}", bits(&plan.demand.scores), bits(&plan.demand.translucent_scores)),
@@ -1980,6 +2063,71 @@ mod tests {
             format!("{:?}", plan.roots.iter().flat_map(|r| &r.parts).map(|p| (p.drawn, p.high, p.step, p.dynamic_ttl, p.last_shadow_stamp)).collect::<Vec<_>>()),
             format!("{:?} {:?}", plan.stats.omitted_proxies, (plan.stats.refractive, plan.stats.transparent_triangles, plan.stats.cut_programs)),
         ]
+    }
+
+    #[test]
+    fn dormant_actors_keep_their_placement_and_wake_on_the_first_visible_picture() {
+        let mut p = project(json!([
+            {"id":"camera","name":"Camera","components":{"Transform":{"translation":[0,4,7]},"Camera":{"target":[0,0,0],"fov":45}}},
+            {"id":"actor","name":"Actor","components":{"Driver":{},"Visual":{"kind":"box"}}}
+        ]));
+        p.game.play = Some(Default::default());
+        p.kits.clear();
+        p.game.requirements.clear();
+        let rules = "return {step(f){return {}}}";
+        p.scripts.insert(p.game.rules.clone(), rules.into());
+        let mut run = world::Run::new(&p, &world::cook_rules(rules).unwrap(), 17, 0).unwrap();
+        let (mut m, mut g) = (Manifest::default(), Stream::default());
+        triangle(&mut m, &mut g, "box");
+        m.visuals.slots = vec![0];
+        let mut plan = Planner::new(&p, &m, &mut g).unwrap();
+        for frame in 0..6 {
+            let pose = run.state.play.as_mut().unwrap().poses.get_mut("actor").unwrap();
+            pose.visible = frame == 0 || frame == 4;
+            pose.translation[0] = frame as f32;
+            let shown = run.state.shown(1.);
+            with_threads(1, || plan.extract_actors(&m.visuals, &camera(), 0., false, false, 128, None, None, Some(&shown), |id| {
+                assert!(!(2..4).contains(&frame), "built a full pose for a dormant actor");
+                shown.get(id)
+            }));
+            assert_eq!(plan.roots[0].last_parent.w_axis.x, frame as f32);
+            assert_eq!(plan.stats.hidden, usize::from(frame != 0 && frame != 4));
+        }
+    }
+
+    #[test]
+    fn unchanged_proxy_runs_span_movers_and_end_when_the_order_changes() {
+        let p = project(json!([
+            {"id":"a","name":"A","components":{"Visual":{"kind":"model","asset":"wall"}}},
+            {"id":"b","name":"B","components":{"Driver":{},"Visual":{"kind":"model","asset":"wall"}}},
+            {"id":"c","name":"C","components":{"Visual":{"kind":"model","asset":"wall","parts":[{"kind":"model","asset":"wall"}]}}},
+            {"id":"d","name":"D","components":{"Driver":{},"Visual":{"kind":"model","asset":"wall"}}}
+        ]));
+        let (mut m, mut g) = (Manifest::default(), Stream::default());
+        triangle(&mut m, &mut g, "wall");
+        m.visuals.slots = vec![0; 5];
+        m.visuals.models[0].pieces[0].boxes = vec![[[-1., 0., -0.1], [0., 1., 0.1]], [[0., 0., -0.1], [1., 1., 0.1]]];
+        let [mut fast, mut slow] = [(); 2].map(|_| Planner::new(&p, &m, &mut g).unwrap());
+        for frame in 0..32 {
+            let limit = if (15..22).contains(&frame) { 3 } else { 99 };
+            let pose = |id: &str| Some(Presentation {
+                visible: id != "b" || !(7..12).contains(&frame),
+                translation: [if id == "b" { frame as f32 * 0.1 } else { 0. }, 0., 0.],
+                rotation: Quat::from_rotation_y(if frame >= 10 { 0.3 } else { 0. }).to_array(),
+                tint: if id == "d" && frame >= 4 { [0.25; 3] } else { [1.; 3] },
+                ..Default::default()
+            });
+            for (plan, audit) in [(&mut fast, false), (&mut slow, true)] {
+                plan.sun_frustums = Some([Frustum::between(Mat4::IDENTITY, 1); CASCADES]);
+                with_threads(if frame == 26 { 2 } else { 1 }, || {
+                    plan.extract(&m.visuals, &camera(), frame as f32 / 60., false, audit, limit, None, pose)
+                });
+            }
+            if frame == 5 {
+                assert!(fast.lists.runs.retained() >= 2);
+            }
+            assert_eq!(everything(&fast), everything(&slow), "frame {frame}");
+        }
     }
 
     #[test]
@@ -2026,7 +2174,7 @@ mod tests {
                 };
                 plan.hold(&p, &m, if (62..65).contains(&frame) { std::slice::from_ref(&held) } else { &[] });
                 with_threads(1, || plan.extract(&m.visuals, &eye, frame as f32 / 60., frame == 0 || frame == 24, audit,
-                    frame % 8, None, |_| unreachable!()));
+                    frame / 8 % 8, None, |_| unreachable!()));
             }
             if frame == 14 {
                 assert!(fast.props[0].as_ref().is_some_and(|p| p.solid));

@@ -218,8 +218,10 @@ impl Own {
     }
 
     fn alloc(&mut self, rows: &[[f32; 4]], limit: usize) -> Option<u32> {
-        let key: Vec<[u32; 4]> = rows.iter().map(|r| r.map(f32::to_bits)).collect();
-        if let Some(&i) = self.known.get(&key) {
+        // A repeated set is identified by its bits, including signed zero.
+        // The lookup borrows the packed rows and makes no temporary key.
+        let key: &[[u32; 4]] = bytemuck::cast_slice(rows);
+        if let Some(&i) = self.known.get(key) {
             let set = &mut self.sets[i as usize];
             *set.seen.get_mut() = self.frame;
             return Some(set.start);
@@ -242,8 +244,8 @@ impl Own {
         let at = set.start as usize - self.from;
         self.rows[at..at + rows.len()].copy_from_slice(rows);
         (set.serial, *set.seen.get_mut()) = (self.serial, self.frame);
-        set.key.clone_from(&key);
-        self.known.insert(key, i);
+        key.clone_into(&mut set.key);
+        self.known.insert(key.to_vec(), i);
         Some(set.start)
     }
 }
@@ -352,6 +354,7 @@ pub(crate) struct CustomMaterials {
     surface_lanes: BTreeMap<u32, Vec<(u32, u32)>>,
     packer: ParamPacker,
     own: Own,
+    override_rows: Vec<[f32; 4]>,
     /// The parameters of this project's materials don't all fit on this device.
     crowded: bool,
     static_slots: BTreeMap<String, StaticSlot>,
@@ -383,6 +386,7 @@ impl CustomMaterials {
             surface_lanes: BTreeMap::new(),
             packer: ParamPacker::new((most / ROW_BYTES as u64).min(u32::MAX as u64) as usize),
             own: Own::default(),
+            override_rows: Vec::new(),
             crowded: false,
             static_slots: BTreeMap::new(),
             scene_readers: Default::default(),
@@ -619,27 +623,16 @@ impl CustomMaterials {
     ) -> Option<u32> {
         let slot = self.static_slots.get(mat_id)?;
         let layout = self.layouts.get(&slot.master_name)?;
-        if layout.entries.is_empty() {
+        if !layout.entries.iter().any(|p| override_params.contains_key(&p.name)) {
             return None;
         }
-        let mut any_match = false;
-        for slot in &layout.entries {
-            if override_params.contains_key(&slot.name) {
-                any_match = true;
-                break;
-            }
-        }
-        if !any_match {
-            return None;
-        }
-        let mut merged = slot.evaluated_params.clone();
-        for slot in &layout.entries {
-            if let Some(val) = override_params.get(&slot.name) {
-                merged.insert(slot.name.clone(), val.clone());
-            }
-        }
-        let rows = pack_instance_params(layout, &merged, surface_slot);
-        self.own.alloc(&rows, self.packer.limit)
+        world::materials::shader::pack_instance_params_into(
+            layout,
+            &mut self.override_rows,
+            |name| override_params.get(name).or_else(|| slot.evaluated_params.get(name)),
+            surface_slot,
+        );
+        self.own.alloc(&self.override_rows, self.packer.limit)
     }
 
     /// Resolves `custom_mat = [master_id, param_base, flags, max_displacement_m.to_bits()]`
@@ -748,6 +741,21 @@ mod tests {
             max: None,
             description: None,
         }
+    }
+
+    #[test]
+    fn borrowed_override_keys_deduplicate_by_bits_and_survive_scratch_reuse() {
+        let mut own = Own::default();
+        own.begin(4);
+        let mut scratch = [[0., 1., 2., f32::from_bits(19)]];
+        let first = own.alloc(&scratch, 1024).unwrap();
+        scratch[0][0] = -0.;
+        let second = own.alloc(&scratch, 1024).unwrap();
+        assert_ne!(first, second);
+        scratch[0][0] = 0.;
+        assert_eq!(own.alloc(&scratch, 1024), Some(first));
+        assert_eq!(own.known.len(), 2);
+        assert_eq!(own.rows[1][0].to_bits(), (-0.0_f32).to_bits());
     }
 
     #[test]

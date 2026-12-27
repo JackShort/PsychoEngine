@@ -30,9 +30,76 @@ impl std::ops::Deref for List {
         &self.boxes
     }
 }
+/// The source for stretches of unmoved boxes and planes.
+pub(super) struct Previous<'a> {
+    boxes: &'a [BoxProxy],
+    planes: &'a [(usize, BoxProxy)],
+}
+/// A prepared row keeps its boxes exactly until it changes or sways. Keep
+/// its identity too, so freeing a row and making another at the same address
+/// can never use the wrong boxes. No new references while the city rests.
+struct Entry {
+    piece: std::sync::Arc<rest::Prepared>,
+    start: [usize; 2],
+    end: [usize; 2],
+}
+#[derive(Default)]
+pub(super) struct Runs {
+    entries: Vec<Entry>,
+    used: usize,
+    limit: usize,
+    through: [usize; 2],
+    kept: Vec<([usize; 2], [usize; 2])>,
+}
+impl Runs {
+    /// A different budget could change which pieces stand as one box.
+    pub fn begin(&mut self, limit: usize) {
+        if self.limit != limit {
+            self.entries.clear();
+            self.limit = limit;
+        }
+        self.used = 0;
+        self.kept.clear();
+    }
+    #[cfg(test)]
+    pub fn retained(&self) -> usize { self.kept.len() }
+    pub fn end(&mut self) {
+        self.entries.truncate(self.used);
+    }
+    pub fn retains(&mut self, piece: &std::sync::Arc<rest::Prepared>, at: [usize; 2]) -> bool {
+        let start = if self.through == [0; 2] { at } else { self.through };
+        let Some(entry) = self.entries.get(self.used) else { return false };
+        if entry.start != start || !std::sync::Arc::ptr_eq(piece, &entry.piece) {
+            return false;
+        }
+        self.used += 1;
+        self.through = entry.end;
+        true
+    }
+    pub fn put(&mut self, piece: &std::sync::Arc<rest::Prepared>, start: [usize; 2], end: [usize; 2]) {
+        let entry = Entry { piece: piece.clone(), start, end };
+        if let Some(last) = self.entries.get_mut(self.used) {
+            *last = entry;
+        } else {
+            self.entries.push(entry);
+        }
+        self.used += 1;
+    }
+    pub fn flush(&mut self, from: &Previous, boxes: &mut Vec<BoxProxy>, planes: &mut Vec<(usize, BoxProxy)>) {
+        if self.through != [0; 2] {
+            self.kept.push(([boxes.len(), planes.len()], self.through));
+            boxes.extend_from_slice(&from.boxes[boxes.len()..self.through[0]]);
+            planes.extend_from_slice(&from.planes[planes.len()..self.through[1]]);
+            self.through = [0; 2];
+        }
+    }
+}
 /// As few boxes as are worth another thread.
 const SHARE: usize = 4096;
 impl List {
+    pub(super) fn previous(&self) -> Previous<'_> {
+        Previous { boxes: &self.before.0, planes: &self.before.1 }
+    }
     /// Put the last frame aside and begin with no boxes.
     pub(super) fn begin(&mut self) {
         std::mem::swap(&mut self.boxes, &mut self.before.0);
@@ -49,24 +116,40 @@ impl List {
         News { turn: self.turn, places: self.news.clone() }
     }
     /// Find out what differs, now that all of them are there.
-    pub(super) fn settle(&mut self) {
+    pub(super) fn settle(&mut self, runs: &Runs) {
         let bytes = |b: &BoxProxy| bytemuck::cast::<_, [u32; 12]>(*b);
         let (boxes, planes) = &self.before;
         let both = self.boxes.len().min(boxes.len());
         // Of the places that both have. Those that only this frame has are new.
-        let alike = planes.iter().map(|p| p.0).filter(|at| *at < both).eq(self.planes.iter().map(|p| p.0).filter(|at| *at < both));
-        if !alike {
-            return;
+        let mut other = vec![];
+        let mut turned = vec![];
+        let mut prior = [0; 2];
+        // The skipped boxes and planes were copied from these exact places.
+        let tail = [both, self.planes.len().max(planes.len())];
+        for (end, next) in runs.kept.iter().copied().chain([(tail, tail)]) {
+            let [first, plane] = prior;
+            prior = next;
+            let last = end[0];
+            let now = &self.planes[plane..end[1].min(self.planes.len())];
+            let old = &planes[plane..end[1].min(planes.len())];
+            if !now.iter().map(|p| p.0).take_while(|at| *at < both)
+                .eq(old.iter().map(|p| p.0).take_while(|at| *at < both)) {
+                return;
+            }
+            let changed = |at: usize| bytes(&self.boxes[at]) != bytes(&boxes[at]);
+            if last - first <= SHARE {
+                other.extend((first..last).filter(|&i| changed(i)));
+            } else {
+                let shares: Vec<_> = (first..last).step_by(SHARE).map(|at| at..(at + SHARE).min(last)).collect();
+                other.extend(world::parallel::par_map_indexed(&shares, 2, |_, share| {
+                    share.clone().filter(|&i| changed(i)).collect::<Vec<_>>()
+                }).into_iter().flatten());
+            }
+            turned.extend(now.iter().zip(old).take_while(|(n, _)| n.0 < both)
+                .filter(|(n, o)| bytes(&n.1) != bytes(&o.1)).map(|(n, _)| n.0));
         }
-        let shares: Vec<_> = (0..both).step_by(SHARE).map(|at| at..(at + SHARE).min(both)).collect();
-        let mut other: Vec<usize> = world::parallel::par_map_indexed(&shares, 2, |_, share| {
-            share.clone().filter(|&at| bytes(&self.boxes[at]) != bytes(&boxes[at])).collect::<Vec<_>>()
-        })
-        .concat();
-        let turned = self.planes.iter().zip(planes).take_while(|(now, _)| now.0 < both).filter(|(now, old)| bytes(&now.1) != bytes(&old.1));
-        let known = other.len();
-        other.extend(turned.map(|(now, _)| now.0));
-        if other.len() > known {
+        if !turned.is_empty() {
+            other.extend(turned);
             other.sort_unstable();
             other.dedup();
         }

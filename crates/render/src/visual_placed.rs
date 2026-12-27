@@ -86,6 +86,7 @@ impl Planner {
                 continue;
             }
             for &i in &held.roots {
+                if let Some(prop) = self.props.get_mut(i) { *prop = None; }
                 let root = &mut self.roots[i];
                 root.hand = Some(Box::new(shift * root.fallback));
                 root.placed = true;
@@ -161,6 +162,7 @@ impl Planner {
         self.let_go();
         let mut told = vec![];
         for (i, new) in fresh {
+            if let Some(prop) = self.props.get_mut(i) { *prop = None; }
             let root = &mut self.roots[i];
             (root.relative, root.fallback, root.last_parent) = (new.relative, new.fallback, new.fallback);
             (root.look, root.dress, root.beat) = (None, None, Default::default());

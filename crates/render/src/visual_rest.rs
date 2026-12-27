@@ -254,7 +254,7 @@ pub(super) fn thick(b: Bounds) -> (Vec3, Vec3) {
 /// The pieces of a part without a skeleton.
 pub(super) struct Rest {
     bounds: Bounds,
-    sways: bool,
+    pub sways: bool,
     /// What the rows were made for: where the model starts, where the detailed
     /// mesh does and which of its levels is drawn, if one is, and whether the
     /// traced scene holds the part.
