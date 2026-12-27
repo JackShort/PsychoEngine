@@ -321,13 +321,32 @@ fn runs(player:&[u8])->Result<()>{
       Some(why)=>bail!("the web player in target/client {why}. Build both with ./scripts/build.sh"),
    }
 }
+/// An opt-in local player. Both variants use the same two sealed file names.
+pub fn web_threads_enabled()->bool{
+    std::env::var_os("PE_WEB_THREADS").is_some_and(|value|value=="1")
+}
+fn web_client(home:&Path)->Result<PathBuf>{
+    if !web_threads_enabled(){return Ok(home.join("target/client"))}
+    let Some(dir)=std::env::var_os("PE_WEB_CLIENT") else{return Ok(home.join("target/client-threaded"))};
+    let dir=PathBuf::from(dir);
+    ensure!(dir.is_absolute(),"PE_WEB_CLIENT must be an absolute path to the custom threaded player");
+    Ok(dir)
+}
 pub fn frontend()->Result<BTreeMap<String,Vec<u8>>>{
-   let home=root();let web=home.join("web");let client=home.join("target/client");
-   ensure!(client.join("player_bg.wasm").is_file(),"missing WebAssembly player, run scripts/wasm.sh web");
+   let home=root();let web=home.join("web");let client=web_client(&home)?;
+   ensure!(client.join("player_bg.wasm").is_file()&&client.join("player.js").is_file(),
+           "missing WebAssembly player in {}, run scripts/wasm.sh web with the same PE_WEB_THREADS setting",client.display());
 
    let mut files=BTreeMap::new();
    for file in ["player.js","player_bg.wasm"]{
       files.insert(file.to_string(),fs::read(client.join(file))?);
+   }
+   if web_threads_enabled(){
+      // Reject an ordinary module or glue mixed into a threaded staging directory.
+      let destroy=b"__wbindgen_thread_destroy";
+      ensure!(std::str::from_utf8(&files["player.js"])?.contains("thread_stack_size")
+              &&files["player_bg.wasm"].windows(destroy.len()).any(|w|w==destroy),
+              "expected threaded wasm-bindgen output in {}",client.display());
    }
    runs(&files["player_bg.wasm"])?;
    for entry in fs::read_dir(&web)?{
@@ -1014,6 +1033,7 @@ fn encoding(header:&str,has_br:bool)->&'static str{
 }
 pub fn serve(dir:&Path,port:u16)->Result<()>{
    use crate::collection::Encoding;
+   let isolate=web_threads_enabled();
    let root=crate::project::canonical(dir)?;
    let (_,entries)=crate::collection::inspect(&root)?;
    let server=tiny_http::Server::http(("127.0.0.1",port)).map_err(|e|anyhow::anyhow!("{e}"))?;
@@ -1045,6 +1065,10 @@ pub fn serve(dir:&Path,port:u16)->Result<()>{
          .with_header(header("Vary","Accept-Encoding"))
          .with_header(header("Cross-Origin-Resource-Policy","same-origin"))
          .with_header(header("X-Content-Type-Options","nosniff"));
+      if isolate{
+         reply=reply.with_header(header("Cross-Origin-Opener-Policy","same-origin"))
+                    .with_header(header("Cross-Origin-Embedder-Policy","require-corp"));
+      }
       if !code.is_empty(){reply=reply.with_header(header("Content-Encoding",code))}
       let _=req.respond(reply);
    }

@@ -18,8 +18,18 @@ if [ "${2:-}" = "--verification" ]; then
   extras="--features verification"
   symbols=""
 fi
-scripts/with-env python3 -B scripts/release_env.py cargo build --locked -p player --target wasm32-unknown-unknown --profile "$mode" $extras
+tool=cargo
+target=target
+# Keep the regular player and its release seed intact. The caller supplies a
+# nightly with rust-src. Never opt into RUSTC_BOOTSTRAP from a build script.
+if [ "${PE_WEB_THREADS:-}" = 1 ]; then
+  tool=cargo-web-threads
+  out="$out-threaded"
+  target="${CARGO_TARGET_DIR:-target}/web-threaded"
+  export CARGO_TARGET_DIR="$target"
+fi
+scripts/with-env python3 -B scripts/release_env.py "$tool" build --locked -p player --target wasm32-unknown-unknown --profile "$mode" $extras
 mkdir -p "$out"
-scripts/with-env wasm-bindgen --target web --no-typescript $symbols --out-dir "$out" --out-name player "target/wasm32-unknown-unknown/$profile/player.wasm"
+scripts/with-env wasm-bindgen --target web --no-typescript $symbols --out-dir "$out" --out-name player "$target/wasm32-unknown-unknown/$profile/player.wasm"
 scripts/with-env python3 -B scripts/release_env.py game "$out/player_bg.wasm"
 wc -c "$out/player_bg.wasm"

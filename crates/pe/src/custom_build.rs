@@ -42,6 +42,7 @@ Options:
   --no-plugins                  Include zero first-party plugins (minimal core target)
   --add-plugin <crate>=<path>   Link a third-party Tier 1 Rust plugin crate (repeatable)
   --compile                     Invoke cargo build on the generated custom target crate
+                                PE_WEB_THREADS=1 also emits client-threaded/ for web
   --release                     Use shipping profile (--profile web for web, --release for native)
   --speed                       Build all of a web player for speed. It gets about 1.6 MB larger to download
   --offline                     Pass --offline / CARGO_NET_OFFLINE=true when compiling
@@ -1856,6 +1857,24 @@ fn portable_rustflags(
     Ok(flags.join(&SEP.to_string()))
 }
 
+/// The threaded player needs wasm-bindgen's shared-memory and TLS transform.
+/// Keep the raw Cargo artifact in the report as before.
+fn bind_threaded_web(output_dir: &Path, artifact: &Path, release: bool) -> Result<PathBuf> {
+    let client = output_dir.join("client-threaded");
+    fs::create_dir_all(&client)?;
+    let mut cmd = Command::new("wasm-bindgen");
+    cmd.args(["--target", "web", "--no-typescript", "--out-name", "player", "--out-dir"])
+        .arg(&client);
+    if release {
+        cmd.arg("--remove-name-section");
+    }
+    let out = cmd.arg(artifact).output().context("run wasm-bindgen for the threaded web player")?;
+    ensure!(out.status.success(), "wasm-bindgen failed: {}", String::from_utf8_lossy(&out.stderr));
+    ensure!(client.join("player.js").is_file() && client.join("player_bg.wasm").is_file(),
+            "wasm-bindgen did not produce the threaded player");
+    Ok(client)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn compile_custom_target(
     output_dir: &Path,
@@ -1875,6 +1894,8 @@ fn compile_custom_target(
     } else {
         output_dir.join("target")
     };
+    let threaded = target == BuildTarget::Web && pack::web_threads_enabled();
+    let target_dir = if threaded { target_dir.join("web-threaded") } else { target_dir };
     if cfg!(windows)
         && let Some(reason) = too_long_for_windows(output_dir, &target_dir, "")
     {
@@ -1882,6 +1903,9 @@ fn compile_custom_target(
     }
 
     let mut cargo_args: Vec<String> = vec!["build".to_owned()];
+    if threaded {
+        cargo_args.push("-Zbuild-std=std,panic_abort".to_owned());
+    }
     if offline {
         cargo_args.push("--offline".to_owned());
     }
@@ -1946,17 +1970,21 @@ fn compile_custom_target(
     if offline {
         cmd.env("CARGO_NET_OFFLINE", "true");
     }
-    if release {
+    if release || threaded {
         let mut named = vec![
             (engine_root, "/psychoengine".to_owned()),
             (output_dir, "/game".to_owned()),
             (target_dir.as_path(), "/build".to_owned()),
         ];
         named.extend(third_party.iter().map(|p| (p.path.as_path(), format!("/plugins/{}", p.name))));
-        cmd.env(
-            "CARGO_ENCODED_RUSTFLAGS",
-            portable_rustflags(|name| env::var(name).ok(), target, &named)?,
-        );
+        let mut flags = portable_rustflags(|name| env::var(name).ok(), target, &named)?;
+        if threaded {
+            for arg in include_str!("../../../scripts/wasm-threads.flags").split_whitespace() {
+                if !flags.is_empty() { flags.push('\u{1f}'); }
+                flags.push_str(arg);
+            }
+        }
+        cmd.env("CARGO_ENCODED_RUSTFLAGS", flags);
     }
 
     let out = cmd
@@ -2006,7 +2034,7 @@ fn compile_custom_target(
         );
     }
 
-    Ok(json!({
+    let mut report = json!({
         "profile": profile,
         "targetTriple": target_triple,
         "offline": offline,
@@ -2016,7 +2044,11 @@ fn compile_custom_target(
         "artifactSha256": artifact_sha256,
         "durationMs": duration_ms,
         "cargoArgs": cargo_args,
-    }))
+    });
+    if threaded {
+        report["threadedClient"] = json!(bind_threaded_web(output_dir, &artifact_path, release)?);
+    }
+    Ok(report)
 }
 
 /// Generate (and optionally compile) a monolithic custom target crate.

@@ -149,6 +149,9 @@ if __name__ == "__main__":
             print(windows_stack(path), path)
     elif command == "rustc":
         run(command, [*flags(os.environ), *rest], tool_environment(os.environ))
+    elif command == "cargo-web-threads":
+        extra = (ROOT / "scripts/wasm-threads.flags").read_text(encoding="utf-8").split()
+        run("cargo", [*rest, "-Zbuild-std=std,panic_abort"], for_cargo(os.environ, True, extra))
     elif command == "cargo":
         env = for_cargo(os.environ, "wasm32-unknown-unknown" in rest)
         run(command, rest, env)
