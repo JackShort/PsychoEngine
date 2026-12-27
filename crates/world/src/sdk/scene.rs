@@ -58,6 +58,10 @@ impl Meter {
 }
 #[derive(Default)]
 pub(super) struct Reservation {
+    /// Only a world-only live step can consume actor data directly. Nothing
+    /// here is part of the world, recording, save or retry.
+    pub direct: bool,
+    pub actor_rows: Option<crate::rules::ActorRows>,
     pub queries: usize,
     pub cache: FrameQueries,
     pub poses: crate::physics::animated::PoseCache,
@@ -107,7 +111,7 @@ pub(super) struct Scene {
     frozen: Arc<Frozen>,
     access: Invocation,
     pub(super) world: world_view::WorldScope,
-    reservation: Reservation,
+    pub(super) reservation: Reservation,
     turn: Turn,
     hits: usize,
     previews: usize,
@@ -256,6 +260,17 @@ pub(crate) fn preserve_f32() -> bool {
     CURRENT.with(|cell| cell.borrow().as_ref().is_some_and(|s| s.access.preserve_f32))
 }
 
+pub(crate) fn direct_actors() -> bool {
+    CURRENT.with(|cell| cell.borrow().as_ref().is_some_and(|s| s.reservation.direct))
+}
+
+pub(crate) fn actor_rows(rows: crate::rules::ActorRows) -> Result<()> {
+    current(|s| {
+        s.reservation.actor_rows = Some(rows);
+        Ok(())
+    })
+}
+
 /// Permissions are assigned by the Rust scheduler. Script arguments never
 /// choose a module, caller, component read set or owner.
 pub(super) fn begin(
@@ -288,6 +303,7 @@ pub(super) fn used() -> Result<Used> {
 /// Forget what was used since, for a call that is made again.
 pub(super) fn rewind(to: &Used) -> Result<()> {
     current(|s| {
+        s.reservation.actor_rows = None;
         [s.reservation.queries, s.hits, s.previews, s.traffic] = to.0;
         Ok(())
     })

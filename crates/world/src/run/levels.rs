@@ -241,7 +241,7 @@ impl Run {
             }
             return self
                 .state
-                .step(commands, &self.nav, &mut self.rules, &mut self.temp);
+                .step_live(commands, &self.nav, &mut self.rules, &mut self.temp);
         };
         let request = &pending.request;
         let to = &request.to;

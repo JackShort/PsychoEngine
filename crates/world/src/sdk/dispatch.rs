@@ -586,13 +586,16 @@ pub(crate) fn calls(store:&Storage,config:&Config)->usize{
     for b in store.members.values().flat_map(|m|m.bindings.values()){*owners.entry(b.module.as_str()).or_default()+=1}
     owners.iter().map(|(name,n)|if config.behaviors.get(*name).is_some_and(|b|b.batch){n.div_ceil(BATCH)}else{*n}).sum()
 }
-pub(crate) fn dispatch(game:&mut Arcade,frame:Value,nav:&Navigation,tick:u32,seed:u32,rules:&mut impl OrderPolicy,temp:&mut Scratch,step:&mut Step,reload:bool)->Result<Value>{
+pub(crate) fn dispatch(game:&mut Arcade,frame:Value,nav:&Navigation,tick:u32,seed:u32,rules:&mut impl OrderPolicy,temp:&mut Scratch,step:&mut Step,reload:bool,prepared:Option<&mut Map<String,crate::arcade::Change>>)->Result<Value>{
     lap("before");
     let stage=nav.stage.as_deref().ok_or("no scripted stage")?;
     let plan=stage.plan.as_ref().ok_or("missing SDK plan")?;
     let mut store=game.sdk.take().ok_or("missing SDK store")?;
     let mut pass=Turn::new(game,stage,plan,&mut store,frame,tick,seed,reload)?;
     let barrier=scene::Guard::enter(game,&store,nav,tick,seed)?;
+    if prepared.is_some()&&!reload&&plan.config.behaviors.is_empty()&&!temp.profile.capture&&!temp.profile.metrics.enabled{
+        scene::with_current(|s|{s.reservation.direct=true;Ok(())})?;
+    }
     lap("prepare");
     let (mut output,mut rows)=pass.invoke(&store,if reload{"reload"}else{"step"},&Set::new(),rules,temp)?;
     lap("between calls");
@@ -606,10 +609,26 @@ pub(crate) fn dispatch(game:&mut Arcade,frame:Value,nav:&Navigation,tick:u32,see
         }
     }
     drop(pass);
-    let reservation=barrier.finish()?;
+    let mut reservation=barrier.finish()?;
+    // The SDK may merge commands with actor fields. Only requests leave all
+    // of them alone. On every other path give commit the original objects.
+    let mut typed=None;
+    if let Some(packed)=reservation.actor_rows.take(){
+        let requests=rows.iter().flat_map(|r|&r.commands).all(|c|matches!(c,Command::Other(v) if v["op"]=="request"));
+        output["actors"]=match prepared.filter(|_|requests).and_then(|into|packed.direct().map(|(ids,changes)|(ids,changes,into))){
+            Some((ids,changes,into))=>{typed=Some((changes,into));ids}
+            None=>packed.json(),
+        };
+    }
     let mut validate=commit::Changeset::new(&mut store,game,nav,plan,stage,step,tick,seed,&mut output,reservation)?;
     lap("prepare commit");
     validate.apply(rows,reload,&mut temp.profile)?;
+    // Membership and pool checks above saw all ids in the original order.
+    // Only after successful validation does the typed map take their place.
+    if let Some((changes,into))=typed{
+        output["actors"]=json!({});
+        *into=changes;
+    }
     lap("commit");
     game.sdk=Some(store);
     Ok(output)

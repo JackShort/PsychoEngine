@@ -5,6 +5,8 @@ mod thread_tests;
 mod lifecycle_tests;
 #[path="projection_tests.rs"]
 mod projection_tests;
+#[path="actor_tests.rs"]
+mod actor_tests;
 #[path="scene_tests.rs"]
 mod scene_tests;
 #[path="qualification.rs"]

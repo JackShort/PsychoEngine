@@ -11,6 +11,8 @@ pub use names::holdings;
 mod timing;
 mod pieces;
 mod reply;
+mod actor_rows;
+pub(crate) use actor_rows::Rows as ActorRows;
 mod view;
 pub use pieces::Piece;
 pub use view::ViewReply;
@@ -573,7 +575,9 @@ impl OrderPolicy for Rules{
         let answer=self.attempt(frame,budget,clock,sample,&|c,v|{
             let mut out=last.take().map_or(serde_json::Value::Null,reply_with);
             let mut room=usize::MAX;
-            Detach::new(&mut room,OVERFLOW).write(c,v,0,None,&mut out)?;
+            let mut read=Detach::new(&mut room,OVERFLOW);
+            read.direct=state.is_some()&&crate::sdk::scene::direct_actors();
+            read.write(c,v,0,None,&mut out)?;
             Ok(out)
         });
         self.apart(false);
@@ -818,9 +822,27 @@ struct PathNode<'a>{
     parent:Option<&'a PathNode<'a>>,
     seg:PathSeg<'a>,
 }
+impl PathSeg<'_>{
+    fn append(&self,out:&mut String){
+        use std::fmt::Write;
+        match self{
+            PathSeg::Key(k)=>{
+                let simple=!k.is_empty()&&k.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'_'||b==b'-');
+                if simple{
+                    if !out.is_empty(){out.push('.')}
+                    out.push_str(k);
+                }else{
+                    let _=write!(out,"[{k:?}]");
+                }
+            }
+            PathSeg::Index(i)=>{
+                let _=write!(out,"[{i}]");
+            }
+        }
+    }
+}
 impl PathNode<'_>{
     fn format_path(&self)->String{
-        use std::fmt::Write;
         let mut segs=Vec::new();
         let mut cur=Some(self);
         while let Some(node)=cur{
@@ -830,20 +852,7 @@ impl PathNode<'_>{
         segs.reverse();
         let mut out=String::new();
         for seg in segs{
-            match seg{
-                PathSeg::Key(k)=>{
-                    let simple=!k.is_empty()&&k.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'_'||b==b'-');
-                    if simple{
-                        if !out.is_empty(){out.push('.')}
-                        out.push_str(k);
-                    }else{
-                        let _=write!(out,"[{k:?}]");
-                    }
-                }
-                PathSeg::Index(i)=>{
-                    let _=write!(out,"[{i}]");
-                }
-            }
+            seg.append(&mut out);
         }
         out
     }
@@ -869,6 +878,7 @@ fn canonical_number(x:f64,preserve_f32:bool)->f64{
 }
 
 struct Detach<'a,'b>{
+    direct:bool,
     allowance:&'b mut usize,
     limit:&'b str,
     preserve_f32:bool,
@@ -878,7 +888,7 @@ struct Detach<'a,'b>{
 }
 impl<'a,'b> Detach<'a,'b>{
     fn new(allowance:&'b mut usize,limit:&'b str)->Self{
-        Self{allowance,limit,preserve_f32:crate::sdk::scene::preserve_f32(),scratch:Vec::with_capacity(64),names:Vec::new()}
+        Self{direct:false,allowance,limit,preserve_f32:crate::sdk::scene::preserve_f32(),scratch:Vec::with_capacity(64),names:Vec::new()}
     }
     fn charge(&mut self,size:usize,path:Option<&PathNode<'_>>)->Result<()>{
         *self.allowance=self.allowance.checked_sub(size).ok_or_else(||at_path(self.limit,path))?;
@@ -943,6 +953,15 @@ impl<'a,'b> Detach<'a,'b>{
         }){return result}
         if let Some(n)=c.array_len(v){
             return self.list(c,v,n,depth,path,out)
+        }
+        if self.direct&&depth==2&&let Some(here @ PathNode{seg:PathSeg::Key("actors"),parent:Some(PathNode{seg:PathSeg::Key("output"),parent:None})})=path
+            &&c.type_of(v)=="object"{
+            // This is the SDK's output.actors, never a similarly named
+            // property inside state, a command, a scene query or a UI.
+            let rows=ActorRows::read(c,v,self.preserve_f32,self.allowance,self.limit,depth,here)?;
+            crate::sdk::scene::actor_rows(rows)?;
+            *out=Value::Null;
+            return Ok(())
         }
         self.record(c,v,depth,path,out)
     }

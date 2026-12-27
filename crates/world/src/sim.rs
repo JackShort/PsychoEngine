@@ -112,18 +112,23 @@ pub struct Step {pub events:Vec<Event>,pub receipts:Vec<Receipt>,
 impl State {
  /// All fallible script calls and input planning precede the commit barrier.
  pub fn step(&mut self,commands:&[Command],nav:&Navigation,rules:&mut impl OrderPolicy,temp:&mut Scratch)->Result<Step>{
-    self.do_step(commands,nav,rules,temp,false)
+    self.do_step(commands,nav,rules,temp,false,false)
+ }
+ /// Only the engine's own rules may take a typed reply. An OrderPolicy
+ /// supplied to State::step can inspect or change the complete JSON reply.
+ pub(crate) fn step_live(&mut self,commands:&[Command],nav:&Navigation,rules:&mut Rules,temp:&mut Scratch)->Result<Step>{
+    self.do_step(commands,nav,rules,temp,false,true)
  }
  /// Only for a private copy owned by a level transaction. On any error
  /// the caller must discard it. Public step keeps its original write set.
- pub(crate) fn step_staged(&mut self,commands:&[Command],nav:&Navigation,rules:&mut impl OrderPolicy,temp:&mut Scratch)->Result<Step>{
-    self.do_step(commands,nav,rules,temp,true)
+ pub(crate) fn step_staged(&mut self,commands:&[Command],nav:&Navigation,rules:&mut Rules,temp:&mut Scratch)->Result<Step>{
+    self.do_step(commands,nav,rules,temp,true,true)
  }
- fn do_step(&mut self,commands:&[Command],nav:&Navigation,rules:&mut impl OrderPolicy,temp:&mut Scratch,staged:bool)->Result<Step>{
+ fn do_step(&mut self,commands:&[Command],nav:&Navigation,rules:&mut impl OrderPolicy,temp:&mut Scratch,staged:bool,live:bool)->Result<Step>{
     if self.result.is_some(){return Err("match_finished".into())}
     temp.elapsed=[0.;7];
     temp.measure(0);
     let play=if staged{self.play.take()}else{self.play.clone()}.ok_or("missing play state")?;
-    self.script_tick(play,commands,nav,rules,temp)
+    self.script_tick(play,commands,nav,rules,temp,live)
  }
 }

@@ -1022,7 +1022,7 @@ pub(super) fn deserialize_nullable<'de,T:Deserialize<'de>,D:serde::Deserializer<
 }
 #[derive(Debug,Deserialize,Default)]
 #[serde(default,rename_all="camelCase",deny_unknown_fields)]
-struct Change{
+pub(crate) struct Change{
     navigate:Option<crate::navigation::walk::Goal>,
     #[serde(default,deserialize_with="deserialize_nullable")]flight:Option<Option<flight::Order>>,
     light:Option<illumination::LightEdit>,emitter:Option<illumination::EmitterEdit>,
@@ -2191,7 +2191,7 @@ impl State{
         let (Some(game),Some(stage))=(&mut self.play,nav.stage.as_deref()) else{return Ok(())};
         game.refresh_plugins(stage)
     }
-    pub(crate) fn script_tick(&mut self,mut game:Arcade,commands:&[Command],nav:&Navigation,rules:&mut impl OrderPolicy,temp:&mut Scratch)->Result<Step>{
+    pub(crate) fn script_tick(&mut self,mut game:Arcade,commands:&[Command],nav:&Navigation,rules:&mut impl OrderPolicy,temp:&mut Scratch,live:bool)->Result<Step>{
         // A private write set contains all effects, including contacts. On any
         // script or validation error the publicly observable state stays put.
         let stage=nav.stage.as_deref().ok_or("no scripted stage")?;
@@ -2266,11 +2266,12 @@ impl State{
         temp.measure(1);
         let locks=game.locks.clone().unwrap_or_default();
         let vm_scale=stage.budgets.simulation.vm_scale();
+        let mut prepared=BTreeMap::new();
         let answer=if locks.has("scripts"){drop(rows);Ok(Changes::default())}else if stage.plan.is_some(){
             drop(rows);
             // Behaviors get those of their actors apart from this.
             if stage.plan.as_ref().and_then(|p|p.config.actor_view.as_ref()).is_none_or(|v|v.contacts()){view["contacts"]=json!(game.physics.pending_contacts());}
-            Err(crate::sdk::dispatch(&mut game,view,nav,tick,self.seed,rules,temp,&mut step,false)?)
+            Err(crate::sdk::dispatch(&mut game,view,nav,tick,self.seed,rules,temp,&mut step,false,live.then_some(&mut prepared))?)
         }else{
             let changes=rules.step_with_actors(view,&rows,vm_scale,Changes::from_json)?;
             drop(rows);
@@ -2282,6 +2283,10 @@ impl State{
             game.physics.consume_paused_contacts();
         }
         let mut changes=answer.or_else(Changes::from_json)?;
+        if !prepared.is_empty(){
+            debug_assert!(changes.actors.is_empty());
+            changes.actors=prepared;
+        }
         for (k,v) in std::mem::take(&mut changes.params){
             if game.sequence_owns(stage,tick,&k){continue}
             game.params.set(&stage.param_specs,&k,&v,crate::params::ParamSource::Script,tick)?;
