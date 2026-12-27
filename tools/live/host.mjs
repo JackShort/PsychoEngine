@@ -145,6 +145,32 @@ function snapshotSummary(snap){
 
 const hand=handMath()
 
+// A runtime.apply plan crosses several host requests. Queue those writes
+// with input and check ownership again inside the queue on every dependent
+// step, including compensation. A different client can change parameters
+// while keeping the same build identifier.
+export function createLiveControlQueue(currentBuild){
+  let tail=Promise.resolve(),lastApply=null
+  function enqueue(run){
+    const task=tail.then(run)
+    tail=task.catch(()=>{})
+    return task
+  }
+  return {
+    input:enqueue,
+    swap:(plan,run)=>enqueue(async()=>{
+      const current=currentBuild()
+      if(plan.expectedBuild!=null&&plan.expectedBuild!==current)
+        throw Error('Live build changed. Current build is '+current)
+      if(plan.continueApply&&(!plan.applyGroup||plan.applyGroup!==lastApply))
+        throw Error('Live controls changed during this update. Inspect the running game before retrying.')
+      const result=await run()
+      lastApply=plan.applyGroup??null
+      return result
+    }),
+  }
+}
+
 export function createStudioBroker({
   config={},
   runPe,
@@ -165,6 +191,23 @@ export function createStudioBroker({
   const revisionSnapshots=new Map()
   const visualCompareCache=new Map()
   let studioSeq=0
+  let applying=null
+
+  // Undo and redo can reuse the bytes of an older build. While the host
+  // waits for the apply receipt, the worker and inspector must already
+  // identify those bytes by the new edit. Reverse steps use the prior edit.
+  function controlForEdit(plan){
+    if(!applying)return plan
+    const out={...plan}
+    for(const part of ['from','scene','material','model','program','input','source']){
+      const build=plan[part+'Build']
+      if(!build)continue
+      const rev=build===applying.next.build?applying.next.revision:
+        build===applying.previous.build?applying.previous.revision:null
+      if(rev)out[part+'Revision']=rev
+    }
+    return out
+  }
   const nextKey=tag=>`studio-${tag}-${Date.now()}-${++studioSeq}`
 
   async function readArtifactDataUrl(artifactId){
@@ -380,9 +423,12 @@ export function createStudioBroker({
         requestKey:nextKey('apply'),
       }
       if(Number.isInteger(expectedTick))applyArgs.expectedTick=expectedTick
-      const applied=await runPe('runtime.apply',applyArgs)
-      setLiveState({build:nextBuild,revision:nextRev})
-      return {ok:true,revision:nextRev,build:nextBuild,preflight,applied}
+      applying={previous:live,next:{build:nextBuild,revision:nextRev}}
+      try{
+        const applied=await runPe('runtime.apply',applyArgs)
+        setLiveState({build:nextBuild,revision:nextRev})
+        return {ok:true,revision:nextRev,build:nextBuild,preflight,applied}
+      }finally{applying=null}
     }
     if(typeof swapDirect==='function'){
       const applied=await swapDirect({
@@ -874,6 +920,7 @@ export function createStudioBroker({
 
   return {
     handleAction,
+    controlForEdit,
     captureSnapshot,
     listSnapshots:()=>[...revisionSnapshots.values()].map(snapshotSummary),
     getSnapshot:rev=>revisionSnapshots.get(rev)||null,
@@ -1153,7 +1200,7 @@ async function swapPlugin(a){
     {id,fromBuild,inputBuild,fromRevision,inputRevision,expectedTick,review,input})
 }
 const receipts=new Map()
-let controls=Promise.resolve()
+const controls=createLiveControlQueue(()=>liveBuild)
 let liveBuild=build,liveRevision=config.revision||null,studioAttachment=null,lastCapturedFrame=null
 const engine=config.engineBin&&config.session?createEngine({bin:config.engineBin,actor:config.actor,session:config.session}):null
 async function runPe(op,args){
@@ -1212,11 +1259,16 @@ const studioBroker=createStudioBroker({
   config,
   runPe,
   describeParams:()=>worker.evaluate(()=>globalThis.__describeParams()),
-  paramPreview:plan=>worker.evaluate(p=>globalThis.__applyParams(p),plan),
+  paramPreview:plan=>controls.swap({},()=>worker.evaluate(p=>globalThis.__applyParams(p),plan)),
   settledPoseOps:()=>worker.evaluate(()=>globalThis.__settledPoseOps()),
   inspectFrame:(args,cap)=>inspect(args,cap),
   getLastCapturedFrame:()=>lastCapturedFrame,
-  swapDirect,
+  swapDirect:plan=>controls.swap({expectedBuild:plan.fromBuild},async()=>{
+    const result=await swapDirect(plan)
+    liveBuild=plan.nextBuild
+    liveRevision=plan.nextRev
+    return result
+  }),
   getLiveState:()=>({build:liveBuild,revision:liveRevision}),
   setLiveState:({build:b,revision:r})=>{if(b)liveBuild=b;if(r)liveRevision=r},
   ensureAttachment:config.editable&&config.controls&&config.engineBin&&config.session?ensureStudioAttachment:null,
@@ -1229,10 +1281,18 @@ async function dispatch({op,args:a={},token}){
   if(token!==config.token)throw Error('Connection refused')
   heartbeat=Date.now()
   switch(op){
-    case 'pluginSwap':case 'modelSwap':case 'sceneSwap':case 'materialSwap':case 'programSwap':{
+    case 'pluginSwap':case 'modelSwap':case 'sceneSwap':case 'materialSwap':case 'programSwap':
+    case 'uiSwap':case 'paramSwap':{
       if(!config.controls||!a.requestKey)throw Error('A control attachment is required')
       if(receipts.has(a.requestKey))return receipts.get(a.requestKey)
       const runSwap=async()=>{
+        a=studioBroker.controlForEdit(a)
+        if(op==='paramSwap')return worker.evaluate(plan=>globalThis.__applyParams(plan),a)
+        if(op==='uiSwap'){
+          const res=await swapInterface(worker,a)
+          if(a.sourceBuild){liveBuild=a.sourceBuild;liveRevision=a.sourceRevision||liveRevision}
+          return {...res,sourceBuild:a.sourceBuild}
+        }
         let res
         if(op==='pluginSwap')res=await swapPlugin(a)
         else if(op==='modelSwap')res=await swapModels(page,worker,server.url,a)
@@ -1246,8 +1306,7 @@ async function dispatch({op,args:a={},token}){
         else if(op==='pluginSwap'&&(res?.inputBuild||a.inputBuild)){liveBuild=res?.inputBuild||a.inputBuild;liveRevision=res?.inputRevision||a.inputRevision||liveRevision}
         return res
       }
-      const task=controls.then(runSwap)
-      controls=task.catch(()=>{})
+      const task=controls.swap(a,runSwap)
       receipts.set(a.requestKey,task)
       if(receipts.size>512)receipts.delete(receipts.keys().next().value)
       return task
@@ -1450,24 +1509,6 @@ async function dispatch({op,args:a={},token}){
       })
       return {status:await status(),ui:tree||await page.evaluate(opts=>globalThis.__inspectUI(opts),a)}
     }
-    case 'uiSwap':{
-      if(!config.controls||!a.requestKey)throw Error('Control attachment required')
-      if(receipts.has(a.requestKey))return receipts.get(a.requestKey)
-      const job=swapInterface(worker,a)
-      receipts.set(a.requestKey,job)
-      const res=await job
-      if(a.sourceBuild)liveBuild=a.sourceBuild
-      return {...res,sourceBuild:a.sourceBuild}
-    }
-    case 'paramSwap':{
-      if(!config.controls||!a.requestKey)throw Error('Control attachment required')
-      if(receipts.has(a.requestKey))return receipts.get(a.requestKey)
-      const task=controls.then(()=>worker.evaluate(plan=>globalThis.__applyParams(plan),a))
-      controls=task.catch(()=>{})
-      receipts.set(a.requestKey,task)
-      if(receipts.size>512)receipts.delete(receipts.keys().next().value)
-      return task
-    }
     case 'subscribe':{
       const unique=new Set([...watching].filter(([k])=>k!==a.attachment).flatMap(([,v])=>v.entities||[]).concat(a.entities||[]))
       if(unique.size>16)throw Error('At most 16 watched entities per game')
@@ -1510,12 +1551,11 @@ async function dispatch({op,args:a={},token}){
         if(action.type==='text'&&(typeof action.text!=='string'||Buffer.byteLength(action.text,'utf8')>4096))
           throw Error('Text input requires a string of at most 4 KiB in UTF-8')
       }
-      const controlsTask=controls.then(async()=>{
+      const controlsTask=controls.input(async()=>{
         const receipts=[]
         for(const action of a.actions)receipts.push(await control(action))
         return {receipts}
       })
-      controls=controlsTask.catch(()=>{})
       receipts.set(a.requestKey,controlsTask)
       if(receipts.size>512)receipts.delete(receipts.keys().next().value)
       return controlsTask

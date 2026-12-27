@@ -978,7 +978,7 @@ fn ui_payload(snap: &Snapshot, build: &str) -> Result<Value> {
         pack::sha(&fs::read(&path)?) == asset["sha256"],
         "replacement UI differs from build manifest"
     );
-    Ok(json!({"path": path, "digest": asset["sha256"], "sourceBuild": build}))
+    Ok(json!({"path": path, "digest": asset["sha256"], "sourceBuild": build, "sourceRevision": snap.revision}))
 }
 
 fn program_payload(
@@ -1187,10 +1187,30 @@ pub(super) fn apply(db: &Db, s: &Session, a: &Value) -> Result<Value> {
     let vt_forward = plan.virtual_texture.route_meta(false);
     let vt_rollback = plan.virtual_texture.route_meta(true);
 
+    // Calls from separate clients can interleave between consumers. A
+    // dependent write or compensation must still own the last successful
+    // change, even when a different client only changed parameters.
+    let apply_group = store::request_hash(a);
     let outcome = execute_steps(
         &plan.steps,
         |idx, step| {
             let step_a = step_args(a, format!("{key}/step-{idx}"));
+            // A parameter step can precede the first content change. Every
+            // remaining step must still run against the same target build.
+            let expected_build = if plan.steps[..idx]
+                .iter()
+                .any(|prior| !matches!(prior, PlannedStep::ParamSwap { .. }))
+            {
+                build
+            } else {
+                from
+            };
+            let apply = |kind: &str, mut payload: Value| {
+                payload["expectedBuild"] = json!(expected_build);
+                payload["applyGroup"] = json!(apply_group);
+                payload["continueApply"] = json!(idx > 0);
+                intervene(db, s, kind, &step_a, &payload)
+            };
             match step {
                 PlannedStep::SceneSwap { pose_mode, .. } => {
                     let payload = json!({
@@ -1204,7 +1224,7 @@ pub(super) fn apply(db: &Db, s: &Session, a: &Value) -> Result<Value> {
                         "manifestSha256": next.seal,
                         "virtualTexture": vt_forward,
                     });
-                    intervene(db, s, "sceneSwap", &step_a, &payload)
+                    apply("sceneSwap", payload)
                 }
                 PlannedStep::MaterialSwap { .. } => {
                     let payload = json!({
@@ -1217,7 +1237,7 @@ pub(super) fn apply(db: &Db, s: &Session, a: &Value) -> Result<Value> {
                         "manifestSha256": next.seal,
                         "virtualTexture": vt_forward,
                     });
-                    intervene(db, s, "materialSwap", &step_a, &payload)
+                    apply("materialSwap", payload)
                 }
                 PlannedStep::ModelSwap { keep_collider, .. } => {
                     let payload = json!({
@@ -1230,24 +1250,29 @@ pub(super) fn apply(db: &Db, s: &Session, a: &Value) -> Result<Value> {
                         "manifestSha256": next.seal,
                         "virtualTexture": vt_forward,
                     });
-                    intervene(db, s, "modelSwap", &step_a, &payload)
+                    apply("modelSwap", payload)
                 }
                 PlannedStep::ProgramSwap { .. } => {
                     let payload = program_payload(&old, from, &next, build, expected)?;
-                    intervene(db, s, "programSwap", &step_a, &payload)
+                    apply("programSwap", payload)
                 }
                 PlannedStep::UiSwap { .. } => {
                     let payload = ui_payload(&next, build)?;
-                    intervene(db, s, "uiSwap", &step_a, &payload)
+                    apply("uiSwap", payload)
                 }
                 PlannedStep::ParamSwap { values, preview, clear_preview } => {
                     let payload = json!({"values": values, "preview": preview, "clearPreview": clear_preview});
-                    intervene(db, s, "paramSwap", &step_a, &payload)
+                    apply("paramSwap", payload)
                 }
             }
         },
         |idx, step, applied_res| {
             let rb_a = step_args(a, format!("{key}/rollback-{idx}"));
+            let undo = |kind: &str, mut payload: Value| {
+                payload["applyGroup"] = json!(apply_group);
+                payload["continueApply"] = json!(true);
+                intervene(db, s, kind, &rb_a, &payload)
+            };
             match step {
                 PlannedStep::SceneSwap { .. } => {
                     let payload = json!({
@@ -1261,7 +1286,7 @@ pub(super) fn apply(db: &Db, s: &Session, a: &Value) -> Result<Value> {
                         "manifestSha256": old.seal,
                         "virtualTexture": vt_rollback,
                     });
-                    intervene(db, s, "sceneSwap", &rb_a, &payload)
+                    undo("sceneSwap", payload)
                 }
                 PlannedStep::MaterialSwap { .. } => {
                     let payload = json!({
@@ -1274,7 +1299,7 @@ pub(super) fn apply(db: &Db, s: &Session, a: &Value) -> Result<Value> {
                         "manifestSha256": old.seal,
                         "virtualTexture": vt_rollback,
                     });
-                    intervene(db, s, "materialSwap", &rb_a, &payload)
+                    undo("materialSwap", payload)
                 }
                 PlannedStep::ModelSwap { keep_collider, .. } => {
                     let payload = json!({
@@ -1287,19 +1312,19 @@ pub(super) fn apply(db: &Db, s: &Session, a: &Value) -> Result<Value> {
                         "manifestSha256": old.seal,
                         "virtualTexture": vt_rollback,
                     });
-                    intervene(db, s, "modelSwap", &rb_a, &payload)
+                    undo("modelSwap", payload)
                 }
                 PlannedStep::ProgramSwap { .. } => {
                     let payload = program_payload(&next, build, &old, from, None)?;
-                    intervene(db, s, "programSwap", &rb_a, &payload)
+                    undo("programSwap", payload)
                 }
                 PlannedStep::UiSwap { .. } => {
                     let payload = ui_payload(&old, from)?;
-                    intervene(db, s, "uiSwap", &rb_a, &payload)
+                    undo("uiSwap", payload)
                 }
                 PlannedStep::ParamSwap { preview, .. } => {
                     let payload = param_rollback_payload(applied_res, *preview);
-                    intervene(db, s, "paramSwap", &rb_a, &payload)
+                    undo("paramSwap", payload)
                 }
             }
         },

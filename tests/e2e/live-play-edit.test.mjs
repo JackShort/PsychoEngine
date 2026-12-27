@@ -487,6 +487,8 @@ test('live Play -> F1 Pause -> Free-Fly -> Buffers/Overlays -> Shift-Click 3 Ite
       await delay(250)
     }
     assert.ok(afterUndo, 'Ctrl+Z should commit revision.revert and live-swap back in frozen frame')
+    assert.equal(afterUndo.revision, (await pe(['session.attach', '{}'], sid)).revision,
+      'the first visible undo frame must carry the undo revision even when its build was cached')
     assert.equal(afterUndo.tick, frozenTick, 'tick must remain frozen across Ctrl+Z undo')
     await delay(100)
     const capUndo = await pe(['runtime.selection', JSON.stringify({ attachment: att, capture: true })], sid)
@@ -514,6 +516,8 @@ test('live Play -> F1 Pause -> Free-Fly -> Buffers/Overlays -> Shift-Click 3 Ite
     assert.ok(afterRedo, 'Ctrl+Shift+Z should redo and live-swap back to blue')
     await delay(100)
     const capRedo = await pe(['runtime.selection', JSON.stringify({ attachment: att, capture: true })], sid)
+    assert.equal(afterRedo.revision, (await pe(['session.attach', '{}'], sid)).revision,
+      'the first visible redo frame must carry the redo revision even when its build was cached')
     const redoMid = samplePatchRGB(decodePng(await fs.readFile(capRedo.previews[0])), uvMid[0], uvMid[1])
     assert.ok(redoMid[2] > redoMid[0] + 40, `expected blue restored after Ctrl+Shift+Z redo, got RGB=${redoMid}`)
     rev = afterRedo.revision
@@ -532,9 +536,17 @@ test('live Play -> F1 Pause -> Free-Fly -> Buffers/Overlays -> Shift-Click 3 Ite
     assert.equal(preflightProg.compatible, true, JSON.stringify(preflightProg))
     assert.equal(preflightProg.restartRequired, false)
     assert.equal(preflightProg.steps[0].kind, 'programSwap')
-    await pe(['runtime.apply', JSON.stringify({
+    const programEdit = {
       attachment: att, fromBuild: liveBuildAfterRedo, build: b3, expectedTick: frozenTick, requestKey: 'k-apply-prog',
-    })], sid)
+    }
+    const applied = await pe(['runtime.apply', JSON.stringify(programEdit)], sid)
+    assert.deepEqual(await pe(['runtime.apply', JSON.stringify(programEdit)], sid), applied)
+    await assert.rejects(pe(['runtime.apply', JSON.stringify({
+      ...programEdit, requestKey: 'k-stale-prog',
+    })], sid), /(?:live_update_rolled_back|Live update failed)/)
+    const afterStale = await pe(['runtime.selection', JSON.stringify({ attachment: att })], sid)
+    assert.equal(afterStale.liveBuild, b3)
+    assert.equal(afterStale.tick, frozenTick)
 
     // 9b. Each returned rollback is a complete call. First undo and redo an edit that adds a parameter and
     // previews it, so the build restored by the undo does not declare the preview it drops.
