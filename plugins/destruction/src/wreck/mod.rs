@@ -9,6 +9,7 @@
 mod cache;
 mod fall;
 pub mod hull;
+mod live;
 mod script;
 mod support;
 pub(crate) mod table;
@@ -229,7 +230,9 @@ impl Wreck {
         (1. - 0.5 * self.worn[j.a]) * (1. - 0.5 * self.worn[j.b])
     }
     fn joints(&self, t: &Table, alpha: f32) -> Arc<[Mat4]> {
-        let mut own = vec![Mat4::IDENTITY; t.parts.len() + t.mounds.len()];
+        // Fill the final shared palette directly, without a second full matrix buffer.
+        let mut palette: Arc<[Mat4]> = std::iter::repeat_n(Mat4::IDENTITY, t.parts.len() + t.mounds.len()).collect();
+        let own = Arc::get_mut(&mut palette).expect("a new joint palette has one owner");
         for g in &self.groups {
             // Around the pivot, so that a turning piece keeps its size between two ticks.
             let m = g.was.mix(&g.at, alpha) * Mat4::from_translation(-Vec3::from_array(g.pivot));
@@ -262,7 +265,7 @@ impl Wreck {
         if let Some([place, back]) = &t.place {
             own.iter_mut().for_each(|m| *m = if *m == Mat4::ZERO { *m } else { *back * *m * *place });
         }
-        own.into()
+        palette
     }
 }
 
@@ -440,7 +443,7 @@ pub struct Wrecks {
     defs: Arc<BTreeMap<String, Def>>,
     /// Only projects with removal timers need to revisit sleeping pieces.
     removes_sleepers: bool,
-    live: BTreeMap<String, Lent<Wreck>>,
+    live: live::Live,
     log: Log,
     fields: Vec<ScheduledField>,
     next_field: u32,
@@ -531,12 +534,15 @@ impl Wrecks {
             && self.playbacks.is_empty()
     }
     pub fn pieces(&self, entity: &str, alpha: f32) -> Option<Pieces> {
-        if let Some(cached) = self.playback_pieces(entity, alpha) {
+        if !self.playbacks.is_empty() && let Some(cached) = self.playback_pieces(entity, alpha) {
             return cached;
         }
-        let w = self.live.get(entity).filter(|w| w.broken)?;
-        let t = &self.defs.get(entity)?.table;
+        let w = self.live.shown(entity)?;
         let high = u64::from(w.version) << 32;
+        if let Some(joints) = w.still.get() {
+            return Some(Pieces { version: high | 1, joints: joints.clone() });
+        }
+        let t = &self.defs.get(entity)?.table;
         Some(if w.moves() {
             Pieces { version: high | u64::from(alpha.to_bits()) | 1, joints: w.joints(t, alpha) }
         } else {
@@ -545,10 +551,10 @@ impl Wrecks {
     }
     /// Whether `pieces` has any for it.
     pub fn broken(&self, entity: &str) -> bool {
-        match self.playback_pieces(entity, 1.) {
-            Some(cached) => cached.is_some(),
-            None => self.live.get(entity).is_some_and(|w| w.broken) && self.defs.contains_key(entity),
+        if !self.playbacks.is_empty() && let Some(cached) = self.playback_pieces(entity, 1.) {
+            return cached.is_some();
         }
+        self.live.shown(entity).is_some()
     }
     pub fn save(&self) -> Vec<u8> {
         let v1_only = self.fields.is_empty()
@@ -631,7 +637,7 @@ impl Wrecks {
             Some(u) => (u, true),
             None => (self.authored_unions(), false),
         };
-        self.live = live;
+        self.live = live.into();
         self.log = log;
         self.fields = fields;
         self.next_field = next_field;
@@ -652,7 +658,7 @@ impl Wrecks {
         out
     }
     pub fn clear(&mut self) {
-        self.live.clear();
+        self.live = live::Live::default();
         self.log = Log::default();
         self.fields.clear();
         self.next_field = 0;
@@ -706,7 +712,7 @@ impl Wrecks {
         let defs = self.defs.clone();
         for id in std::iter::once(target.to_owned()).chain(others) {
             if let Some(def) = defs.get(&id) {
-                let w = self.live.entry(id).or_insert_with(|| Wreck::new(&def.table).into());
+                let w = self.live.ensure(&id, || Wreck::new(&def.table).into());
                 w.unsure = true;
                 w.broken = true;
                 w.change();
@@ -774,7 +780,11 @@ impl Wrecks {
                 }
                 w.change();
                 w.reshape = true;
-                self.live.insert(id.clone(), w.into());
+                if let Some(slot) = self.live.get_mut(id) {
+                    *slot = w.into();
+                } else {
+                    self.live.ensure(id, || w.into());
+                }
             }
         }
     }

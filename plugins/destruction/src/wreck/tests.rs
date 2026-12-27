@@ -125,6 +125,31 @@ fn tower(traits: Value) -> Town {
 }
 
 #[test]
+fn drawing_uses_current_wrecks_in_each_snapshot_and_preserves_save_order() {
+    let mut live = live::Live::default();
+    let mut ordered = BTreeMap::new();
+    for (version, id) in ["west", "east", "middle"].into_iter().enumerate() {
+        let w: Lent<_> = Wreck { broken: true, version: version as u32, ..Default::default() }.into();
+        ordered.insert(id.to_owned(), w.clone());
+        live.ensure(id, || w);
+        assert_eq!(live.shown(id).unwrap().version, version as u32);
+        assert_eq!(serde_json::to_vec(&live).unwrap(), serde_json::to_vec(&ordered).unwrap());
+    }
+    let previous = live.clone();
+    live.get_mut("west").unwrap().broken = false;
+    assert!(live.shown("west").is_none());
+    assert!(previous.shown("west").is_some());
+    live.remove("east").unwrap();
+    assert!(live.shown("east").is_none());
+    assert_eq!(live.shown("middle").unwrap().version, 2);
+    assert_eq!(previous.shown("east").unwrap().version, 1);
+    assert!(live.shown("unknown").is_none());
+    let loaded = live::Live::from(ordered);
+    assert_eq!(serde_json::to_vec(&loaded).unwrap(), serde_json::to_vec(&previous).unwrap());
+    assert_eq!(loaded.shown("west").unwrap().version, 0);
+}
+
+#[test]
 fn queued_holes_sleep_until_a_body_slot_opens() {
     let mut t = tower(json!({}));
     let field = Field { mode: FieldMode::Crumble, point: [94., 22., 56.], extent: [1.; 3], ..Default::default() };

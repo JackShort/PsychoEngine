@@ -760,7 +760,7 @@ impl Wrecks {
             if w.worn.iter().sum::<f32>() > left {
                 out.push(id.clone());
                 if let Some(w) = fresh {
-                    self.live.insert(id.clone(), w.into());
+                    self.live.ensure(id, || w.into());
                 }
             }
         }
@@ -769,7 +769,7 @@ impl Wrecks {
     /// Bring a building down, whatever is left of it.
     pub fn collapse(&mut self, ctx: &TickCtx<'_>, id: &str, cause: u32) -> bool {
         let (Some(def), Some(_)) = (self.defs.get(id), stand(ctx, id)) else { return false };
-        let w = self.live.entry(id.to_owned()).or_insert_with(|| Wreck::new(&def.table).into());
+        let w = self.live.ensure(id, || Wreck::new(&def.table).into());
         if w.falling {
             return false;
         }
@@ -941,7 +941,7 @@ impl Wrecks {
                     handled.insert(id.clone());
                     continue;
                 }
-                let w = self.live.entry(id.clone()).or_insert_with(|| Wreck::new(t).into());
+                let w = self.live.ensure(id, || Wreck::new(t).into());
                 w.unsure = false;
                 let mut s = Scene { id, def, base: *base, terrain: &ctx.stage.terrain, tick: ctx.tick, log: &mut self.log };
                 if !w.falling && w.broken && w.left(t) <= def.traits.collapse {
@@ -1013,7 +1013,7 @@ impl Wrecks {
         // Every model looks after itself which of its pieces still hold.
         let (terrain, tick) = (&ctx.stage.terrain, ctx.tick);
         let mut due = vec![];
-        for (id, w) in &mut self.live {
+        for (id, w) in self.live.iter_mut() {
             if !w.unsure || union_handled.contains(id) || self.playbacks.contains_key(id) {
                 continue;
             }
@@ -1039,11 +1039,11 @@ impl Wrecks {
                 let _: &mut Wreck = w;
             });
         }
-        let mut solid: usize = self.live.values().flat_map(|w| &w.groups).filter(|g| g.solid).count();
+        let mut solid: usize = self.live.iter().flat_map(|(_, w)| &w.groups).filter(|g| g.solid).count();
         let mut changed = vec![];
         let mut known = Along::new(&defs);
         let mut poses = Along::new(ctx.poses);
-        for (id, shared) in &mut self.live {
+        for (id, shared) in self.live.iter_mut() {
             if self.playbacks.contains_key(id) {
                 continue;
             }
@@ -1061,7 +1061,7 @@ impl Wrecks {
             if !active {
                 // The physics world was replaced, but the model did not change.
                 if def.traits.collision {
-                    changed.push((id.as_str(), def, base, &**shared));
+                    changed.push((id, def, base, &**shared));
                 }
                 continue;
             }
@@ -1096,7 +1096,7 @@ impl Wrecks {
             // A piece that woke leaves a hole.
             let reshape = std::mem::take(&mut w.reshape);
             if (stale || reshape && w.broken) && def.traits.collision {
-                changed.push((id.as_str(), def, base, &*w));
+                changed.push((id, def, base, &*w));
             }
         }
         if changed.is_empty() {
@@ -1223,7 +1223,7 @@ impl Wrecks {
         let mut gone = BTreeSet::new();
         let mut known = Along::new(&defs);
         let mut poses = Along::new(ctx.poses);
-        for (id, w) in &mut self.live {
+        for (id, w) in self.live.iter_mut() {
             let moving = w.moves();
             if !moving && (!self.removes_sleepers || w.rest_age.is_empty()) {
                 continue;
@@ -1334,7 +1334,7 @@ impl Wrecks {
                 // A blow that has cooled down is no new one: the solver still pushes a deep contact.
                 let hard = hit.filter(|h| h.speed >= CRACKS && (g.parts.len() > 1 || h.speed >= CRUSHES * 0.75) && before.length() > CRACKS * 0.7);
                 if let Some(Hit { speed, normal, point, on }) = hard {
-                    if on == Some(id.as_str()) {
+                    if on == Some(id) {
                         let mass = g.parts.iter().map(|&p| def.table.mass[p as usize]).sum();
                         w.bear(&mut s, base.back(point), mass, speed);
                     }
@@ -1556,7 +1556,7 @@ impl Wrecks {
                     }
                     total_affected += knocked.len().max(1) as u32;
                     if let Some(w) = fresh {
-                        self.live.insert(id, w.into());
+                        self.live.ensure(&id, || w.into());
                     }
                 }
                 FieldMode::Impulse | FieldMode::RadialVelocity => {
@@ -1625,7 +1625,7 @@ impl Wrecks {
                         w.change();
                         total_affected += hit_any;
                         if let Some(w) = fresh {
-                            self.live.insert(id, w.into());
+                            self.live.ensure(&id, || w.into());
                         }
                     }
                 }
@@ -1653,7 +1653,7 @@ impl Wrecks {
                         w.change();
                         total_affected += changed;
                         if let Some(w) = fresh {
-                            self.live.insert(id, w.into());
+                            self.live.ensure(&id, || w.into());
                         }
                     }
                 }
