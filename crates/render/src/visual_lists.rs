@@ -1595,6 +1595,12 @@ impl Lists {
             let compute_stamp = |from: u64, wind_moving: bool| {
                 use std::hash::Hasher;
                 let mut hash = samples::Fold::after(from);
+                // Even a stationary transform can displace vertices at
+                // either clock. This also applies to the calm lamp stamp.
+                if has_wpo {
+                    hash.write_u32(env.seconds.to_bits());
+                    hash.write_u32(env.wind_clock.to_bits());
+                }
                 if wind_moving {
                     hash.write_u32(env.wind.to_bits());
                     hash.write_u32(env.wind_clock.to_bits());

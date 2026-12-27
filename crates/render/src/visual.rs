@@ -2977,9 +2977,10 @@ impl Planner {
                     // traced picture keeps the shadow that a map cannot hold.
                     #[cfg(any(test, feature = "path-tracer"))]
                     let traced_casts = casts && (!paint.shadowless || paint.transmission > 0.);
-                    // A program that moves vertices goes on doing so, and slabs
-                    // take rows of a table that is filled in every frame.
-                    let own = paint.bulges || paint.slab.is_some();
+                    // A vertex program moves on the GPU. Its parameters are
+                    // checked by Stamp, and its depth clocks run at submission.
+                    // Slabs take rows in a table that is filled every frame.
+                    let own = paint.slab.is_some();
                     let mut row = kept.as_mut().map(|k| &mut k.rows[i]).filter(|_| !own);
                     if let Some(row) = &mut row {
                         row.program = rest::Stamp::of(custom.as_deref().map(|m| &m.parameters), program, paint.custom[1]);
@@ -3342,10 +3343,6 @@ impl Planner {
                         if object.custom_mat[0] != 0 {
                             for w in object.custom_mat {
                                 hash.write_u32(w);
-                            }
-                            if paint.bulges {
-                                hash.write_u32(seconds.to_bits());
-                                hash.write_u32(self.wind_clock.to_bits());
                             }
                             if paint.bulges || paint.custom_masked {
                                 hash.write_u64(paint.params);

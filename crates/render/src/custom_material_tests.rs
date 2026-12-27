@@ -2370,6 +2370,38 @@ fn gpu_wpo_vertex_displacement_renders_passes_equal_depth_shifts_shadow_and_anim
     assert!((gpu.depth_px(&sh_t1, x_wpo, py_of(0.25)) - 1.0).abs() < 1e-5, "at t=0.5 shadow at y=+0.25 must vacate");
     assert!(gpu.depth_px(&sh_t1, x_wpo, py_of(0.90)) < 0.99, "at t=0.5 shadow at y=+0.90 must be cast");
 
+    // Reuse only the rest row. Each live clock must change depth even
+    // when the object, the program and every mesh range stay the same.
+    let retained = |plan: &Planner| {
+        let part = &plan.roots.iter().find(|r| r.id == "wpo").unwrap().parts[0];
+        part.rest.as_ref().unwrap().rows[0].prepared.as_ref().unwrap().clone()
+    };
+    // Repeated displacement is classified as a moving caster after
+    // the first few submissions and switches lists.
+    let displaced = |plan: &Planner| {
+        let keys = plan.shadow_keys.as_ref().unwrap();
+        assert_eq!(keys.len() + plan.shadow_movers.len(), 2);
+        keys.iter().skip(1).chain(&plan.shadow_movers).next().unwrap().stamp
+    };
+    let row = retained(&plan);
+    let static_key = plan.shadow_keys.as_ref().unwrap()[0].stamp;
+    let mut previous = stamp_t1;
+    for (seconds, wind, changed) in [(0.5, 0.5, false), (0.75, 0.5, true), (0.75, 1., true), (0.75, 1., false)] {
+        plan.wind_clock = wind;
+        plan.extract_with_custom(&manifest.visuals, &cam, seconds, false, false, 32, None, Some(&mut custom), |_| None);
+        assert!(std::sync::Arc::ptr_eq(&retained(&plan), &row));
+        let keys = plan.shadow_keys.as_ref().unwrap();
+        assert_eq!(keys[0].stamp, static_key);
+        assert_eq!(displaced(&plan) != previous, changed);
+        previous = displaced(&plan);
+    }
+    project.materials.get_mut("wpo_lift").unwrap().params.insert("lift".into(), scalar_spec(0.25));
+    custom.begin_frame_with(&project, &state, 1.0, |_| crate::materials::custom::UNBOUND_SURFACE_SLOT);
+    plan.extract_with_custom(&manifest.visuals, &cam, 0.75, false, false, 32, None, Some(&mut custom), |_| None);
+    assert!(!std::sync::Arc::ptr_eq(&retained(&plan), &row));
+    assert_ne!(displaced(&plan), previous);
+    project.materials.get_mut("wpo_lift").unwrap().params.insert("lift".into(), scalar_spec(0.5));
+
     // End-to-end live Renderer check with WPO.
     #[cfg(not(target_arch = "wasm32"))]
     {
