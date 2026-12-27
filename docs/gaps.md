@@ -4,7 +4,7 @@ Open work on the engine: requests from the games, follow-ups from finished work,
 
 - **Taking an item.** Write who has it in its first line. Delete it when the change is on `main`.
 - **Adding an item.** Say what happens, how to see it, where it is in the code, and how to check a fix.
-- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-143. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
+- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-144. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
 - **Paths.** `forest/…` is in the game project (Stillwater and Dreadnaught), not in this repository. Its `work/` folder holds generated evidence that may exist on one machine only, so each item says how to see the problem again.
 - **Size.** Small is about one file, medium is one subsystem with tests, large needs a design first.
 
@@ -17,6 +17,12 @@ Items marked *optional* have a workaround or an accepted limit.
 3. [Shadow specks and trails](#shadow-specks-and-trails-behind-moving-things) once somebody can compare them in Dreadnaught or Meridian. The drawn scenes show little more.
 
 ## Rendering
+
+### ER-143 · Codex (Meridian) · Cost of copying and checking game state in large matches
+
+PsychoEngine 0.2.2, observed in the District player built with 04ce32d5e plus the pending ER-140 and ER-141 changes. Run the 1,000-unit encounter in Chrome, start a CPU profile after the opening and inspect `world/src/rules.rs` and `world/src/state_size.rs`. Detaching the script result and calculating the state size bound account for about 2.2 ms and 0.4 ms respectively per presented frame in this trace. These paths have distinct jobs. They must preserve ordered keys, rejection of malformed output and exact accounting near the game budget.
+
+Meridian currently packs selected rows to reduce VM crossings. An isolated WebAssembly fixture suggests reusing destination storage and applying cheaper conservative size bounds before falling through to the exact check. Compare the real player with the same game script and run malformed and near-limit cases. No fix on main yet.
 
 ### ER-142 · Codex (Meridian) · Keep a billboard on a weapon axis as the camera turns
 
