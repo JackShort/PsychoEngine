@@ -625,7 +625,7 @@ interface GameChanges {
   state?:Data, actors?:Record<string,ActorChange>, actorBatches?:ActorBatch[], joints?:Record<string,JointChange|null>, ui?:Data, debug?:DebugDraw|null, progress?:{sections:ProgressSections},
   materials?:Record<string,[number,number,number,number]|null>, passes?:Record<string,[number,number,number,number]|null>,
   decals?:DecalChanges|null, bends?:BendChanges|null,
-  camera?:{eye:Vec3,target:Vec3,fov:number,roll?:number,focus?:number,nearMeters?:number,farMeters?:number,viewmodelFov?:number,viewmodelNearMeters?:number,viewmodel?:boolean,cut?:boolean,grade?:DisplayGrade,optics?:LensOptics,arm?:CameraArm},
+  camera?:{eye:Vec3,target:Vec3,fov:number,roll?:number,focus?:number,probeTarget?:Vec3,nearMeters?:number,farMeters?:number,viewmodelFov?:number,viewmodelNearMeters?:number,viewmodel?:boolean,cut?:boolean,grade?:DisplayGrade,optics?:LensOptics,arm?:CameraArm},
   views?:SeatView[], renderTargets?:Record<string,RenderTargetChange>, rumble?:RumbleRequest[],
   sounds?:(string|SoundCue)[], weather?:Partial<Weather>&{durationTicks?:number,linear?:boolean,autoSurface?:boolean},
   events?:{kind:string,detail?:unknown}[], queries?:Data, finish?:{win:boolean,reason:string}|null,

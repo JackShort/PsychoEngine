@@ -728,6 +728,9 @@ pub struct Lens{
     #[serde(default,skip_serializing_if="Option::is_none")] pub up:Option<[f32;3]>,
     #[serde(default)] pub cut:bool,
     #[serde(default)] pub focus:f32,
+    /// Optional receiver point for diffuse probe grids in current world coordinates.
+    /// Moving it must not turn the view or move its shadow maps.
+    #[serde(default,skip_serializing_if="Option::is_none")] pub probe_target:Option<[f32;3]>,
     #[serde(default,skip_serializing_if="Option::is_none")] pub near_meters:Option<f32>,
     #[serde(default,skip_serializing_if="Option::is_none")] pub far_meters:Option<f32>,
     #[serde(default,skip_serializing_if="Option::is_none")] pub viewmodel_fov:Option<f32>,
@@ -742,7 +745,14 @@ pub struct Lens{
     #[serde(default,skip_serializing_if="Option::is_none")] pub gains:Option<crate::audio::Gains>,
 }
 impl Lens{
+    pub fn validate_probe_target(point:Option<[f32;3]>)->Result<()>{
+        if point.is_some_and(|v|v.iter().any(|n|!n.is_finite()||n.abs()>100_000.)){
+            return Err("camera.probeTarget needs finite world coordinates within 100000 m".into())
+        }
+        Ok(())
+    }
     pub fn validate(&self)->Result<()>{
+        Self::validate_probe_target(self.probe_target)?;
         if let Some(arm)=self.arm.as_deref(){
             arm.validate()?;
             if Vec3::from_array(self.eye).distance(Vec3::from_array(self.target))>10_000.{
@@ -786,7 +796,11 @@ impl Lens{
             (Some(a),None)=>Some(lerp(a,self.fov.clamp(10.,120.))),
             (None,Some(b))=>Some(lerp(old.fov.clamp(10.,120.),b)),
         };
-        let result=Self{grade,optics,arm,gains,up,eye:blend(old.eye,self.eye),target:blend(old.target,self.target),fov:lerp(old.fov,self.fov),
+        let probe_target=match (old.probe_target,self.probe_target){
+            (None,None)=>None,
+            (a,b)=>Some(blend(a.unwrap_or(old.target),b.unwrap_or(self.target))),
+        };
+        let result=Self{grade,optics,arm,gains,up,probe_target,eye:blend(old.eye,self.eye),target:blend(old.target,self.target),fov:lerp(old.fov,self.fov),
             roll:lerp(old.roll,self.roll),focus:lerp(old.focus,self.focus),
             near_meters:clip(old.near_meters,self.near_meters,crate::DEFAULT_NEAR_METERS),
             far_meters:clip(old.far_meters,self.far_meters,crate::DEFAULT_FAR_METERS),
@@ -1111,7 +1125,7 @@ impl Arcade{
         let camera=p.scene.entities.iter().find_map(|e|e.components.camera.as_ref().map(|lens|{
             Lens{eye:p.position(e),target:lens.target,fov:lens.fov,near_meters:lens.near_meters,far_meters:lens.far_meters,
                 viewmodel_fov:lens.viewmodel_fov,viewmodel_near_meters:lens.viewmodel_near_meters,viewmodel:lens.viewmodel,
-                grade:lens.grade,optics:lens.optics,arm:None,roll:0.,up:None,focus:0.,cut:true,film_lights:vec![],gains:None}
+                grade:lens.grade,optics:lens.optics,arm:None,roll:0.,up:None,focus:0.,probe_target:None,cut:true,film_lights:vec![],gains:None}
         })).ok_or("a scripted world needs an opening Camera")?;
         camera.validate()?;
         let mut physics=Physics::with_body_limit(config.physics.clone(),stage.budgets.world.bodies)?.limit_pairs(stage.budgets.world.pairs);
@@ -2813,6 +2827,26 @@ mod tests{
     let mut odd=start(&script(r#",debug:f.tick<3?"text":[1,2,3]"#));
     odd.advance(5).unwrap();
     assert_eq!(layer(&odd).unwrap(),json!([1,2,3]));
+ }
+ #[test]fn probe_target_is_optional_and_independent_of_the_camera_ray(){
+    let a:Lens=serde_json::from_str(r#"{"eye":[1,70,55],"target":[1,37,4],"fov":36}"#).unwrap();
+    a.validate().unwrap();
+    assert!(a.interpolated(&a,0.4).probe_target.is_none());
+    assert!(serde_json::to_value(&a).unwrap().get("probeTarget").is_none());
+    let mut b=a.clone();
+    b.probe_target=Some([5.,7.,-6.]);
+    let at=b.interpolated(&a,0.5);
+    assert_eq!(at.probe_target,Some([3.,22.,-1.]));
+    assert_eq!(at.eye,a.eye);
+    assert_eq!(at.target,a.target);
+    assert_eq!(a.interpolated(&b,0.5).probe_target,at.probe_target);
+    b.cut=true;
+    assert_eq!(b.interpolated(&a,0.1),b);
+    assert_eq!(serde_json::to_value(&b).unwrap()["probeTarget"][1],7.);
+    for n in [100_001.,f32::NAN,f32::NEG_INFINITY]{
+        b.probe_target=Some([0.,n,0.]);
+        assert!(b.validate().unwrap_err().contains("probeTarget"));
+    }
  }
  #[test]fn camera_arm_script_records_requests_and_fails_bad_edits_atomically(){
     let mut r=start(r#"return {step(f) {

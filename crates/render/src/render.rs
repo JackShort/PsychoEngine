@@ -54,6 +54,8 @@ const CASTER_PAIR:usize=13;
 #[derive(Deserialize)]
 #[serde(default,rename_all="camelCase",deny_unknown_fields)]
 struct Camera{
+    // World-space point for the diffuse field shared by all displayed views.
+    probe_target:Option<[f32;3]>,
     // Only the gameplay worker runs the arm. Direct draws retain full camera control.
     #[serde(rename="arm")] _arm:Option<serde::de::IgnoredAny>,
     // For the mixer, which reads the same camera.
@@ -111,7 +113,7 @@ struct Camera{
 impl Default for Camera{
     fn default()->Self{Self{eye:[0.,52.,59.],target:[0.,0.,0.],fov:49.,roll:0.,seconds:0.,alpha:1.,scale:1.,near_meters:None,far_meters:None,
       viewmodel_fov:None,viewmodel_near_meters:None,viewmodel:None,
-      grade:None,optics:None,_arm:None,_gains:None,up:None,clip:None,shading:Default::default(),shadow_cache_mib:None,gpu_budget_mib:None,cluster_error:None,cluster_error_scale:None,cluster_depth:true,
+      grade:None,optics:None,_arm:None,_gains:None,up:None,clip:None,probe_target:None,shading:Default::default(),shadow_cache_mib:None,gpu_budget_mib:None,cluster_error:None,cluster_error_scale:None,cluster_depth:true,
       mask:[0;4],cut:false,audit:false,focus:0.,debug:0,gi:0,rays:0,lights:None,boxes:vec![],film_lights:vec![],
       sun:None,strength:None,rain:None,fog:None,clouds:None,exposure:None,wind:None,effects:true,jitter:true,clear_gi:false,settle:false,live:false,tiles_only:false,film_run:None,film_history:None,shadow_attribution:false,freeze_shadow_attribution:false,film_shift:[0.;2],film_up:None,film_clip:None,film_actors:Default::default(),film_params:Default::default(),film_previous:false,views:vec![],stereo:vec![],look_preview:None,xr_hands:None,render_targets:Default::default(),held:vec![],
       #[cfg(target_arch="wasm32")]live_view:None}}
@@ -2236,6 +2238,7 @@ pub fn draw_beside(&mut self,game:&Game,options:&str,meanwhile:&mut dyn FnMut())
           self.invalidate_live_inspector();
       }
       let mut camera:Camera=world::parse_json(options).map_err(err)?;
+      world::Lens::validate_probe_target(camera.probe_target).map_err(err)?;
       // A headset frame has no depth of field or motion blur, and its 2D
       // interface runs without being drawn.
       let stereo=!camera.stereo.is_empty();
@@ -2726,7 +2729,7 @@ pub fn draw_beside(&mut self,game:&Game,options:&str,meanwhile:&mut dyn FnMut())
       let wind=sways&&f.weather.x!=0.;
       let (overrides,local)=(camera.lights.is_some()||!camera.boxes.is_empty(),&mut r.local);
       world::parallel::beside(||local.plan(&lamp_view,lights,casters,wind,overrides,skip_maps,offline),
-          ||r.transport.begin(&self.queue,&mut f,anchor,t,env.water_y,moving,&camera.boxes,lights,new_light,camera.rays,(0,planes),quality.has(quality::MESH_TRACING)));
+          ||r.transport.begin(&self.queue,&mut f,anchor,camera.probe_target.map(Vec3::from_array),t,env.water_y,moving,&camera.boxes,lights,new_light,camera.rays,(0,planes),quality.has(quality::MESH_TRACING)));
       r.local.prepare(&self.device,&self.queue,&mut f,lights,&r.transport.clusters,&r.transport.cluster_words,offline);
       r.lamps.bind_tables(&self.queue,&mut f,&r.transport);
       let mut shadow_state=r.world.shadow_state(&frustums,f.weather.x,camera.seconds);

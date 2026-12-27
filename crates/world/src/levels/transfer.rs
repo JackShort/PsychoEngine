@@ -52,6 +52,7 @@ impl Arcade {
             if let Some(grid) = rebase {
                 self.camera.eye = shift(grid, self.camera.eye)?;
                 self.camera.target = shift(grid, self.camera.target)?;
+                if let Some(p) = &mut self.camera.probe_target { *p = shift(grid, *p)?; }
                 self.camera.validate()?;
             }
         }

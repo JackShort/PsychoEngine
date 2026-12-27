@@ -330,6 +330,7 @@ pub(crate) fn blank() -> Lens {
         grade: None,
         optics: None,
         arm: None,
+        probe_target: None,
         film_lights: Vec::new(),
         gains: None,
     }

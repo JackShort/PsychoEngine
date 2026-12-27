@@ -1,10 +1,10 @@
 # Bounce light
 
-Light that has bounced at least once comes from a field of probes around the camera's focus. Each probe keeps the light arriving from every direction as first-order harmonics with one more number for light from the horizon, and the mean distance to what surrounds it along six directions. A compute pass traces rays from the probes against the [scene's boxes and meshes](mesh-tracing.md#indirect-light). Surfaces, glossy reflections and air read the field.
+Light that has bounced at least once comes from a field of probes centered on a point in the scene. Each probe keeps the light arriving from every direction as first-order harmonics with one more number for light from the horizon, and the mean distance to what surrounds it along six directions. A compute pass traces rays from the probes against the [scene's boxes and meshes](mesh-tracing.md#indirect-light). Surfaces, glossy reflections and air read the field.
 
 ## The grids
 
-Three grids share one buffer. All of them follow the focus, the point the camera looks at, on all three axes.
+Three grids share one buffer. By default all three follow the point the camera looks at on all three axes. Set the camera's optional `probeTarget` to a world position `[x, y, z]` to center the bounce grids independently. For example, an aerial camera can keep its aim high while following a street where the light lands. Keep this point moving smoothly so grid cells can reuse their history. Direct lighting, reflection capture priority and camera aim still follow the original view. Omit `probeTarget` to restore the default.
 
 | | Fine | Coarse | Wide |
 | --- | --- | --- | --- |

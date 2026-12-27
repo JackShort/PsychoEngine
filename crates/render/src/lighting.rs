@@ -881,21 +881,23 @@ impl Transport{
  }
  #[allow(clippy::too_many_arguments)]
  pub fn update(&mut self,q:&dyn crate::post::Mail,f:&mut Frame,focus:Vec3,t:&world::Terrain,water_y:f32,actors:&[BoxProxy],extra:&[BoxProxy],lights:&[Radiance],invalidate:bool,high_rays:u32,planes:(usize,&[(usize,BoxProxy)]),traced:bool){
-    self.begin(q,f,focus,t,water_y,actors,extra,lights,invalidate,high_rays,planes,traced);
+    self.begin(q,f,focus,None,t,water_y,actors,extra,lights,invalidate,high_rays,planes,traced);
     self.settle(q);
  }
  /// `update`, but for what `settle` does.
  #[allow(clippy::too_many_arguments)]
- pub(crate) fn begin(&mut self,q:&dyn crate::post::Mail,f:&mut Frame,focus:Vec3,t:&world::Terrain,water_y:f32,actors:&[BoxProxy],extra:&[BoxProxy],lights:&[Radiance],invalidate:bool,high_rays:u32,(offset,planes):(usize,&[(usize,BoxProxy)]),traced:bool){
+ pub(crate) fn begin(&mut self,q:&dyn crate::post::Mail,f:&mut Frame,focus:Vec3,receiver:Option<Vec3>,t:&world::Terrain,water_y:f32,actors:&[BoxProxy],extra:&[BoxProxy],lights:&[Radiance],invalidate:bool,high_rays:u32,(offset,planes):(usize,&[(usize,BoxProxy)]),traced:bool){
     self.settle(q);
     let film=high_rays>0;
-    let probes_at=focus;
+    // The scrolling field and its continuous blend weights must agree.
+    // Visibility, lamp clusters and shadows still serve the camera.
+    let probes_at=receiver.unwrap_or(focus);
     let again=std::mem::take(self.skipped.get_mut());
     self.probe_initialized&=!again;
     if again||f.counts[3]==0{self.field.clear()}
     self.carried=self.origin!=f.origin.truncate();
     if self.carried{self.shift(q,f.origin.truncate())}
-    self.field.follow(focus);
+    self.field.follow(probes_at);
     let cells=self.cells.as_ref();
     // Under another layer's ground, no probe sees what it saw.
     let invalidate=self.relief.settle(cells)||invalidate;
@@ -1724,6 +1726,16 @@ impl Transport{
     f.counts[3]=166;
     transport.update(&q,&mut f,vec3(far_x,-600.,0.),&terrain,env.water_y,&[],&[],&[],false,0,(0,&[]),false);
     assert_eq!(transport.cluster_focus[1],-600.);
+    let focus=vec3(far_x,-600.,0.);
+    let receiver=vec3(far_x+2.,7.,-16.);
+    transport.begin(&q,&mut f,focus,Some(receiver),&terrain,env.water_y,&[],&[],&[],false,0,(0,&[]),false);
+    transport.settle(&q);
+    assert_eq!(transport.cluster_focus[1],focus.y);
+    for (k,level) in transport.field.levels.iter().enumerate(){
+        assert_eq!(f.grid_reach[k].truncate(),level.centre(receiver));
+    }
+    transport.update(&q,&mut f,focus,&terrain,env.water_y,&[],&[],&[],false,0,(0,&[]),false);
+    assert_eq!(f.grid_reach[0].truncate(),transport.field.levels[0].centre(focus));
     // A streamed world that moves its origin takes the volumes along.
     let far_ids:Vec<String>=transport.probes.iter().map(|p|p.id.clone()).collect();
     let before=f.reflections;
