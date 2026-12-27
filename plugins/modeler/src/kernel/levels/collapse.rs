@@ -576,7 +576,14 @@ impl<'a> Web<'a> {
     }
 
     fn remove(&mut self, t: u32) {
-        if std::mem::replace(&mut self.triangles[t as usize], [NONE; 3])[0] != NONE {
+        let old = std::mem::replace(&mut self.triangles[t as usize], [NONE; 3]);
+        if old[0] != NONE {
+            // Unlink all three corners while we still know them. The point
+            // opposite a collapsed edge may lose its last incident face.
+            for w in old {
+                let p = self.point[w as usize] as usize;
+                self.around[p].retain(|&other| other != t);
+            }
             self.live -= 1;
             self.left[self.group[t as usize] as usize] -= 1;
             self.witnesses[t as usize] = vec![];
@@ -629,31 +636,16 @@ impl<'a> Web<'a> {
         for t in moved.into_iter().chain(self.around[u as usize].clone()) {
             for k in 0..3 {
                 let w = self.triangles[t as usize][k];
-                if w == NONE {
-                    continue;
-                }
                 let w = to.iter().find(|x| x.0 == w).map_or(w, |x| x.1);
                 self.triangles[t as usize][k] = w;
                 if self.point[w as usize] == v {
                     self.point[w as usize] = u;
                 }
             }
-            if self.triangles[t as usize][0] != NONE && !self.around[u as usize].contains(&t) {
+            if !self.around[u as usize].contains(&t) {
                 self.around[u as usize].push(t);
             }
         }
-        let mut own = std::mem::take(&mut self.around[u as usize]);
-        own.retain(|&t| self.triangles[t as usize][0] != NONE);
-        for &t in &own {
-            for w in self.triangles[t as usize] {
-                let p = self.point[w as usize] as usize;
-                if p != u as usize {
-                    let list = &self.triangles;
-                    self.around[p].retain(|&t| list[t as usize][0] != NONE);
-                }
-            }
-        }
-        self.around[u as usize] = own;
         let (q, area) = (self.surface[v as usize], self.area[v as usize]);
         self.surface[u as usize].add(&q);
         self.area[u as usize] += area;
@@ -1110,4 +1102,22 @@ impl Queue {
         }
         true
     }
+}
+
+#[test]
+fn collapsing_an_edge_unlinks_the_opposite_tip() {
+    // The first face is the only one touching 2. After collapsing 0--1
+    // there is no surviving face at 0 from which to find that tip again.
+    let mesh = Mesh {
+        positions: vec![Vec3::ZERO, Vec3::X, Vec3::Y, -Vec3::Y, -Vec3::X],
+        normals: vec![Vec3::Z; 5],
+        triangles: vec![[0, 1, 2], [1, 0, 3], [3, 0, 4]],
+        ..Default::default()
+    };
+    let mut web = Web::new(&mesh, &[0; 3], &[0; 5], super::costs(1.));
+    let plan = Plan { kept: 0, gone: 1, at: web.points[0], cost: 0. };
+    web.apply(&plan, vec![]);
+    assert!(web.next(2).is_empty());
+    assert_eq!(web.next(3), vec![0, 4]);
+    assert_eq!(web.shells(), vec![vec![2]]);
 }
