@@ -4,7 +4,7 @@ Open work on the engine: requests from the games, follow-ups from finished work,
 
 - **Taking an item.** Write who has it in its first line. Delete it when the change is on `main`.
 - **Adding an item.** Say what happens, how to see it, where it is in the code, and how to check a fix.
-- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-147. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
+- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-148. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
 - **Paths.** `forest/…` is in the game project (Stillwater and Dreadnaught), not in this repository. Its `work/` folder holds generated evidence that may exist on one machine only, so each item says how to see the problem again.
 - **Size.** Small is about one file, medium is one subsystem with tests, large needs a design first.
 
@@ -17,6 +17,12 @@ Items marked *optional* have a workaround or an accepted limit.
 3. [Shadow specks and trails](#shadow-specks-and-trails-behind-moving-things) once somebody can compare them in Dreadnaught or Meridian. The drawn scenes show little more.
 
 ## Rendering
+
+### ER-147 · Codex (Heralds of Destruction) · Large moving rosters miss the CPU frame budget and queued rigs can stall behind an unloaded page
+
+PsychoEngine 0.2.2 at a5accf0c5, Apple M3 Max, Chrome 150 WebGPU. Play the 1,000-unit Capital flight at 1280 × 800 for 33 seconds, with 22,775 scene entities. Median and p95 actor preparation are 14.0 and 19.2 ms plus 3.4 and 4.8 ms for lighting. Simulation is separately over budget. On the previous controlled run roughly 10 ms were spent extracting actors. In `crates/render/src/visual_ready.rs` and `visual_lists.rs` the workers and merge repeat pose, visibility, material and list work. A synthetic test with the first skinned model missing a base page blocked all 1,010 later poses because planning included a root skipped by the consumer. This last condition was not observed on the real flight.
+
+Test preparation in parallel with stable order, avoid duplicate material and transform work, and align residency checks. Keep original poses, screen coverage and shadow tests. Verify full renderer and compare the same flight in browser and native players.
 
 ### ER-146 · Codex (Heralds of Destruction) · Material passes authoring checks and prevents native pipeline creation
 
