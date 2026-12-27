@@ -4,7 +4,7 @@ Open work on the engine: requests from the games, follow-ups from finished work,
 
 - **Taking an item.** Write who has it in its first line. Delete it when the change is on `main`.
 - **Adding an item.** Say what happens, how to see it, where it is in the code, and how to check a fix.
-- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-122. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
+- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-123. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
 - **Paths.** `forest/…` is in the game project (Stillwater and Dreadnaught), not in this repository. Its `work/` folder holds generated evidence that may exist on one machine only, so each item says how to see the problem again.
 - **Size.** Small is about one file, medium is one subsystem with tests, large needs a design first.
 
@@ -250,6 +250,13 @@ Run `scripts/with-env cargo test --locked --lib --release --config 'profile.rele
 - **What the hand shows only once it lets go.** *Small.* Lamps and decals on a held object stay behind until then. A prefab, a model with a skeleton and one that the scene hasn't loaded show as an outline while they are placed.
 
 ## Startup and long frames
+
+### ER-122 · Dragging in a portable HUD copies unrelated simulation data · Owner: Codex (Meridian)
+
+- **Affected.** PsychoEngine 0.2.2 on main at be47fb12e. Measured in Chrome 150 on M3 Max with the local ER-121 fix. A small pointer-sensitive HUD on a world with thousands of actors can still miss its 16.67 ms frame budget.
+- **How to see it.** Use the Washington flight, 100 walkers, 300 defenders, fixed 1280 × 800. Keep its panel listening for pointer drag. Hold the right button and sweep 1,000 px in three seconds, then repeat in reverse. Compare idle frames with a renderer-worker CPU profile. An event frame spent about 2.3 ms in Surface::update_with_world versus 0.05–0.12 ms while idle. Opening a menu and loading are excluded.
+- **Investigation.** crates/interface/src/lib.rs can skip a settled view until an event arrives. Its event path calls bind_state and clones every field of game.state before crates/world/src/rules/view.rs selects the small subset read by the handler or view. Measure the cost of copying separately from the script itself.
+- **Fix and verification in progress.** Share the existing immutable world state with the view for the duration of a frame. Preserve field access tracking, reads in handlers, output inspection and save/restore. Compare the same profile and test cross-player input and playback.
 
 ### ER-121 · Continuous pointer input stalls threaded web playback · Owner: Codex (Meridian)
 
