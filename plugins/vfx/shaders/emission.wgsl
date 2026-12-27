@@ -389,14 +389,16 @@ fn collide_depth_buffer(pos:vec3f,vel:vec3f,radius:f32,dt:f32)->BvhHit{
     return res;
 }
 
+// Simulation packs contiguous ranges in emitter order, including disabled sites.
+// The caller rejects dispatch padding, so the last start at or before gid owns it.
 fn find_emitter_for_primary(gid:u32)->u32{
-    let count=sim_params.offsets.y;
-    for(var i=0u;i<count;i=i+1u){
-        let first=sim_emitters[i].slot_info.x;
-        let cap=sim_emitters[i].slot_info.y;
-        if gid>=first&&gid<first+cap{return i;}
+    var low=0u;
+    var high=sim_params.offsets.y;
+    while high-low>1u{
+        let middle=(low+high)/2u;
+        if sim_emitters[middle].slot_info.x<=gid{low=middle;}else{high=middle;}
     }
-    return 0u;
+    return low;
 }
 
 // Three draws of a particle that no other of its attributes uses.

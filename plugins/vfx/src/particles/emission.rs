@@ -970,6 +970,7 @@ impl Simulation {
                     continue;
                 }
                 site.sheet = sheets.add(config);
+                // find_emitter_for_primary searches these starts in stateful_sites order.
                 let first_primary = primary_slots;
                 primary_slots = primary_slots.saturating_add(config.capacity);
                 let first_trail_slot = total_trail_history;
@@ -2090,6 +2091,37 @@ mod tests {
     }
 
     #[test]
+    fn primary_slot_search_matches_contiguous_ranges() {
+        // Mirror emission.wgsl on CPU for singletons, partial workgroups and large
+        // non-power-of-two tables. The GPU test below checks the actual slot metadata.
+        for count in [1usize, 2, 3, 63, 64, 65, 812, 1536] {
+            let mut starts = Vec::new();
+            let mut end = 0;
+            for i in 0..count {
+                starts.push(end);
+                end += [1, 63, 64, 65, 156, 257][i % 6];
+            }
+            for (owner, &start) in starts.iter().enumerate() {
+                for slot in start..starts.get(owner + 1).copied().unwrap_or(end) {
+                    let (mut low, mut high) = (0, count);
+                    let mut probes = 0;
+                    while high - low > 1 {
+                        let middle = (low + high) / 2;
+                        if starts[middle] <= slot {
+                            low = middle;
+                        } else {
+                            high = middle;
+                        }
+                        probes += 1;
+                    }
+                    assert_eq!(low, owner, "slot {slot} in {count} emitters");
+                    assert!(probes <= count.next_power_of_two().ilog2());
+                }
+            }
+        }
+    }
+
+    #[test]
     fn ordered_emitter_reads_match_hidden_disabled_and_mounted_actors() {
         let project = world::fixtures::example();
         let rules = world::cook_rules(&project.scripts["game"]).unwrap();
@@ -2615,6 +2647,16 @@ mod tests {
         };
 
         let (stats, states, out_sprites) = run_frames(&mut sim, &run.state, 0..35, false);
+        // Cross the emitter boundary in a single partial workgroup. Even unused
+        // primary slots must retain the correct owner and emitter-local offset.
+        let mut slots = states.iter();
+        for (owner, emitter) in sim.packed_stateful.iter().enumerate() {
+            for local in 0..emitter.slot_info[1] {
+                let slot = slots.next().unwrap();
+                assert_eq!((slot.meta[0], slot.meta[3]), (owner as u32, local));
+            }
+        }
+        assert!(slots.next().is_none());
         assert!(stats[0] > 0, "expected evaluated stateful particles, got {stats:?}");
         assert!(stats[3] > 0, "expected visible stateful sprites, got {stats:?}");
         assert!(
