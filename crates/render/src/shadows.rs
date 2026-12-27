@@ -455,6 +455,8 @@ pub struct Plan {
     pub overflow_faces_used: bool,
     pub views: usize,
     pub requested: usize,
+    /// Assigned tiles that still use a proxy while waiting for depth.
+    pub waiting_for_depth: usize,
     pub hits: usize,
     /// Faces that show depth from before their casters swayed on.
     pub held: usize,
@@ -683,6 +685,7 @@ impl Plan {
             overflow_faces_used: false,
             views: 0,
             requested: 0,
+            waiting_for_depth: 0,
             hits: 0,
             held: 0,
             hold: true,
@@ -798,6 +801,7 @@ impl Plan {
         self.legacy_slots = [[0; 6]; MAX_LAMPS];
         self.views = 0;
         self.requested = 0;
+        self.waiting_for_depth = 0;
         self.hits = 0;
         self.held = 0;
         self.culled = 0;
@@ -1372,6 +1376,7 @@ impl Plan {
             // It goes on with what its tile shows.
             let behind = !fresh && (kept.is_none() || (self.cache && !compose && (e.actors != e.shown_actors || e.shown != kept)));
             if behind && !shows {
+                self.waiting_for_depth += 1;
                 self.waiting += 1;
                 continue;
             }
@@ -1486,8 +1491,7 @@ impl Plan {
             "proxyUsesMeshTracing": proxy_uses_mesh_tracing,
         })
     }
-    /// Texels across a face of this frame's views at 1 m from the light.
-    /// Faces that no map had room for.
+    /// All requested faces using a proxy, including tiles waiting for depth.
     pub fn fallback(&self) -> usize {
         self.requested - self.views
     }
@@ -1509,7 +1513,7 @@ impl Plan {
             "capacity":VIEWS,"updateBudget":self.budget.statics,"emptyBudget":self.budget.empty,"compositionBudget":self.budget.composed,
             "requests":self.requested,"views":self.views,"cached":self.hits,"held":self.held,"updated":self.updates.len(),
             "refreshed":self.refreshed,"cutTurn":self.detail.turn,"waiting":self.waiting,
-            "composed":self.compositions.len(),"fallback":self.fallback(),"parked":parked,
+            "composed":self.compositions.len(),"fallback":self.fallback(),"waitingForDepth":self.waiting_for_depth,"parked":parked,
             "culled":self.culled,"evicted":self.evicted,"staticCache":self.cache,
             "freeTexels":free,"usedTexels":(self.edge as u64).pow(2)-free,
             "pluginLayers":self.legacy.iter().flatten().count(),
@@ -1534,6 +1538,32 @@ mod tests {
     fn plan(ids: &[(&str, Shadow)], tier: Tier) -> Plan {
         Plan::new(ids.iter().map(|(a, b)| (a.to_string(), *b)).collect(), tier)
     }
+    #[test]
+    fn distinguish_tiles_waiting_for_depth_from_faces_without_a_tile() {
+        for edge in [2048, 64] {
+            let mut budget = Budget::with_edge(Tier::Compact, edge);
+            budget.statics = 1;
+            budget.empty = 1;
+            let mut p = Plan::with_budget(vec![("lamp".into(), Shadow::Map)], budget, 6);
+            let lights = [lamp(0.)];
+            run(&mut p, &lights, &[], &[]);
+            let report = p.report();
+            let queued = report["assignments"].as_array().unwrap().iter().filter(|a| a["state"] == "proxy").count();
+            assert_eq!(report["waitingForDepth"], queued);
+            assert_eq!(p.fallback(), p.requested - p.views);
+            if edge == 2048 {
+                assert!(queued > 0);
+                assert_eq!(p.fallback(), queued);
+            } else {
+                assert!(p.fallback() > queued);
+            }
+            for _ in 0..8 {
+                run(&mut p, &lights, &[], &[]);
+            }
+            assert_eq!(p.waiting_for_depth, 0);
+        }
+    }
+
     /// A moving camera over streets of shadowed lamps. Include the cost
     /// of gathering, sorting, allocating and updating the atlas directory.
     #[test]

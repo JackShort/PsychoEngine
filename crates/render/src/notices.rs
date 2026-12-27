@@ -151,11 +151,18 @@ pub(crate) fn notices(report: &Value) -> Vec<Value> {
             "Give lamps a smaller radius, or spread them out.");
     }
     let local = &report["localShadows"];
-    let fallback = count(&local["fallback"]);
+    let total = count(&local["fallback"]);
+    let waiting = count(&local["waitingForDepth"]).min(total);
+    let fallback = total - waiting;
     if fallback > 0 {
         say("lamp_shadows_cut", format!("{} of {} of lamps {} no room in the {} texel atlas, and {} simpler shadow.", fallback, some(count(&local["requests"]), "shadow view"),
                 if fallback == 1 { "has" } else { "have" }, count(&local["atlas"]), if fallback == 1 { "casts a" } else { "cast a" }),
             "Raise game.budgets.rendering.localShadowAtlas, or let fewer lamps cast shadows.");
+    }
+    if waiting > 0 {
+        say("lamp_shadows_waiting", format!("{} {} a simpler shadow while waiting for map depth.", some(waiting, "lamp view"),
+                if waiting == 1 { "uses" } else { "each use" }),
+            "Allow time for the maps to update. If this persists, reduce the number of moving shadow lights.");
     }
     let decals = &report["shading"]["decals"];
     if count(&decals["overflow"]) > 0 {
@@ -178,6 +185,17 @@ mod tests {
 
     fn kinds(report: &Value) -> Vec<String> {
         notices(report).iter().map(|n| n["kind"].as_str().unwrap().to_owned()).collect()
+    }
+
+    #[test]
+    fn queued_shadow_views_do_not_ask_for_a_larger_atlas() {
+        let mut report = json!({"localShadows":{"requests":303,"fallback":133,"waitingForDepth":133,"atlas":2048}});
+        assert_eq!(kinds(&report), ["lamp_shadows_waiting"]);
+        report["localShadows"]["waitingForDepth"] = json!(132);
+        assert_eq!(kinds(&report), ["lamp_shadows_cut", "lamp_shadows_waiting"]);
+        assert!(notices(&report)[0].to_string().contains("1 of 303"));
+        report["localShadows"]["waitingForDepth"] = json!(0);
+        assert_eq!(kinds(&report), ["lamp_shadows_cut"]);
     }
 
     #[test]

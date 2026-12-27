@@ -2957,7 +2957,7 @@ impl Renderer{
            2=>report["shading"]=self.shading_report(),
            _=>{
                let plan=&r.local.plan;
-               report["localShadows"]=json!({"fallback":plan.fallback(),"requests":plan.requested,"atlas":plan.edge});
+               report["localShadows"]=json!({"fallback":plan.fallback(),"waitingForDepth":plan.waiting_for_depth,"requests":plan.requested,"atlas":plan.edge});
                report["virtualTexture"]=self.virtual_report();
                report["output"]=self.output_mode.status(&self.config,self.clock.as_ref());
                report["device"]=json!({"timestampsAvailable":self.device_info["timestampsAvailable"]});
