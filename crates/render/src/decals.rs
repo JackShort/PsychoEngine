@@ -224,6 +224,42 @@ pub(crate) struct Decals {
     /// The material links last written to the buffer (flattened as `u32` words).
     links: Option<Vec<u32>>,
 }
+// Impact marks tend to share two or three surfaces. Keep their layer
+// numbers just for this update: material slots may change next frame.
+#[derive(Default)]
+struct Slots<'a> {
+    recent: [Option<(&'a str, f32)>; 4],
+    next: usize,
+}
+
+impl<'a> Slots<'a> {
+    #[inline]
+    fn find(
+        &mut self,
+        id: &'a Option<String>,
+        maps: bool,
+        slot: &impl Fn(&str) -> Option<u32>,
+        missing: &mut std::collections::BTreeSet<String>,
+    ) -> f32 {
+        let Some(id) = id.as_deref().filter(|_| maps) else { return 0. };
+        for &(name, value) in self.recent.iter().flatten() {
+            if name == id {
+                return value;
+            }
+        }
+        let value = match slot(id) {
+            Some(s) => (s + 1) as f32,
+            None => {
+                missing.insert(id.to_owned());
+                0.
+            }
+        };
+        self.recent[self.next] = Some((id, value));
+        self.next = (self.next + 1) % self.recent.len();
+        value
+    }
+}
+
 impl Decals {
     pub fn new(p: &Project, compact: bool) -> Self {
         let sites = p
@@ -337,16 +373,8 @@ impl Decals {
         self.culled = culled;
         self.textured = 0;
         self.runtime = dynamic.len();
-        let mut find_slot = |id: &Option<String>| match id {
-            Some(id) if maps => slot(id).map_or_else(
-                || {
-                    self.missing.insert(id.clone());
-                    0.
-                },
-                |s| (s + 1) as f32,
-            ),
-            _ => 0.,
-        };
+        let mut slots = Slots::default();
+        let mut find_slot = |id| slots.find(id, maps, &slot, &mut self.missing);
         let push_f = |rows: &mut Vec<u32>, vals: &[f32]| {
             rows.extend(vals.iter().map(|v| v.to_bits()));
         };
@@ -602,6 +630,32 @@ fn footprint(model: &Mat4) -> [f32; 4] {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn surface_slots_reuse_and_forget_hits_and_misses_in_one_frame() {
+        let ids = ["metal", "dirt", "missing", "fire", "soot", "hole"].map(|s| Some(s.to_owned()));
+        let mut slots = Slots::default();
+        let calls = std::cell::Cell::new(0);
+        let lookup = |name: &str| {
+            calls.set(calls.get() + 1);
+            (name != "missing").then_some(name.len() as u32)
+        };
+        let mut missing = std::collections::BTreeSet::new();
+        assert_eq!(slots.find(&None, true, &lookup, &mut missing), 0.);
+        assert_eq!(slots.find(&ids[0], false, &lookup, &mut missing), 0.);
+        for _ in 0..500 {
+            for (i, x) in [6., 5., 0., 5.].into_iter().enumerate() {
+                assert_eq!(slots.find(&ids[i], true, &lookup, &mut missing), x);
+            }
+        }
+        assert_eq!(calls.get(), 4);
+        assert_eq!(missing, ["missing".to_owned()].into());
+        for id in [&ids[4], &ids[5], &ids[0]] {
+            assert_eq!(slots.find(id, true, &lookup, &mut missing), if id == &ids[0] { 6. } else { 5. });
+        }
+        assert_eq!(calls.get(), 7);
+        assert_eq!(Slots::default().find(&ids[2], true, &|_| Some(0), &mut missing), 1.);
+    }
+
     use super::*;
 
     fn project(decals: Value) -> Project {

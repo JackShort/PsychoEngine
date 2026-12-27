@@ -141,6 +141,35 @@ mod tests {
     }
 
     #[test]
+    fn a_hidden_actor_shares_its_row_until_it_reappears() {
+        let mut project = world::fixtures::example();
+        project.game.play = Some(world::Play::default());
+        let mut state = State::start(&project, &world::Navigation::cook(&project), 1, 0).unwrap();
+        let mut lights = city(33, |_, _| {});
+        let pose = |visible| Presentation { visible, translation: [0., 0., 1.], ..Default::default() };
+        let first = lights.sources[0].mount.root.clone();
+        let eye = vec3(0., 0., 0.);
+        for visible in [false, true, true, false, true] {
+            let f = state.play.as_mut().unwrap();
+            f.previous.insert(first.clone(), pose(!visible));
+            f.poses.insert(first.clone(), pose(visible));
+            lights.sample(&Manifest::default(), &state, 0.25, &[eye], true, None);
+            assert_eq!(lights.rows.of(0).is_some(), visible);
+            if visible {
+                let row = lights.rows.of(0).unwrap();
+                assert_eq!(lights.current[row].pos_radius[2], 1.);
+                assert!(lights.current[row].color_watts[3] > 0.);
+            }
+        }
+        // A dedicated row keeps its transform even while the light is off.
+        let mut fixed = city(2, |_, _| {});
+        state.play.as_mut().unwrap().poses.insert(first, pose(false));
+        let rows = fixed.sample(&Manifest::default(), &state, 0.5, &[eye], true, None);
+        assert_eq!(rows[0].pos_radius[2], 1.);
+        assert_eq!(rows[0].color_watts[3], 0.);
+    }
+
+    #[test]
     fn a_level_that_fits_keeps_every_lamp_in_its_own_row() {
         let mut lamps = city(31, |_, _| {});
         let seen = show(&mut lamps, vec3(0., 60., 0.), false);

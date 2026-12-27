@@ -229,7 +229,17 @@ impl Lamps {
             return &self.current;
         }
         self.current.reserve(self.sources.len());
+        // Rows::choose discards every non-fixed lamp with zero power.
+        // The current visibility bit also wins at a transition. A preview
+        // can override that bit, and emissive meshes own fixed indices.
+        let shared = self.rows.shared() && preview.is_none_or(|p| p.is_empty());
         for source in &self.sources {
+            if shared && source.light.emissive.is_none() && state.play.as_ref()
+                .and_then(|f| f.poses.get(&source.mount.root)).is_some_and(|pose| !pose.visible)
+            {
+                self.current.push(Radiance::default());
+                continue;
+            }
             let pose = match preview {
                 Some(p) if !p.is_empty() => p.lookup(state, &source.mount.root, alpha),
                 _ => state.presentation(&source.mount.root, alpha),
