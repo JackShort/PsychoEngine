@@ -4,7 +4,7 @@ Open work on the engine: requests from the games, follow-ups from finished work,
 
 - **Taking an item.** Write who has it in its first line. Delete it when the change is on `main`.
 - **Adding an item.** Say what happens, how to see it, where it is in the code, and how to check a fix.
-- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-151. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
+- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-152. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
 - **Paths.** `forest/…` is in the game project (Stillwater and Dreadnaught), not in this repository. Its `work/` folder holds generated evidence that may exist on one machine only, so each item says how to see the problem again.
 - **Size.** Small is about one file, medium is one subsystem with tests, large needs a design first.
 
@@ -17,6 +17,10 @@ Items marked *optional* have a workaround or an accepted limit.
 3. [Shadow specks and trails](#shadow-specks-and-trails-behind-moving-things) once somebody can compare them in Dreadnaught or Meridian. The drawn scenes show little more.
 
 ## Rendering
+
+### ER-151 · Codex (Heralds of Destruction) · Repeating setup for moving transparent actors during camera turns
+
+PsychoEngine 0.2.2 at 1452bbf46. In The Capital flythrough (1,000 units, 385 outlets, 265 with two planes), the browser player spends 12.8 ms median / 17.6 ms p95 on instances. Rotate through airborne traffic and inspect the worker's actor-gather profile. Before first visibility single transparent actors can be repeatedly culled without caching. New parameters or two simple parts also take the slow path every turn. These are confirmed eligibility misses in crates/render/src/visual_{lists,paint,rest}.rs. Their contribution to frame time is under investigation. No game-side fidelity workaround. Testing guarded reuse of common draw templates with per-part visibility, sort, shader parameters, previous transforms and invalidation preserved. Verify with ordered draw parity tests and matched player flythroughs before landing.
 
 ### ER-150 · Codex (Heralds of Destruction) · Allocating each actor edit twice on live SDK ticks
 
