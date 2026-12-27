@@ -4,7 +4,7 @@ Open work on the engine: requests from the games, follow-ups from finished work,
 
 - **Taking an item.** Write who has it in its first line. Delete it when the change is on `main`.
 - **Adding an item.** Say what happens, how to see it, where it is in the code, and how to check a fix.
-- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-140. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
+- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-141. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
 - **Paths.** `forest/…` is in the game project (Stillwater and Dreadnaught), not in this repository. Its `work/` folder holds generated evidence that may exist on one machine only, so each item says how to see the problem again.
 - **Size.** Small is about one file, medium is one subsystem with tests, large needs a design first.
 
@@ -17,6 +17,12 @@ Items marked *optional* have a workaround or an accepted limit.
 3. [Shadow specks and trails](#shadow-specks-and-trails-behind-moving-things) once somebody can compare them in Dreadnaught or Meridian. The drawn scenes show little more.
 
 ## Rendering
+
+### ER-140 · Codex (Meridian) · Match indirect albedo to the surface of a custom material
+
+PsychoEngine 0.2.2 at ce104e336. On the snowy Washington terrain under a low winter sky, place a neutral object over snow then over exposed soil. The light field's terrain proxies see warm gray base colors on both. In the shipped ground mesh, an offline estimate weighted by triangle area gives snow-covered linear RGB about (0.35, 0.42, 0.50) against a proxy estimate of (0.30, 0.29, 0.24). The same proxy also overstates the brightness of bare, sooty patches. These are model estimates, not measured pixel intensities.
+
+The proxy construction used by `crates/render/src/lighting.rs` and `crates/art/src/trace/boxes.rs` cannot know what the custom surface program adds to the vertex base. A scene-wide boost also brightens the soot. Investigating a bounded linear diffuse color override on the material or part for ray hits only. Verify the fallback for unmodified materials, direct vs bounced light, occlusion, and native and WebGPU frame comparisons.
 
 ### ER-139 · Codex (Meridian) · Avoid repeated setup for animated actors and effects on threaded renderers
 
