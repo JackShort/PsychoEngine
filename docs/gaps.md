@@ -4,7 +4,7 @@ Open work on the engine: requests from the games, follow-ups from finished work,
 
 - **Taking an item.** Write who has it in its first line. Delete it when the change is on `main`.
 - **Adding an item.** Say what happens, how to see it, where it is in the code, and how to check a fix.
-- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-138. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
+- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-140. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
 - **Paths.** `forest/…` is in the game project (Stillwater and Dreadnaught), not in this repository. Its `work/` folder holds generated evidence that may exist on one machine only, so each item says how to see the problem again.
 - **Size.** Small is about one file, medium is one subsystem with tests, large needs a design first.
 
@@ -17,6 +17,18 @@ Items marked *optional* have a workaround or an accepted limit.
 3. [Shadow specks and trails](#shadow-specks-and-trails-behind-moving-things) once somebody can compare them in Dreadnaught or Meridian. The drawn scenes show little more.
 
 ## Rendering
+
+### ER-139 · Codex (Meridian) · Avoid repeated setup for animated actors and effects on threaded renderers
+
+PsychoEngine 0.2.2 at bcc5d9c1a. In the compact WebGPU Capital District flythrough, 525 combatants and layered smoke cards spend a median 12.2 ms in instance preparation. Record the render worker profile during the opening 30 seconds. `render::visual::Planner::extract_actors` includes serial handling of moving poses, `visual_lists::Turns::next` merges even empty ranges, and programmable film surfaces perform repeated slot resolution. Suspected contributors, savings not yet measured.
+
+Test borrowing prepared poses and reusing constant shader defaults. Verify deterministic list order and material packing against the reference implementation, including changing overrides and reset, then check a real moving view. Do not drop actors or effects.
+
+### ER-138 · Codex (Meridian) · Transient indirect light can miss a full flash under load
+
+PsychoEngine 0.2.2 at bcc5d9c1a. Fly through Capital District with continuous rockets, tracer flashes, fast-moving solids and multiple collapses on compact WebGPU. All 66 timing samples of the 525-actor battle showed all 7,880 probes awake, 662 updates and 5,958 rays per frame. A light lasting 79 ms can expire before a nearby probe is selected. Direct illumination is separate.
+
+In `crates/render/src/lighting.rs` and `lighting/field.rs`, lamp changes can reduce held samples but a full work list can consume all ray capacity before bright regions receive more work. Investigate bounded priority for sudden local changes, including expiration. Keep the ray budget, deterministic frame selection, fair background progress, scrolling and film passes. Verify response on an intentionally saturated field and in the live players.
 
 ### ER-137 · Codex (Meridian) · Focus indirect light on receivers independently of the shadow focus
 
