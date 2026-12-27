@@ -4,7 +4,7 @@ Open work on the engine: requests from the games, follow-ups from finished work,
 
 - **Taking an item.** Write who has it in its first line. Delete it when the change is on `main`.
 - **Adding an item.** Say what happens, how to see it, where it is in the code, and how to check a fix.
-- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-152. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
+- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-153. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
 - **Paths.** `forest/…` is in the game project (Stillwater and Dreadnaught), not in this repository. Its `work/` folder holds generated evidence that may exist on one machine only, so each item says how to see the problem again.
 - **Size.** Small is about one file, medium is one subsystem with tests, large needs a design first.
 
@@ -17,6 +17,12 @@ Items marked *optional* have a workaround or an accepted limit.
 3. [Shadow specks and trails](#shadow-specks-and-trails-behind-moving-things) once somebody can compare them in Dreadnaught or Meridian. The drawn scenes show little more.
 
 ## Rendering
+
+### ER-152 · Codex (Heralds of Destruction) · Rebuild of every moving haze shadow during actor extraction
+
+PsychoEngine 0.2.2 at 23a6ccbbf. On M3 Max, Chrome 150 at 1280 × 800, launch the 1,000-unit Capital flythrough and profile the rendering worker from seconds 5–21. The latest moving-part cache excludes shadow-only haze cards in `crates/render/src/visual.rs` and `visual_lists.rs`. Every active explosion/dust shadow goes through the general setup again, among 2,064 potential shadow cards. Actor extraction took 7.44 ms/frame in the sample. This is the whole pass, not a measurement of the incremental cost of these cards.
+
+For single-piece, rigid, unskinned haze casters, test reusing eligibility and paint while retaining independent shadow-frustum culling, camera cuts, material changes and regular shadow fallback. Verify in renderer tests and the two players, particularly when the visible card leaves the view while still casting on the city.
 
 ### ER-149 · Codex (Heralds of Destruction) · Copying live particle history and replaying it for the renderer
 
