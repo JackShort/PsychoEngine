@@ -205,6 +205,35 @@ fn queued_holes_sleep_until_a_body_slot_opens() {
 }
 
 #[test]
+fn packed_cuts_keep_the_saved_order_and_do_not_expand_bad_indices() {
+    let joins = [2048, 2047, 31, 64, 63, u32::MAX, 0, 64, 32];
+    let mut expected = BTreeSet::from(joins);
+    let mut actual: cuts::Cuts = serde_json::from_value(json!(joins)).unwrap();
+    let previous = actual.clone();
+    assert_eq!(serde_json::to_vec(&actual).unwrap(), serde_json::to_vec(&expected).unwrap());
+    actual.retain(|i| i % 2 == 0);
+    expected.retain(|i| i % 2 == 0);
+    actual.extend([1, 65, 2047]);
+    expected.extend([1, 65, 2047]);
+    assert!(actual.iter().eq(expected));
+    assert!(previous.contains(&u32::MAX) && !actual.contains(&u32::MAX));
+    assert!(actual.contains(&65) && !previous.contains(&65));
+}
+
+#[test]
+fn falling_rotations_round_like_normalize() {
+    let mut seed = 1u32;
+    for _ in 0..4096 {
+        let q = DQuat::from_array(std::array::from_fn(|_| {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            f64::from(seed as i32 as f32)
+        }));
+        let got = Motion::new(DVec3::ZERO, q);
+        assert_eq!(got.q.map(f32::to_bits), q.normalize().as_quat().to_array().map(f32::to_bits));
+    }
+}
+
+#[test]
 fn unchanged_rubble_keeps_its_collider_across_reshapes() {
     let mut t = tower(json!({}));
     let crumble = |t: &mut Town, x| {

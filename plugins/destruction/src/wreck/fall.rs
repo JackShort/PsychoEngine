@@ -366,7 +366,7 @@ impl Wreck {
         // Each support pass visits the same joins repeatedly. Expand the sorted
         // cuts once for that pass, preserving the order of every accumulation.
         let mut open = vec![true; t.joins.len()];
-        for &j in self.cut.iter() {
+        for j in self.cut.iter() {
             open[j as usize] = false;
         }
         let carried = support::carry_anchored(

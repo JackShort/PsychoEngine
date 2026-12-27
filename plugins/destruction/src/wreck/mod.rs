@@ -7,6 +7,7 @@
 //! ground, and what they break or miss comes down as well. Loose pieces are bodies of the game's
 //! own physics. They break up where they land, come to rest and then cost nothing again.
 mod cache;
+mod cuts;
 mod fall;
 mod fracture;
 pub mod hull;
@@ -59,7 +60,10 @@ pub struct Motion {
 impl Motion {
     pub const STILL: Self = Self { t: [0.; 3], q: [0., 0., 0., 1.] };
     fn new(t: DVec3, q: DQuat) -> Self {
-        Self { t: t.as_vec3().to_array(), q: q.normalize().as_quat().to_array() }
+        // Same scalar operations as DQuat::normalize, with the native,
+        // correctly rounded square root (f64.sqrt on WebAssembly).
+        let q = q * q.length_squared().sqrt().recip();
+        Self { t: t.as_vec3().to_array(), q: q.as_quat().to_array() }
     }
     fn move_(&self) -> DVec3 {
         Vec3::from_array(self.t).as_dvec3()
@@ -167,7 +171,7 @@ struct Wreck {
     place: Vec<Place>,
     /// Joins that gave way. The set and the resting poses often stay unchanged
     /// for hundreds of ticks while groups fall. Share them with the previous tick.
-    cut: Lent<BTreeSet<u32>>,
+    cut: Lent<cuts::Cuts>,
     /// Where the pieces lie that came to rest or crumble.
     lies: Lent<BTreeMap<u32, Motion>>,
     groups: Vec<Group>,
@@ -616,7 +620,7 @@ impl Wrecks {
             if w.worn.len() != t.parts.len()
                 || w.place.len() != t.parts.len()
                 || w.heaps.len() != t.mounds.len()
-                || !w.cut.iter().all(|&j| (j as usize) < t.joins.len())
+                || !w.cut.iter().all(|j| (j as usize) < t.joins.len())
                 || !w.lies.keys().all(known)
                 || !w.anchors.keys().all(known)
                 || !w.rest_age.keys().all(known)
