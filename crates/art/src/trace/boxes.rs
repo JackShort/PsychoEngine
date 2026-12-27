@@ -197,6 +197,14 @@ impl BoxTree {
     /// As many rows without a change divide two ranges.
     const APART: usize = 2048;
 
+    // Many adjacent leaves of a moving vehicle change together, often
+    // without growing their parent bounds at all. A large tree can keep
+    // its cuts under this load. The separate surface test still rejects
+    // a poor fit and a change of coverage still forces a cut.
+    fn refit_limit(count: usize) -> usize {
+        if count >= 4096 { count / 2 } else { count / 4 }
+    }
+
     /// Make `out` the rows of `head`, followed by the tree of `boxes`. From call to call it has
     /// to stay as it was left, and `head` too unless `moved`. Answers with the rows that differ
     /// from those of the last call.
@@ -279,7 +287,7 @@ impl BoxTree {
                 }
                 if changed && (prev[i + k][..3] != now_words[j + k][..3] || prev[i + k][4..7] != now_words[j + k][4..7]) {
                     displaced += 1;
-                    if displaced > boxes.len() / 4 {
+                    if displaced > Self::refit_limit(boxes.len()) {
                         return false;
                     }
                 }
@@ -437,7 +445,7 @@ impl BoxTree {
         if changed.is_empty() {
             return Some(vec![]);
         }
-        if changed.len() > boxes.len() / 4 {
+        if changed.len() > Self::refit_limit(boxes.len()) {
             return None;
         }
         if !self.seated {
@@ -451,6 +459,11 @@ impl BoxTree {
         if changed.iter().any(|&i| covered(&leaf(&boxes[i], planes)) != covered(&tree[self.rows[i] as usize])) {
             return None;
         }
+        // If many leaves moved their ancestors span most of the tree.
+        // A reverse scan visits the children before their parents without
+        // sorting thousands of scattered row indices. Return the contiguous
+        // dynamic range, leaving the static prefix untouched.
+        let dense = boxes.len() >= 4096 && changed.len() > boxes.len() / 8;
         self.touched.clear();
         for &i in &changed {
             let at = self.rows[i] as usize;
@@ -458,7 +471,25 @@ impl BoxTree {
             (self.boxes[i], self.marks[i], self.sums[at]) = (boxes[i], mark(&row), mark(&row));
             row.min[3] = tree[at].min[3];
             tree[at] = row;
-            self.touched.push(at as u32);
+            if dense {
+                self.sums[self.above[at] as usize] = 0;
+            } else {
+                self.touched.push(at as u32);
+            }
+        }
+        if dense {
+            for at in (0..tree.len()).rev() {
+                if self.sums[at] != 0 || tree[at].max[3] != 0. {
+                    continue;
+                }
+                let old = f64::from(room(&tree[at]).cost(1));
+                self.surface[0] += f64::from(fit_row(tree, at, self.first).0) - old;
+                self.sums[at] = 1;
+                if at != 0 {
+                    self.sums[self.above[at] as usize] = 0;
+                }
+            }
+            return Some(std::iter::once(self.first..self.first + tree.len()).collect());
         }
         let leaves = self.touched.len();
         for k in 0..leaves {
@@ -990,6 +1021,52 @@ mod tests {
         assert_eq!(nodes[covered].albedo[3], -1.);
         assert_eq!(covered + 1, nodes.len());
         sound(&nodes, 0, &boxes);
+    }
+
+    #[test]
+    fn dense_motion_refits_fixed_and_changing_counts_then_accepts_sparse_edits() {
+        for prefix in [0, 5] {
+            let mut rng = Dice::new(35);
+            let mut boxes = cloud(&mut rng, 6_000);
+            let head = vec![BoxProxy::default(); prefix];
+            let mut models: Vec<_> = (0..boxes.len()).map(|key| Model { key: key as u32, boxes: 1 }).collect();
+            let (mut tree, mut nodes) = (BoxTree::default(), vec![]);
+            tree.follow(&mut nodes, &head, false, &boxes, 0, &models);
+            let mut card = nodes.clone();
+            for frame in 0..7 {
+                if prefix == 0 {
+                    if frame == 1 {
+                        models.remove(41);
+                        boxes.remove(41);
+                    } else if frame == 3 {
+                        models.push(Model { key: 6_000, boxes: 1 });
+                        boxes.extend(cloud(&mut rng, 1));
+                    }
+                }
+                for b in boxes.iter_mut().step_by(if frame == 6 { 200 } else { 3 }) {
+                    b.min[0] += 0.015;
+                    b.max[0] += 0.015;
+                }
+                let writes = tree.follow(&mut nodes, &head, false, &boxes, 0, &models);
+                assert!(tree.seated, "a third of the scene moving together should keep the tree");
+                sound(&nodes, prefix, &boxes);
+                card.resize(nodes.len(), BoxProxy::default());
+                for range in writes {
+                    assert!(range.start >= prefix);
+                    card[range.clone()].copy_from_slice(&nodes[range]);
+                }
+                assert!(bytemuck::cast_slice::<_, u32>(&card) == bytemuck::cast_slice::<_, u32>(&nodes));
+            }
+            // A coverage boundary is still a hard barrier to refitting.
+            for b in boxes.iter_mut().step_by(3) {
+                b.min[0] -= 0.015;
+                b.max[0] -= 0.015;
+            }
+            boxes[0].max[3] = -1. - boxes[0].max[3];
+            tree.follow(&mut nodes, &head, false, &boxes, 0, &models);
+            assert!(!tree.seated);
+            sound(&nodes, prefix, &boxes);
+        }
     }
 
     #[test]
