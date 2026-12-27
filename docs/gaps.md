@@ -4,7 +4,7 @@ Open work on the engine: requests from the games, follow-ups from finished work,
 
 - **Taking an item.** Write who has it in its first line. Delete it when the change is on `main`.
 - **Adding an item.** Say what happens, how to see it, where it is in the code, and how to check a fix.
-- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-135. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
+- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-136. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
 - **Paths.** `forest/…` is in the game project (Stillwater and Dreadnaught), not in this repository. Its `work/` folder holds generated evidence that may exist on one machine only, so each item says how to see the problem again.
 - **Size.** Small is about one file, medium is one subsystem with tests, large needs a design first.
 
@@ -17,6 +17,13 @@ Items marked *optional* have a workaround or an accepted limit.
 3. [Shadow specks and trails](#shadow-specks-and-trails-behind-moving-things) once somebody can compare them in Dreadnaught or Meridian. The drawn scenes show little more.
 
 ## Rendering
+
+### ER-135 · Codex (Meridian) · Large moving crowds repeatedly rebuild the bounce-light tree
+
+PsychoEngine 0.2.2 at 02768126d. With ER-134's local joint boxes in Capital District 72278635007d66a86422 a Chrome WebGPU flight with 100 moving walkers and 300 defenders spends about 1.17 ms per frame in `BoxTree::follow`, previously 0.19 ms. A 39 s flight averages 60.92 fps and falls to 54.51 fps over 60 consecutive frames.
+
+- Reproduce by moving about 2,800 of 10,000 boxes a short distance each frame. Try a stable count, then let a few leaves enter and leave. In `crates/art/src/trace/boxes.rs`, both `fit` and `resize` refuse a refit above a quarter. Instrumenting a separate local WebGPU build showed that condition on 335 of 352 sampled frames after warmup, even at near-original surface cost.
+- Returning to one box per walker restores throughput at the expense of darkening the entire street. Test a denser refit that preserves the surface-cost guard and the rules for changes in coverage. Verify traversal, updated GPU ranges and changing counts against fresh bounds, then profile both players with joint lighting enabled.
 
 ### ER-134 · Codex (Meridian) · Tall articulated vehicles black out the street in compact indirect light
 
