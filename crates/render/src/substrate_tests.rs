@@ -647,6 +647,15 @@ impl SubstrateGpu {
         delta_rows: &[[u32; 4]],
         draws: &[(Range<u32>, Range<u32>)],
     ) -> f32 {
+        self.render_shadow_row(instances, delta_rows, draws)[self.size as usize / 2]
+    }
+
+    fn render_shadow_row(
+        &self,
+        instances: &[Object],
+        delta_rows: &[[u32; 4]],
+        draws: &[(Range<u32>, Range<u32>)],
+    ) -> Vec<f32> {
         use crate::gpu::empty;
         use std::sync::{Arc, Mutex};
         use std::task::Poll;
@@ -704,7 +713,7 @@ impl SubstrateGpu {
         let data = slice.get_mapped_range().unwrap();
         let mid = (self.size / 2) as usize;
         let row: &[f32] = bytemuck::cast_slice(&data[mid * row_bytes as usize..mid * row_bytes as usize + self.size as usize * 4]);
-        let z = row[mid];
+        let z = row.to_vec();
         drop(data);
         staging.unmap();
         z
@@ -721,6 +730,52 @@ fn slab_rows_for(shading: Shading) -> (u32, Vec<[u32; 4]>) {
     }
     let rows = vec![[0, 0, 0x8000_0000 | 2, 0], shading.pack_slab()];
     (1u32 << 8, rows)
+}
+
+#[test]
+fn gpu_solid_vertex_data_does_not_stipple_shadows() {
+    let mut verts = Vec::new();
+    let mut indices = Vec::new();
+    for alpha in [0, 1, 2, 128, 255] {
+        let base = verts.len() as u32;
+        for (x, y) in [(-2., -2.), (2., -2.), (2., 2.), (-2., 2.)] {
+            let mut v = ModelVertex::new(vec3(x, y, 0.), Vec3::Z, vec2(0.5, 0.5));
+            v.color[3] = alpha;
+            verts.push(v);
+        }
+        indices.extend([0, 1, 2, 0, 2, 3].map(|i| i + base));
+    }
+    let Some(gpu) = SubstrateGpu::new(
+        &verts, &indices, 2, &[LayerUpload { rgb: &[255; 16], orm: &[128; 16] }], &[],
+    ) else {
+        return;
+    };
+
+    // Read across the quad. A single correct texel would not catch stippling.
+    let covered = |quad: u32, tint, cutoff, blend, family| {
+        let shading = Shading { family, ..Default::default() };
+        let (meta2, meta3, cm2) = pack_material_slots(NO_LAYER, NO_LAYER, shading.packed() << 8, 0, 0);
+        let obj = Object {
+            current: rows(Mat4::IDENTITY),
+            previous: rows(Mat4::IDENTITY),
+            tint: vec4(1., 1., 1., tint),
+            glow: vec4(0., 0., 0., cutoff),
+            response: vec4(0.85, 0., 1., blend),
+            meta: [pack_tag_wetness(2001, 0.), 0, meta2, meta3],
+            uv_xform: vec4(1., 1., 0., 0.),
+            custom_mat: [0, 0, cm2, 0],
+        };
+        let row = gpu.render_shadow_row(&[obj], &[], &[(quad * 6..quad * 6 + 6, 0..1)]);
+        row.into_iter().filter(|&z| z < 1.).count()
+    };
+    let full = gpu.size as usize;
+    let solid = |q| covered(q, 1., 0., 0., Family::Standard);
+    assert_eq!([solid(0), solid(1), solid(2), solid(3), solid(4)], [0, 0, full, full, full]);
+    assert_eq!(covered(3, 1., 0.6, 0., Family::Standard), 0);
+    assert_eq!(covered(3, 1., 0.4, 0., Family::Standard), full);
+    assert!((1..full).contains(&covered(4, 0.5, 0., 0., Family::Standard)));
+    assert!((1..full).contains(&covered(3, 1., 0., 1., Family::Standard)));
+    assert_eq!(covered(3, 1., 0., 0., Family::Glass), full / 2);
 }
 
 #[test]

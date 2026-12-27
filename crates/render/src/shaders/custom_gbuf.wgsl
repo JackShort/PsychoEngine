@@ -474,6 +474,11 @@ fn model_shadow(corner:u32,instance:ModelInstance,light:mat4x4f)->ModelShadow{
     // The planner has put the share of light that glass blocks into its
     // opacity. The sign tells visual_cutout that it is glass.
     let tint_alpha=instance.tint.a*select(1.,-1.,coating(instance.refs.z).family==2u);
+    // On an opaque draw, vertex alpha can carry material data. Camera
+    // coverage rejects only values below .005. Interpolate the vertex
+    // channel separately so the same test happens per shadow texel.
+    let solid=tint_alpha>=.9999&&instance.response.w<.5&&instance.glow.w==0.;
+    let separate=mask||solid;
     let slab=slab_for(instance.refs.w);
     let disp_n=transform_normal(m,v.norm.xyz);
     let rest_p=(m*vec4f(point,1.)).xyz+slab_displacement(point,disp_n,slab);
@@ -482,7 +487,7 @@ fn model_shadow(corner:u32,instance:ModelInstance,light:mat4x4f)->ModelShadow{
     var projected=light*vec4f(swayed,1.);
     /*OE_STREAM_CASTER*/
     return ModelShadow(projected,v.uv*instance.response.z*instance.uv_xform.xy+instance.uv_xform.zw,64u+instance_primary_slot(instance),
-        vec4f(tint_alpha*select(v.color.a,1.,mask),instance.glow.w,instance.response.w,select(1.,v.color.a,mask)),
+        vec4f(tint_alpha*select(v.color.a,1.,separate),instance.glow.w,instance.response.w,select(1.,v.color.a,separate)),
         instance.custom_mat,swayed);
 }
 @vertex fn visual_near(@location(6) inst:u32,@builtin(vertex_index) corner:u32)->ModelShadow{return model_shadow(corner,model_instances[inst],f.sun_near);}
@@ -533,7 +538,7 @@ fn even_dots(at:vec2f)->f32{
 }
 @fragment fn visual_cutout(v:ModelShadow){
     let coverage=model_alpha(v.kind,v.uv,dpdx(v.uv),dpdy(v.uv))*v.opacity.w;
-    if coverage<v.opacity.y{discard;}
+    if coverage<v.opacity.y||(v.opacity.y==0.&&v.opacity.w<.005){discard;}
     let opacity=abs(v.opacity.x)*select(1.,coverage,v.opacity.z>.5);
     if opacity<1.&&opacity<select(hash2(floor(v.pos.xy)),even_dots(v.pos.xy),v.opacity.x<0.){discard;}
     /*OE_CUSTOM_SHADOW_MASK*/
