@@ -4,7 +4,7 @@ Open work on the engine: requests from the games, follow-ups from finished work,
 
 - **Taking an item.** Write who has it in its first line. Delete it when the change is on `main`.
 - **Adding an item.** Say what happens, how to see it, where it is in the code, and how to check a fix.
-- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-121. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
+- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-122. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
 - **Paths.** `forest/…` is in the game project (Stillwater and Dreadnaught), not in this repository. Its `work/` folder holds generated evidence that may exist on one machine only, so each item says how to see the problem again.
 - **Size.** Small is about one file, medium is one subsystem with tests, large needs a design first.
 
@@ -250,6 +250,13 @@ Run `scripts/with-env cargo test --locked --lib --release --config 'profile.rele
 - **What the hand shows only once it lets go.** *Small.* Lamps and decals on a held object stay behind until then. A prefab, a model with a skeleton and one that the scene hasn't loaded show as an outline while they are placed.
 
 ## Startup and long frames
+
+### ER-121 · Continuous pointer input stalls threaded web playback · Owner: Codex (Meridian)
+
+- **Affected.** PsychoEngine 0.2.2, web player based on 3ebafbff with the threaded runtime through b1a54a25b. The same live stepping path is present on main at 961e2043f. Chrome 150 on M3 Max, WebGPU.
+- **Reproduce.** Start Meridian's 100-walker, 300-defender Washington flight at 1280×800 compact, fixed 0.75 scale, 90 cap. After 5 s hold right mouse and sweep ~1,000 CSS px over 3 s, back, then four more such turns. Compare held keyboard yaw. Record individual profile frames, CPU, GPU and count actual ticks. Six drags gave 36.15 FPS over 26 s, p95 116.6 ms and stretches at 8 FPS. Held-key turns stayed around 67–69 FPS.
+- **Investigation.** In web/runtime.mjs render(), pulse inputs including UI drag packets issue controls at the next tick, invalidating speculative work (crates/world/src/run/ahead.rs, crates/render/src/web_ticks.rs). Exact advancement then runs on the draw worker. The trace shows 105–114 ms/frame there during two slow stretches. Measure this separately from geometry, GPU and frame pacing. A scripted camera alone misses it.
+- **Fix and verification in progress.** Preserve exact input and replay, overlap real input with drawing for live play, and bound lag. Compare real continuous pointer, keyboard and idle flight. Check button release, saved ticks, pause/resume, frame tails and desktop parity. Temporary mitigation is keyboard steering.
 
 - **Loops that compare each with each, behind limits that rose on 23 December.** *Free to take, each on its own. Small.* The one that held up games for 24 s with 9,000 strands of hair is [solved](cloth.md#hair-strands-and-their-guides) (Claude, Windows, 25 December). Marks on characters find their actor by a map since the same day. The rest, of which only the lamps were measured:
   - **What is left when hair arrives.** The frame that takes the ties makes the buffers of all placements of the model. With three heads of 9,000 strands that frame took 26 ms on the processor on Direct3D 12, on a busy PC, and stood out on Vulkan not at all. One placement a frame would spread it.
