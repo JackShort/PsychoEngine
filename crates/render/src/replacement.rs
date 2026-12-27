@@ -790,6 +790,7 @@ impl Renderer {
             return Err(err(reason));
         }
         self.steady = steady;
+        self.cells.invalidate();
         self.rtt_slots = Default::default();
         self.native_plugins = native_plugins;
         let outcome = self

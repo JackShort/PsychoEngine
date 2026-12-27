@@ -310,10 +310,16 @@ impl Field {
         self.gpu.is_some() && self.lamps
     }
 
-    /// Force a terrain & visual cache refresh on the next frame (e.g. after a level commit).
+    /// A level or a scene can publish different contents at the same cell
+    /// coordinates. Forget its manifests and packs together, so cell_wants
+    /// asks for the new ones. Keep the device's layout, built-ins and capacity.
     pub(crate) fn invalidate(&mut self) {
-        self.signature = 0;
-        self.stands = Default::default();
+        let mut gpu = self.gpu.take();
+        if let Some(g) = &mut gpu {
+            g.terrain = None;
+            g.asset_meshes.clear();
+        }
+        *self = Self { gpu, ..Default::default() };
     }
     /// Bytes of the pictures that stand for distant models.
     pub(crate) fn picture_bytes(&self) -> usize {
@@ -1732,6 +1738,15 @@ mod tests {
         assert!(field.bundles.contains("p0_0_0"));
         assert_eq!(field.packs[&[0, 0, 0]].visuals.len(), 2);
         assert_eq!(field.packs[&[0, 0, 0]].hlod.as_ref().unwrap().clusters.len(), 2);
+
+        // A warm replacement reuses coordinates and file names, not contents.
+        field.invalidate();
+        assert!(field.packs.is_empty());
+        assert!(field.manifests.is_empty());
+        assert!(field.bundles.is_empty());
+        let next = sample_pack_json([0, 0, 0], false);
+        field.install_data(&next.to_string()).unwrap();
+        assert!(field.packs[&[0, 0, 0]].visuals.is_empty());
     }
 
     #[test]
