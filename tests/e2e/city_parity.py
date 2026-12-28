@@ -115,11 +115,15 @@ def compare_images(a, b):
 def workload(row):
     report = row["report"]
     objects = report["geometry"]["visuals"]
+    up = report["shading"]["upscaling"]
     return dict(adapter=row["info"]["adapter"], tick=row["tick"], size=report["internal"],
                 entities=objects["entities"], visible=objects["visible"],
                 triangles=objects["opaqueTriangles"], opaque=report["opaqueTriangles"],
                 shadows=report["shading"]["sunShadows"]["refresh"]["totalCascadePasses"],
-                screenSpaceGi=report["shading"]["screenSpaceGi"])
+                screenSpaceGi=report["shading"]["screenSpaceGi"],
+                parallax=report["shading"]["parallax"],
+                upscaling={k: up[k] for k in ("mode", "internal", "resolve", "scale", "active",
+                                              "rcasEnabled", "rcasGain", "jitterPhases")})
 
 
 def measure(roots, out, clock, args):

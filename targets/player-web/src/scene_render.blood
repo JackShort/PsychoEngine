@@ -3496,7 +3496,8 @@ pub fn WebScenePainter.report_json(mut sp: WebScenePainter, ui: WebUiSession, bo
     let skin_maps = q.has(pe_render.SHADE_SKIN_MAPS)
     let vertex_tangents = q.has(pe_render.SHADE_VERTEX_TANGENTS)
     let wrinkles = q.has(pe_render.SHADE_WRINKLES)
-    let tsr_temporal = sp.smooth.is_temporal()
+    let tsr_temporal = q.anti_aliasing.is_temporal()
+    let up = rsl[0u64].painter.last.upscaling(q, if sp.frames_drawn == 0u32 { .Some(sp.scale) } else { .None })
     let rcas_enabled = tsr_temporal && q.has(pe_render.SHADE_TSR_RCAS)
     let bloom = q.bloom
     let motion_blur = sp.tier.lens_effects() && q.motion_blur
@@ -3687,7 +3688,22 @@ pub fn WebScenePainter.report_json(mut sp: WebScenePainter, ui: WebUiSession, bo
     jw.key("visBuffer")
     rsl[0u64].painter.write_visibility_report(mut jw, vis_buffer)
     jw.key("occlusionMaps"); jw.begin_object(); jw.field_bool("enabled", occlusion_maps); jw.end_object()
-    jw.key("parallax"); jw.begin_object(); jw.field_bool("enabled", parallax); jw.field_str("method", if parallax { if sp.compact { "single-offset" } else { "steep" } } else { "off" }); jw.end_object()
+    jw.key("parallax")
+    jw.begin_object()
+    jw.field_bool("enabled", parallax)
+    jw.field_str("method", if !parallax { "off" } else if q.compact { "offset" } else { "occlusion" })
+    if parallax && !q.compact {
+        jw.key("steps"); jw.begin_array()
+        jw.u64(pe_render.PARALLAX_STEPS[0u64].to_u64())
+        jw.u64(pe_render.PARALLAX_STEPS[1u64].to_u64())
+        jw.end_array()
+    } else {
+        jw.field_u64("steps", if parallax { 1u64 } else { 0u64 })
+    }
+    jw.field_u64("shadowSteps", if parallax && !q.compact { pe_render.PARALLAX_STEPS[2u64].to_u64() } else { 0u64 })
+    jw.field_f64("minimumPx", pe_render.PARALLAX_PIXELS.to_f64())
+    jw.field_str("appliesTo", "materials with a height in their relief map")
+    jw.end_object()
     jw.key("anisotropy"); jw.begin_object(); jw.field_bool("enabled", anisotropy); jw.end_object()
     jw.field_raw("decals", decals_json) catch { _ => { jw.key("decals"); jw.begin_object(); jw.field_bool("enabled", decals); jw.end_object() } }
     jw.key("decalMaps"); jw.begin_object(); jw.field_bool("enabled", decal_maps); jw.end_object()
@@ -3711,16 +3727,16 @@ pub fn WebScenePainter.report_json(mut sp: WebScenePainter, ui: WebUiSession, bo
 
     jw.key("upscaling")
     jw.begin_object()
-    jw.field_str("mode", sp.smooth.name())
-    jw.field_str("antiAliasing", sp.smooth.name())
+    jw.field_str("mode", q.anti_aliasing.name())
+    jw.field_str("antiAliasing", q.anti_aliasing.name())
     jw.field_bool("temporal", tsr_temporal)
     jw.key("internal"); jw.begin_array(); jw.u64(iw_u64); jw.u64(ih_u64); jw.end_array()
     jw.key("resolve"); jw.begin_array(); jw.u64(rw_u64); jw.u64(rh_u64); jw.end_array()
-    jw.field_f64("scale", sp.scale.to_f64())
-    jw.field_bool("active", sp.scale < 0.99f32)
+    jw.field_f64("scale", up.scale)
+    jw.field_bool("active", up.active)
     jw.field_bool("rcasEnabled", rcas_enabled)
-    jw.field_f64("rcasGain", if rcas_enabled { 0.25 } else { 0.0 })
-    jw.field_u64("jitterPhases", if tsr_temporal { if sp.scale < 0.99f32 { 16u64 } else { 8u64 } } else { 1u64 })
+    jw.field_f64("rcasGain", up.gain)
+    jw.field_u64("jitterPhases", up.phases.to_u64())
     jw.end_object()
 
     jw.key("postProcess")

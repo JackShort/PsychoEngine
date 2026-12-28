@@ -189,7 +189,7 @@ pub fn Lens.sight_beside(l: Lens, aside: pe_math.Vec2) -> Sight {
     let (inverse, middle) = inverse_clip_reverse_z(view, proj, aside, l.eye, l.near, l.far)
     let pixels = match l.tangents {
         .Some(sides) => l.height.to_f32() / (sides[3u64] - sides[2u64])
-        .None => l.height.to_f32() / (2.0f32 * std.f32.tan(angle * 0.5f32))
+        .None => l.height.to_f32() / (2.0f32 * pe_math.camera_tan(angle * 0.5f32))
     }
     let moved = pe_math.Mat4.from_cols(
         pe_math.Vec4.new(1.0f32, 0.0f32, 0.0f32, 0.0f32), pe_math.Vec4.new(0.0f32, 1.0f32, 0.0f32, 0.0f32),
@@ -319,4 +319,45 @@ fn next_frame(lens: Lens, sky: SkyLight, now: Conditions, of: Onward, last: Fram
 
 fn frame_word_at(f: FrameBlock, at: u64) -> u32 {
     f.bytes[at].to_u32() | f.bytes[at + 1u64].to_u32() << 8u32 | f.bytes[at + 2u64].to_u32() << 16u32 | f.bytes[at + 3u64].to_u32() << 24u32
+}
+
+/// Measurements from the same rows and quality flags consumed by the
+/// screen shader. Before the first draw only the requested scale is known.
+pub struct UpscaleReport {
+    pub scale: f64
+    pub active: bool
+    pub gain: f64
+    pub phases: u32
+}
+
+pub fn FrameBlock.upscaling(f: FrameBlock, quality: ShadingQuality, initial: Option<f32>) -> UpscaleReport {
+    let lens = f.row_at(OFF_FRAME_LENS)
+    let raw = initial ?? lens.w
+    let scale = if std.f32.is_finite(raw) { pe_math.f32_clamp(raw, 0.0f32, 2.0f32) } else { 1.0f32 }
+    let debug = frame_word_at(f, OFF_FRAME_SETTINGS + 8u64)
+    let gain = tsr_rcas_gain(scale, !quality.offline && quality.has(SHADE_TSR_RCAS), debug, f.row_at(OFF_FRAME_DISPLAY).w)
+    let jittered = quality.anti_aliasing.is_temporal() && (lens.y != 0.0f32 || lens.z != 0.0f32)
+    UpscaleReport {
+        scale: std.f64.round(scale.to_f64() * 1000.0) / 1000.0
+        active: !quality.offline && debug == 0u32 && scale < 0.99f32
+        gain: std.f64.round(gain.to_f64() * 1000.0) / 1000.0
+        phases: if jittered { tsr_jitter_phases(scale) } else { 1u32 }
+    }
+}
+
+test "upscaling reads the actual lens, debug mode, display curve and temporal jitter" {
+    let f = FrameBlock.new()
+    let q = ShadingQuality.new(false, false, ShadingOverrides {}, 540.0f32).with_anti_aliasing(.Tsr)
+    f.row(OFF_FRAME_LENS, pe_math.vec4(300.0f32, 0.0f32, 0.0f32, 1.0f32))
+    let native = f.upscaling(q, .None)
+    assert native.scale == 1.0 && !native.active && native.gain == 0.0 && native.phases == 1u32
+    f.row(OFF_FRAME_LENS, pe_math.vec4(300.0f32, 0.01f32, 0.0f32, 0.5f32))
+    let reduced = f.upscaling(q, .None)
+    assert reduced.active && reduced.gain == 0.55 && reduced.phases == 16u32
+    f.word(OFF_FRAME_SETTINGS + 8u64, 1u32)
+    let diagnostic = f.upscaling(q, .None)
+    assert !diagnostic.active && diagnostic.gain == 0.0
+    f.word(OFF_FRAME_SETTINGS + 8u64, 0u32)
+    f.row(OFF_FRAME_DISPLAY, pe_math.vec4(0.0f32, 0.0f32, 0.0f32, 1.0f32))
+    assert f.upscaling(q, .None).gain == 0.0
 }

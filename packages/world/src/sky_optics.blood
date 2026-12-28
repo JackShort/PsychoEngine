@@ -49,11 +49,11 @@ pub struct SkySpectrum {
 pub fn SkySpectrum.new(o: AtmosphereOptics) -> SkySpectrum {
     let q = pe_math.Vec3.splat(550.0f32).div(pe_math.Vec3.from_array(SKY_WAVELENGTHS_NM))
     let q2 = q.mul(q)
-    let q4 = q2.mul(q2)
+    let q4 = q2.mul(q).mul(q)
     SkySpectrum {
         molecular: q4.scale(0.0000132f32)
         aerosol: q.scale(o.aerosol_depth / o.aerosol_height_m)
-        ozone: pe_math.Vec3.new(0.007f32, 0.019f32, 0.001f32).scale(o.ozone / 15000.0f32)
+        ozone: pe_math.Vec3.new(0.007f32, 0.019f32, 0.001f32).scale(o.ozone).div(pe_math.Vec3.splat(15000.0f32))
     }
 }
 
@@ -178,7 +178,9 @@ pub fn Ephemeris.evaluate(o: AtmosphereOptics, w: Weather, eye_y: f32, seconds: 
     let lunar_visibility = sky_visible(o, altitude, moon.y)
     let daylight = sky_smooth(-0.24f32, -0.045f32, sun.y)
     let night_gain = 1.0f32 + (o.night_gain - 1.0f32) * (1.0f32 - daylight)
-    let solar_energy = pe_math.Vec3.from_array(o.solar_rgb).scale(w.sun_strength * 1.28f32)
+    // Round after each factor, as in climate/light.rs. Combining them
+    // changes the direct irradiance used by the temporal lighting passes.
+    let solar_energy = pe_math.Vec3.from_array(o.solar_rgb).scale(w.sun_strength).scale(1.28f32)
     let lunar_energy = pe_math.Vec3.from_array(o.moon_rgb).scale(o.moon_lux * phase * night_gain / SKY_LUX_PER_UNIT)
     let spectrum = SkySpectrum.new(o)
     let solar_tau = if solar_visibility > 0.0f32 {
@@ -231,4 +233,10 @@ pub fn sky_direct(direct: pe_math.Vec3, w: Weather) -> pe_math.Vec3 {
 @deterministic
 pub fn sky_ambient_gain(w: Weather) -> f32 {
     1.0f32 - 0.18f32 * w.rain - 0.11f32 * w.snow
+}
+
+test "daylight multiplies each colour in the Rust weather order" {
+    let source = Ephemeris.evaluate(AtmosphereOptics.default(), Weather.default(), 8.0f32, 0.0f32, 0.0f32)
+    assert source.solar_energy == pe_math.vec3(4.607999801635742f32, 4.515839576721191f32, 4.377599716186523f32)
+    assert source.direct == pe_math.vec3(3.704012870788574f32, 3.1943342685699463f32, 2.4870128631591797f32)
 }
