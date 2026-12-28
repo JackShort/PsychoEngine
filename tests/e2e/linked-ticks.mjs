@@ -102,6 +102,19 @@ async function exerciseWorker(pending,cpu){
     assert.deepEqual(JSON.parse(live.status()).script,JSON.parse(serial.status()).script)
     assert.deepEqual(JSON.parse(live.save()),JSON.parse(serial.save()))
   }
+  function timings(...expected){
+    const rows=live.timings()
+    assert.equal(rows.length,7*expected.length,'one CPU sample per committed tick')
+    for(const [i,tick] of expected.entries()){
+      const row=rows.subarray(i*7,i*7+7)
+      assert.equal(row[0],tick)
+      assert.ok(row[1]>0 && row.slice(1).every(value=>Number.isFinite(value)&&value>=0),
+        'invalid phase durations '+JSON.stringify([...row]))
+      assert.ok(Math.abs(row[1]-row[3]-row[4]-row[5]-row[6])<0.01)
+    }
+    assert.equal(live.timings().length,0,'a CPU row must drain once')
+    return rows
+  }
   async function ready(n){
     assert.equal(pending.can_predict(live),true)
     assert.equal(pending.start(live,n),true)
@@ -112,14 +125,19 @@ async function exerciseWorker(pending,cpu){
       await delay(2)
     }
     same()
+    timings()
   }
   try{
     for(const game of [live,serial])game.reset(924,0)
     await ready(4)
+    // Completed results can be held for many frames while the app is
+    // paused. No part of that interval belongs to simulation.
+    await delay(250)
     for(let tick=1;tick<=4;tick++){
       assert.equal(pending.advance_live(live,1),tick)
       serial.advance(1)
       same()
+      assert.ok(timings(tick)[1]<250,'mailbox wait counted as CPU time')
     }
     // Force rejection after the worker has run the guest. None of its
     // already-computed descendants may be applied to the changed timeline.
@@ -129,19 +147,29 @@ async function exerciseWorker(pending,cpu){
     serial.advance(1)
     same()
     assert.equal(pending.outstanding.length,0)
+    timings(5)
     await ready(3)
     assert.equal(pending.queue_live(live,JSON.stringify({}),0),9)
     assert.equal(pending.advance_live(live,3),8)
     serial.advance(3)
     assert.equal(serial.controls({}),9)
     same()
+    timings(6,7,8)
     await ready(2)
     for(const game of [live,serial])game.seek(3)
     assert.equal(pending.advance_live(live,1),4)
     serial.advance(1)
     same()
+    timings(4)
     pending.stop()
     for(const game of [live,serial])game.advance(6)
+    timings()
+    const restored=live.save()
+    for(const game of [live,serial])game.restore(restored)
+    await ready(2)
+    assert.equal(pending.advance(live,2),12)
+    serial.advance(2)
+    timings(11,12)
     same()
   }finally{pending.stop();serial.free();live.free()}
 }

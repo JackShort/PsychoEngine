@@ -35,6 +35,7 @@ pub struct Ahead<M, P> {
     /// The last tick queued in this batch.
     pub until: u32
     revision: u32
+    timing: bool
     /// Number of commands consumed by the shadow, including earlier rows.
     through: u64
     /// Input stamps for each queued tick, indexed from `head`.
@@ -143,6 +144,7 @@ pub fn Run.detached_ahead<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>) -> 
     let ahead = Ahead {
         until: r.state.tick
         revision: r.inputs.revision
+        timing: r.profile.timing
         through: r.inputs.after(r.state.tick)
         read: Vec.new<u64>()
         done: Vec.new<AheadDone<M, P>>()
@@ -197,10 +199,20 @@ priv fn Run.send_ahead<M: GameplayModule, P: PluginSet>(
     }
 }
 
+/// A speculative tick owns its measurements until the row is accepted.
+/// Begin on the worker. Time spent waiting in its queue is not simulation.
+priv fn Ahead.start_clock<M, P>(mut a: Ahead<M, P>) {
+    if !a.timing { return }
+    a.shadow_state.play.metrics = RuntimeMetrics.empty()
+    a.shadow_state.play.metrics.timing = true
+    a.shadow_state.play.metrics.stamp(0u64)
+}
+
 priv fn Ahead.prepare_one<M: GameplayModule, P: PluginSet>(
     mut ahead: Ahead<M, P>, move row: Vec<Command>, tracked: bool = true,
 ) -> AheadDone<M, P> {
     if ahead.stopped { return .Empty }
+    ahead.start_clock()
     let result = ahead.shadow_state.step(
         row.view_of(), mut ahead.shadow_module, mut ahead.shadow_plugins,
         mut ahead.shadow_walk, ahead.step_budget,
@@ -244,6 +256,7 @@ pub fn Ahead.calculate_with<M: GameplayModule, P: PluginSet>(
     if !a.follows(row) { return }
     a.until = row.tick
     a.through = row.through
+    a.start_clock()
     let (commands, result) = step(mut a.shadow_state, mut a.shadow_module, mut a.shadow_plugins,
         mut a.shadow_walk, std.mem.take(mut row.commands))
     if result is .Ok(_) && PluginSet.has_own_water(a.shadow_plugins) {
@@ -259,6 +272,7 @@ priv fn Ahead.finished<M: GameplayModule, P: PluginSet>(
     match move result {
         .Ok(st) => {
             if !(ahead.shadow_state.result is .None) { ahead.stopped = true }
+            if ahead.timing { ahead.shadow_state.play.metrics.stamp(5u64) }
             let previous = ahead.body_revision
             ahead.body_revision = ahead.shadow_state.play.physics.body_revision
             let compiled = GameplayModule.is_compiled_program(ahead.shadow_module)
@@ -282,22 +296,22 @@ priv fn Ahead.finished<M: GameplayModule, P: PluginSet>(
                 previous: poses is .Some(step) && step.packed is .Some(_)
                 materials: materials is .Some(_)
             }
-            .Ready {
-                commit: AheadCommit {
-                    state: ahead.shadow_state.checkpoint_copy(actors is .Some(_), false, reuse)
-                    materials: move materials
-                    previous_bodies: previous
-                    motion_tables
-                    poses: move poses
-                    actors: move actors
-                    module: ahead.shadow_module.clone_module()
-                    plugins: if consecutive { PluginSet.copy_for_next(ahead.shadow_plugins) }
-                        else { PluginSet.copy_for_checkpoint(ahead.shadow_plugins) }
-                    walk: move ground
-                    step: move st
-                    cmds: move row
-                }
+            let commit = AheadCommit {
+                state: ahead.shadow_state.checkpoint_copy(actors is .Some(_), false, reuse)
+                materials: move materials
+                previous_bodies: previous
+                motion_tables
+                poses: move poses
+                actors: move actors
+                module: ahead.shadow_module.clone_module()
+                plugins: if consecutive { PluginSet.copy_for_next(ahead.shadow_plugins) }
+                    else { PluginSet.copy_for_checkpoint(ahead.shadow_plugins) }
+                walk: move ground
+                step: move st
+                cmds: move row
             }
+            if ahead.timing { commit.state.play.metrics.stamp(6u64) }
+            .Ready { commit: move commit }
         }
         .Err(why) => {
             ahead.stopped = true
@@ -366,6 +380,7 @@ pub fn Run.publish_row<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>, move r
 priv fn Run.accept_prepared<M: GameplayModule, P: PluginSet>(
     mut r: Run<M, P>, tick: u32, move commit: AheadCommit<M, P>,
 ) -> bool {
+    if commit.state.play.metrics.timing { commit.state.play.metrics.resumed = profile_clock_ns() }
     // Validate every predecessor before withdrawing any owned live rows.
     if !PluginSet.shadow_tables_fit(commit.plugins, r.plugins) { return false }
     if !commit.walk.fits(r.walk) { return false }

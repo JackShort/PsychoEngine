@@ -86,6 +86,8 @@ pub struct RuntimeMetrics {
     pub enabled: bool
     pub timing: bool
     pub moments: [u64;7]
+    /// Local clock at publication, after a completed row left its mailbox.
+    resumed: u64 = 0u64
     pub rows: Vec<RuntimeCall>
     pub dropped: u64
 }
@@ -273,7 +275,11 @@ pub fn Run.instrument<M,P>(mut r: Run<M,P>, enabled: bool) { r.profile.enabled =
 
 pub fn RuntimeProfile.finish(mut p: RuntimeProfile,tick: u32,mut m: RuntimeMetrics) {
     if !m.enabled && !m.timing { return }
-    m.stamp(6u64)
+    if m.resumed != 0u64 {
+        // The worker and owner may have different monotonic epochs. Add
+        // only active time spent accepting the result, never the wait.
+        m.moments[6u64] += std.u64.saturating_sub(profile_clock_ns(), m.resumed)
+    } else { m.stamp(6u64) }
     let done = std.mem.replace(mut m,RuntimeMetrics.empty())
     if !p.streaming || (done.timing && p.ticks.len() < 384u64) {
         let phases = std.mem.replace(mut done.phases,Vec.new<RuntimePhase>())

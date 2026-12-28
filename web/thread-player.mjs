@@ -209,7 +209,14 @@ export class PendingTick {
     if (g.ended() || !pe_cpu_async() || !this._valid(g)) this.stop()
     if (g.ended() || !pe_cpu_async()) return false
     if (!this.job) {
-      this.job = this.e.pe_tick_begin(g._handle)
+      // Fork the same phase clock as advance_profiled. The detached
+      // batch keeps its setting while ordinary calls stay unobserved.
+      g._configureProfile(true)
+      try {
+        this.job = this.e.pe_tick_begin(g._handle)
+      } finally {
+        g._configureProfile(false)
+      }
       if (!this.job) return false
       this.game = g
       this.tick = g.tick()
