@@ -4,7 +4,7 @@ Open work on the engine: requests from the games, follow-ups from finished work,
 
 - **Taking an item.** Write who has it in its first line. Delete it when the change is on `main`.
 - **Adding an item.** Say what happens, how to see it, where it is in the code, and how to check a fix.
-- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-172. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
+- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-174. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
 - **Paths.** `forest/…` is in the game project (Stillwater and Dreadnaught), not in this repository. Its `work/` folder holds generated evidence that may exist on one machine only, so each item says how to see the problem again.
 - **Size.** Small is about one file, medium is one subsystem with tests, large needs a design first.
 
@@ -18,11 +18,17 @@ Items marked *optional* have a workaround or an accepted limit.
 
 ## Rendering
 
-### ER-171 · Codex (Heralds of Destruction) · Venom native export rejects the release player on macOS
+### ER-173 · Codex (Heralds of Destruction) · Goal options are lost between the Venom world and navigation
 
-On 0.2.0-venom (0f3e6abe4) build the linked player with `scripts/native_player.py --game-only` on Apple silicon, then call `export.native`. The receipt records six libraries but `packages/engine/src/export_desktop.blood` rejects lists longer than three before cooking. The filename validation already admits SDL3, SSL, Crypto and three Brotli libraries individually. Confirmed with a linked game receipt.
+On 0.2.0-venom through 48417a924 use the typed world navigation API for a squad with priority steering, with avoidance disabled and partial routes allowed. The lower-level goal supports both flags but the world adapter in `packages/world/src/walk_ground.blood` omits them, applying default avoidance and rejecting partial routes. Active routes also need a floating-origin shift through the adapter.
 
-Validate at most one approved library per family, retain safe filenames and digest checks. Exercise all six, duplicates and invalid names and run the exported player. No manifest edits as a workaround.
+Forward both flags with current defaults and the shift operation. Exercise a route with both overrides, default paths and restored state. The optional mobile Units adapter requires these controls. The Capital static posts do not use that adapter.
+
+### ER-172 · Codex (Heralds of Destruction) · Venom player and editor require a Rust GPU command processor
+
+The 0.2.0-venom builds through 48417a924 invoke Cargo through `scripts/wgpu.sh` for the command processor and shader compiler in `ffi/wgpu/native`. `scripts/native.sh` and `scripts/build.sh` cannot build a standalone Venom toolchain without it. The player interprets render commands outside Venom. The editor also consumes a Naga-specific serialization to obtain diagnostics and shader costs. This conflicts with the requirement for a fully independent native toolchain.
+
+Implement the command processor in Venom on top of a platform graphics API, keep GPU object lifetimes explicit, and replace the Naga-specific authoring boundary with native validation and reflection. A WebGPU C driver probe reached Metal on Apple M3 Max. It establishes device availability only. Validate both runtime and authoring, all required formats and features, existing diagnostics, actual game output and frame costs before claiming independence.
 
 ### ER-170 · Codex (Heralds of Destruction) · Venom strips disconnected geometry at distance
 
@@ -36,17 +42,6 @@ On 0.2.0-venom 0f3e6abe4, import a streamed FLAC, bind a cue and load it via `Co
 
 Heralds owns native streamed block decoding and graph binding, explicit errors and browser mixer binding. Check actual decoded frames, seek/loop behavior, all project graphs, unsupported input, and native and browser playback. Use the engine's FLAC index and reader in Venom.
 
-### ER-168 · Codex (Heralds of Destruction) · Independent cameras reuse the same particle history
-
-In 0.2.0-venom through 0f3e6abe4, view a stationary thermal volume through two simultaneous cameras, one inside it and the other looking away. After eight stable frames on Metal the dark view takes the bright view's colors. `packages/render/src/{particle_layer,seat_views,painter,scene_particles}.blood` share the particle layer across eyes and restore composited color as temporal history.
-
-Heralds has a local per-seat separation with lazy allocation and release on resize and split exit. The isolated fix passed split, unequal, resized and single-camera return cases in native Metal and Chrome WebGPU. Repeat `ffi/wgpu/gas_seat_tests.blood` and check both graphics tiers after integration. No game workaround.
-
-### ER-167 · Codex (Heralds of Destruction) · Venom scene rays scan every body for repeated queries
-
-At 31975820d, run a native game that calls `Frame.ray_first` repeatedly with a populated static scene. In The Capital each call follows `SceneCasts.ask` to `Physics.query` with an empty query index, visiting 1,041 bodies and rebuilding their bounds for every sweep. The reference reuses a `FrameQueries` index after six queries with at least 32 bodies. The full Venom native simulation at 1,000 units reached p95 17.95 ms before graphics.
-
-The Heralds integration is restoring per-frame index reuse in `packages/world/src/scene_queries.blood` and its adapters, with no change to the simulation or query count. Test nearest, ordered and missed hits, invalidate after physics changes and compare a seeded 1,920-tick run against linear queries and Rust. Measure CPU and rendered frames separately.
 ### ER-165 · Codex (Heralds of Destruction) · Venom drops high surface slots, streamed audio and high-output lights
 
 In the 0.2.0-venom authoring CLI from d1d6e8e78 and the player port through 0472b4101, import a surface ZIP with slot 158 or a FLAC with stream enabled and codec flac. The surface fails slot validation despite the 2016-layer art limit. The sound fails with a missing CodecsRaw path. In a recorded world, set a fire light to 3,000,000 lumens. The first tick fails on a Venom-only million-lumen ceiling. The corresponding Rust game has all three.
