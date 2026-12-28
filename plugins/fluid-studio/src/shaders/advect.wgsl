@@ -18,7 +18,7 @@ fn speed_of(i:u32,a:u32)->f32{return select(flow[i][a],step.wind[a],i<512u);}
 fn along(b:u32,p:vec3f,a:u32)->f32{
  let q=p-select(vec3f(.5),vec3f(0.),vec3u(0u,1u,2u)==vec3u(a));
  let c=corner(q);var sum=0.;
- for(var k=0;k<8;k++){sum+=weight(c.f,k)*speed_of(cell(b,c.base+offset(k)),a);}
+ for(var k=0;k<8;k++){sum=fma(weight(c.f,k),speed_of(cell(b,c.base+offset(k)),a),sum);}
  return sum;
 }
 fn speed(b:u32,p:vec3f)->vec3f{return vec3f(along(b,p,0u),along(b,p,1u),along(b,p,2u));}
@@ -54,7 +54,7 @@ fn gas_at(b:u32,p:vec3f,back:bool)->Mix{
   if kinds[i]>=SOLID{continue;}
   var v:vec4f;
   if back{v=there[i];}else{v=from_[i];}
-  let w=weight(c.f,k);sum+=w*v;all_of+=w;
+  let w=weight(c.f,k);sum=fma(vec4f(w),v,sum);all_of+=w;
   low=min(low,v);high=max(high,v);
  }
  if all_of<1e-4{return Mix(vec4f(0.),vec4f(0.),vec4f(0.));}
@@ -115,7 +115,7 @@ fn flow_at(b:u32,p:vec3f,a:u32,back:bool)->vec3f{
   let i=cell(b,c.base+offset(k));
   var v=step.wind[a];
   if i>=512u{if back{v=there[i][a];}else{v=from_[i][a];}}
-  sum+=weight(c.f,k)*v;low=min(low,v);high=max(high,v);
+  sum=fma(weight(c.f,k),v,sum);low=min(low,v);high=max(high,v);
  }
  return vec3f(sum,low,high);
 }
@@ -137,11 +137,13 @@ fn calm(b:u32,c:vec3i)->vec4f{
  let m=from_[cell(b,c)].xyz;var sum=vec3f(0.);
  for(var a=0u;a<3u;a++){
   let e=AXES[a];
-  let one=wind_or(cell(b,c-e))+wind_or(cell(b,c+e));let two=wind_or(cell(b,c-2*e))+wind_or(cell(b,c+2*e));
-  var d=6.*m-4.*one+two;
+  let one=wind_or(cell(b,c-e))+wind_or(cell(b,c+e));
+  let left=wind_or(cell(b,c-2*e));let right=wind_or(cell(b,c+2*e));
+  // Fourth difference in the order used by the reference solver.
+  var d=fma(vec3f(6.),m,left-4.*one)+right;
   // Along its own axis the pressure takes care of a speed.
   d[a]=0.;
-  sum+=d;
+  sum+=cell_terms(d);
  }
  return vec4f(CALM/16.*sum,0.);
 }
@@ -178,7 +180,7 @@ fn wind_or(i:u32)->vec3f{return select(from_[i].xyz,step.wind.xyz,i<512u);}
   let j=cell(b,k.base+offset(n));
   if kinds[j]>=SOLID{continue;}
   let g=gas[j];let w=weight(k.f,n)*(1e-4+g.x+g.z+g.w);
-  one+=w*from_[j].xyz;two+=w*there[j].xyz;all_of+=w;
+  one=fma(vec3f(w),from_[j].xyz,one);two=fma(vec3f(w),there[j].xyz,two);all_of+=w;
  }
  let way=(p-q)*step.h;let all_=max(all_of,1e-9);
  to[i]=vec4f(step.clear.y*(one/all_+way),0.);also[i]=vec4f(step.clear.z*(two/all_+way),0.);

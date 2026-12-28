@@ -22,7 +22,7 @@ fn swelling(b:u32,c:vec3i)->f32{
   // No pressure slows the air outside, so a draught there would feed itself.
   // What is drawn in comes from air that only moves with the wind.
   if kinds[i]==AIR&&kinds[j]==AIR{v[a]=step.wind[a];}
-  else{v[a]-=p-pressure[j];}
+  else{v[a]-=cell_term(p-pressure[j]);}
  }
  flow[i]=v;
 }
