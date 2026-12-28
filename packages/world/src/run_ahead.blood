@@ -186,10 +186,45 @@ priv fn Ahead.prepare_one<M: GameplayModule, P: PluginSet>(
     mut ahead: Ahead<M, P>, move row: Vec<Command>,
 ) -> AheadDone<M, P> {
     if ahead.stopped { return .Empty }
-    match ahead.shadow_state.step(
+    let result = ahead.shadow_state.step(
         row.view_of(), mut ahead.shadow_module, mut ahead.shadow_plugins,
         mut ahead.shadow_walk, ahead.step_budget,
-    ) {
+    )
+    ahead.finished(move row, move result)
+}
+
+/// A dynamically linked script stays on its owning thread. It can prepare
+/// the next detached world there before physical simulation, progress, and
+/// event recording move to a worker. Only the detached state is changed.
+pub fn Ahead.stage<M: GameplayModule, P: PluginSet>(
+    mut a: Ahead<M, P>, mut row: AheadRow<M, P>,
+    prepare: |mut SimState, mut M, mut P, mut WalkGround, move Vec<Command>| -> Vec<Command> from {},
+) {
+    if a.stopped || a.until + 1u32 != row.tick { return }
+    row.commands = prepare(mut a.shadow_state, mut a.shadow_module, mut a.shadow_plugins, mut a.shadow_walk,
+        std.mem.take(mut row.commands))
+}
+
+/// Finish a detached simulation after its linked guest has issued commands.
+/// Publication and command invalidation are shared with ordinary modules.
+pub fn Ahead.calculate_with<M: GameplayModule, P: PluginSet>(
+    mut a: Ahead<M, P>, mut row: AheadRow<M, P>,
+    step: |mut SimState, mut M, mut P, mut WalkGround, move Vec<Command>| -> (Vec<Command>, Result<SimStep, str>) from {},
+) {
+    if a.stopped || a.until + 1u32 != row.tick { return }
+    a.until = row.tick
+    let (commands, result) = step(mut a.shadow_state, mut a.shadow_module, mut a.shadow_plugins,
+        mut a.shadow_walk, std.mem.take(mut row.commands))
+    if result is .Ok(_) && PluginSet.has_own_water(a.shadow_plugins) {
+        a.shadow_state.play.water_records = PluginSet.surface_records(a.shadow_plugins)
+    }
+    row.outcome = a.finished(move commands, move result)
+}
+
+priv fn Ahead.finished<M: GameplayModule, P: PluginSet>(
+    mut ahead: Ahead<M, P>, move row: Vec<Command>, move result: Result<SimStep, str>
+) -> AheadDone<M, P> {
+    match move result {
         .Ok(st) => {
             if !(ahead.shadow_state.result is .None) { ahead.stopped = true }
             .Ready {
@@ -220,8 +255,13 @@ pub struct AheadRow<M, P> {
     outcome: AheadDone<M, P>
 }
 
+/// Whether another tick can be queued without a new worker snapshot.
+pub fn Run.can_queue_tick<M: GameplayModule, P: PluginSet>(r: Run<M, P>, tick: u32) -> bool {
+    tick > r.state.tick && tick <= r.state.limit && !r.more_than_steps() && !r.has_progress_to_hand()
+}
+
 pub fn Run.ahead_row<M: GameplayModule, P: PluginSet>(r: Run<M, P>, tick: u32) -> Option<AheadRow<M, P>> {
-    if tick <= r.state.tick || tick > r.state.limit || r.more_than_steps() || r.has_progress_to_hand() { return .None }
+    if !r.can_queue_tick(tick) { return .None }
     let commands = r.inputs.at_tick(tick)
     .Some(AheadRow { tick, count: commands.len(), commands: move commands, outcome: .Empty })
 }

@@ -49,10 +49,7 @@ fn sounds_of_game(p: world.Project) -> sound.SoundPlan {
 /// Extracts listener ear, music `tension` (`0..1`), and cutscene bus `gains` (`[music, ambient,
 /// effects, dialogue, ui, master]`, clamped `0..4`) directly from a live `world.Arcade`.
 pub fn heard_from_arcade(a: world.Arcade) -> sound.SoundScene {
-    let wide = |v: [f32; 3]| -> [f64; 3] { [v[0u64].to_f64(), v[1u64].to_f64(), v[2u64].to_f64()] }
-    let ear = sound.Ear.new(wide(a.camera.eye), wide(a.camera.target))
-    ear.roll = a.camera.roll.to_f64()
-    if a.camera.up is .Some(axis) { ear.up = .Some(wide(axis)) }
+    let ear = listener_ear(a.camera, sound_origin(a))
     let scene = sound.SoundScene.new()
     scene.ear = .Some(ear)
 
@@ -169,8 +166,10 @@ fn PlayedGame.begin(mut p: PlayedGame, mut speaker: SoundOutput) needs { pe.ffi.
 /// Lets the last tick be heard. The sounds that the game has started by name come first: those that are
 /// not told before a tick end with it.
 priv fn PlayedGame.sound_tick(p: PlayedGame, mut speaker: SoundOutput, news: [sound.SoundNews], jumped: bool) needs { pe.ffi.sdl3.Sdl3Raw } {
-    if p.game.arcade() is .Some(a) { speaker.set_named(named_sounds(a.named_sounds)) }
-    speaker.tick(p.game.tick(), heard_from(p.game), news, jumped)
+    if p.game.arcade() is .Some(a) { speaker.set_named(listener_cursors(a)) }
+    let scene = heard_from(p.game)
+    if p.game.arcade() is .Some(a) { scene.listener_cut = a.listener_jumps(p.game.tick()) }
+    speaker.tick(p.game.tick(), scene, news, jumped)
 }
 
 priv fn PlayedGame.tell_phase(mut p: PlayedGame, mut speaker: SoundOutput) needs { pe.ffi.sdl3.Sdl3Raw } {
@@ -1207,6 +1206,8 @@ pub struct DesktopCompiledBridge {
     pub module: world.CompiledProgramModule<pe_script.GameLibrary>
     pub initial_save: str
     pub last_save: str
+    // A published worker checkpoint may be newer than this thread’s guest.
+    pub refresh_before_step: bool = false
 }
 
 pub fn DesktopCompiledBridge.open(
@@ -1262,73 +1263,104 @@ priv fn step_desktop_compiled_tick(
     if run.state.result is .Some(_) { return .Err("match_finished") }
     if run.simulation != cb.simulation { return .Err("The loaded program does not match the active recording") }
     let next = run.state.tick + 1u32
+    run.hand_voters()?
     let commands = run.inputs.at_tick(next)
-    let rollback = run.state.play.clone_but_poses()
-    let old_state = run.module.snapshot_state_json()
     let checkpoint = desktop_guest_save(run.state.play)
     if checkpoint.is_empty() { checkpoint=run.guest_opening(cb.initial_save)? }
-    if !checkpoint.is_empty() && checkpoint!=cb.last_save {
+    if !checkpoint.is_empty() && (cb.refresh_before_step || checkpoint!=cb.last_save) {
         if cb.module.restore_state_json(checkpoint) is .Err(err) { return .Err(err.message()) }
         cb.last_save=checkpoint
+        cb.refresh_before_step=false
     }
+    match prepare_desktop_guest_tick(mut run.state, mut run.module, mut run.plugins, mut run.walk,
+        commands.view_of(), mut cb) {
+        .Ok(step) => run.publish_guest_tick(commands.view_of(), move step)
+        .Err(why) => { run.paused_error = .Some(why.clone()); .Err(move why) }
+    }
+}
+
+struct DesktopGuestBegin {
+    tick: world.GuestTick
+    end: Option<world.MatchEnd>
+    ran: bool
+}
+
+fn begin_desktop_guest(
+    mut state: world.SimState, mut script: world.VenomScriptModule,
+    mut plugins: pe_stock.DesktopPluginSet, commands: [world.Command],
+    mut cb: DesktopCompiledBridge,
+) -> Result<DesktopGuestBegin,str> {
+    let next = state.tick + 1u32
     // Keep the recording checkpoint out of plugin replies visible to code.
-    for i in 0u64..run.state.play.plugin_answers.len() {
-        let answer = run.state.play.plugin_answers[i]
+    for i in 0u64..state.play.plugin_answers.len() {
+        let answer = state.play.plugin_answers[i]
         if answer.owner==DESKTOP_COMPILED_OWNER && answer.key==DESKTOP_COMPILED_KEY {
-            let _ = try run.state.play.plugin_answers.remove(i)
+            let _ = try state.play.plugin_answers.remove(i)
             break
         }
     }
-    let staged = world.PluginSet.copy_without_tables(run.plugins)
-    world.PluginSet.move_tables(mut staged,mut run.plugins)
-    world.PluginSet.swap_walk(mut staged,mut run.walk)
+    let frame = state.begin_linked_guest_tick(mut plugins, commands)?
     let finish: Option<world.MatchEnd> = .None
-    let ran = false
-    let stepped: Result<world.SimStep,str> = match run.state.begin_linked_guest_tick(mut staged, commands.view_of()) {
-        .Err(why) => .Err(move why)
-        .Ok(frame) => {
-            let result: Result<(),str> = .Ok(())
-            if !run.state.play.runtime.frozen("scripts") {
-                result = cb.module.step_with_plugins<pe_script.GameLibrary,pe_stock.DesktopPluginSet>(
-                    mut run.state.play,mut staged,next,run.state.player,run.state.seed,mut frame.events,mut finish)
-                if result is .Ok(_) {
-                    ran = true
-                    match cb.module.saved_world_state() {
-                        .Err(why) => result = .Err(move why)
-                        .Ok(state) => {
-                            if run.module.restore_state_json(state) is .Err(err) { result=.Err(err.message()) }
-                        }
-                    }
+    let ran = !state.play.runtime.frozen("scripts")
+    if ran {
+        cb.module.step_with_plugins<pe_script.GameLibrary,pe_stock.DesktopPluginSet>(
+            mut state.play,mut plugins,next,state.player,state.seed,mut frame.events,mut finish)?
+        match cb.module.saved_world_state() {
+            .Err(why) => { cb.module.rollback_compiled_program(); return .Err(move why) }
+            .Ok(state) => {
+                if script.restore_state_json(state) is .Err(err) {
+                    cb.module.rollback_compiled_program()
+                    return .Err(err.message())
                 }
-            }
-            match move result {
-                .Err(why) => .Err(move why)
-                .Ok(_) => run.state.finish_guest_tick(mut staged,move frame)
             }
         }
     }
-    world.PluginSet.swap_walk(mut staged,mut run.walk)
+    .Ok(DesktopGuestBegin { tick: move frame, end: move finish, ran })
+}
+
+/// The guest and the plugin transaction are identical on both simulation
+/// paths. Only the main thread publishes accepted ticks and records events.
+fn prepare_desktop_guest_tick(
+    mut state: world.SimState, mut script: world.VenomScriptModule,
+    mut plugins: pe_stock.DesktopPluginSet, mut walk: world.WalkGround,
+    commands: [world.Command], mut cb: DesktopCompiledBridge,
+) -> Result<world.SimStep,str> {
+    let rollback = state.play.clone_but_poses()
+    let old_state = script.snapshot_state_json()
+    let staged = world.PluginSet.copy_without_tables(plugins)
+    world.PluginSet.move_tables(mut staged,mut plugins)
+    world.PluginSet.swap_walk(mut staged,mut walk)
+    let finish: Option<world.MatchEnd> = .None
+    let ran = false
+    let stepped: Result<world.SimStep,str> = match begin_desktop_guest(mut state, mut script, mut staged, commands, mut cb) {
+        .Err(why) => .Err(move why)
+        .Ok(frame) => {
+            ran = frame.ran
+            finish = move frame.end
+            state.finish_guest_tick(mut staged,move frame.tick)
+        }
+    }
+    world.PluginSet.swap_walk(mut staged,mut walk)
     match move stepped {
         .Err(why) => {
             if ran { cb.module.rollback_compiled_program() }
-            let _ = run.module.restore_state_json(old_state)
-            run.state.play.poses.roll_back()
-            std.mem.swap(mut rollback.poses,mut run.state.play.poses)
-            std.mem.swap(mut rollback.sound_sources,mut run.state.play.sound_sources)
-            run.state.play = move rollback
-            world.PluginSet.move_tables(mut run.plugins,mut staged)
-            run.paused_error = .Some(why.clone())
+            let _ = script.restore_state_json(old_state)
+            state.play.poses.roll_back()
+            std.mem.swap(mut rollback.poses,mut state.play.poses)
+            std.mem.swap(mut rollback.sound_sources,mut state.play.sound_sources)
+            state.play = move rollback
+            world.PluginSet.move_tables(mut plugins,mut staged)
             .Err(move why)
         }
         .Ok(step) => {
-            run.plugins=move staged
+            plugins=move staged
             if ran {
                 cb.module.commit_compiled_program()
                 cb.last_save=cb.module.saved_state()
             }
-            put_desktop_compiled_save(mut run.state.play,cb.last_save)
-            if finish is .Some(ended) { run.state.result=.Some(move ended) }
-            run.publish_guest_tick(commands.view_of(),move step)
+            put_desktop_compiled_save(mut state.play,cb.last_save)
+            if finish is .Some(ended) { state.result=.Some(move ended) }
+            .Ok(move step)
         }
     }
 }
@@ -1407,6 +1439,7 @@ priv fn persistence_json_kept(slot: str, tick: u64, place: Option<SavePlace>, re
 /// - `PlayerSettings` + `PlayerUi` (HUD, Pause Menu, Settings, TextEntry, Clipboard, Accessibility)
 /// - `GpuRecovery` (3-losses-within-60-seconds circuit breaker).
 pub struct PlaySession {
+    ticks: DesktopTicks = DesktopTicks {}
     description: str = ""
     changed_preferences: bool = false
     caption: std.json.Value = .Null
@@ -1701,7 +1734,7 @@ pub fn PlaySession.begin_sound(mut s: PlaySession, mut speaker: SoundOutput) nee
     let .Some(r) = s.run else { return }
     speaker.set_seed(r.state.seed)
     let _ = s.log.news(r.events.view_of())
-    speaker.set_named(named_sounds(r.state.play.named_sounds))
+    speaker.set_named(listener_cursors(r.state.play))
     speaker.tick(r.state.tick, heard_from_arcade(r.state.play), [], true)
     let now = s.phase_now()
     s.phase = now
@@ -1855,25 +1888,14 @@ priv fn measure_audio_occlusion(
     (std.f32.clamp(gain, 0.0f32, 1.0f32), std.f32.clamp(cutoff, sound.AUDIO_AIR_FLOOR_HZ, sound.AUDIO_OPEN_HZ))
 }
 
-/// Immediately flushes queued `Conductor.orders` into `SoundOutput`'s local or threaded mixer.
-priv fn flush_speaker_orders(mut speaker: SoundOutput) needs { pe.ffi.sdl3.Sdl3Raw } {
-    if speaker.conductor.orders.is_empty() { return }
-    if !speaker.here.is_empty() {
-        let _ = speaker.here[0u64].mixer.obey(mut speaker.conductor.orders)
-        return
-    }
-    let orders = std.mem.replace(mut speaker.conductor.orders, sound.Orders.new())
-    if speaker.thread is .None { return }
-    std.sync.Shared.with_mutex(speaker.letters, { mut box => box.orders.push(std.mem.replace(mut orders, sound.Orders.new())) })
-    speaker.ring.wake()
-}
-
 /// Probes static/dynamic physics colliders along the sightline for all newly started spatial clips
 /// and active continuous spatial voices, sending `StreamOp.Obstruct` before the next mix block.
-priv fn probe_audio_occlusion(arcade: world.Arcade, ear: sound.Ear, mut speaker: SoundOutput) needs { pe.ffi.sdl3.Sdl3Raw } {
+fn probe_audio_occlusion(arcade: world.Arcade, ear: sound.Ear, mut speaker: SoundOutput) {
     if !speaker.conductor.plan.graph_mix.occlusion_enabled { return }
     let tr = speaker.conductor.plan.graph_mix.occlusion_transmission
     let lp = speaker.conductor.plan.graph_mix.occlusion_lowpass
+    let origin = sound_origin(arcade)
+    let listener = probe_position(ear.eye,origin)
     let targets = Vec.new<(str, [f64; 3])>()
     for i in 0u64..speaker.conductor.placed_starts.len() {
         let (id, pos) = speaker.conductor.placed_starts[i]
@@ -1888,10 +1910,9 @@ priv fn probe_audio_occlusion(arcade: world.Arcade, ear: sound.Ear, mut speaker:
     if targets.is_empty() { return }
     for i in 0u64..targets.len() {
         let (id, pos) = targets[i]
-        let (gain, cutoff) = measure_audio_occlusion(arcade.physics, arcade.terrain, ear.eye, pos, tr, lp)
+        let (gain, cutoff) = measure_audio_occlusion(arcade.physics, arcade.terrain, listener, probe_position(pos,origin), tr, lp)
         speaker.conductor.obstruct(id, gain, cutoff)
     }
-    flush_speaker_orders(mut speaker)
 }
 
 /// Steps all due ticks for one frame turn, feeding controls into `world.Run`, audio news/tension/gains
@@ -1905,14 +1926,46 @@ pub fn PlaySession.step_turn(
     mut speaker: SoundOutput,
     now_ns: u64,
 ) -> u32 needs { std.sys.Fs, pe.ffi.sdl3.Sdl3Raw } {
-    devices.advance_rumble(passed_ns.to_f64()/1_000_000.0f64)
-    let due: u32 = if s.is_playing() {
-        let elapsed = std.num.min<u64>(passed_ns, PLAY_MOST_PASSED_NS) * PLAY_TICKS_PER_SEC
-        s.carry += if s.speed==1.0f64 { elapsed } else { std.f64.round(elapsed.to_f64()*s.speed).to_u64() }
-        let ticks = s.carry / PLAY_SECOND_NS
-        s.carry -= ticks * PLAY_SECOND_NS
-        ticks.to_u32()
-    } else { 0u32 }
+    s.step_with_worker(passed_ns, mut devices, locked, mut speaker, now_ns, .None)
+}
+
+priv fn PlaySession.offer_tick(
+    mut s: PlaySession, mut run: world.Run<world.VenomScriptModule, pe_stock.DesktopPluginSet>,
+    devices: DeviceInput, offer: world.InputOffer, voters: [u32], multi_seat: bool, after: u32, first: bool,
+) {
+    let sig = session_held_sig(offer, first, voters)
+    let seq_active = run.state.play.runtime.sequences.is_active()
+    let pulse = first && devices.menu.pending()
+    if s.mode!="replay" && (pulse || sig != s.told || (multi_seat && seq_active)) {
+        s.next_input_id += 1u64
+        let levels = session_input_json_with_voters(offer, first, voters, multi_seat)
+        let inp_json = if pulse { devices.menu.with_levels(levels, offer.once) } else { move levels }
+        if run.control_after(after, inp_json) is .Err(why) { s.fault = why.clone() }
+        if s.fault.is_empty() { s.told = if pulse { "ui pulse" } else { move sig } }
+    }
+}
+
+fn PlaySession.step_with_worker(
+    mut s: PlaySession,
+    passed_ns: u64,
+    mut devices: DeviceInput,
+    locked: bool,
+    mut speaker: SoundOutput,
+    now_ns: u64,
+    worker: Option<view DesktopTickWorker>,
+) -> u32 needs { std.sys.Fs, pe.ffi.sdl3.Sdl3Raw } {
+    if !s.ticks.active && worker is .Some(pipe) { pipe.cancel() }
+    devices.advance_rumble(passed_ns.to_f64() / 1_000_000.0f64)
+    let moving = s.is_playing() && s.speed > 0.0f64
+    let duration = std.num.min<u64>(passed_ns, PLAY_MOST_PASSED_NS)
+    let elapsed = if moving {
+        let raw = duration * PLAY_TICKS_PER_SEC
+        if s.speed == 1.0f64 { raw } else { std.f64.round(raw.to_f64() * s.speed).to_u64() }
+    } else { 0u64 }
+    s.carry += elapsed
+    s.ticks.here = 0u32
+    s.ticks.beside = 0u32
+    let first_tick: Option<u32> = .None
 
     let offer = if s.is_playing() && s.mode!="replay" {
         devices.offer(true, s.ui.is_menu_open(), locked)
@@ -1924,52 +1977,87 @@ pub fn PlaySession.step_turn(
 
     let played: u32 = 0u32
     let .Some(run) = s.run.take() else { return 0u32 }
-    let events_before=run.events.len()
-    while played < due && s.fault.is_empty() && (run.state.result is .None) {
-        if s.mode=="replay" && run.state.tick>=s.replay_until { break }
-        let first = played == 0u32
-        let sig = session_held_sig(offer, first, voters.view_of())
+    let events_before = run.events.len()
+    let levels = run.state.play.runtime.levels is .Some(_)
+    let room = s.ticks.most(duration.to_f64() * 0.000001f64)
+    let most = if levels { std.f64.clamp(30.0f64 * s.speed, 30.0f64, 240.0f64).to_u32() } else { room }
+    let due = if moving { (s.carry / PLAY_SECOND_NS).to_u32() } else { 0u32 }
+    let last = if s.mode == "replay" { std.num.min(run.state.limit, s.replay_until) } else { run.state.limit }
+    let began = std.perf.now_ns()
+    while played < due && s.fault.is_empty() && run.state.result is .None && run.state.tick < last {
         let before = run.state.tick
-        let seq_active = run.state.play.runtime.sequences.is_active()
-        let pulse = first && devices.menu.pending()
-        if s.mode!="replay" && (pulse || sig != s.told || (multi_seat && seq_active)) {
-            let input_id = "axes-${s.next_input_id}"
-            s.next_input_id += 1u64
-            let levels = session_input_json_with_voters(offer, first, voters.view_of(), multi_seat)
-            let inp_json = if pulse { devices.menu.with_levels(levels, offer.once) } else { move levels }
-            let cmd = world.Command.input(input_id, 0u32, run.state.player, inp_json)
-            if run.issue(move cmd) is .Err(why) { s.fault = why.clone() }
-            if s.fault.is_empty() { s.told = if pulse { "ui pulse" } else { move sig } }
-        }
-        if s.fault.is_empty() {
-            if !s.compiled.is_empty() {
-                if step_desktop_compiled_tick(mut run,mut s.compiled[0u64]) is .Err(why) { s.fault=why.clone() }
-                else if run.simulation!=s.compiled[0u64].simulation {
-                    match replay_guest(s.compiled.view_of(),s.old_guests.view_of(),run) {
-                        .Ok(next) => { s.archive_guest(); s.compiled.push(move next) }
-                        .Err(why) => s.fault=why
-                    }
-                }
-            } else {
-                if run.step() is .Err(why) { s.fault = why.clone() }
+        let accepted = false
+        if worker is .Some(pipe) && !s.ticks.pending.is_empty() {
+            match s.ticks.take(pipe, mut run, played == 0u32) {
+                .Ok(done) => accepted = done
+                .Err(why) => { s.fault = why; s.ticks.forget(); break }
+            }
+            if accepted && !s.compiled.is_empty() {
+                s.compiled[0u64].last_save = desktop_guest_save(run.state.play)
+                s.compiled[0u64].refresh_before_step = true
             }
         }
+        if !accepted {
+            // Once the picture has a committed tick, leave unfinished work
+            // beside the next picture. A late input starts a new batch.
+            if s.ticks.beside > 0u32 || played >= most { break }
+            if s.ticks.active { s.ticks.forget() }
+            s.offer_tick(mut run, devices, offer, voters.view_of(), multi_seat, before, first_tick is .None)
+            if first_tick is .None { first_tick = .Some(before + 1u32) }
+            let start = std.perf.now_ns()
+            if s.fault.is_empty() {
+                if !s.compiled.is_empty() {
+                    if step_desktop_compiled_tick(mut run,mut s.compiled[0u64]) is .Err(why) { s.fault=why.clone() }
+                    else if run.simulation!=s.compiled[0u64].simulation {
+                        match replay_guest(s.compiled.view_of(),s.old_guests.view_of(),run) {
+                            .Ok(next) => { s.archive_guest(); s.compiled.push(move next) }
+                            .Err(why) => s.fault=why
+                        }
+                    }
+                } else {
+                    if run.step() is .Err(why) { s.fault = why.clone() }
+                }
+            }
+            if run.state.tick > before {
+                s.ticks.here += 1u32
+                s.ticks.measure(std.perf.now_ns() - start)
+            }
+        }
+        if run.state.tick > before { s.carry -= PLAY_SECOND_NS }
         if run.state.tick <= before { break }
         played += 1u32
         s.played_any = true
         let news = s.log.news(run.events.view_of())
         let scene_audio = heard_from_arcade(run.state.play)
+        scene_audio.listener_cut = run.state.play.listener_jumps(run.state.tick)
         if s.listener_lens() is .Some(viewpoint) && (s.view_camera is .Some(_) || (run.state.play.camera.arm is .Some(_) && !run.state.play.camera.cut)) {
-            let wide = |v: [f32; 3]| -> [f64; 3] { [v[0u64].to_f64(), v[1u64].to_f64(), v[2u64].to_f64()] }
-            let ear = sound.Ear.new(wide(viewpoint.eye), wide(viewpoint.target))
-            if viewpoint.up is .Some(axis) { ear.up = .Some(wide(axis)) }
-            ear.roll = viewpoint.roll.to_f64()
-            scene_audio.ear = .Some(ear)
+            scene_audio.ear = .Some(listener_ear(viewpoint,sound_origin(run.state.play)))
+            if s.view_camera is .Some(_) { scene_audio.listener_cut = viewpoint.cut }
         }
-        speaker.set_named(named_sounds(run.state.play.named_sounds))
-        speaker.tick(run.state.tick, scene_audio, news.view_of(), false)
-        if scene_audio.ear is .Some(ear) {
-            probe_audio_occlusion(run.state.play, ear, mut speaker)
+        speaker.set_named(listener_cursors(run.state.play))
+        speaker.tick_world(run.state.tick, scene_audio, news.view_of(), run.state.play)
+    }
+    if moving {
+        s.ticks.waited_ms = (std.perf.now_ns() - began).to_f64() * 0.000001f64
+        if !levels { s.carry = std.num.min(s.carry, elapsed + 3u64 * PLAY_SECOND_NS) }
+        if !levels && worker is .Some(pipe) && s.fault.is_empty() && run.state.result is .None {
+            let wanted = wanted_ticks(s.carry, elapsed, room).to_u64()
+            while s.ticks.pending.len() < wanted {
+                if !s.ticks.guests.is_empty() && !s.ticks.pending.is_empty() { break }
+                let begun = s.ticks.begun(run.state.tick)
+                if begun >= last { break }
+                if s.ticks.active && !run.can_queue_tick(begun + 1u32) {
+                    if !s.ticks.pending.is_empty() { break }
+                    s.ticks.forget()
+                }
+                if !s.ticks.active && !s.ticks.start(pipe, mut run, s.compiled.view_of()) { break }
+                s.offer_tick(mut run, devices, offer, voters.view_of(), multi_seat, begun, first_tick is .None)
+                if !s.fault.is_empty() { break }
+                // A control can introduce a voter or progress change. It has
+                // already been recorded for this tick even if it must run here.
+                if first_tick is .None { first_tick = .Some(begun + 1u32) }
+                if !s.ticks.submit(pipe, run, begun + 1u32) { break }
+            }
         }
     }
     let now_ms = now_ns / 1_000_000u64
@@ -1990,11 +2078,14 @@ pub fn PlaySession.step_turn(
     let correction:Option<world.LookPreview> = if locked && devices.focused && s.mode=="playing" && s.is_playing() && !s.ui.is_menu_open() {
         devices.input.plan.look_preview
     } else { .None }
-    s.look.sample(correction,offer,played)
-    if played > 0u32 {
+    let committed = s.tick()
+    s.ticks.preview(mut s.look, correction, offer, first_tick, committed)
+    if first_tick is .Some(_) {
         devices.input.commit()
         devices.menu.clear()
     }
+    if !s.fault.is_empty() || !s.is_running() { s.ticks.forget() }
+    if !s.ticks.active && worker is .Some(pipe) { pipe.cancel() }
     s.tell_phase(mut speaker)
     played
 }
@@ -2185,11 +2276,13 @@ fn PlaySession.restart_with(mut s: PlaySession, initial: world.Project, seed: u3
     close_desktop_guests(mut s.old_guests)
     s.replay_until=0u32
     let _ = s.progress.attach_run(mut fresh,false,false,now_ns/1_000_000u64)
+    s.ticks.forget()
     s.run = .Some(move fresh)
     .Ok(())
 }
 
 fn PlaySession.close_compiled_bridge(mut s: PlaySession) {
+    s.ticks.forget()
     if !s.compiled.is_empty() {
         s.compiled[0u64].close()
         s.compiled.clear()
@@ -3385,11 +3478,14 @@ needs {
     session.settings.apply_to(mut devices, mut speaker)
     session.begin_sound(mut speaker)
 
+    let tick_worker = DesktopTickWorker.start()
     let exit_code = play_until_closed_session(
         cli, project_copy, started_ns,
         mut window, mut backend, mut shown, mut devices, mut hold, mut session, mut speaker,
-        mut placement, mut mode_keeper, mut instance_hold, mut script_opt, editor,
+        mut placement, mut mode_keeper, mut instance_hold, mut script_opt, editor, tick_worker,
     )
+
+    if move tick_worker is .Some(worker) { DesktopTickWorker.close(move worker) }
 
     // Clean or failure shutdown: flush stored ops, persist placement, dump WAV if requested, close session.
     let now_end = std.perf.now_ns()
@@ -3472,6 +3568,7 @@ priv fn play_until_closed_session(
     mut instance_hold: SingleInstance,
     mut script_opt: Option<DesktopScript>,
     editor: Option<LiveStdinEditor>,
+    tick_worker: Option<DesktopTickWorker>,
 ) -> Result<u8, str>
 needs {
     std.sys.Env,
@@ -3803,7 +3900,11 @@ needs {
             && levels.stream is .Some(_) && levels.active_level == shown.shown_level {
             .Some(levels.transitions)
         } else { .None }
-        let ticks_played = session.step_turn(dt_ns, mut devices, hold.locked, mut speaker, now)
+        let ticks_played = if tick_worker is .Some(worker) {
+            session.step_with_worker(dt_ns, mut devices, hold.locked, mut speaker, now, .Some(worker))
+        } else {
+            session.step_turn(dt_ns, mut devices, hold.locked, mut speaker, now)
+        }
         let switched_level = false
         if ticks_played > 0u32 {
             let a_view_lvl: Option<view world.Arcade> = match session.run { .Some(r) => .Some(r.state.play), .None => .None }
@@ -3866,6 +3967,7 @@ needs {
 
         // 10. Opt-in `--live-stdin` editor poll between frames.
         if editor is .Some(ed) && ed.receive_live_request() is .Some(req) {
+            session.ticks.forget()
             shown.measure_transfer(mut session)
             let reply = handle_live_stdin_request(req,mut session,times)
             if shown.reload_live(mut session,project,mut backend,picture_size(window.seen),cli.profile,scripted) is .Err(why) {

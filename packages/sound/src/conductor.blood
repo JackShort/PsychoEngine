@@ -32,6 +32,8 @@ pub fn SoundPrefs.new() -> SoundPrefs { SoundPrefs { on: true, volume: 0.76f64, 
 @derive(Copy)
 pub struct SoundScene {
     pub ear: Option<Ear>
+    /// Invalidate only the movement estimate, retaining voices and events.
+    pub listener_cut: bool = false
     /// What a cutscene does with the buses and, last, with all of them
     pub gains: [f64; 6]
     pub tension: f64
@@ -568,6 +570,7 @@ pub fn Conductor.tick_offline(
     news: [SoundNews],
     cut: bool,
 ) {
+    let velocity = listener_velocity(c.ear, scene.ear, c.tick, tick, cut || scene.listener_cut)
     c.offline = true
     c.offline_sample = sample
     c.tick = tick
@@ -575,7 +578,7 @@ pub fn Conductor.tick_offline(
     c.take_gains(scene.gains)
     if !c.running { c.start_lasting() }
     if cut { c.last_zone_send = .None }
-    c.follow_offline(tick, sample, scene, cut)
+    c.follow_offline(tick, sample, scene, velocity, cut || scene.listener_cut)
     c.named.clear()
     c.happen(tick.to_i64(), news)
 }
@@ -802,15 +805,28 @@ pub fn Conductor.state(mut c: Conductor, tick: u32, scene: SoundScene, news: [So
         c.ticks.reset()
         if !c.plan.graph_plans.is_empty() { c.orders.stream_op(StreamOp.Reset) }
     }
-    c.follow(tick, scene)
+    c.follow(tick, scene, jumped || scene.listener_cut)
     c.named.clear()
     if !jumped { c.happen(tick.to_i64(), news) }
 }
 
-priv fn Conductor.update_listener_and_zones(mut c: Conductor, at: u64, cut: bool) {
+/// Relative motion at fixed simulation ticks. A camera cut discards the
+/// previous sample without flushing new voices or resetting the transport.
+fn listener_velocity(last: Option<Ear>, at: Option<Ear>, before: u32, tick: u32, cut: bool) -> [f32;3] {
+    let still = [0.0f32;3]
+    if cut || tick <= before { return still }
+    let .Some(a) = last else { return still }
+    let .Some(b) = at else { return still }
+    let hz = 60.0f64 / (tick - before).to_f64()
+    let d = [0.0f32;3]
+    for i in 0u64..3u64 { d[i] = ((b.eye[i] - a.eye[i]) * hz).to_f32() }
+    d
+}
+
+priv fn Conductor.update_listener_and_zones(mut c: Conductor, at: u64, velocity: [f32;3], cut: bool) {
     let .Some(ear) = c.ear else { return }
     if !c.plan.graph_plans.is_empty() {
-        c.orders.stream_op(StreamOp.Listener { ear, velocity: [0.0f32; 3], cut })
+        c.orders.stream_op(StreamOp.Listener { ear, velocity, cut })
     }
     if !c.plan.graph_mix.zones.is_empty() {
         let (_, send, zid) = zone_sends(c.plan.graph_mix.zones.view_of(), ear.eye)
@@ -825,7 +841,8 @@ priv fn Conductor.update_listener_and_zones(mut c: Conductor, at: u64, cut: bool
 }
 
 /// Follows the listener and the tension, and plays the next steps of the music.
-priv fn Conductor.follow(mut c: Conductor, tick: u32, scene: SoundScene) {
+priv fn Conductor.follow(mut c: Conductor, tick: u32, scene: SoundScene, cut: bool) {
+    let velocity = listener_velocity(c.ear, scene.ear, c.tick, tick, cut)
     c.tick = tick
     c.ear = scene.ear
     c.take_gains(scene.gains)
@@ -841,7 +858,7 @@ priv fn Conductor.follow(mut c: Conductor, tick: u32, scene: SoundScene) {
         }
         c.tension = tension
     }
-    c.update_listener_and_zones(c.frame, false)
+    c.update_listener_and_zones(c.frame, velocity, cut)
     for i in 0u64..c.voices.len() {
         let v = c.voices[i]
         if v.at is .Some(_) && !v.ending { c.locate(v, 0.038f32) }
@@ -863,7 +880,7 @@ priv fn Conductor.follow(mut c: Conductor, tick: u32, scene: SoundScene) {
     }
 }
 
-priv fn Conductor.follow_offline(mut c: Conductor, tick: u32, sample: u64, scene: SoundScene, cut: bool) {
+priv fn Conductor.follow_offline(mut c: Conductor, tick: u32, sample: u64, scene: SoundScene, velocity: [f32;3], cut: bool) {
     let _ = tick
     c.follow_named()
     let t = sample.to_f64() / c.rate
@@ -881,7 +898,7 @@ priv fn Conductor.follow_offline(mut c: Conductor, tick: u32, sample: u64, scene
         }
         c.tension = tension
     }
-    c.update_listener_and_zones(sample, cut)
+    c.update_listener_and_zones(sample, velocity, cut)
     for i in 0u64..c.voices.len() {
         let v = c.voices[i]
         if v.at is .Some(_) && !v.ending { c.locate(v, if cut { 0.001f32 } else { 0.038f32 }) }

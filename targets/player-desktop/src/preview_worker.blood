@@ -4632,7 +4632,7 @@ priv fn pwe_resolve_audio_lens(
     proj: world.Project,
     run: PweRun,
     cam_spec: Option<std.json.Value>,
-) -> ([f64; 3], [f64; 3], f64, bool) {
+) -> ([f64; 3], [f64; 3], f64, bool, Option<[f64;3]>) {
     let use_game = match cam_spec {
         .None | .Some(.Null) => true
         .Some(.Str { value }) => value == "$$game"
@@ -4645,7 +4645,8 @@ priv fn pwe_resolve_audio_lens(
                 [cl.eye[0u64].to_f64(), cl.eye[1u64].to_f64(), cl.eye[2u64].to_f64()],
                 [cl.target[0u64].to_f64(), cl.target[1u64].to_f64(), cl.target[2u64].to_f64()],
                 cl.roll.to_f64(),
-                cl.cut,
+                run.state().play.listener_jumps(run.state().tick),
+                match cl.up { .Some(axis) => .Some(listener_position(axis,[0.0f64;3])), .None => .None },
             )
         }
     } else if cam_spec is .Some(cv) {
@@ -4657,7 +4658,8 @@ priv fn pwe_resolve_audio_lens(
                 [eye_v.x.to_f64(), eye_v.y.to_f64(), eye_v.z.to_f64()],
                 [tgt_v.x.to_f64(), tgt_v.y.to_f64(), tgt_v.z.to_f64()],
                 roll,
-                false,
+                pwe_j_bool(cv, "cut", false),
+                match pwe_j_vec3_opt(cv,"up") { .Some(axis) => .Some(listener_position(axis.to_array(),[0.0f64;3])), .None => .None },
             )
         } else if cv is .Str { value: cname } {
             for ei in 0u64..proj.scene.entities.len() {
@@ -4669,6 +4671,7 @@ priv fn pwe_resolve_audio_lens(
                         [cs.target[0u64].to_f64(), cs.target[1u64].to_f64(), cs.target[2u64].to_f64()],
                         0.0,
                         false,
+                        .None,
                     )
                 }
             }
@@ -4683,10 +4686,11 @@ priv fn pwe_resolve_audio_lens(
                 [cs.target[0u64].to_f64(), cs.target[1u64].to_f64(), cs.target[2u64].to_f64()],
                 0.0,
                 false,
+                .None,
             )
         }
     }
-    ([0.0, 3.0, 9.0], [0.0, 1.0, 0.0], 0.0, false)
+    ([0.0, 3.0, 9.0], [0.0, 1.0, 0.0], 0.0, false, .None)
 }
 
 priv fn pwe_find_entity_world_pose(
@@ -4932,12 +4936,12 @@ priv fn pwe_render_clip_audio(
             .Some(lv) => lv.frame_shift
             .None => [0.0, 0.0, 0.0]
         }
-        let (eye_loc, tgt_loc, roll_radians, cam_cut) = pwe_resolve_audio_lens(proj_raw, run, cam_spec.clone())
+        let (eye_loc, tgt_loc, roll_radians, cam_cut, up) = pwe_resolve_audio_lens(proj_raw, run, cam_spec.clone())
         let eye_w: [f64; 3] = [eye_loc[0u64] + shift[0u64], eye_loc[1u64] + shift[1u64], eye_loc[2u64] + shift[2u64]]
         let tgt_w: [f64; 3] = [tgt_loc[0u64] + shift[0u64], tgt_loc[1u64] + shift[1u64], tgt_loc[2u64] + shift[2u64]]
         let is_cut = (t == base_tick) || (t == 1u32) || cam_cut
         let tension = pwe_read_ui_tension(run.state().play.ui_json)
-        let ear = sound.Ear { eye: eye_w, target: tgt_w, up: .None, roll: roll_radians }
+        let ear = sound.Ear { eye: eye_w, target: tgt_w, up, roll: roll_radians }
 
         // Build stream event batch for tick `t` (order: rooms -> listener -> starts/moves/stops -> obstructions).
         let st_ev = sound.SoundJson.with_capacity(512u64)
@@ -4986,6 +4990,7 @@ priv fn pwe_render_clip_audio(
             st_ev.raw("{\"sample\":"); st_ev.u64_val(event_frame)
             st_ev.raw(",\"listener\":{\"eye\":"); pwe_push_f64_3(mut st_ev, eye_w)
             st_ev.raw(",\"target\":"); pwe_push_f64_3(mut st_ev, tgt_w)
+            if up is .Some(axis) { st_ev.raw(",\"up\":"); pwe_push_f64_3(mut st_ev,axis) }
             st_ev.raw(",\"roll\":"); st_ev.f64_val(roll_radians)
             st_ev.raw(",\"cut\":"); st_ev.bool_val(is_cut)
             st_ev.raw("}}")
@@ -5076,13 +5081,10 @@ priv fn pwe_render_clip_audio(
                 stream_max_drift = .Some(0u64)
             }
 
-            // Shift local coordinates into the opening-level sound frame (floating-origin `voyage()`!)
+            // The world records sound events in the opening frame before
+            // rebasing. Only listener, room and named cursor poses are local.
             let at_world_opt: Option<[f32; 3]> = match at_opt {
-                .Some(p) => .Some([
-                    (p.x.to_f64() + shift[0u64]).to_f32(),
-                    (p.y.to_f64() + shift[1u64]).to_f32(),
-                    (p.z.to_f64() + shift[2u64]).to_f32(),
-                ])
+                .Some(p) => .Some(p.to_array())
                 .None => .None
             }
             let vel_arr: [f32; 3] = match vel_opt {
@@ -5228,7 +5230,7 @@ priv fn pwe_render_clip_audio(
         }
 
         let scene = sound.SoundScene { ear: .Some(ear), gains: [1.0f64; 6], tension }
-        let named = named_sounds(run.state().play.named_sounds)
+        let named = listener_cursors(run.state().play)
         om.tick(t, event_frame, scene, om_news.view_of(), move named, is_cut)
         // Exact `origin/main` offline zone reverb send (`Graphs::listener_offline`):
         // evaluates BOTH static and entity-tied zones at `eye_w` and ramps `.Zone` linearly to `event_frame`.

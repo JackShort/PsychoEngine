@@ -1,0 +1,153 @@
+namespace pe_player_desktop
+
+test "desktop tick scheduling bounds waits and clamps lookahead on costly frames" {
+    let t = DesktopTicks {}
+    assert t.most(12.0f64) == 30u32
+    t.tick_ms = 40.0f64
+    assert t.most(24.0f64) == 2u32
+    t.tick_ms = 10.0f64
+    t.waited_ms = 8.0f64
+    assert t.most(80.0f64) == 7u32
+    assert t.most(9.0f64) == 3u32
+    assert wanted_ticks(0u64, 0u64, 3u32) == 1u32
+    assert wanted_ticks(700000000u64, 1600000000u64, 4u32) == 2u32
+    assert wanted_ticks(7500000000u64, 1600000000u64, 4u32) == 4u32
+}
+
+test "desktop tick worker publishes exactly the first game and rejects a late command" {
+    provide { std.sys.SystemFs, std.sys.Threads.Live, pe_script.GameDlRaw, std.Unsafe, pe.ffi.sdl3.Sdl3Raw } {
+        let root = "tests/fixtures/first-game"
+        let data = fresh_saves("tick-worker")
+        defer { let _ = try std.sys.Fs.remove_tree(data) }
+        let read = read_folder(root)
+        let devices = DeviceInput.new(controls_of(read.project), true)
+        let s = PlaySession.open(root, read, data, "worker", 0u64)
+        assert s.is_playing()
+        let speaker = silent_speaker()
+        defer { SoundOutput.close(move speaker) }
+        let worker = DesktopTickWorker.start()
+        if worker is .Some(pipe) {
+            // A half frame can start the first tick without publishing it.
+            assert s.step_with_worker(8_000_000u64, mut devices, false, mut speaker, 8_000_000u64, .Some(pipe)) == 0u32
+            assert s.tick() == 0u32 && s.ticks.begun(0u32) == 1u32
+            for frame in 1u64..61u64 {
+                let now = 8_000_000u64 + frame * 16_666_667u64
+                assert s.step_with_worker(16_666_667u64, mut devices, false, mut speaker, now, .Some(pipe)) == 1u32
+                assert s.ticks.beside == 1u32 && s.ticks.here == 0u32
+            }
+            assert s.tick() == 60u32
+            let known = std.sys.Fs.read_text("tests/fixtures/first-game.states/state-60.json") catch { _ => "" }
+            assert !known.is_empty() && s.digest() == pe_codec.digest_str(known)
+            if s.run.take() is .Some(run) {
+                // An unchanged control is folded away. A different one must
+                // invalidate the row that already started without it.
+                assert run.control_after(60u32, "{}") is .Ok(60u32)
+                let before = run.inputs.count_at_tick(61u32)
+                assert run.control_after(60u32, "{\"right\":1}") is .Ok(_)
+                assert run.inputs.count_at_tick(61u32) == before + 1u64
+                s.run = .Some(move run)
+            } else { assert false }
+            let now = 1_024_666_667u64
+            assert s.step_with_worker(16_666_667u64, mut devices, false, mut speaker, now, .Some(pipe)) == 1u32
+            assert s.ticks.beside == 0u32 && s.ticks.here == 1u32 && s.tick() == 61u32
+            // A subsequent picture consumes only the replacement generation.
+            assert s.step_with_worker(16_666_667u64, mut devices, false, mut speaker, now + 16_666_667u64, .Some(pipe)) == 1u32
+            assert s.ticks.beside == 1u32 && s.tick() == 62u32 && s.fault.is_empty()
+            s.ticks.forget()
+            pipe.cancel()
+            // Invalidate more requests than either bounded channel can
+            // hold, then close while a last full generation is queued.
+            if s.run.take() is .Some(run) {
+                for i in 0u32..40u32 {
+                    let _ = i
+                    if s.ticks.start(pipe, mut run, []) {
+                        for extra in 1u32..31u32 {
+                            if !s.ticks.submit(pipe, run, 62u32 + extra) { break }
+                        }
+                    }
+                    if i != 39u32 { s.ticks.forget(); pipe.cancel() }
+                }
+                s.run = .Some(move run)
+            } else { assert false }
+        } else { assert false }
+        if move worker is .Some(pipe) { DesktopTickWorker.close(move pipe) }
+    }
+}
+
+test "desktop tick worker runs a compiled guest independently and hands back its accepted save" {
+    provide { std.sys.SystemFs, std.sys.Threads.Live, std.sys.Env.Snapshot, std.sys.SystemProcess, pe_script.GameDlRaw, std.Unsafe, pe.ffi.sdl3.Sdl3Raw } {
+        let data = fresh_saves("tick-guest")
+        defer { let _ = try std.sys.Fs.remove_tree(data) }
+        let root = "${data}/project"
+        assert typed_live_fixture(root,"1")
+        let read = read_folder(root)
+        let devices = DeviceInput.new(controls_of(read.project), true)
+        let s = PlaySession.open_compiled(root,read,"${data}/state","typed",0u64)
+        defer { s.leave_opening(); close_desktop_guests(mut s.old_guests); s.close_compiled_bridge() }
+        assert !s.compiled.is_empty() && s.is_playing()
+        let speaker = silent_speaker()
+        defer { SoundOutput.close(move speaker) }
+        let worker = DesktopTickWorker.start()
+        if worker is .Some(pipe) {
+            for frame in 1u64..6u64 {
+                let dt = 16_666_667u64
+                assert s.step_with_worker(dt, mut devices, false, mut speaker, dt * frame, .Some(pipe)) == 1u32
+                if frame > 1u64 { assert s.ticks.beside == 1u32 }
+            }
+            if s.run is .Some(game) {
+                std.test.assert_eq("published", game.module.snapshot_state_json(), "{\"n\":5}")
+                assert desktop_guest_save(game.state.play) == s.compiled[0u64].last_save
+            } else { assert false }
+            s.ticks.forget()
+            std.test.assert_eq("serial handoff",typed_live_step(mut s),"{\"n\":6}")
+        } else { assert false }
+        if move worker is .Some(pipe) { DesktopTickWorker.close(move pipe) }
+    }
+}
+
+/// Exercise the same 600 pictures and long interruption as the reference.
+/// Milliseconds give deterministic completion times without a wall clock.
+priv fn after_pictures(tick: f64, rest: f64) -> (f64,f64) {
+    let worker = DesktopTicks { tick_ms: tick }
+    let picture = rest
+    let carry = 0u64
+    let now = 0.0f64
+    let finishing = Vec.new<f64>()
+    finishing.push(tick)
+    let free = tick
+    let ticks = 0.0f64
+    let time = 0.0f64
+    for i in 0u32..600u32 {
+        let elapsed = std.f64.round((if picture < 240.0f64 { picture } else { 240.0f64 }) * 60000000.0f64).to_u64()
+        carry += elapsed
+        let begin = now
+        let taken = 0u32
+        while carry >= 1000000000u64 && !finishing.is_empty() && (taken == 0u32 || finishing[0u64] <= now) {
+            if finishing[0u64] > now { now = finishing[0u64] }
+            let _ = try finishing.remove(0u64)
+            taken += 1u32
+            carry -= 1000000000u64
+        }
+        carry = std.num.min(carry, elapsed + 3000000000u64)
+        let wanted = wanted_ticks(carry, elapsed, worker.most(picture)).to_u64()
+        while finishing.len() < wanted {
+            if free < now { free = now }
+            free += tick
+            finishing.push(free)
+        }
+        now += if i == 200u32 { 250.0f64 } else { rest }
+        picture = now - begin
+        if i >= 300u32 { ticks += taken.to_f64(); time += picture }
+    }
+    (time / 300.0f64, ticks / time * 1000.0f64)
+}
+
+test "desktop tick stalls slow an overloaded game without accumulating picture delays" {
+    let (picture,ticks) = after_pictures(18.0f64, 16.0f64)
+    assert picture <= 18.1f64 && ticks > 55.0f64
+    for (busy,rest) in [(9.0f64,16.6f64),(15.0f64,16.6f64),(9.0f64,70.0f64),
+        (14.0f64,40.0f64),(15.0f64,25.0f64),(2.0f64,150.0f64)] {
+        let (spent, rate) = after_pictures(busy, rest)
+        assert spent <= rest + 0.1f64 && std.f64.abs(rate - 60.0f64) < 1.5f64
+    }
+}

@@ -1,0 +1,375 @@
+/// One simulation thread per live desktop session. The UI owns the current
+/// run and its input log. The worker owns only a detached world and immutable
+/// command rows. Compiled code has a separate speculative guest on the host. Each result crosses back once.
+namespace pe_player_desktop
+
+struct DesktopTickSlot {
+    generation: u64
+    tick: u32
+    elapsed: u64 = 0u64
+    ready: bool = true
+    guests: Vec<DesktopGuestFrame> = []
+    shadow: Vec<world.Ahead<world.VenomScriptModule, pe_stock.DesktopPluginSet>> = []
+    row: Vec<world.AheadRow<world.VenomScriptModule, pe_stock.DesktopPluginSet>>
+}
+
+
+/// All loaded guest code and its function table stay on the loading thread.
+/// This replica has independent script states so a rejected tick can simply
+/// discard it, without re-entering or changing the last committed program.
+priv fn fork_tick_guest(
+    run: world.Run<world.VenomScriptModule, pe_stock.DesktopPluginSet>,
+    source: DesktopCompiledBridge,
+) -> Result<DesktopCompiledBridge, str> {
+    if source.simulation != run.simulation { return .Err("game revision changed") }
+    let .Some(project) = run.template() else { return .Err("the game has no script template") }
+    let saved = desktop_guest_save(run.state.play)
+    if saved.is_empty() { saved = run.guest_opening(source.initial_save)? }
+    let methods = world.plugin_script_methods<pe_stock.DesktopPluginSet>(run.plugins)
+    let module = source.module.restarted(project,run.state.seed,move methods)?
+    let initial = module.saved_state()
+    if !saved.is_empty() && saved != initial {
+        if module.restore_state_json(saved) is .Err(why) { module.close(); return .Err(why.message()) }
+    }
+    let current = module.saved_state()
+    .Ok(DesktopCompiledBridge { simulation: run.simulation.clone(), module: move module, initial_save: move initial, last_save: move current })
+}
+
+struct DesktopGuestFrame {
+    tick: world.GuestTick
+    end: Option<world.MatchEnd>
+    saved: str
+}
+
+priv fn stage_script(
+    mut state: world.SimState, mut script: world.VenomScriptModule,
+    mut plugins: pe_stock.DesktopPluginSet, mut walk: world.WalkGround,
+    commands: [world.Command], mut cb: DesktopCompiledBridge,
+) -> Result<DesktopGuestFrame,str> {
+    world.PluginSet.swap_walk(mut plugins, mut walk)
+    let frame = begin_desktop_guest(mut state, mut script, mut plugins, commands, mut cb)?
+    if frame.ran {
+        cb.module.commit_compiled_program()
+        cb.last_save = cb.module.saved_state()
+    }
+    .Ok(DesktopGuestFrame { tick: move frame.tick, end: move frame.end, saved: cb.last_save.clone() })
+}
+
+priv fn finish_script(
+    mut state: world.SimState, mut plugins: pe_stock.DesktopPluginSet, mut walk: world.WalkGround,
+    move frame: DesktopGuestFrame,
+) -> Result<world.SimStep,str> {
+    let step = state.finish_guest_tick(mut plugins, move frame.tick)?
+    world.PluginSet.swap_walk(mut plugins, mut walk)
+    put_desktop_compiled_save(mut state.play,frame.saved)
+    if frame.end is .Some(ended) { state.result=.Some(move ended) }
+    .Ok(move step)
+}
+
+struct DesktopTickBatch {
+    generation: u64
+    states: Vec<world.Ahead<world.VenomScriptModule, pe_stock.DesktopPluginSet>>
+}
+
+enum DesktopWork {
+    Begin { batch: DesktopTickBatch }
+    Step { slot: DesktopTickSlot }
+    Cancel
+}
+
+linear struct DesktopTickJob {
+    requests: std.sync.Receiver<DesktopWork>
+    replies: std.sync.Sink<DesktopTickSlot>
+    generation: std.sync.Shared<std.sync.Atomic<u64>>
+}
+
+linear struct DesktopTickWorker {
+    requests: std.sync.Channel<DesktopWork>
+    replies: std.sync.Channel<DesktopTickSlot>
+    generation: std.sync.Shared<std.sync.Atomic<u64>>
+    thread: std.sys.Thread<()>
+}
+
+priv fn tick_thread(move job: DesktopTickJob) {
+    let DesktopTickJob { requests, replies, generation } = move job
+    let stamp = 0u64
+    let states = Vec.new<world.Ahead<world.VenomScriptModule, pe_stock.DesktopPluginSet>>()
+    loop {
+        let task = try { requests.recv()? } catch { std.sync.ChannelClosed => break }
+        match move task {
+            .Cancel => states.clear()
+            .Begin { batch } => {
+                stamp = batch.generation
+                if stamp != std.sync.Shared.with(generation, { v => v.load(.Acquire) }) { continue }
+                states = move batch.states
+            }
+            .Step { slot } => {
+                let current = std.sync.Shared.with(generation, { v => v.load(.Acquire) })
+                if current != slot.generation {
+                    if stamp != current { states.clear() }
+                    continue
+                }
+                let start = std.perf.now_ns()
+                if !slot.guests.is_empty() {
+                    let frames = std.mem.replace(mut slot.guests, Vec.new<DesktopGuestFrame>())
+                    slot.shadow[0u64].calculate_with(mut slot.row[0u64],
+                        { mut state, mut script, mut plugins, mut walk, move commands =>
+                            let _ = script
+                            let .Ok(frame) = try frames.pop() else {
+                                return (move commands, .Err("missing guest frame"))
+                            }
+                            let result = finish_script(mut state, mut plugins, mut walk, move frame)
+                            (move commands, move result)
+                        })
+                } else if current != stamp || states.is_empty() { slot.ready=false }
+                else { states[0u64].calculate(mut slot.row[0u64]) }
+                slot.elapsed += std.perf.now_ns() - start
+                if std.sync.Shared.with(generation, { v => v.load(.Acquire) }) == current {
+                    if replies.send(move slot) is .Err(_) { break }
+                }
+            }
+        }
+    }
+    std.sync.Shared.release(move generation)
+    std.sync.Sink.release(move replies)
+    std.sync.Receiver.release(move requests)
+}
+
+fn DesktopTickWorker.start() -> Option<DesktopTickWorker> needs { std.sys.Threads } {
+    let requests = std.sync.Channel.new<DesktopWork>(32u64)
+    let replies = std.sync.Channel.new<DesktopTickSlot>(32u64)
+    let generation = std.sync.Shared.new(std.sync.Atomic.new<u64>(0u64))
+    let job = DesktopTickJob {
+        requests: requests.with_receiver(|r| r.share())
+        replies: replies.sink()
+        generation: std.sync.Shared.share(generation)
+    }
+    match move std.sys.Thread.spawn(move job, std.sys.Thread.Options { name: .Some("simulation") },
+        { move j => tick_thread(move j) }) {
+        .Ok(thread) => .Some(DesktopTickWorker {
+            requests: move requests, replies: move replies, generation: move generation, thread: move thread
+        })
+        .Err(failed) => {
+            let std.sys.Thread.SpawnError { arg, error: _ } = move failed
+            let DesktopTickJob { requests: rx, replies: tx, generation: stamp } = move arg
+            std.sync.Receiver.release(move rx)
+            std.sync.Sink.release(move tx)
+            std.sync.Shared.release(move stamp)
+            std.sync.Channel.release(move requests)
+            std.sync.Channel.release(move replies)
+            std.sync.Shared.release(move generation)
+            .None
+        }
+    }
+}
+
+/// Retire an invalidated guest even if the next frame is paused, in the
+/// editor, or a level that has to advance on the foreground thread.
+fn DesktopTickWorker.cancel(worker: DesktopTickWorker) {
+    if std.sync.Shared.with(worker.generation, { v => v.load(.Acquire) }) % 2u64 == 1u64 {
+        let _ = std.sync.Shared.with(worker.generation, { v => v.fetch_add(1u64, .AcqRel) })
+        let _ = worker.requests.try_send(DesktopWork.Cancel)
+    }
+}
+
+fn DesktopTickWorker.close(move worker: DesktopTickWorker) {
+    let DesktopTickWorker { requests, replies, generation, thread } = move worker
+    std.sync.Shared.with(generation, { v => v.store(0u64, .Release) })
+    std.sync.Channel.close(requests)
+    std.sys.Thread.join(move thread)
+    std.sync.Channel.release(move requests)
+    std.sync.Channel.release(move replies)
+    std.sync.Shared.release(move generation)
+}
+
+@derive(Copy)
+struct PendingInput {
+    tick: u32
+    count: u64
+}
+
+@derive(Copy)
+struct BegunLook {
+    tick: u32
+    pulse: [f64; 2]
+}
+
+/// At most thirty submitted rows need to be tracked. Map every result back
+/// to the command count observed before submission to reject late edits.
+struct DesktopTicks {
+    guests: Vec<DesktopCompiledBridge> = []
+    detached: Vec<world.Ahead<world.VenomScriptModule, pe_stock.DesktopPluginSet>> = []
+    generation: u64 = 0u64
+    active: bool = false
+    pending: Vec<PendingInput> = []
+    looks: Vec<BegunLook> = []
+    tick_ms: f64 = 0.0f64
+    waited_ms: f64 = 0.0f64
+    beside: u32 = 0u32
+    here: u32 = 0u32
+}
+
+fn DesktopTicks.forget(mut b: DesktopTicks) {
+    close_desktop_guests(mut b.guests)
+    b.detached.clear()
+    b.active = false
+    b.pending.clear()
+    b.looks.clear()
+}
+
+fn DesktopTicks.begun(b: DesktopTicks, committed: u32) -> u32 {
+    if b.pending.is_empty() { committed } else { b.pending[b.pending.len() - 1u64].tick }
+}
+
+fn DesktopTicks.measure(mut b: DesktopTicks, elapsed: u64) {
+    b.tick_ms += (elapsed.to_f64() * 0.000001f64 - b.tick_ms) * 0.2f64
+}
+
+fn DesktopTicks.most(b: DesktopTicks, picture_ms: f64) -> u32 {
+    let tick = if b.tick_ms > 0.01f64 { b.tick_ms } else { 0.01f64 }
+    let rest = picture_ms - b.waited_ms
+    let room = if rest > 34.0f64 { rest } else { 34.0f64 }
+    std.f64.clamp(std.f64.round(room / tick), 2.0f64, 30.0f64).to_u32()
+}
+
+fn wanted_ticks(carry: u64, elapsed: u64, most: u32) -> u32 {
+    std.num.max(1u32, std.num.min(most, ((carry + elapsed) / 1_000_000_000u64).to_u32()))
+}
+
+fn DesktopTicks.start(
+    mut b: DesktopTicks, worker: DesktopTickWorker,
+    mut run: world.Run<world.VenomScriptModule, pe_stock.DesktopPluginSet>,
+    compiled: [DesktopCompiledBridge],
+) -> bool {
+    let .Some(state) = run.detached_ahead() else { return false }
+    let previous = std.sync.Shared.with(worker.generation, { v => v.load(.Acquire) })
+    // The worker outlives a replaced session. Odd stamps are active and
+    // even stamps are retired. Never reuse a session-local counter here.
+    b.generation = previous + 1u64 + previous % 2u64
+    std.sync.Shared.with(worker.generation, { v => v.store(b.generation, .Release) })
+    while worker.replies.try_recv() is .Ok(_) {}
+    if !compiled.is_empty() {
+        let .Ok(guest) = fork_tick_guest(run, compiled[0u64]) else { return false }
+        b.guests.push(move guest)
+        b.detached.push(move state)
+        b.active = true
+        return true
+    }
+    let batch = DesktopTickBatch { generation: b.generation, states: [move state] }
+    b.active = worker.requests.try_send(DesktopWork.Begin { batch: move batch }) is .Ok(_)
+    b.active
+}
+
+priv fn stage_linked(
+    mut shadow: world.Ahead<world.VenomScriptModule, pe_stock.DesktopPluginSet>,
+    mut row: world.AheadRow<world.VenomScriptModule, pe_stock.DesktopPluginSet>,
+    mut guest: DesktopCompiledBridge, mut prepared: Vec<DesktopGuestFrame>
+) {
+    shadow.stage(mut row, { mut state, mut script, mut plugins, mut walk, move commands =>
+        if stage_script(mut state, mut script, mut plugins, mut walk, commands.view_of(), mut guest) is .Ok(frame) {
+            prepared.push(move frame)
+        }
+        move commands
+    })
+}
+
+priv fn DesktopTicks.prepare_guest(mut b: DesktopTicks, mut slot: DesktopTickSlot) -> bool {
+    if !b.guests.is_empty() {
+        if !b.pending.is_empty() || b.detached.is_empty() { return false }
+        let started = std.perf.now_ns()
+        let prepared = Vec.new<DesktopGuestFrame>()
+        stage_linked(mut b.detached[0u64], mut slot.row[0u64], mut b.guests[0u64], mut prepared)
+        if prepared.is_empty() { b.forget(); return false }
+        slot.guests = move prepared
+        slot.shadow = std.mem.replace(mut b.detached, Vec.new<world.Ahead<world.VenomScriptModule, pe_stock.DesktopPluginSet>>())
+        slot.elapsed = std.perf.now_ns() - started
+    }
+    true
+}
+
+fn DesktopTicks.submit(
+    mut b: DesktopTicks, worker: DesktopTickWorker,
+    run: world.Run<world.VenomScriptModule, pe_stock.DesktopPluginSet>,
+    tick: u32,
+) -> bool {
+    let .Some(row) = run.ahead_row(tick) else { return false }
+    let slot = DesktopTickSlot { generation: b.generation, tick, row: [move row] }
+    if !b.prepare_guest(mut slot) { return false }
+    let request = DesktopWork.Step { slot: move slot }
+    if worker.requests.try_send(move request).is_err() { b.forget(); return false }
+    b.pending.push(PendingInput { tick, count: run.inputs.count_at_tick(tick) })
+    true
+}
+
+/// Only the first due tick can stall the renderer. Later ones must be ready.
+fn DesktopTicks.take(
+    mut b: DesktopTicks, worker: DesktopTickWorker,
+    mut run: world.Run<world.VenomScriptModule, pe_stock.DesktopPluginSet>,
+    wait: bool,
+) -> Result<bool, str> {
+    if b.pending.is_empty() { return .Ok(false) }
+    let next = b.pending[0u64]
+    if !run.valid_ahead_row(next.tick, next.count) {
+        b.forget()
+        return .Ok(false)
+    }
+    loop {
+        let slot = if wait {
+            try { worker.replies.recv()? } catch {
+                std.sync.ChannelClosed => { b.forget(); return .Ok(false) }
+            }
+        } else {
+            let .Ok(ready) = worker.replies.try_recv() else { return .Ok(false) }
+            move ready
+        }
+        if slot.generation != b.generation { continue }
+        if !slot.ready || slot.tick != next.tick { b.forget(); return .Ok(false) }
+        let .Ok(row) = try slot.row.pop() else { b.forget(); return .Ok(false) }
+        let _ = try b.pending.remove(0u64)
+        let accepted = run.publish_row(move row)?
+        if accepted {
+            if !slot.shadow.is_empty() { b.detached = move slot.shadow }
+            b.measure(slot.elapsed)
+            b.beside += 1u32
+        }
+        if !accepted || run.state.result is .Some(_) { b.forget() }
+        return .Ok(accepted)
+    }
+    .Ok(false)
+}
+
+/// Match each one-shot look sample to the first tick that received it. A
+/// pending input still affects the camera, even if the GPU is several ticks
+/// behind the simulator. An edit that replaces the queue drops its pulses.
+fn DesktopTicks.preview(
+    mut b: DesktopTicks, mut turn: DesktopLook, cfg: Option<world.LookPreview>,
+    offer: world.InputOffer, first: Option<u32>, committed: u32,
+) {
+    turn.config = cfg
+    if cfg is .None {
+        turn.pending = [0.0f64; 2]
+        turn.previous = [0.0f64; 2]
+        b.looks.clear()
+        return
+    }
+    let pulse = [offer.once.get_cloned("lookDX") ?? 0.0f64, offer.once.get_cloned("lookDY") ?? 0.0f64]
+    turn.pending = pulse
+    if first is .Some(tick) {
+        b.looks.push(BegunLook { tick, pulse })
+        turn.pending = [0.0f64; 2]
+    }
+    if b.beside + b.here > 0u32 { turn.previous = [0.0f64; 2] }
+    let begun = b.begun(committed)
+    let into = 0u64
+    for i in 0u64..b.looks.len() {
+        let row = b.looks[i]
+        if row.tick == committed { turn.previous = row.pulse }
+        if row.tick > committed && row.tick <= begun {
+            b.looks[into] = row
+            into += 1u64
+            turn.pending[0u64] += row.pulse[0u64]
+            turn.pending[1u64] += row.pulse[1u64]
+        }
+    }
+    b.looks.truncate(into)
+}
