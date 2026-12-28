@@ -1,0 +1,90 @@
+/// Browser clock samples describe when each pipeline began and finished.
+/// The compiled player attributes them to a master program and its batch.
+namespace pe_player_web
+
+struct ProgramTimes {
+    masters: pe_codec.SortedMap<f64> = pe_codec.SortedMap.new<f64>()
+    total: f64 = 0.0
+    recent: f64 = -1.0
+    wall: f64 = 0.0
+}
+
+/// Offsets are ASCII prefix lengths into the supplied shader label. Replay
+/// holds views of the command buffer, so this probe must not allocate.
+@export("pe_gpu_master_offset")
+pub fn pe_gpu_master_offset(label: [u8]) -> u32 {
+    let lit: [u8] = "custom material "
+    if label.len() > lit.len() && label[0u64..lit.len()] == lit { return lit.len().to_u32() }
+    let thin: [u8] = "custom gbuf "
+    if label.len() > thin.len() && label[0u64..thin.len()] == thin { return thin.len().to_u32() }
+    0u32
+}
+
+fn ProgramTimes.add(mut t: ProgramTimes, id: str, batch: f64, start: f64, finish: f64) -> bool {
+    if id.is_empty() || !std.f64.is_finite(batch) || !std.f64.is_finite(start) || !std.f64.is_finite(finish)
+        || batch < 0.0 || start < batch || finish < start { return false }
+    let ms = finish - start
+    let prior = t.masters.get_cloned(id) ?? 0.0
+    let _ = t.masters.insert(id.clone(), prior + ms)
+    t.total += ms
+    // An older asynchronous submission may finish after the current one.
+    if batch > t.recent { t.recent = batch; t.wall = 0.0 }
+    if batch == t.recent && finish - batch > t.wall { t.wall = finish - batch }
+    true
+}
+
+@export("pe_gpu_compile_event")
+pub fn pe_gpu_compile_event(handle: u64, id: [u8], batch: f64, start: f64, finish: f64) -> bool {
+    let .Some(b) = std.hot.try_box_take<std.Box<GpuTiming>>(handle) else { return false }
+    defer { std.hot.box_put<std.Box<GpuTiming>>(handle, move b) }
+    let timing = b.view_of_mut()
+    timing[0].programs.add(std.text.from_utf8_lossy(id), batch, start, finish)
+}
+
+priv fn write_master_time(mut w: std.json.Writer, ms: f64) {
+    w.begin_object()
+    w.field_f64("compileMs", ms)
+    // The browser has no DirectX compiler cache.
+    w.field_u64("dxilHits", 0u64)
+    w.field_u64("dxilMisses", 0u64)
+    w.field_u64("dxilCompileMs", 0u64)
+    w.end_object()
+}
+
+fn ProgramTimes.write(t: ProgramTimes, mut w: std.json.Writer) {
+    w.key("compilation")
+    w.begin_object()
+    w.field_f64("totalCompileMs", t.total)
+    w.field_f64("lastReconcileWallMs", t.wall)
+    w.key("dxilCache")
+    w.null()
+    w.end_object()
+    w.key("uncompiled")
+    write_master_time(mut w, 0.0)
+    w.key("masters")
+    w.begin_object()
+    for i in 0u64..t.masters.len() {
+        w.key(t.masters.keys_view()[i])
+        write_master_time(mut w, t.masters.val(i))
+    }
+    w.end_object()
+}
+
+test "GPU compilation adds concurrent master times and keeps the latest wall interval" {
+    let lit: [u8] = "custom material river"
+    let thin: [u8] = "custom gbuf metal"
+    let other: [u8] = "custom gbuf "
+    assert pe_gpu_master_offset(lit) == 16u32
+    assert pe_gpu_master_offset(thin) == 12u32
+    assert pe_gpu_master_offset(other) == 0u32
+    let t = ProgramTimes {}
+    assert t.add("river", 1.0, 1.0, 5.5)
+    assert t.add("metal", 9.0, 10.0, 16.0)
+    assert t.add("river", 1.0, 2.0, 19.0)
+    assert t.add("metal", 9.0, 11.0, 13.0)
+    assert !t.add("river", 1.0, 2.0, 0.0)
+    assert !t.add("metal", 4.0, 3.0, 9.0)
+    assert t.total == 29.5 && t.wall == 7.0
+    assert t.masters.get_cloned("river") == .Some(21.5)
+    assert t.masters.get_cloned("metal") == .Some(8.0)
+}

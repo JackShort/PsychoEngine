@@ -584,6 +584,12 @@ function getDeviceCache(device) {
 // Merge the engine's diagnostic fields into the caller's existing report.
 // Optional fields stay absent for features that did not execute.
 function applyGpuTimings(report, values) {
+  if (report.customMaterials) {
+    Object.assign(report.customMaterials, values.compilation)
+    for (const m of report.customMaterials.masters) {
+      Object.assign(m, Object.hasOwn(values.masters, m.id) ? values.masters[m.id] : values.uncompiled)
+    }
+  }
   for (const layer of report.sunShadowAttribution?.cascades ?? []) {
     Object.assign(layer, values.cascades[layer.index])
   }
@@ -706,37 +712,29 @@ export function createGpuDriver(device, options = {}) {
   const shaderKeyById = new Map()
   // The pure Wasm player cannot read a wall clock. Measure custom programs
   // here, where the browser actually compiles the emitted GPU commands.
-  const customModules = new WeakMap()
-  const customTimes = new Map()
-  let totalCompileMs = 0, lastReconcileWallMs = 0, batchStart = null, latestStart = -1
+  const customPrograms = new WeakMap()
+  const completed = []
+  let batchStart = null
   function beginCustom(desc) {
-    const master = customModules.get(desc.vertex?.module) ?? customModules.get(desc.fragment?.module)
+    const master = customPrograms.get(desc)
     if (master === undefined) return null
     const start = performance.now()
     batchStart ??= start
     return { master, start, batchStart }
   }
   function finishCustom(measurement) {
-    if (!measurement) return
-    const finish = performance.now()
-    const elapsed = finish - measurement.start
-    const id = measurement.master
-    customTimes.set(id, (customTimes.get(id) ?? 0) + elapsed)
-    totalCompileMs += elapsed
-    if (measurement.batchStart >= latestStart) {
-      latestStart = measurement.batchStart
-      lastReconcileWallMs = finish - latestStart
-    }
+    if (!measurement || closed) return
+    // Send clock samples outside replay. A Wasm allocation could otherwise
+    // invalidate the typed array views of the in-flight command buffer.
+    if (!completed.length) queueMicrotask(flushCustom)
+    completed.push({ ...measurement, finish: performance.now() })
   }
-  function materialTimes(report) {
-    report.totalCompileMs = totalCompileMs
-    report.lastReconcileWallMs = lastReconcileWallMs
-    report.dxilCache = null
-    for (const m of report.masters) {
-      m.compileMs = customTimes.get(m.id) ?? 0
-      // DXIL cache statistics have no entries on WebGPU.
-      m.dxilHits = m.dxilMisses = m.dxilCompileMs = 0
+  function flushCustom() {
+    if (closed) return
+    for (const { master, batchStart, start, finish } of completed) {
+      withU8(e, master, (p, n) => e.pe_gpu_compile_event(meter, p, n, batchStart, start, finish))
     }
+    completed.length = 0
   }
   const bglKeyById = new Map()
   const plKeyById = new Map()
@@ -763,7 +761,7 @@ export function createGpuDriver(device, options = {}) {
     return preferredFormat + '/' + new Uint32Array(e.memory.buffer, keyScratch.ptr, n).join(',')
   }
 
-  function getOrCreateShader(id, code, label, resMap, sKeyMap) {
+  function getOrCreateShader(id, code, label, offset, resMap, sKeyMap) {
     let entry = cache.shaders.get(code)
     if (entry) {
       cache.stats.shaderHits++
@@ -774,9 +772,7 @@ export function createGpuDriver(device, options = {}) {
       cache.shaders.set(code, entry)
     }
     resMap.set(id, entry.obj)
-    sKeyMap.set(id, entry.keyId)
-    const master = /^custom (?:gbuf|material) (.+)$/.exec(label)
-    if (master) customModules.set(entry.obj, master[1])
+    sKeyMap.set(id, { key: entry.keyId, master: offset ? label.slice(offset) : undefined })
   }
 
   function getOrCreateBgl(id, entries, resMap, bKeyMap, key) {
@@ -913,9 +909,11 @@ export function createGpuDriver(device, options = {}) {
     }
     if (fragment.module) desc.fragment = fragment
     const layoutKey = layout ? pKeyMap.get(layout) : 0
-    const vsKey = sKeyMap.get(vs.modId)
-    const fsKey = fragment.module ? sKeyMap.get(fs.modId) : null
-    const key = r.identity(layoutKey, vsKey, fsKey)
+    const vertex = sKeyMap.get(vs.modId)
+    const pixel = fragment.module ? sKeyMap.get(fs.modId) : null
+    const master = vertex?.master ?? pixel?.master
+    if (master !== undefined) customPrograms.set(desc, master)
+    const key = r.identity(layoutKey, vertex?.key, fragment.module ? pixel?.key : null)
     return { id, desc, key }
   }
 
@@ -928,7 +926,7 @@ export function createGpuDriver(device, options = {}) {
       label: text(),
     }
     const layoutKey = layout ? pKeyMap.get(layout) : 0
-    const csKey = sKeyMap.get(modId)
+    const csKey = sKeyMap.get(modId)?.key
     const key = r.identity(layoutKey, csKey)
     return { id, desc, key }
   }
@@ -1199,8 +1197,9 @@ export function createGpuDriver(device, options = {}) {
       }
     }
     const layoutKey = layoutId === 0 ? 0 : pKeyMap.get(layoutId)
-    const sKey = sKeyMap.get(shaderId)
-    const key = cacheKey(cmds, ip, layoutKey, sKey, sKey)
+    const shader = sKeyMap.get(shaderId)
+    if (shader?.master !== undefined) customPrograms.set(desc, shader.master)
+    const key = cacheKey(cmds, ip, layoutKey, shader?.key, shader?.key)
     return { id, desc, key, asyncFlag }
   }
 
@@ -1213,7 +1212,7 @@ export function createGpuDriver(device, options = {}) {
       compute: { module: resMap.get(shaderId), entryPoint },
     }
     const layoutKey = layoutId === 0 ? 0 : pKeyMap.get(layoutId)
-    const csKey = sKeyMap.get(shaderId)
+    const csKey = sKeyMap.get(shaderId)?.key
     const key = cacheKey(cmds, ip, layoutKey, csKey)
     return { id, desc, key, asyncFlag }
   }
@@ -1279,7 +1278,8 @@ export function createGpuDriver(device, options = {}) {
           const id = cmds[ip + 1]
           const code = readStr(buf, payBase, cmds[ip + 2], cmds[ip + 3])
           const label = readStr(buf, payBase, cmds[ip + 4], cmds[ip + 5])
-          getOrCreateShader(id, code, label, objects, modules)
+          const offset = e.pe_gpu_master_offset(payBase + cmds[ip + 4], cmds[ip + 5])
+          getOrCreateShader(id, code, label, offset, objects, modules)
           break
         }
         case OP.CREATE_BIND_GROUP_LAYOUT:
@@ -1811,14 +1811,16 @@ export function createGpuDriver(device, options = {}) {
     drainGpuTimings: () => drainTimings(e.pe_gpu_timing_rows, Float32Array),
     drainGpuSpans: () => drainTimings(e.pe_gpu_timing_spans, Float64Array),
     latestPresentTiming: () => safeJsonParse(readStringExport('pe_gpu_timing_present', [meter]), null),
-    applyGpuTimings: report => applyGpuTimings(report, JSON.parse(readStringExport('pe_gpu_timing_report', [meter]))),
+    applyGpuTimings(report) {
+      flushCustom()
+      applyGpuTimings(report, JSON.parse(readStringExport('pe_gpu_timing_report', [meter])))
+    },
     resetGpuTimings: (tracesOnly = false) => {
       if (!tracesOnly) timingGeneration++
       traceGeneration++
       e.pe_gpu_timing_reset(meter, tracesOnly)
     },
     cacheStats: () => ({ ...cache.stats, inFlight: cache.inFlight.size }),
-    materialTimes,
     flushAsyncPipelines,
     flushReadbacks,
     flushReadbackById,
@@ -2708,7 +2710,6 @@ export class Renderer {
       report.deviceLimits = report.device.limits
     }
     report.resources = this._driver.resourceCount()
-    if (report.customMaterials) this._driver.materialTimes(report.customMaterials)
     this._driver.applyGpuTimings(report)
     if (!measured) report.memoryEstimate = e.memory.buffer.byteLength
     report.timing = {

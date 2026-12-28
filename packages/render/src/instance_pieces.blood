@@ -31,6 +31,9 @@ pub struct ListFrame {
     pub hand: ListSight
     pub own_hand: bool = false
     pub sun: Option<[OrthoFrustum; 5]> = .None
+    // Unpack the five frusta once per frame to borrow them across all actor groups.
+    // Binding the optional array for each piece copies all five matrices and axes.
+    sun_rows: Vec<OrthoFrustum> = []
     /// What the map of soft shadows holds.
     pub haze: Option<OrthoFrustum> = .None
     /// The number of the picture, as the cascades count.
@@ -84,8 +87,11 @@ fn ListFrame.cache_frame(mut f: ListFrame) {
     f.boxes = if f.sight.views.len() == 1u64 { .Some(BoxTest.new(f.sight.views[0u64])) } else { .None }
     f.facing = if !f.sight.views.is_empty() { .Some(BillboardFacing.from_view(f.sight.views[0u64])) } else { .None }
     f.still_maps = 0u8
+    f.sun_rows.clear()
     if f.sun is .Some(maps) {
+        f.sun_rows.reserve(SUN_CASCADES)
         for k in 0u64..SUN_CASCADES {
+            f.sun_rows.push(maps[k])
             if maps[k].active && (maps[k].gather == .All || maps[k].misses(0u32)) {
                 f.still_maps |= 1u8 << k.to_u8()
             }
@@ -100,7 +106,8 @@ priv fn ListFrame.stationary(f: ListFrame, reach: PieceBounds) -> PieceHits {
     let hits = PieceHits {}
     let todo = f.still_maps
     if todo != 0u8 {
-        if f.sun is .Some(maps) {
+        if !f.sun_rows.is_empty() {
+            let maps: [OrthoFrustum] = f.sun_rows
             for k in 0u64..SUN_CASCADES {
                 if todo & (1u8 << k.to_u8()) != 0u8 && maps[k].intersects_aabb(reach.lo, reach.hi, SUN_PAD) {
                     hits.sun |= 1u32 << k.to_u32()
@@ -967,7 +974,8 @@ priv fn ActorPart.project(part: ActorPart, f: ListFrame, model: DrawModel, bound
     }
     let sun = 0u32
     if part.casts {
-        if f.sun is .Some(maps) {
+        if !f.sun_rows.is_empty() {
+            let maps: [OrthoFrustum] = f.sun_rows
             for k in 0u64..SUN_CASCADES { if maps[k].intersects_aabb(seen.lo, seen.hi, SUN_PAD) { sun |= 1u32 << k.to_u32() } }
         }
     }
@@ -1276,7 +1284,8 @@ priv fn PartNow.casts(now: PartNow, f: ListFrame, b: PieceBounds, reach: PieceBo
     if now.tested_piece {
         hits.near = now.shadow
         hits.sun = now.sun
-        if still && hits.sun != 0u32 && f.sun is .Some(maps) {
+        if still && hits.sun != 0u32 && !f.sun_rows.is_empty() {
+            let maps: [OrthoFrustum] = f.sun_rows
             for k in 0u64..SUN_CASCADES {
                 if maps[k].gather != .All && !maps[k].misses(now.moved) {
                     hits.sun &= ~(1u32 << k.to_u32())
@@ -1287,7 +1296,8 @@ priv fn PartNow.casts(now: PartNow, f: ListFrame, b: PieceBounds, reach: PieceBo
     }
     hits.near = now.shadow && f.lamp_sees(b, b.center(), b.radius())
     if now.sun != 0u32 {
-        if f.sun is .Some(maps) {
+        if !f.sun_rows.is_empty() {
+            let maps: [OrthoFrustum] = f.sun_rows
             for k in 0u64..SUN_CASCADES {
                 let bit = 1u32 << k.to_u32()
                 if now.sun & bit != 0u32 && (!still || maps[k].gather == .All || maps[k].misses(now.moved)) && maps[k].intersects_aabb(reach.lo, reach.hi, SUN_PAD) {
@@ -2044,7 +2054,8 @@ priv fn ActorLists.cast_piece(mut l: ActorLists, f: ListFrame, who: PieceOwner, 
     }
     let masks: [u32; 2] = [0u32; 2]
     if sent.hits.sun != 0u32 {
-        if f.sun is .Some(maps) {
+        if !f.sun_rows.is_empty() {
+            let maps: [OrthoFrustum] = f.sun_rows
             // Without the wind.
             let moves = now.dynamic || bends || sent.morph != 0u32 || sent.simulated || (bent && f.bends_moving) || made.custom_masked || made.bulges
             // Tag and piece make sure that two alike cannot cancel out.
