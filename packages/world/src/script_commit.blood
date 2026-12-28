@@ -273,11 +273,43 @@ priv fn vector_row(target: pe.Id, field: u32, v: [f32; 3]) -> pe.CommandRow {
     r
 }
 
+// A compact object with one plain key and no string values is already
+// in canonical order. The standard JSON reader still checks every token,
+// nesting limit and delimiter. Anything else uses the ordinary value path.
+fn compact_field_object(bytes: [u8]) -> bool {
+    let n = bytes.len()
+    if n < 6u64 || bytes[0u64] != 123u8 || bytes[1u64] != 34u8 || bytes[n-1u64] != 125u8 { return false }
+    let i = 2u64
+    while i < n && bytes[i] != 34u8 {
+        let c = bytes[i]
+        if c < 33u8 || c > 126u8 || c == 92u8 { return false }
+        i += 1u64
+    }
+    if i + 2u64 >= n || bytes[i+1u64] != 58u8 { return false }
+    for j in i+2u64..n-1u64 {
+        let c = bytes[j]
+        if c <= 32u8 || c >= 127u8 || c == 34u8 || c == 92u8 { return false }
+    }
+    let end = 0u64
+    std.json.skip_value(bytes, mut end) catch { _ => return false }
+    end == n
+}
+
 /// A row of a script as a checked one: the value is where [[script_field_kind]] says, and all numbers are real.
 @inline
 priv fn ScriptCommit.checked(mut c: ScriptCommit, plan: ScriptPlan, r: pe.CommandRow, data: [u8]) -> pe.CommandRow fails { ScriptFault } {
     if r.flags & pe.ROW_JSON != 0u32 {
-        let text = std.text.from_utf8_lossy(data[r.data.from.to_u64()..r.data.to.to_u64()])
+        let bytes = data[r.data.from.to_u64()..r.data.to.to_u64()]
+        if script_field_kind(r.field) == VALUE_JSON && r.field != pe.FIELD_CLIP
+            && r.field != pe.FIELD_FRAME && r.field != pe.FIELD_ACTIONS && compact_field_object(bytes) {
+            let out = set_row(r.target, r.field)
+            let from = c.data.len().to_u32()
+            c.data.push_bytes(bytes)
+            out.flags = pe.ROW_JSON
+            out.data = pe.Span { from, to: c.data.len().to_u32() }
+            return out
+        }
+        let text = std.text.from_utf8_lossy(bytes)
         let .Ok(v) = json_parse(text) else { fail script_fault("${world_field_name(r.field)} is no JSON") }
         return c.from_json(plan, r.target, r.field, v)?
     }
@@ -321,7 +353,7 @@ fn checked_actor_field(target: pe.Id, field: u32, v: std.json.Value, place: str,
                 if !v.is_array() { fail script_fault("${place} expects a list") }
             } else if !v.is_object() { fail script_fault("${place} expects an object") }
             out.flags = pe.ROW_JSON
-            data.push_bytes(json_text(v))
+            json_write(v, mut data)
         }
         out.data = pe.Span { from, to: data.len().to_u32() }
         return out

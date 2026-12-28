@@ -73,19 +73,46 @@ pub fn json_write(v: std.json.Value, mut out: std.bytes.Bytes) {
             }
             out.push_str("]")
         }
-        .Object { keys, .. } => {
-            let names: Vec<str> = [keys[i].clone() for i in 0u64..keys.len()]
-            pe_codec.sort_strings(mut names)
-            out.push_str("{")
-            for i in 0u64..names.len() {
-                if i > 0u64 { out.push_str(",") }
-                out.push_str(std.json.encode(names[i]))
-                out.push_str(":")
-                if v.get_view(names[i]) is .Some(x) { json_write(x, mut out) } else { out.push_str("null") }
+        .Object { keys, values } => {
+            // Most command objects already have sorted fields. Otherwise
+            // sort their indices, keeping the names and values borrowed.
+            let n = keys.len()
+            let sorted = true
+            for i in 1u64..n {
+                if !(pe_codec.cmp_str_bytes(keys[i-1u64], keys[i]) is .Less) { sorted = false; break }
             }
-            out.push_str("}")
+            let order = Vec.new<u64>()
+            if !sorted {
+                order.reserve(n)
+                for i in 0u64..n { order.push(i) }
+                order.sort_by(|a: u64, b: u64| -> Ordering { pe_codec.cmp_str_bytes(keys[a], keys[b]) })
+            }
+            out.push_byte(123u8)
+            for i in 0u64..n {
+                if i > 0u64 { out.push_byte(44u8) }
+                let at = if sorted { i } else { order[i] }
+                std.json.push_str(mut out, keys[at])
+                out.push_byte(58u8)
+                // Preserve get_view for duplicate keys in hand-built values.
+                let duplicate = !sorted && ((i > 0u64 && keys[order[i-1u64]] == keys[at])
+                    || (i+1u64 < n && keys[order[i+1u64]] == keys[at]))
+                if !duplicate && at < values.len() { json_write(values[at], mut out) }
+                else if v.get_view(keys[at]) is .Some(x) { json_write(x, mut out) }
+                else { out.push_str("null") }
+            }
+            out.push_byte(125u8)
         }
-        _ => out.push_str(v.encode())
+        .Str { value } => std.json.push_str(mut out, value)
+        .Null => out.push_str("null")
+        .Bool { value } => out.push_str(if value { "true" } else { "false" })
+        .Number { value } => {
+            // Retain std.json's validation of externally supplied numeric tokens.
+            let buf = [0u8; 32]
+            let end = 0u64
+            std.Json.to_json(value, mut buf, mut end)
+            if end <= buf.len() { out.push_bytes(buf[0u64..end]) }
+            else { out.push_str(v.encode()) }
+        }
     }
 }
 
