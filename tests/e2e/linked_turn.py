@@ -2,6 +2,7 @@
 
     scripts/with-env python3 -B tests/e2e/linked_turn.py --roster --profile
     scripts/with-env python3 -B tests/e2e/linked_turn.py --city --threaded
+    scripts/with-env python3 -B tests/e2e/linked_turn.py --moving --threaded --samples 600
 
 The normal test builds both players in isolation. Use --players to reuse a
 paired build created with tests/fixtures/linked-turn/binding.json. The city
@@ -64,7 +65,7 @@ def check_thread_resolution(client, work, revision):
     print("Verified relative, missing and mixed worker clients are rejected")
 
 
-def install(client, work, roster=False, city=False, threaded=False):
+def install(client, work, roster=False, city=False, threaded=False, moving=False):
     binding = link_game.Link(FIXTURE)
     link = binding.script()
     project = work / "compass"
@@ -102,6 +103,15 @@ def install(client, work, roster=False, city=False, threaded=False):
         ops = [dict(op="create", id="unit%d" % i, at=[(i%40-19.5)*.144, .4, (i//40-12)*.145],
                     components={"Visual":dict(kind="model", asset="recruit", clip="bend")})
                for i in range(1000)]
+        if moving:
+            # Disjoint paths with every transform changing. Isolate the
+            # cost of interpolation and publication from contact solving.
+            for i, op in enumerate(ops):
+                direction = 1 if i % 2 else -1
+                op["components"].update(Driver={}, Body=dict(
+                    kind="dynamic", shape=dict(type="sphere", radius=.04),
+                    mask=0, terrain=False, gravityScale=0,
+                    velocity=[direction*.03, 0, direction*.08]))
         revision = client("scene.patch", base=revision, ops=ops, requestKey="roster")["revision"]
     job = await_build(client,client("build.create",revision=revision,requestKey="build"))
     assert job["state"] == "succeeded", job
@@ -116,6 +126,8 @@ def install(client, work, roster=False, city=False, threaded=False):
         for i in range(1000):
             recruit = units["unit%d" % i]
             assert recruit["asset"] == "recruit" and recruit["clip"] == "bend"
+        if moving:
+            assert sum("Body" in row["components"] for row in entities) == 1000
         if city:
             assert len(entities) == 24265, len(entities)
     native = client("export.native",build=build,path="dist/desktop",requestKey="desktop")
@@ -148,11 +160,11 @@ def native_route(game, work, name, request):
     return result
 
 
-def verify(app,game,work,roster=False,profile=False):
+def verify(app,game,work,roster=False,profile=False,samples=96):
     subprocess.run(["node",ROOT/"tests/e2e/linked-ticks.mjs",app],check=True,timeout=180)
     snapshot=work/"browser.json"
     subprocess.run(["node",ROOT/"tests/e2e/linked-turn.mjs",app,snapshot,
-                    "1000" if roster else "0","profile" if profile else ""],check=True,timeout=600)
+                    "1000" if roster else "0","profile" if profile else "",str(samples)],check=True,timeout=600)
     data=json.loads(snapshot.read_text())
     recording=json.loads(data["end"]["record"])
     compared={}
@@ -180,7 +192,13 @@ def main():
     p.add_argument("--city",action="store_true",help="Stress a synthetic town of 24,265 actors, including the animated roster.")
     p.add_argument("--threaded",action="store_true",help="Build and check the isolated WebAssembly tick worker.")
     p.add_argument("--profile",action="store_true",help="Record simulation, draw, GPU and worker timings at 960 × 540.")
+    p.add_argument("--moving",action="store_true",help="Simulate 1,000 moving bodies in the animated city.")
+    p.add_argument("--samples",type=int,default=96,help="Measured pictures per camera mode when profiling.")
     args=p.parse_args()
+    if args.samples < 1:
+        p.error("--samples must be positive")
+    if args.moving:
+        args.city=True
     if args.threaded:
         os.environ["PE_WEB_THREADS"] = "1"
     if args.city:
@@ -193,12 +211,12 @@ def main():
             client.env.pop("PE_WEB_CLIENT", None)
             if args.roster:
                 client.env["PE_WEB_CLIENT"] = str(players/"target/client-threaded")
-        app,game=install(client,work,args.roster,args.city,args.threaded)
+        app,game=install(client,work,args.roster,args.city,args.threaded,args.moving)
         if args.threaded:
             assert (app/"player_bg.wasm").read_bytes() == (players/"target/client-threaded/player_bg.wasm").read_bytes()
         if args.city:
             subprocess.run(["node", ROOT/"tests/e2e/camera-query.mjs", app], check=True, timeout=180)
-        verify(app,game,work,args.roster,args.profile)
+        verify(app,game,work,args.roster,args.profile,args.samples)
 
 
 if __name__=="__main__":

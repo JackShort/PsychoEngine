@@ -1601,7 +1601,7 @@ export function createGpuDriver(device, options = {}) {
     if (closed) throw new Error('GPU driver is closed')
     frameTex = null
     frameView = null
-    if (frameOpts?.timingFrame && hasTimestamps) {
+    if (frameOpts?.timingFrame && hasTimestamps && e.pe_gpu_timing_due(frameOpts.timingFrame, !!frameOpts.spans)) {
       const slots = ensureTsSlots()
       if (slots) {
         const busy = slots.reduce((mask, s, i) => s.busy ? mask | (1 << i) : mask, 0)

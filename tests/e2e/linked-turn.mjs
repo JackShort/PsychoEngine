@@ -7,6 +7,8 @@ import {readFile,writeFile} from 'node:fs/promises'
 
 const roster=Number(process.argv[4]||0)
 const profile=process.argv[5]==='profile'
+const samples=Number(process.argv[6]||96)
+assert.ok(Number.isSafeInteger(samples)&&samples>0)
 const base=path.resolve(process.argv[2]), app=path.basename(base)
 const threaded=(await readFile(path.join(base,'player.js'),'utf8')).includes('export class PendingTick')
 const server=await serve(path.dirname(base),{fixture:true})
@@ -18,7 +20,7 @@ try {
   page.on('pageerror',e=>errors.push(e.message))
   page.on('console',m=>{if(m.type()==='error')errors.push(m.text())})
   await page.goto(server.url)
-  const result=await page.evaluate(async({app,profile})=>{
+  const result=await page.evaluate(async({app,profile,samples})=>{
     const width=profile?960:480,height=profile?540:270,build=app.slice(4)
     const canvas=document.querySelector('canvas')
     canvas.width=width;canvas.height=height
@@ -88,28 +90,29 @@ try {
       // every frame with a full readback or save would change the workload.
       const profiles=[]
       if(profile){
+        let tick=after.hud.tick
         for(const turning of [false,true]){
-          const frames=[]
-          let now=performance.now(),tick=after.hud.tick
-          for(let i=0;i<108;i++){
+          const frames=[],from=tick,statsAt=statistics.length
+          let now=performance.now()
+          for(let i=0;i<12+samples;i++){
             const stamp=await new Promise(requestAnimationFrame)
             const input=turning?{turn:1}:{}
             const elapsed=Math.max(0,stamp-now)/1000
             now=stamp
             const start=performance.now()
             const m=await exchange('frame',{op:'frame',sequence:++sequence,width,height,scale:1,speed:1,
-              elapsed,input,...(turning?{pulse:{lookDX:.01}}:{})})
+              elapsed,input,reportDisplay:i===11+samples,...(turning?{pulse:{lookDX:.01}}:{})})
             if(i>=12)frames.push({requestMs:elapsed*1000,roundtrip:performance.now()-start,
               simulation:m.simulation,encode:m.encode,stream:m.stream,worker:m.worker,
               ticks:m.tick-tick,tick:m.tick,breakdown:Array.from(m.breakdown),frame:m.frame})
             tick=m.tick
           }
-          profiles.push({turning,frames})
+          profiles.push({turning,frames,from,statsAt,statsEnd:statistics.length})
         }
       }
       return {profiles,device:ready.device,rows,notices,seek,after:after.hud,statistics,end:{record:end.record,hud:end.hud},states}
     }finally{worker.terminate()}
-  },{app,profile})
+  },{app,profile,samples})
   await writeFile(process.argv[3],JSON.stringify(result,null,2))
   assert.deepEqual(errors,[])
   const ticks = [0,1,5,5,6,8,9,11,25,26,27,41]
@@ -159,21 +162,39 @@ try {
   for(const stats of result.statistics){
     assert.equal(stats.gpu.length%12,0)
     for(let i=0;i<stats.gpu.length;i+=12){
+      assert.equal(stats.gpu[i]%5,1,'normal playback should time every fifth frame')
       const ms=stats.gpu[i+1]
       if(Number.isFinite(ms))gpu.set(stats.gpu[i],ms)
     }
   }
-  for(const {turning,frames} of result.profiles){
-    assert.equal(frames.length,96)
-    const summary={}
+  for(const {turning,frames,from,statsAt,statsEnd} of result.profiles){
+    // Statistics include the warmup. The last full report flushes the
+    // partial batch, even when the profile ends between reporting frames.
+    const cpu=result.statistics.slice(statsAt,statsEnd).flatMap(row=>row.cpu)
+    assert.equal(cpu.length%7,0)
+    const last=frames.at(-1).tick
+    assert.equal(cpu.length/7,last-from,'one CPU sample per committed simulation tick')
+    const totals=[]
+    for(let i=0;i<cpu.length;i+=7){
+      assert.equal(cpu[i],from+1+i/7)
+      assert.ok(cpu.slice(i+1,i+7).every(v=>Number.isFinite(v)&&v>=0))
+      if(cpu[i]>frames[0].tick-frames[0].ticks)totals.push(cpu[i+1])
+    }
+    totals.sort((a,b)=>a-b)
+    assert.equal(frames.length,samples)
+    const elapsed=frames.reduce((n,f)=>n+f.requestMs,0)/1000
+    const advanced=frames.reduce((n,f)=>n+f.ticks,0)
+    assert.equal(totals.length,advanced)
+    const summary={elapsed,advanced,fps:samples/elapsed,ticksPerSecond:advanced/elapsed,
+      cpu:{count:totals.length,median:totals[Math.floor(totals.length*.5)],p95:totals[Math.floor(totals.length*.95)]}}
     for(const f of frames)[f.pose,f.instances,f.lighting]=f.breakdown
     for(const key of ['requestMs','roundtrip','worker','simulation','encode','pose','instances','lighting','stream','ticks']){
       const sorted=frames.map(f=>f[key]).sort((a,b)=>a-b)
       assert.ok(sorted.every(x=>Number.isFinite(x)&&x>=0),key)
-      summary[key]={median:sorted[48],p95:sorted[91]}
+      summary[key]={median:sorted[Math.floor(sorted.length*.5)],p95:sorted[Math.floor(sorted.length*.95)]}
     }
-    const samples=frames.map(f=>gpu.get(f.frame)).filter(Number.isFinite).sort((a,b)=>a-b)
-    if(samples.length)summary.gpu={count:samples.length,median:samples[Math.floor(samples.length*.5)],p95:samples[Math.floor(samples.length*.95)]}
+    const gpuSamples=frames.map(f=>gpu.get(f.frame)).filter(Number.isFinite).sort((a,b)=>a-b)
+    if(gpuSamples.length)summary.gpu={count:gpuSamples.length,median:gpuSamples[Math.floor(gpuSamples.length*.5)],p95:gpuSamples[Math.floor(gpuSamples.length*.95)]}
     console.log(JSON.stringify({turning,summary}))
   }
   console.log(JSON.stringify({ticks,profile:result.statistics.at(-1)?.opaqueTriangles,hud:result.end.hud.play,digest:record.digest}))

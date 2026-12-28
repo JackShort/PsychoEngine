@@ -153,3 +153,33 @@ test "GPU device reports freeze cascade samples and discard stale present times"
     meter.inspect(false, false, false, false, false, false)
     assert meter.shadows.is_empty()
 }
+
+test "GPU device timer samples every fifth picture or every detailed picture" {
+    assert !pe_gpu_timing_due(0u32, true)
+    let samples = 0u32
+    for frame in 1u32..=1577u32 {
+        assert pe_gpu_timing_due(frame, true)
+        if pe_gpu_timing_due(frame, false) {
+            assert frame == 1u32 + samples * 5u32
+            samples += 1u32
+        }
+    }
+    assert samples == 316u32
+}
+
+test "GPU device timer measures current visibility across depth, shadows and conservative refinement" {
+    let meter = GpuTiming.new()
+    let raw = [1_000_000u64, 3_000_000u64, 3_000_000u64, 6_000_000u64, 6_000_000u64, 7_000_000u64,
+               7_000_000u64, 8_000_000u64, 8_000_000u64, 11_000_000u64]
+    let labels = r#"{"labels":["depth prepass","sun cascade","depth pyramid","coarse depth pyramid","current conservative depth"]}"#
+    assert meter.admit(1u32, raw, labels, true)
+    assert meter.rows[0][7] == 10.0f32
+    assert meter.spans[0][12] == 0.0 && meter.spans[0][13] == 10.0
+    assert meter.sample("depth pyramid") is .Some(fine) && fine.ms == 1.0
+    let history = r#"{"labels":["depth prepass","depth pyramid","sky and forward","cull and refine","occlusion history"]}"#
+    assert meter.admit(6u32, raw, history, false)
+    assert meter.rows[1][7] == 3.0f32
+    let overlap = r#"{"labels":["depth prepass","current conservative depth"]}"#
+    assert meter.admit(11u32, [1_000_000u64, 7_000_000u64, 5_000_000u64, 8_000_000u64], overlap, false)
+    assert meter.rows[2][7] == 3.0f32
+}
