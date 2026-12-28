@@ -1,0 +1,86 @@
+/// Unit tests for in-place `TileMipChain` downsampling, `prepare_material_from_owned_tile_into`,
+/// `downsample_rgba`, and `reduce_tile` byte-exact parity against borrowed reference paths.
+namespace art
+
+priv fn make_test_tile(edge: u32, flags: u32) -> MaterialTile {
+    let n = edge.to_u64()
+    let color = Vec.filled<u8>(4u64 * n * n, 0u8)
+    let response = Vec.filled<u8>(4u64 * n * n, 0u8)
+    for y in 0u64..n {
+        for x in 0u64..n {
+            let off = 4u64 * (y * n + x)
+            color[off] = ((x * 5u64 + y * 3u64 + 17u64) & 255u64).to_u8()
+            color[off + 1u64] = ((x * 2u64 + y * 7u64 + 41u64) & 255u64).to_u8()
+            color[off + 2u64] = ((x * 9u64 + y + 83u64) & 255u64).to_u8()
+            let a: u8 = if (flags & MAT_FLAG_CUTOUT) != 0u32 {
+                let d = ((x + 3u64 * y / 8u64) % 7u64).to_f32() - 3.0f32
+                let yf = y.to_f32() / n.to_f32()
+                let fade = 1.0f32 - yf * yf * 0.6f32
+                (pe_math.f32_clamp(1.3f32 - std.f32.abs(d) * 0.75f32, 0.0f32, 1.0f32) * fade * 255.0f32).to_u8()
+            } else if (flags & MAT_FLAG_ALPHA) != 0u32 {
+                if (x + y) % 5u64 == 0u64 { 0u8 } else { ((x * 11u64 + y * 13u64) & 255u64).to_u8() }
+            } else {
+                255u8
+            }
+            color[off + 3u64] = a
+            response[off] = ((x * 4u64 + 64u64) & 255u64).to_u8()
+            response[off + 1u64] = ((y * 4u64 + 96u64) & 255u64).to_u8()
+            response[off + 2u64] = 192u8
+            response[off + 3u64] = ((x * 7u64 + y * 5u64) & 255u64).to_u8()
+        }
+    }
+    MaterialTile { slot: 3u32, edge, flags, color: move color, response: move response }
+}
+
+test "TileMipChain in-place mip generation matches tile_build_levels byte-for-byte across all flag modes" {
+    let flag_cases: [u32; 4] = [
+        MAT_FLAG_MODEL,
+        MAT_FLAG_ALPHA,
+        MAT_FLAG_ALPHA | MAT_FLAG_CUTOUT,
+        MAT_FLAG_ALPHA | mat_cutout_flags(0.055f32),
+    ]
+    for flags in flag_cases {
+        let ref_tile = make_test_tile(64u32, flags)
+        let ref_levels = tile_build_levels(ref_tile)
+        let chain = TileMipChain.new(make_test_tile(64u32, flags))
+
+        let lvl: u64 = 0u64
+        loop {
+            assert lvl < ref_levels.len()
+            assert chain.side == ref_levels[lvl].edge.to_u64()
+            assert chain.current_color() == ref_levels[lvl].color.view_of()
+            assert chain.current_response() == ref_levels[lvl].response.view_of()
+            lvl += 1u64
+            if !chain.advance() { break }
+        }
+        assert lvl == ref_levels.len()
+        // Non-cutout materials never allocate the cutout scratch buffer.
+        if (flags & MAT_FLAG_CUTOUT) == 0u32 {
+            assert chain.scratch.len() == 0u64
+        }
+    }
+}
+
+test "prepare_material_from_owned_tile_into matches borrowed path across formats, flags, and downsampled edge" {
+    let formats: [BlockFormat; 4] = [.Rgba8, .Bc7, .Astc4x4, .Etc2Rgba8]
+    let flag_cases: [u32; 3] = [
+        MAT_FLAG_MODEL,
+        MAT_FLAG_ALPHA | MAT_FLAG_CUTOUT,
+        MAT_FLAG_ALPHA | mat_cutout_flags(0.055f32),
+    ]
+    let edges: [u32; 2] = [64u32, 32u32]
+
+    for flags in flag_cases {
+        for edge in edges {
+            for fmt in formats {
+                let ref_tile = make_test_tile(64u32, flags)
+                let expected = prepare_material_from_tile(ref_tile, fmt, edge)
+
+                let owned = make_test_tile(64u32, flags)
+                let out = Vec.filled<u8>(expected.len(), 0xaau8)
+                prepare_material_from_owned_tile_into(move owned, fmt, edge, mut out.items.slice_mut(0u64, expected.len()))
+                assert out == expected
+            }
+        }
+    }
+}

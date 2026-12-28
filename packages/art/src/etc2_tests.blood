@@ -1,0 +1,150 @@
+/// Unit tests for `BlockFormat.encode_into` and vectorized `etc2_encode_rgba_into` edge cases.
+namespace art
+
+priv fn make_etc2_edge_block_atlas() -> Vec<u8> {
+    // 64x16 RGBA8 = 16x4 = 64 4x4 blocks covering:
+    // - row 0: flat alpha, narrow alpha ranges (span 1..5), cutout 0/255 & 180/255, and equal-error tie breaks
+    // - row 1: planar RGB gradients, differential vs individual color deltas, side vs stacked splits
+    // - row 2: random RGBA noise (worst-case all-table EAC search)
+    // - row 3: saturated extremes (0 and 255 corners) & mixed alpha slopes
+    let w = 64u64
+    let h = 16u64
+    let out = Vec.filled<u8>(w * h * 4u64, 0u8)
+    let dice = pe_math.Dice.new(0x7e57_e7c2u32)
+
+    for by in 0u64..4u64 {
+        for bx in 0u64..16u64 {
+            for ly in 0u64..4u64 {
+                for lx in 0u64..4u64 {
+                    let x = bx * 4u64 + lx
+                    let y = by * 4u64 + ly
+                    let off = (y * w + x) * 4u64
+                    let idx = ly * 4u64 + lx
+                    if by == 0u64 {
+                        // Alpha edge cases across bx = 0..15
+                        let r = (20u64 + lx * 50u64 + bx * 7u64) & 255u64
+                        let g = (40u64 + ly * 45u64 + bx * 11u64) & 255u64
+                        let b = (180u64 - lx * 25u64 + ly * 15u64) & 255u64
+                        let a: u64 = if bx == 0u64 {
+                            128u64 // constant alpha
+                        } else if bx <= 5u64 {
+                            // narrow alpha span == bx (1..5)
+                            100u64 + (idx % (bx + 1u64))
+                        } else if bx == 6u64 {
+                            // 2-level cutout 180/255 (exact zero-error fast path)
+                            if (lx + ly) % 2u64 == 0u64 { 180u64 } else { 255u64 }
+                        } else if bx == 7u64 {
+                            // 2-level cutout 0/255
+                            if lx < 2u64 { 0u64 } else { 255u64 }
+                        } else if bx == 8u64 {
+                            // exact tie-breaking values spaced symmetrically around 128
+                            120u64 + (idx % 4u64) * 5u64
+                        } else if bx == 9u64 {
+                            // near-zero clamping
+                            idx
+                        } else if bx == 10u64 {
+                            // near-255 clamping
+                            240u64 + idx
+                        } else {
+                            ((bx * 19u64 + idx * 17u64) & 255u64)
+                        }
+                        out[off] = r.to_u8()
+                        out[off + 1u64] = g.to_u8()
+                        out[off + 2u64] = b.to_u8()
+                        out[off + 3u64] = a.to_u8()
+                    } else if by == 1u64 {
+                        // Color mode stress: planar, side split, stacked split, high contrast
+                        if bx < 4u64 {
+                            // Smooth planar ramp
+                            out[off] = (32u64 + lx * 48u64 + ly * 16u64).to_u8()
+                            out[off + 1u64] = (200u64 - lx * 24u64 - ly * 24u64).to_u8()
+                            out[off + 2u64] = (64u64 + ly * 40u64).to_u8()
+                            out[off + 3u64] = 255u8
+                        } else if bx < 8u64 {
+                            // Strong left/right split (side orientation)
+                            let hi = lx >= 2u64
+                            out[off] = if hi { 230u8 } else { 25u8 }
+                            out[off + 1u64] = if hi { 40u8 } else { 210u8 }
+                            out[off + 2u64] = (80u64 + ly * 30u64).to_u8()
+                            out[off + 3u64] = if hi { 255u8 } else { 190u8 }
+                        } else if bx < 12u64 {
+                            // Strong top/bottom split (stacked orientation)
+                            let hi = ly >= 2u64
+                            out[off] = if hi { 240u8 } else { 15u8 }
+                            out[off + 1u64] = (50u64 + lx * 40u64).to_u8()
+                            out[off + 2u64] = if hi { 20u8 } else { 235u8 }
+                            out[off + 3u64] = if hi { 120u8 } else { 255u8 }
+                        } else {
+                            // Differential boundary (dr/dg/db right near -4/+3)
+                            let hi = lx >= 2u64
+                            out[off] = if hi { 128u8 + (bx - 12u64).to_u8() * 8u8 } else { 96u8 }
+                            out[off + 1u64] = if hi { 128u8 } else { 160u8 }
+                            out[off + 2u64] = if hi { 64u8 } else { 96u8 }
+                            out[off + 3u64] = (200u64 + idx * 3u64).to_u8()
+                        }
+                    } else if by == 2u64 {
+                        // Full random RGBA noise
+                        let v = dice.next_u32()
+                        out[off] = (v & 255u32).to_u8()
+                        out[off + 1u64] = ((v >> 8u32) & 255u32).to_u8()
+                        out[off + 2u64] = ((v >> 16u32) & 255u32).to_u8()
+                        out[off + 3u64] = ((v >> 24u32) & 255u32).to_u8()
+                    } else {
+                        // Saturated corners & alpha slopes
+                        out[off] = if (lx ^ ly) & 1u64 != 0u64 { 255u8 } else { 0u8 }
+                        out[off + 1u64] = if lx >= 2u64 { 255u8 } else { 0u8 }
+                        out[off + 2u64] = if ly >= 2u64 { 255u8 } else { 0u8 }
+                        out[off + 3u64] = ((idx * 17u64 + bx * 13u64) & 255u64).to_u8()
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+test "BlockFormat.encode_into matches BlockFormat.encode_image into dirty destination buffers" {
+    let atlas = make_etc2_edge_block_atlas()
+    let odd = Vec.filled<u8>(5u64 * 7u64 * 4u64, 0u8)
+    for i in 0u64..(5u64 * 7u64) {
+        odd[i * 4u64] = ((i * 7u64 + 11u64) & 255u64).to_u8()
+        odd[i * 4u64 + 1u64] = ((i * 13u64 + 29u64) & 255u64).to_u8()
+        odd[i * 4u64 + 2u64] = ((i * 19u64 + 47u64) & 255u64).to_u8()
+        odd[i * 4u64 + 3u64] = ((i * 23u64 + 3u64) & 255u64).to_u8()
+    }
+    let formats: [BlockFormat; 4] = [.Rgba8, .Bc7, .Astc4x4, .Etc2Rgba8]
+    for fmt in formats {
+        // 64x16 edge atlas
+        let want64 = fmt.encode_image(atlas.view_of(), 64u32, 16u32)?
+        let got64 = Vec.filled<u8>(fmt.bytes(64u32, 16u32), 0x55u8)
+        fmt.encode_into(atlas.view_of(), 64u32, 16u32, mut got64.items.slice_mut(0u64, got64.len()))
+        assert got64 == want64.data
+
+        // Non-multiple-of-4 (5x7)
+        let want_odd = fmt.encode_image(odd.view_of(), 5u32, 7u32)?
+        let got_odd = Vec.filled<u8>(fmt.bytes(5u32, 7u32), 0xaau8)
+        fmt.encode_into(odd.view_of(), 5u32, 7u32, mut got_odd.items.slice_mut(0u64, got_odd.len()))
+        assert got_odd == want_odd.data
+
+        // 1x1 single texel
+        let px1: [u8; 4] = [123u8, 45u8, 200u8, 77u8]
+        let want1 = fmt.encode_image(px1, 1u32, 1u32)?
+        let got1 = Vec.filled<u8>(fmt.bytes(1u32, 1u32), 0xffu8)
+        fmt.encode_into(px1, 1u32, 1u32, mut got1.items.slice_mut(0u64, got1.len()))
+        assert got1 == want1.data
+    }
+
+    // Quality sanity on ETC2 decode of the 64x16 edge atlas
+    let enc_etc2 = etc2_encode_rgba(atlas.view_of(), 64u32, 16u32)
+    let dec_etc2 = decode_blocks_rgba(enc_etc2.view_of(), 64u32, 16u32, .Etc2Rgba8)
+    assert dec_etc2.len() == atlas.len()
+    // Block (0, 0) has constant alpha 128; block (6, 0) has exact 180/255 cutout alpha.
+    for ly in 0u64..4u64 {
+        for lx in 0u64..4u64 {
+            assert dec_etc2[(ly * 64u64 + lx) * 4u64 + 3u64] == 128u8
+            let x6 = 6u64 * 4u64 + lx
+            let want_a: u8 = if (lx + ly) % 2u64 == 0u64 { 180u8 } else { 255u8 }
+            assert dec_etc2[(ly * 64u64 + x6) * 4u64 + 3u64] == want_a
+        }
+    }
+}

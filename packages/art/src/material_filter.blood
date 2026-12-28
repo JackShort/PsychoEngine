@@ -13,6 +13,7 @@ pub struct MipLevel {
 }
 
 @deterministic
+@overflow(wrap)
 pub fn covered(pixels: [u8]) -> f32 {
     let count = pixels.len() / 4u64
     let pass: u64 = 0u64
@@ -23,6 +24,7 @@ pub fn covered(pixels: [u8]) -> f32 {
 }
 
 @deterministic
+@overflow(wrap)
 pub fn match_coverage(mut pixels: [u8], goal: f32) {
     let hist: [u64; 256] = [0u64; 256]
     let total = pixels.len() / 4u64
@@ -57,10 +59,12 @@ pub fn match_coverage(mut pixels: [u8], goal: f32) {
     }
 }
 
+@inline(always)
 @deterministic
+@overflow(wrap)
 priv fn taps_direct(pixels: [u8], n: u64, x: u64, y: u64) -> [u32; 4] {
-    let right = (x + 1u64) % n
-    let below = (y + 1u64) % n
+    let right = if x + 1u64 < n { x + 1u64 } else { 0u64 }
+    let below = if y + 1u64 < n { y + 1u64 } else { 0u64 }
     let a = pixels[4u64 * (y * n + x) + 3u64].to_u32()
     let b = pixels[4u64 * (y * n + right) + 3u64].to_u32()
     let c = pixels[4u64 * (below * n + x) + 3u64].to_u32()
@@ -73,10 +77,12 @@ priv fn taps_direct(pixels: [u8], n: u64, x: u64, y: u64) -> [u32; 4] {
     ]
 }
 
+@inline(always)
 @deterministic
+@overflow(wrap)
 priv fn taps_mapped(pixels: [u8], map: [u8; 256], n: u64, x: u64, y: u64) -> [u32; 4] {
-    let right = (x + 1u64) % n
-    let below = (y + 1u64) % n
+    let right = if x + 1u64 < n { x + 1u64 } else { 0u64 }
+    let below = if y + 1u64 < n { y + 1u64 } else { 0u64 }
     let a = map[pixels[4u64 * (y * n + x) + 3u64].to_u64()].to_u32()
     let b = map[pixels[4u64 * (y * n + right) + 3u64].to_u64()].to_u32()
     let c = map[pixels[4u64 * (below * n + x) + 3u64].to_u64()].to_u32()
@@ -90,22 +96,26 @@ priv fn taps_mapped(pixels: [u8], map: [u8; 256], n: u64, x: u64, y: u64) -> [u3
 }
 
 @deterministic
+@overflow(wrap)
 pub fn sampled_cover(pixels: [u8], level: u8) -> f32 {
     let n = isqrt_u64(pixels.len() / 4u64)
+    if n == 0u64 || 4u64 * n * n > pixels.len() { return 0.0f32 }
     let bar = 16u32 * level.to_u32()
     let pass: u64 = 0u64
     for y in 0u64..n {
         for x in 0u64..n {
             let t = taps_direct(pixels, n, x, y)
-            for k in 0u64..4u64 {
-                if t[k] >= bar { pass += 1u64 }
-            }
+            if t[0u64] >= bar { pass += 1u64 }
+            if t[1u64] >= bar { pass += 1u64 }
+            if t[2u64] >= bar { pass += 1u64 }
+            if t[3u64] >= bar { pass += 1u64 }
         }
     }
     pass.to_f32() / max_u64(4u64 * n * n, 1u64).to_f32()
 }
 
 @deterministic
+@overflow(wrap)
 priv fn remap_lut(t: u64, level: u64) -> [u8; 256] {
     let reach = max_u64(min_u64(level, 255u64 - level), 1u64).to_i32()
     let out: [u8; 256] = [0u8; 256]
@@ -119,16 +129,19 @@ priv fn remap_lut(t: u64, level: u64) -> [u8; 256] {
 }
 
 @deterministic
+@overflow(wrap)
 priv fn settle_count(pixels: [u8], n: u64, level: u64, t: u64) -> u64 {
+    if n == 0u64 || 4u64 * n * n > pixels.len() { return 0u64 }
     let map = remap_lut(t, level)
     let bar = 16u32 * level.to_u32()
     let pass: u64 = 0u64
     for y in 0u64..n {
         for x in 0u64..n {
             let ts = taps_mapped(pixels, map, n, x, y)
-            for k in 0u64..4u64 {
-                if ts[k] >= bar { pass += 1u64 }
-            }
+            if ts[0u64] >= bar { pass += 1u64 }
+            if ts[1u64] >= bar { pass += 1u64 }
+            if ts[2u64] >= bar { pass += 1u64 }
+            if ts[3u64] >= bar { pass += 1u64 }
         }
     }
     pass
@@ -202,8 +215,10 @@ pub fn settle_coverage(mut pixels: [u8], goal: f32, level_in: u8) {
 
 /// Extend neighboring opaque material data into transparent texels before JPEG packing.
 @deterministic
+@overflow(wrap)
 pub fn pad_tile(mut color: [u8], mut response: [u8], edge: u64) {
     let total = edge * edge
+    if edge == 0u64 || total * 4u64 > color.len() || total * 4u64 > response.len() { return }
     for index in 0u64..total {
         if color[4u64 * index + 3u64] != 0u8 { continue }
         let x = index % edge
@@ -240,40 +255,72 @@ pub fn pad_tile(mut color: [u8], mut response: [u8], edge: u64) {
     }
 }
 
-/// Alpha-weighted linear-light color and parameter averages (`n -> n / 2`).
 @deterministic
-pub fn reduce_tile(mut color: Vec<u8>, mut response: Vec<u8>, n: u64) {
+@overflow(wrap)
+fn reduce_tile_slices(mut color: [u8], mut response: [u8], n: u64) {
     let half = n / 2u64
+    let needed = 4u64 * n * n
+    if n < 2u64 || needed > color.len() || needed > response.len() { return }
+    let row_stride = n * 4u64
+    let dst_stride = half * 4u64
     for y in 0u64..half {
+        let row0 = (y * 2u64) * row_stride
+        let row1 = row0 + row_stride
+        let dst_row = y * dst_stride
         for x in 0u64..half {
-            let base = 8u64 * (y * n + x)
-            let dest = 4u64 * (y * half + x)
-            let ids: [u64; 4] = [base, base + 4u64, base + n * 4u64, base + n * 4u64 + 4u64]
-            let w0 = color[ids[0u64] + 3u64].to_u32()
-            let w1 = color[ids[1u64] + 3u64].to_u32()
-            let w2 = color[ids[2u64] + 3u64].to_u32()
-            let w3 = color[ids[3u64] + 3u64].to_u32()
+            let p0 = row0 + x * 8u64
+            let p2 = row1 + x * 8u64
+            let dest = dst_row + x * 4u64
+
+            let c0 = color[p0..p0 + 8u64]
+            let c1 = color[p2..p2 + 8u64]
+            let r0 = response[p0..p0 + 8u64]
+            let r1 = response[p2..p2 + 8u64]
+
+            let w0 = c0[3u64].to_u32()
+            let w1 = c0[7u64].to_u32()
+            let w2 = c1[3u64].to_u32()
+            let w3 = c1[7u64].to_u32()
             let sum = w0 + w1 + w2 + w3
-            let weights: [u32; 4] = if sum == 0u32 { [1u32, 1u32, 1u32, 1u32] } else { [w0, w1, w2, w3] }
+            let bw0: u32 = if sum == 0u32 { 1u32 } else { w0 }
+            let bw1: u32 = if sum == 0u32 { 1u32 } else { w1 }
+            let bw2: u32 = if sum == 0u32 { 1u32 } else { w2 }
+            let bw3: u32 = if sum == 0u32 { 1u32 } else { w3 }
             let den: u32 = if sum == 0u32 { 4u32 } else { sum }
-            for c in 0u64..4u64 {
-                let light: u32 = 0u32
-                let param: u32 = 0u32
-                for k in 0u64..4u64 {
-                    let i = ids[k] + c
-                    let v = color[i].to_u32()
-                    light += weights[k] * v * v
-                    param += weights[k] * response[i].to_u32()
-                }
-                color[dest + c] = if c == 3u64 {
-                    ((sum + 2u32) / 4u32).to_u8()
-                } else {
-                    isqrt_u32((light + den / 2u32) / den).to_u8()
-                }
-                response[dest + c] = ((param + den / 2u32) / den).to_u8()
-            }
+            let half_den = den >> 1u32
+
+            let cr0 = c0[0u64].to_u32(); let cr1 = c0[4u64].to_u32(); let cr2 = c1[0u64].to_u32(); let cr3 = c1[4u64].to_u32()
+            let cg0 = c0[1u64].to_u32(); let cg1 = c0[5u64].to_u32(); let cg2 = c1[1u64].to_u32(); let cg3 = c1[5u64].to_u32()
+            let cb0 = c0[2u64].to_u32(); let cb1 = c0[6u64].to_u32(); let cb2 = c1[2u64].to_u32(); let cb3 = c1[6u64].to_u32()
+
+            let out_cr = material_sqrt((bw0 * cr0 * cr0 + bw1 * cr1 * cr1 + bw2 * cr2 * cr2 + bw3 * cr3 * cr3 + half_den) / den).to_u8()
+            let out_cg = material_sqrt((bw0 * cg0 * cg0 + bw1 * cg1 * cg1 + bw2 * cg2 * cg2 + bw3 * cg3 * cg3 + half_den) / den).to_u8()
+            let out_cb = material_sqrt((bw0 * cb0 * cb0 + bw1 * cb1 * cb1 + bw2 * cb2 * cb2 + bw3 * cb3 * cb3 + half_den) / den).to_u8()
+            let out_ca = ((sum + 2u32) >> 2u32).to_u8()
+
+            let out_rr = ((bw0 * r0[0u64].to_u32() + bw1 * r0[4u64].to_u32() + bw2 * r1[0u64].to_u32() + bw3 * r1[4u64].to_u32() + half_den) / den).to_u8()
+            let out_rg = ((bw0 * r0[1u64].to_u32() + bw1 * r0[5u64].to_u32() + bw2 * r1[1u64].to_u32() + bw3 * r1[5u64].to_u32() + half_den) / den).to_u8()
+            let out_rb = ((bw0 * r0[2u64].to_u32() + bw1 * r0[6u64].to_u32() + bw2 * r1[2u64].to_u32() + bw3 * r1[6u64].to_u32() + half_den) / den).to_u8()
+            let out_ra = ((bw0 * r0[3u64].to_u32() + bw1 * r0[7u64].to_u32() + bw2 * r1[3u64].to_u32() + bw3 * r1[7u64].to_u32() + half_den) / den).to_u8()
+
+            write_rgba4(mut color[dest..dest + 4u64], out_cr, out_cg, out_cb, out_ca)
+            write_rgba4(mut response[dest..dest + 4u64], out_rr, out_rg, out_rb, out_ra)
         }
     }
+}
+
+/// Alpha-weighted linear-light color and parameter averages (`n -> n / 2`) in place.
+@deterministic
+@overflow(wrap)
+pub fn reduce_tile(mut color: Vec<u8>, mut response: Vec<u8>, n: u64) {
+    let half = n / 2u64
+    let needed = 4u64 * n * n
+    if n < 2u64 || needed > color.len() || needed > response.len() { return }
+    reduce_tile_slices(
+        mut color.items.slice_mut(0u64, needed),
+        mut response.items.slice_mut(0u64, needed),
+        n,
+    )
     color.truncate(4u64 * half * half)
     response.truncate(4u64 * half * half)
 }
@@ -284,11 +331,24 @@ priv fn clone_u8_vec(src: [u8]) -> Vec<u8> {
     v
 }
 
-/// Build the full mip chain of a `MaterialTile` from `tile.edge` down to `1`,
-/// matching `crates/art/src/material/filter.rs::Tile::levels` byte-for-byte.
+/// Owns a `MaterialTile` and streams its mip chain from `edge` down to `1` in place,
+/// reusing `tile.color` and `tile.response` (plus a single reusable `scratch` of at most
+/// `(edge / 2)^2 * 4` bytes ONLY for cutout materials) — exact match to Rust `Tile::levels`.
+pub struct TileMipChain {
+    pub side: u64
+    pub masked: bool
+    pub has_cutout: bool
+    pub level: u8
+    pub goal: f32
+    pub color: Vec<u8>
+    pub response: Vec<u8>
+    pub scratch: Vec<u8>
+    pub use_scratch: bool
+}
+
 @deterministic
-pub fn tile_build_levels(tile: MaterialTile) -> Vec<MipLevel> {
-    let n = tile.edge.to_u64()
+pub fn TileMipChain.new(move tile: MaterialTile) -> TileMipChain {
+    let side = tile.edge.to_u64()
     let masked = (tile.flags & MAT_FLAG_ALPHA) != 0u32
     let level = mat_threshold(tile.flags)
     let has_cutout = (tile.flags & MAT_FLAG_CUTOUT) != 0u32
@@ -297,41 +357,75 @@ pub fn tile_build_levels(tile: MaterialTile) -> Vec<MipLevel> {
     } else {
         0.0f32
     }
-    let color = clone_u8_vec(tile.color.view_of())
-    let response = clone_u8_vec(tile.response.view_of())
+    TileMipChain {
+        side
+        masked
+        has_cutout
+        level
+        goal
+        color: move tile.color
+        response: move tile.response
+        scratch: Vec.new<u8>()
+        use_scratch: false
+    }
+}
+
+@inline
+pub fn TileMipChain.current_color(c: TileMipChain) -> [u8] {
+    if c.use_scratch { c.scratch.view_of() } else { c.color.view_of() }
+}
+
+@inline
+pub fn TileMipChain.current_response(c: TileMipChain) -> [u8] {
+    c.response.view_of()
+}
+
+/// Advance in place to the next mip level (`side -> side / 2`). Returns `false` after `1x1`.
+@deterministic
+pub fn TileMipChain.advance(mut c: TileMipChain) -> bool {
+    if c.side <= 1u64 { return false }
+    if c.masked {
+        reduce_tile(mut c.color, mut c.response, c.side)
+    } else {
+        downsample_rgba(mut c.color, c.side, true)
+        downsample_rgba(mut c.response, c.side, false)
+    }
+    c.side = c.side / 2u64
+    if c.has_cutout {
+        c.scratch.clear()
+        push_slice(mut c.scratch, c.color.view_of())
+        if c.level == 128u8 {
+            match_coverage(mut c.scratch.items.slice_mut(0u64, c.scratch.len()), c.goal)
+        } else {
+            settle_coverage(mut c.scratch.items.slice_mut(0u64, c.scratch.len()), c.goal, c.level)
+        }
+        c.use_scratch = true
+    } else {
+        c.use_scratch = false
+    }
+    true
+}
+
+/// Build the full mip chain of a `MaterialTile` from `tile.edge` down to `1`,
+/// matching `crates/art/src/material/filter.rs::Tile::levels` byte-for-byte.
+@deterministic
+pub fn tile_build_levels(tile: MaterialTile) -> Vec<MipLevel> {
+    let owned = MaterialTile {
+        slot: tile.slot
+        edge: tile.edge
+        flags: tile.flags
+        color: clone_u8_vec(tile.color.view_of())
+        response: clone_u8_vec(tile.response.view_of())
+    }
+    let chain = TileMipChain.new(move owned)
     let levels = Vec.new<MipLevel>()
-    levels.push(MipLevel {
-        edge: n.to_u32()
-        color: clone_u8_vec(color.view_of())
-        response: clone_u8_vec(response.view_of())
-    })
-    while n > 1u64 {
-        if masked {
-            reduce_tile(mut color, mut response, n)
-        } else {
-            downsample_rgba(mut color, n, true)
-            downsample_rgba(mut response, n, false)
-        }
-        n = n / 2u64
-        if has_cutout {
-            let scratch = clone_u8_vec(color.view_of())
-            if level == 128u8 {
-                match_coverage(mut scratch.items.slice_mut(0u64, scratch.len()), goal)
-            } else {
-                settle_coverage(mut scratch.items.slice_mut(0u64, scratch.len()), goal, level)
-            }
-            levels.push(MipLevel {
-                edge: n.to_u32()
-                color: move scratch
-                response: clone_u8_vec(response.view_of())
-            })
-        } else {
-            levels.push(MipLevel {
-                edge: n.to_u32()
-                color: clone_u8_vec(color.view_of())
-                response: clone_u8_vec(response.view_of())
-            })
-        }
+    while true {
+        levels.push(MipLevel {
+            edge: chain.side.to_u32()
+            color: clone_u8_vec(chain.current_color())
+            response: clone_u8_vec(chain.current_response())
+        })
+        if !chain.advance() { break }
     }
     levels
 }

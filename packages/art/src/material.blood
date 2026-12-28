@@ -198,21 +198,44 @@ pub fn decode_material_jpeg_rgb(bytes: [u8], n: u32) -> Vec<u8> fails { ArtError
     img.pixels
 }
 
-/// Decode straight into the two final RGBA planes. The extra stream or
-/// relief texture supplies the alpha channel after JPEG conversion.
+/// Decode straight into the two final RGBA planes via streaming MCU-row JPEG decode (~96-192 KB scratch).
+/// The extra stream or relief texture supplies the alpha channel after JPEG conversion.
 fn decode_material_jpeg_rgba(bytes: [u8], n: u32) -> Vec<u8> fails { ArtError } {
     let info = jpeg_probe(bytes)?
     if info.width != n || info.height != n {
         fail .InvalidDimensions("texture dimensions do not match the material")
     }
-    let img = jpeg_decode(bytes, .Rgba, false)?
-    if img.width != n || img.height != n || img.pixels.len() != n.to_u64() * n.to_u64() * 4u64 {
+    let total = n.to_u64() * n.to_u64() * 4u64
+    let pixels = Vec.filled<u8>(total, 0u8)
+    let dec = jpeg_decode_into(bytes, .Rgba, false, mut pixels.items.slice_mut(0u64, total))?
+    if dec.width != n || dec.height != n {
         fail .InvalidData("expected RGBA material map")
     }
-    img.pixels
+    pixels
+}
+
+@inline(always)
+@deterministic
+fn write_rgba4(mut dst: [u8], r: u8, g: u8, b: u8, a: u8) {
+    dst[0u64] = r
+    dst[1u64] = g
+    dst[2u64] = b
+    dst[3u64] = a
+}
+
+@overflow(wrap)
+fn merge_material_extra_slices(mut color: [u8], mut response: [u8], extra: [u8], n: u64) {
+    if 4u64 * n > color.len() || 4u64 * n > response.len() || 2u64 * n > extra.len() { return }
+    for i in 0u64..n {
+        let e = 2u64 * i
+        let a = 4u64 * i + 3u64
+        color[a] = extra[e]
+        response[a] = extra[e + 1u64]
+    }
 }
 
 /// Decode one `MAT1` tile into RGBA8 color and RGBA8 response maps.
+@overflow(wrap)
 pub fn decode_material_tile(bytes: [u8], span: EncodedMaterialSpan) -> MaterialTile fails { ArtError } {
     let n = span.edge.to_u64() * span.edge.to_u64()
     let color = decode_material_jpeg_rgba(bytes[span.base_start..span.base_end], span.edge)?
@@ -223,10 +246,12 @@ pub fn decode_material_tile(bytes: [u8], span: EncodedMaterialSpan) -> MaterialT
         _ => fail .InvalidData("invalid material opacity stream")
     }
     if extra.len() != 2u64 * n { fail .InvalidData("invalid material parameters") }
-    for i in 0u64..n {
-        color[4u64 * i + 3u64] = extra[2u64 * i]
-        response[4u64 * i + 3u64] = extra[2u64 * i + 1u64]
-    }
+    merge_material_extra_slices(
+        mut color.items.slice_mut(0u64, 4u64 * n),
+        mut response.items.slice_mut(0u64, 4u64 * n),
+        extra.view_of(),
+        n,
+    )
     MaterialTile { slot: span.slot, edge: span.edge, flags: span.flags, color: move color, response: move response }
 }
 
@@ -239,28 +264,65 @@ fn material_sqrt(n: u32) -> u32 {
     std.f32.sqrt(n.to_f32()).to_u32()
 }
 
-/// Generate the next mip level in place (`n -> n / 2`), matching `crates/art/src/material.rs::downsample`.
 @deterministic
-pub fn downsample_rgba(mut data: Vec<u8>, n: u64, linearize: bool) {
+@overflow(wrap)
+fn downsample_rgba_slice(mut sl: [u8], n: u64, linearize: bool) {
     let dst = n / 2u64
-    for y in 0u64..dst {
-        for x in 0u64..dst {
-            let base = (y * 2u64 * n + x * 2u64) * 4u64
-            let dest = (y * dst + x) * 4u64
-            for c in 0u64..4u64 {
-                let a = data[base + c].to_u32()
-                let b = data[base + 4u64 + c].to_u32()
-                let d = data[base + n * 4u64 + c].to_u32()
-                let e = data[base + n * 4u64 + 4u64 + c].to_u32()
-                let val: u32 = if linearize && c < 3u64 {
-                    material_sqrt((a * a + b * b + d * d + e * e + 2u32) / 4u32)
-                } else {
-                    (a + b + d + e + 2u32) / 4u32
-                }
-                data[dest + c] = val.to_u8()
+    let needed = n * n * 4u64
+    if n < 2u64 || needed > sl.len() { return }
+    let row_stride = n * 4u64
+    let dst_stride = dst * 4u64
+    if linearize {
+        for y in 0u64..dst {
+            let row0 = (y * 2u64) * row_stride
+            let row1 = row0 + row_stride
+            let dst_row = y * dst_stride
+            for x in 0u64..dst {
+                let p0 = row0 + x * 8u64
+                let p2 = row1 + x * 8u64
+                let dest = dst_row + x * 4u64
+                let s0 = sl[p0..p0 + 8u64]
+                let s1 = sl[p2..p2 + 8u64]
+                let r0 = s0[0u64].to_u32(); let r1 = s0[4u64].to_u32(); let r2 = s1[0u64].to_u32(); let r3 = s1[4u64].to_u32()
+                let g0 = s0[1u64].to_u32(); let g1 = s0[5u64].to_u32(); let g2 = s1[1u64].to_u32(); let g3 = s1[5u64].to_u32()
+                let b0 = s0[2u64].to_u32(); let b1 = s0[6u64].to_u32(); let b2 = s1[2u64].to_u32(); let b3 = s1[6u64].to_u32()
+                let a0 = s0[3u64].to_u32(); let a1 = s0[7u64].to_u32(); let a2 = s1[3u64].to_u32(); let a3 = s1[7u64].to_u32()
+                let dr = material_sqrt((r0 * r0 + r1 * r1 + r2 * r2 + r3 * r3 + 2u32) >> 2u32).to_u8()
+                let dg = material_sqrt((g0 * g0 + g1 * g1 + g2 * g2 + g3 * g3 + 2u32) >> 2u32).to_u8()
+                let db = material_sqrt((b0 * b0 + b1 * b1 + b2 * b2 + b3 * b3 + 2u32) >> 2u32).to_u8()
+                let da = ((a0 + a1 + a2 + a3 + 2u32) >> 2u32).to_u8()
+                write_rgba4(mut sl[dest..dest + 4u64], dr, dg, db, da)
+            }
+        }
+    } else {
+        for y in 0u64..dst {
+            let row0 = (y * 2u64) * row_stride
+            let row1 = row0 + row_stride
+            let dst_row = y * dst_stride
+            for x in 0u64..dst {
+                let p0 = row0 + x * 8u64
+                let p2 = row1 + x * 8u64
+                let dest = dst_row + x * 4u64
+                let s0 = sl[p0..p0 + 8u64]
+                let s1 = sl[p2..p2 + 8u64]
+                let dr = ((s0[0u64].to_u32() + s0[4u64].to_u32() + s1[0u64].to_u32() + s1[4u64].to_u32() + 2u32) >> 2u32).to_u8()
+                let dg = ((s0[1u64].to_u32() + s0[5u64].to_u32() + s1[1u64].to_u32() + s1[5u64].to_u32() + 2u32) >> 2u32).to_u8()
+                let db = ((s0[2u64].to_u32() + s0[6u64].to_u32() + s1[2u64].to_u32() + s1[6u64].to_u32() + 2u32) >> 2u32).to_u8()
+                let da = ((s0[3u64].to_u32() + s0[7u64].to_u32() + s1[3u64].to_u32() + s1[7u64].to_u32() + 2u32) >> 2u32).to_u8()
+                write_rgba4(mut sl[dest..dest + 4u64], dr, dg, db, da)
             }
         }
     }
+}
+
+/// Generate the next mip level in place (`n -> n / 2`), matching `crates/art/src/material.rs::downsample`.
+@deterministic
+@overflow(wrap)
+pub fn downsample_rgba(mut data: Vec<u8>, n: u64, linearize: bool) {
+    let dst = n / 2u64
+    let needed = n * n * 4u64
+    if n < 2u64 || needed > data.len() { return }
+    downsample_rgba_slice(mut data.items.slice_mut(0u64, needed), n, linearize)
     data.truncate(dst * dst * 4u64)
 }
 
@@ -280,7 +342,11 @@ pub fn pyramid_bytes(format: BlockFormat, edge: u32) -> u64 {
 pub fn prepare_material(raw: [u8], format: BlockFormat, limit: Option<u32>) -> Vec<u8> fails { ArtError } {
     let (layer, edge) = material_request(raw, limit)?
     let tile = decode_material_tile(raw, layer)?
-    prepare_material_from_tile(tile, format, edge)
+    let (head_len, total, albedo) = material_packet_layout(format, edge)
+    let needed = head_len + 2u64 * total + albedo
+    let out = Vec.filled<u8>(needed, 0u8)
+    prepare_material_from_owned_tile_into(move tile, format, edge, mut out.items.slice_mut(0u64, needed))
+    out
 }
 
 fn material_request(raw: [u8], limit: Option<u32>) -> (EncodedMaterialSpan, u32) fails { ArtError } {
@@ -306,48 +372,60 @@ fn material_packet_layout(format: BlockFormat, edge: u32) -> (u64, u64, u64) {
     (header, pyramid_bytes(format, edge), albedo)
 }
 
-/// Encode an already-decoded `MaterialTile` into an `MLB1` or `MLV1` pyramid packet.
-pub fn prepare_material_from_tile(tile: MaterialTile, format: BlockFormat, edge: u32) -> Vec<u8> {
+/// Encode an owned `MaterialTile` directly into caller's pre-sized `out` slice (`MLB1` or `MLV1`),
+/// downsampling all mip levels in place with ZERO duplicate output allocation or mip clones.
+pub fn prepare_material_from_owned_tile_into(move tile: MaterialTile, format: BlockFormat, edge: u32, mut out: [u8]) {
     let (head_len, total, albedo) = material_packet_layout(format, edge)
-    let out = Vec.filled<u8>(head_len + 2u64 * total + albedo, 0u8)
+    let needed = head_len + 2u64 * total + albedo
+    if out.len() < needed { return }
     out[0u64] = 77u8 // 'M'
     out[1u64] = 76u8 // 'L'
     out[2u64] = if format.compressed() { 66u8 } else { 86u8 } // 'B' or 'V'
     out[3u64] = 49u8 // '1'
-    write_u32_le(mut out.items.slice_mut(0u64, out.len()), 4u64, tile.slot)
-    write_u32_le(mut out.items.slice_mut(0u64, out.len()), 8u64, edge)
-    write_u32_le(mut out.items.slice_mut(0u64, out.len()), 12u64, tile.flags)
+    write_u32_le(mut out, 4u64, tile.slot)
+    write_u32_le(mut out, 8u64, edge)
+    write_u32_le(mut out, 12u64, tile.flags)
     if format.compressed() {
-        write_u32_le(mut out.items.slice_mut(0u64, out.len()), 16u64, format.code())
+        write_u32_le(mut out, 16u64, format.code())
     }
+    let astc_tables: Option<AstcTables> = if format == .Astc4x4 { .Some(AstcTables.new()) } else { .None }
     let offset = head_len
-    let levels = tile_build_levels(tile)
-    for li in 0u64..levels.len() {
-        let side = levels[li].edge
-        if side > edge { continue }
-        let lvl_bytes = format.bytes(side, side)
-        match format.encode(levels[li].color.view_of(), side, side) {
-            .Some(blocks) => {
-                let _ = std.slice.copy_bytes(mut out.items.slice_mut(offset, offset + lvl_bytes), blocks.view_of())
+    let albedo_edge = min_u32(edge, ALBEDO_EDGE)
+    let chain = TileMipChain.new(move tile)
+    while true {
+        let side = chain.side.to_u32()
+        if side <= edge {
+            let lvl_bytes = format.bytes(side, side)
+            if astc_tables is .Some(tables) {
+                astc_encode_rgba_with_into(chain.current_color(), side, side, tables, mut out[offset..offset + lvl_bytes])
+                astc_encode_rgba_with_into(chain.current_response(), side, side, tables, mut out[offset + total..offset + total + lvl_bytes])
+            } else {
+                format.encode_into(chain.current_color(), side, side, mut out[offset..offset + lvl_bytes])
+                format.encode_into(chain.current_response(), side, side, mut out[offset + total..offset + total + lvl_bytes])
             }
-            .None => {
-                let _ = std.slice.copy_bytes(mut out.items.slice_mut(offset, offset + lvl_bytes), levels[li].color.view_of())
+            if albedo > 0u64 && side == albedo_edge {
+                let at = needed - albedo
+                let _ = std.slice.copy_bytes(mut out[at..needed], chain.current_color())
             }
+            offset += lvl_bytes
         }
-        match format.encode(levels[li].response.view_of(), side, side) {
-            .Some(blocks) => {
-                let _ = std.slice.copy_bytes(mut out.items.slice_mut(offset + total, offset + total + lvl_bytes), blocks.view_of())
-            }
-            .None => {
-                let _ = std.slice.copy_bytes(mut out.items.slice_mut(offset + total, offset + total + lvl_bytes), levels[li].response.view_of())
-            }
-        }
-        if albedo > 0u64 && side == min_u32(edge, ALBEDO_EDGE) {
-            let at = out.len() - albedo
-            let _ = std.slice.copy_bytes(mut out.items.slice_mut(at, at + albedo), levels[li].color.view_of())
-        }
-        offset += lvl_bytes
+        if !chain.advance() { break }
     }
+}
+
+/// Encode an already-decoded `MaterialTile` into an `MLB1` or `MLV1` pyramid packet.
+pub fn prepare_material_from_tile(tile: MaterialTile, format: BlockFormat, edge: u32) -> Vec<u8> {
+    let (head_len, total, albedo) = material_packet_layout(format, edge)
+    let needed = head_len + 2u64 * total + albedo
+    let out = Vec.filled<u8>(needed, 0u8)
+    let owned = MaterialTile {
+        slot: tile.slot
+        edge: tile.edge
+        flags: tile.flags
+        color: clone_u8_vec(tile.color.view_of())
+        response: clone_u8_vec(tile.response.view_of())
+    }
+    prepare_material_from_owned_tile_into(move owned, format, edge, mut out.items.slice_mut(0u64, needed))
     out
 }
 

@@ -244,16 +244,39 @@ pub fn vt_mask_all(count: u32) -> u32 {
     if count >= 32u32 { std.u32.MAX } else { (1u32 << count) - 1u32 }
 }
 
-/// Decode tile `i` of a `VirtualPage` into `(color_rgba, response_rgba)`, both `VT_SLOT` square.
-pub fn decode_virtual_tile(bytes: [u8], page: VirtualPage, tile_idx: u32) -> (Vec<u8>, Vec<u8>) fails { ArtError } {
+/// Decode tile `i` of a `VirtualPage` directly into pre-allocated `color` (`VT_SLOT^2 * 4`),
+/// `response` (`VT_SLOT^2 * 4`), and (when relief) `height_buf` (`VT_SLOT^2`) scratch slices.
+@overflow(wrap)
+fn decode_virtual_tile_into(
+    bytes: [u8],
+    page: VirtualPage,
+    tile_idx: u32,
+    mut color: [u8],
+    mut response: [u8],
+    mut height_buf: [u8],
+) -> () fails { ArtError } {
     if tile_idx >= page.count() { fail .InvalidData("virtual tile outside its page") }
     let base_plane = (tile_idx * page.layout).to_u64()
     let n = (VT_SLOT * VT_SLOT).to_u64()
     let p0 = page.planes[base_plane]
     let p1 = page.planes[base_plane + 1u64]
     let p2 = page.planes[base_plane + 2u64]
-    let color = decode_material_jpeg_rgba(bytes[p0.start..p0.end], VT_SLOT)?
-    let response = decode_material_jpeg_rgba(bytes[p1.start..p1.end], VT_SLOT)?
+    let c_info = jpeg_probe(bytes[p0.start..p0.end])?
+    if c_info.width != VT_SLOT || c_info.height != VT_SLOT {
+        fail .InvalidDimensions("texture dimensions do not match the material")
+    }
+    let c_dec = jpeg_decode_into(bytes[p0.start..p0.end], .Rgba, false, mut color[0u64..4u64 * n])?
+    if c_dec.width != VT_SLOT || c_dec.height != VT_SLOT {
+        fail .InvalidData("expected RGBA material map")
+    }
+    let r_info = jpeg_probe(bytes[p1.start..p1.end])?
+    if r_info.width != VT_SLOT || r_info.height != VT_SLOT {
+        fail .InvalidDimensions("texture dimensions do not match the material")
+    }
+    let r_dec = jpeg_decode_into(bytes[p1.start..p1.end], .Rgba, false, mut response[0u64..4u64 * n])?
+    if r_dec.width != VT_SLOT || r_dec.height != VT_SLOT {
+        fail .InvalidData("expected RGBA material map")
+    }
     let extra = try {
         std.compress.deflate.inflate_raw(bytes[p2.start..p2.end], 2u64 * n)?
     } catch {
@@ -261,20 +284,36 @@ pub fn decode_virtual_tile(bytes: [u8], page: VirtualPage, tile_idx: u32) -> (Ve
     }
     if extra.len() != 2u64 * n { fail .InvalidData("invalid virtual tile parameters") }
     let has_height = page.layout == VT_RELIEF_PLANES
-    let height_map = if has_height {
+    if has_height {
         let p3 = page.planes[base_plane + 3u64]
-        let luma = jpeg_decode(bytes[p3.start..p3.end], .Luma, false)?
-        if luma.width != VT_SLOT || luma.height != VT_SLOT || luma.pixels.len() != n {
+        let h_dec = jpeg_decode_into(bytes[p3.start..p3.end], .Luma, false, mut height_buf[0u64..n])?
+        if h_dec.width != VT_SLOT || h_dec.height != VT_SLOT {
             fail .InvalidDimensions("virtual tile height does not match its tile")
         }
-        luma.pixels
+        for i in 0u64..n {
+            color[4u64 * i + 3u64] = height_buf[i]
+            response[4u64 * i + 3u64] = extra[2u64 * i + 1u64]
+        }
     } else {
-        Vec.new<u8>()
+        for i in 0u64..n {
+            color[4u64 * i + 3u64] = extra[2u64 * i]
+            response[4u64 * i + 3u64] = extra[2u64 * i + 1u64]
+        }
     }
-    for i in 0u64..n {
-        color[4u64 * i + 3u64] = if has_height { height_map[i] } else { extra[2u64 * i] }
-        response[4u64 * i + 3u64] = extra[2u64 * i + 1u64]
-    }
+}
+
+/// Decode tile `i` of a `VirtualPage` into `(color_rgba, response_rgba)`, both `VT_SLOT` square.
+pub fn decode_virtual_tile(bytes: [u8], page: VirtualPage, tile_idx: u32) -> (Vec<u8>, Vec<u8>) fails { ArtError } {
+    let n = (VT_SLOT * VT_SLOT).to_u64()
+    let color = Vec.filled<u8>(4u64 * n, 0u8)
+    let response = Vec.filled<u8>(4u64 * n, 0u8)
+    let height_buf = Vec.filled<u8>(if page.layout == VT_RELIEF_PLANES { n } else { 0u64 }, 0u8)
+    decode_virtual_tile_into(
+        bytes, page, tile_idx,
+        mut color.items.slice_mut(0u64, color.len()),
+        mut response.items.slice_mut(0u64, response.len()),
+        mut height_buf.items.slice_mut(0u64, height_buf.len()),
+    )?
     (move color, move response)
 }
 
@@ -292,34 +331,76 @@ fn virtual_packet_size(mask: u32, format: BlockFormat) -> u64 {
     VT_PREPARED_HEADER + std.u32.popcount(mask).to_u64() * 2u64 * vt_tile_bytes(format)
 }
 
+/// Decode masked tiles of an `MVP1` page and block-encode them directly into `out` (`MVR1`),
+/// reusing one 148 KB tile scratch pair with ZERO duplicate output allocation.
+fn encode_virtual_selection_into(page_bytes: [u8], page: VirtualPage, mask: u32, format: BlockFormat, mut out: [u8]) -> () fails { ArtError } {
+    let needed = virtual_packet_size(mask, format)
+    if out.len() < needed { fail .InvalidDimensions("virtual page destination buffer too small") }
+    let has_height = page.layout == VT_RELIEF_PLANES
+    // Pre-validate every selected tile's JPEG headers before writing to `out` so a damaged later tile
+    // leaves caller's destination untouched without needing a duplicate staging buffer.
+    for i in 0u32..page.count() {
+        if (mask & (1u32 << i)) == 0u32 { continue }
+        let base_plane = (i * page.layout).to_u64()
+        let p0 = page.planes[base_plane]
+        let p1 = page.planes[base_plane + 1u64]
+        let c_info = jpeg_probe(page_bytes[p0.start..p0.end])?
+        if c_info.width != VT_SLOT || c_info.height != VT_SLOT {
+            fail .InvalidDimensions("texture dimensions do not match the material")
+        }
+        let r_info = jpeg_probe(page_bytes[p1.start..p1.end])?
+        if r_info.width != VT_SLOT || r_info.height != VT_SLOT {
+            fail .InvalidDimensions("texture dimensions do not match the material")
+        }
+        if has_height {
+            let p3 = page.planes[base_plane + 3u64]
+            let h_info = jpeg_probe(page_bytes[p3.start..p3.end])?
+            if h_info.width != VT_SLOT || h_info.height != VT_SLOT {
+                fail .InvalidDimensions("virtual tile height does not match its tile")
+            }
+        }
+    }
+
+    let n = (VT_SLOT * VT_SLOT).to_u64()
+    let color = Vec.filled<u8>(4u64 * n, 0u8)
+    let response = Vec.filled<u8>(4u64 * n, 0u8)
+    let height_buf = Vec.filled<u8>(if has_height { n } else { 0u64 }, 0u8)
+    let astc_tables: Option<AstcTables> = if format == .Astc4x4 { .Some(AstcTables.new()) } else { .None }
+    let per = vt_tile_bytes(format)
+    let off = VT_PREPARED_HEADER
+    for i in 0u32..page.count() {
+        if (mask & (1u32 << i)) == 0u32 { continue }
+        decode_virtual_tile_into(
+            page_bytes, page, i,
+            mut color.items.slice_mut(0u64, color.len()),
+            mut response.items.slice_mut(0u64, response.len()),
+            mut height_buf.items.slice_mut(0u64, height_buf.len()),
+        )?
+        if astc_tables is .Some(tables) {
+            astc_encode_rgba_with_into(color.view_of(), VT_SLOT, VT_SLOT, tables, mut out[off..off + per])
+            astc_encode_rgba_with_into(response.view_of(), VT_SLOT, VT_SLOT, tables, mut out[off + per..off + 2u64 * per])
+        } else {
+            format.encode_into(color.view_of(), VT_SLOT, VT_SLOT, mut out[off..off + per])
+            format.encode_into(response.view_of(), VT_SLOT, VT_SLOT, mut out[off + per..off + 2u64 * per])
+        }
+        off += 2u64 * per
+    }
+    out[0u64] = 77u8; out[1u64] = 86u8; out[2u64] = 82u8; out[3u64] = 49u8 // "MVR1"
+    write_u32_le(mut out, 4u64, page.edge)
+    write_u32_le(mut out, 8u64, page.level)
+    write_u32_le(mut out, 12u64, page.x)
+    write_u32_le(mut out, 16u64, page.y)
+    write_u32_le(mut out, 20u64, format.code())
+    write_u32_le(mut out, 24u64, mask)
+    write_u32_le(mut out, 28u64, page.side)
+}
+
 /// Decode masked tiles of an `MVP1` page and block-encode them into an `MVR1` packet.
 pub fn prepare_virtual_page(page_bytes: [u8], mask_in: u32, format: BlockFormat) -> Vec<u8> fails { ArtError } {
     let (page, mask) = virtual_page_request(page_bytes, mask_in)?
-    encode_virtual_selection(page_bytes, page, mask, format)?
-}
-
-fn encode_virtual_selection(page_bytes: [u8], page: VirtualPage, mask: u32, format: BlockFormat) -> Vec<u8> fails { ArtError } {
-    let out = Vec.with_capacity<u8>(virtual_packet_size(mask, format))
-    out.push(77u8); out.push(86u8); out.push(82u8); out.push(49u8) // "MVR1"
-    push_u32_le(mut out, page.edge)
-    push_u32_le(mut out, page.level)
-    push_u32_le(mut out, page.x)
-    push_u32_le(mut out, page.y)
-    push_u32_le(mut out, format.code())
-    push_u32_le(mut out, mask)
-    push_u32_le(mut out, page.side)
-    for i in 0u32..page.count() {
-        if (mask & (1u32 << i)) == 0u32 { continue }
-        let (color, response) = decode_virtual_tile(page_bytes, page, i)?
-        match format.encode(color.view_of(), VT_SLOT, VT_SLOT) {
-            .Some(blocks) => push_slice(mut out, blocks.view_of())
-            .None => push_slice(mut out, color.view_of())
-        }
-        match format.encode(response.view_of(), VT_SLOT, VT_SLOT) {
-            .Some(blocks) => push_slice(mut out, blocks.view_of())
-            .None => push_slice(mut out, response.view_of())
-        }
-    }
+    let needed = virtual_packet_size(mask, format)
+    let out = Vec.filled<u8>(needed, 0u8)
+    encode_virtual_selection_into(page_bytes, page, mask, format, mut out.items.slice_mut(0u64, needed))?
     out
 }
 
@@ -710,14 +791,15 @@ pub fn vt_encode_virtual_pages(
         let col = vt_resize_rgba_triangle(color_rgba, src_w, src_h, edge, edge)
         let resp = vt_resize_rgba_triangle(response_rgba, src_w, src_h, edge, edge)
         pad_tile(mut col.items.slice_mut(0u64, col.len()), mut resp.items.slice_mut(0u64, resp.len()), edge.to_u64())
-        let mips = tile_build_levels(MaterialTile { slot: 0u32, edge, flags, color: move col, response: move resp })
+        let chain = TileMipChain.new(MaterialTile { slot: 0u32, edge, flags, color: move col, response: move resp })
         let out = Vec.new<u8>()
-        for mi in 0u64..mips.len() {
-            let lv = mips[mi]
-            if lv.edge <= VT_BASE { break }
-            let lvl_idx = ilog2_u32(edge / lv.edge)
-            let pages = vt_encode_level_pages(edge, lvl_idx, flags, false, lv.color.view_of(), lv.response.view_of())?
+        while true {
+            let lv_edge = chain.side.to_u32()
+            if lv_edge <= VT_BASE { break }
+            let lvl_idx = ilog2_u32(edge / lv_edge)
+            let pages = vt_encode_level_pages(edge, lvl_idx, flags, false, chain.current_color(), chain.current_response())?
             push_slice(mut out, pages.view_of())
+            if !chain.advance() { break }
         }
         return out
     }
