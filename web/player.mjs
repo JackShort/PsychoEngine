@@ -1959,13 +1959,13 @@ export function levelPolicy() {
 }
 
 export class PreparedLevel {
-  constructor(meta = {}) {
+  constructor(meta) {
     this._meta = meta
-    this._freed = false
   }
   free() {
-    this._freed = true
+    const meta = this._meta
     this._meta = null
+    if (meta?.ticket) meta.e.pe_level_drop(meta.ticket)
   }
 }
 
@@ -3681,15 +3681,6 @@ export class Renderer {
     return readStringExport('pe_gpu_stock_layout', [...display, ...internal, this._frameNumber])
   }
 
-  _emptyArt1Foundation() {
-    if (!Renderer._emptyArt1) {
-      const bytes = new Uint8Array(20)
-      new DataView(bytes.buffer).setUint32(0, 0x41525431, true)
-      Renderer._emptyArt1 = { bytes, digest: blake3Hex(bytes) }
-    }
-    return Renderer._emptyArt1
-  }
-
   _prewarmLevelPipelines(game, id, manifestText, baseBytes = null, coarseBytes = null, skyBytes = null) {
     const e = activeWasm?.exports
     if (
@@ -3703,40 +3694,11 @@ export class Renderer {
     ) {
       return []
     }
-    const rawText = typeof manifestText === 'string' ? manifestText : JSON.stringify(manifestText ?? {})
-    const useRealBase = baseBytes && toU8(baseBytes).byteLength > 0
-    let probeManifestText = rawText
-    let probeBase
-    if (useRealBase) {
-      probeBase = toU8(baseBytes)
-    } else {
-      const scenery = safeJsonParse(rawText, null)
-      if (!scenery || typeof scenery !== 'object') return []
-      const art1 = this._emptyArt1Foundation()
-      probeBase = art1.bytes
-      probeManifestText = JSON.stringify({
-        version: scenery.version ?? 1,
-        pages: [{
-          id: 0,
-          name: 'foundation',
-          digest: art1.digest,
-          vertexCount: 0,
-          indexCount: 0,
-          visualVertices: 0,
-          visualIndices: 0,
-          visualBlocks: 0,
-          clusterCount: 0,
-          bytes: art1.bytes.byteLength,
-          sphere: [0, 0, 0, 1],
-          priority: 0,
-          parts: [],
-        }],
-        materials: Array.isArray(scenery.materials) ? scenery.materials : [],
-        proxies: [],
-        lights: [],
-        labels: {},
-      })
-    }
+    // The engine opens the real prepared foundation, including every mesh
+    // part. With no resident bytes, leave compilation to scene admission.
+    const probeBase = toU8(baseBytes)
+    if (!probeBase.byteLength) return []
+    const probeManifestText = typeof manifestText === 'string' ? manifestText : JSON.stringify(manifestText)
 
     const srcGame = (game && typeof game === 'object') ? game : this._game
     let probeGame = null
@@ -3758,17 +3720,16 @@ export class Renderer {
     let probeGpu = 0n
     let probeHeaderSlot = null
     try {
-      if (probeGame && typeof probeGame.levelStatus === 'function' && typeof probeGame.advance_profiled === 'function' && id) {
-        const st = safeJsonParse(probeGame.levelStatus(), null)
-        if (st && st.id !== id && st.pending && st.pending.to === id) {
-          const curTick = typeof probeGame.tick === 'function' ? probeGame.tick() : 0
-          const steps = Math.max(1, Math.min(64, (st.pending.at ?? (curTick + 1)) - curTick))
-          for (let i = 0; i < steps; i++) {
+      if (probeGameHandle && probeGame?._handle === probeGameHandle) {
+        // A separate guest module can require an owner-thread callback.
+        // The engine bounds and authorizes each tick of this private copy.
+        withU8(e, id, (ptr, len) => {
+          let budget = 0, index = 0
+          while ((budget = e.pe_level_preview(probeGameHandle, ptr, len, index, budget))) {
             probeGame.advance_profiled(1)
-            const nowSt = safeJsonParse(probeGame.levelStatus(), null)
-            if (nowSt?.id === id) break
+            index++
           }
-        }
+        })
       }
 
       const w = Math.max(1, (this._info.width ?? 320) >>> 0)
@@ -3858,8 +3819,8 @@ export class Renderer {
     this._driver.admitSurface(job.commands)
     guardWasmCall(() => e.pe_gpu_admit_pipeline(this._handle, kind))
   }
-  levelPipelines(game, id, manifestText) {
-    const promises = this._prewarmLevelPipelines(game, id, manifestText)
+  levelPipelines(game, id, manifestText, base, coarse, sky) {
+    const promises = this._prewarmLevelPipelines(game, id, manifestText, base, coarse, sky)
     if (!promises.length) return 0
     const token = this._warmNextToken++
     const job = { done: false }
@@ -3879,31 +3840,30 @@ export class Renderer {
   }
 
   async prepareLevel(game, id, manifestText, base, coarse, sky) {
-    const active = safeJsonParse(game.levelStatus(), null)
-    if (!active) throw new Error('no level catalog')
-    if (active.id !== id && active.pending?.to !== id) throw new Error('unrequested level')
-    const dimensions = this._dimensions()
-    if (this._live && this._streamKey && game._streamKey === this._streamKey) {
-      return new PreparedLevel({ id, dimensions, streamKey: this._streamKey })
+    const {exports:e} = requireWasm()
+    const same = !!(this._live && this._streamKey && game._streamKey === this._streamKey)
+    const ticket = withU8(e, id, (ptr, len) =>
+      e.pe_level_stage(game._handle, ptr, len, same, ...this._dimensions()))
+    if (!ticket) throw new Error(readSessionError(e, 'pe_game_last_error', game._handle, 'level preparation failed'))
+    try {
+      if (e.pe_level_streamed(ticket)) return new PreparedLevel({e, ticket, streamKey: this._streamKey})
+      const promises = this._prewarmLevelPipelines(game, id, manifestText, base, coarse, sky)
+      if (promises.length) await Promise.allSettled(promises)
+      return new PreparedLevel({e, ticket, manifestText, base, coarse, sky})
+    } catch (error) {
+      e.pe_level_drop(ticket)
+      throw error
     }
-    const promises = this._prewarmLevelPipelines(game, id, manifestText, base, coarse, sky)
-    if (promises.length) {
-      await Promise.allSettled(promises)
-    }
-    return new PreparedLevel({ id, dimensions, manifestText, base, coarse, sky })
   }
   commitLevel(game, prepared) {
-    if (!prepared || prepared._freed || !prepared._meta) {
-      prepared?.free?.()
-      return false
-    }
-    const { id, dimensions, streamKey, manifestText, base, coarse, sky } = prepared._meta
-    const active = safeJsonParse(game.levelStatus(), null)
-    if (active?.id !== id || dimensions.some((v, i) => v !== this._dimensions()[i]) ||
-        (streamKey && (streamKey !== this._streamKey || streamKey !== game._streamKey))) {
-      prepared.free()
-      throw new Error('staged level no longer matches the current frame')
-    }
+    if (!prepared?._meta) return false
+    const { ticket, streamKey, manifestText, base, coarse, sky } = prepared._meta
+    const same = !!(streamKey && streamKey === this._streamKey && streamKey === game._streamKey)
+    const api = requireWasm().exports
+    const valid = prepared._meta.e === api &&
+      api.pe_level_matches(game._handle, ticket, same, ...this._dimensions())
+    prepared.free()
+    if (!valid) throw new Error('staged level no longer matches the current frame')
     if (game && typeof game === 'object') {
       this._game = game
       if (game._handle) this._gameHandle = game._handle
@@ -3912,7 +3872,6 @@ export class Renderer {
     if (this._scenePainter && e && typeof e.pe_gpu_replace_scene === 'function' && this._handle && this._gameHandle) {
       const gh = this._gameHandle
       if (streamKey) {
-        prepared.free()
         if (!guardWasmCall(() => e.pe_gpu_relocate(this._handle, gh))) {
           throw new Error('failed to relocate streamed level')
         }
@@ -3932,7 +3891,6 @@ export class Renderer {
           )
         )
       )
-      prepared.free()
       if (!ok) {
         throw new Error(readSessionError(e, 'pe_gpu_last_error', this._handle, 'commitLevel replace_scene failed'))
       }
@@ -3945,7 +3903,6 @@ export class Renderer {
       this.cellGeneration++
       return false
     }
-    prepared.free()
     return false
   }
 

@@ -1,0 +1,75 @@
+/// Validate a requested level against the recorded simulation. The handle
+/// keeps the approved level and the actual painter dimensions together. An
+/// asynchronous prewarm may finish after the world or the viewport changed.
+namespace pe_player_web
+
+struct WebLevelTicket {
+    id: str
+    window: [u32; 4]
+    streamed: bool
+}
+
+fn WebGameSession.stage_level(g: WebGameSession, id: str, window: [u32; 4], same: bool) -> Result<WebLevelTicket, str> {
+    let .Some(lv) = g.run.state.play.runtime.levels else { return .Err("no level catalog") }
+    if lv.active_level != id {
+        let .Some(req) = lv.loader.pending else { return .Err("unrequested level") }
+        if req.target_level != id { return .Err("unrequested level") }
+    }
+    .Ok(WebLevelTicket { id: id.clone(), window, streamed: same })
+}
+
+fn WebLevelTicket.matches(ticket: WebLevelTicket, g: WebGameSession, window: [u32; 4], same: bool) -> bool {
+    let .Some(lv) = g.run.state.play.runtime.levels else { return false }
+    if lv.active_level != ticket.id || (ticket.streamed && !same) { return false }
+    for i in 0u64..4u64 { if window[i] != ticket.window[i] { return false } }
+    true
+}
+
+/// The platform may drive an external guest on a private copy. Decide each
+/// step here, with the same fixed upper bound even if a request is reissued.
+fn WebGameSession.preview_level(g: WebGameSession, id: str, index: u32, budget: u32) -> u32 {
+    let .Some(lv) = g.run.state.play.runtime.levels else { return 0 }
+    if id.is_empty() || lv.active_level == id || index >= 64u32 { return 0 }
+    if index > 0 { return if index < budget { budget } else { 0 } }
+    let .Some(req) = lv.loader.pending else { return 0 }
+    if req.target_level != id { return 0 }
+    if req.due_tick <= g.run.state.tick { return 1 }
+    std.num.min(64u32, req.due_tick - g.run.state.tick)
+}
+
+@export("pe_level_preview")
+pub fn pe_level_preview(handle: u64, name: [u8], index: u32, budget: u32) -> u32 {
+    let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(handle) else { return 0 }
+    defer { std.hot.box_put<std.Box<WebGameSession>>(handle, move gb) }
+    gb.view_of()[0].preview_level(std.text.from_utf8_lossy(name), index, budget)
+}
+
+@export("pe_level_stage")
+pub fn pe_level_stage(handle: u64, name: [u8], same: bool, w: u32, h: u32, rw: u32, rh: u32) -> u64 {
+    let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(handle) else { return 0 }
+    defer { std.hot.box_put<std.Box<WebGameSession>>(handle, move gb) }
+    let gl = gb.view_of_mut()
+    match gl[0].stage_level(std.text.from_utf8_lossy(name), [w,h,rw,rh], same) {
+        .Ok(ticket) => std.hot.box_new<WebLevelTicket>(move ticket)
+        .Err(why) => { gl[0].last_err = move why; 0u64 }
+    }
+}
+
+@export("pe_level_streamed")
+pub fn pe_level_streamed(ticket: u64) -> bool {
+    let .Some(t) = std.hot.try_box_take<WebLevelTicket>(ticket) else { return false }
+    defer { std.hot.box_put<WebLevelTicket>(ticket, move t) }
+    t.streamed
+}
+
+@export("pe_level_matches")
+pub fn pe_level_matches(handle: u64, ticket: u64, same: bool, w: u32, h: u32, rw: u32, rh: u32) -> bool {
+    let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(handle) else { return false }
+    defer { std.hot.box_put<std.Box<WebGameSession>>(handle, move gb) }
+    let .Some(t) = std.hot.try_box_take<WebLevelTicket>(ticket) else { return false }
+    defer { std.hot.box_put<WebLevelTicket>(ticket, move t) }
+    t.matches(gb.view_of()[0], [w,h,rw,rh], same)
+}
+
+@export("pe_level_drop")
+pub fn pe_level_drop(ticket: u64) { let _ = std.hot.try_box_drop<WebLevelTicket>(ticket) }

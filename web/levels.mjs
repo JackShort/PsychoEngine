@@ -241,7 +241,7 @@ export class LevelStream {
     const job=this.job
     const key=this.index.cancelInput
     const cancel=input===undefined?Number(!!before.cancelling):Number((key&&input[key])||0)
-    if(job?.ready && job.to!==job.from)job.pipelines??=renderer.levelPipelines?.(game,job.ready.id,job.ready.raw)??0
+    if(job?.ready && job.to!==job.from)job.pipelines??=renderer.levelPipelines?.(game,job.ready.id,job.ready.raw,job.ready.base,job.ready.materials,job.ready.sky)??0
     const clock=this.now(),tick=game.tick()
     const plan=compiling=>this.policy.pe_level_tick(job.at,tick,cancel,job.retryAt!=null,clock-job.retryAt,
       job.to!==job.from,!!job.ready,compiling,clock-(job.wait??clock))
