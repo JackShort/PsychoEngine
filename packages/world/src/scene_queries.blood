@@ -104,11 +104,15 @@ fn scene_physics_question(query: std.json.Value) -> Result<PhysicsQuery, str> {
     .Err("invalid physics query")
 }
 
+const INDEX_AFTER: u64 = 6u64
+
 /// Lives for one frozen view of the world. Never carried across ticks or
 /// commands that can mutate physics. Direct, JSON and deferred queries all
 /// begin caching bounds at the same thresholds as FrameQueries in
 /// physics/query_index.rs.
 pub struct SceneCasts {
+    expected: bool = false
+    indexed_layers: u32 = 4294967295u32
     scans: u64 = 0u64
     index: Option<QueryIndex> = .None
     previous: pe_codec.SortedMap<([f32; 3], [f32; 4])> = pe_codec.SortedMap.new<([f32; 3], [f32; 4])>()
@@ -125,10 +129,10 @@ pub fn Arcade.query_physics(a: Arcade, q: PhysicsQuery) -> Result<Vec<Hit>, str>
 }
 
 fn SceneCasts.ask(mut casts: SceneCasts, a: Arcade, q: PhysicsQuery) -> Result<Vec<Hit>, str> {
-    let (include, time) = match q {
-        .Ray { filter, .. } => (filter.hit_regions, filter.subtick)
-        .Sweep { filter, .. } => (filter.hit_regions, filter.subtick)
-        .Overlap { filter, .. } => (filter.hit_regions, filter.subtick)
+    let (include, time, mask) = match q {
+        .Ray { filter, .. } => (filter.hit_regions, filter.subtick, filter.mask)
+        .Sweep { filter, .. } => (filter.hit_regions, filter.subtick, filter.mask)
+        .Overlap { filter, .. } => (filter.hit_regions, filter.subtick, filter.mask)
     }
     let t = time ?? 1.0f32
     if !std.f32.is_finite(t) || t < 0.0f32 || t > 1.0f32 {
@@ -167,8 +171,14 @@ fn SceneCasts.ask(mut casts: SceneCasts, a: Arcade, q: PhysicsQuery) -> Result<V
     // At a subtick the current-position bounds may exclude the interpolated
     // body. Only current-pose casts above the small-batch cutoff use the BVH.
     casts.scans += 1u64
-    if casts.scans >= 6u64 && a.physics.len() >= 32u64 && casts.index is .None {
-        casts.index = .Some(a.physics.scene_index())
+    if (casts.expected || casts.scans >= INDEX_AFTER) && a.physics.len() >= 32u64 && casts.index is .None {
+        casts.index = .Some(a.physics.scene_index(mask))
+        casts.indexed_layers = mask
+    } else if (mask & casts.indexed_layers) != mask {
+        // The first burst may only inspect a subset of the layers. If a
+        // later query widens the mask, rebuild once for the entire scene.
+        casts.indexed_layers = 4294967295u32
+        casts.index = .Some(a.physics.scene_index(casts.indexed_layers))
     } else if casts.scans == 128u64 {
         if casts.index.take() is .Some(index) {
             index.partition_scene()

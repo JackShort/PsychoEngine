@@ -410,8 +410,13 @@ priv fn ActorLists.clear(mut l: ActorLists) {
 /// O(1) root-address invalidation (`visual_lists.rs::Props`, `8bf227edd`).
 struct CompactProps {
     slots: Vec<u64>
-    rows: Vec<Option<CompactProp>>
+    rows: Vec<CompactProp>
 }
+
+// Keep one index per actor. A stationary prop may only become eligible
+// after its model has loaded or a hidden placement becomes visible.
+priv const PROP_EXCLUDED: u64 = 0xffff_ffff_ffff_ffffu64
+priv const PROP_WAITING: u64 = std.u64.MAX - 1u64
 
 fn CompactProps.new() -> CompactProps { CompactProps { slots: [], rows: [] } }
 
@@ -433,13 +438,13 @@ fn CompactProps.fit(mut p: CompactProps, actors: [SceneActor], models: [DrawMode
             && !models[a.parts[0u64].model.to_u64()].rigged
             && models[a.parts[0u64].model.to_u64()].strand_pixels == 0.0f32
         if eligible {
-            p.slots.push(count)
+            p.slots.push(PROP_WAITING)
             count += 1u64
         } else {
-            p.slots.push(std.u64.MAX)
+            p.slots.push(PROP_EXCLUDED)
         }
     }
-    while p.rows.len() < count { p.rows.push(.None) }
+    p.rows.reserve(count)
 }
 
 @inline
@@ -450,12 +455,22 @@ fn CompactProps.slot_of(p: CompactProps, index: u64) -> Option<u64> {
 }
 
 fn CompactProps.invalidate(mut p: CompactProps, index: u64) {
-    if p.slot_of(index) is .Some(s) { p.rows[s] = .None }
+    if p.slot_of(index) is .Some(s) { p.rows[s].valid = false }
+}
+
+priv fn CompactProps.store(mut p: CompactProps, index: u64, prop: CompactProp) {
+    let s = p.slots[index]
+    if s == PROP_WAITING {
+        p.slots[index] = p.rows.len()
+        p.rows.push(prop)
+    } else if s < p.rows.len() {
+        p.rows[s] = prop
+    }
 }
 
 fn CompactProps.get(p: CompactProps, index: u64) -> Option<CompactProp> {
     match p.slot_of(index) {
-        .Some(s) => p.rows[s]
+        .Some(s) => if p.rows[s].valid { .Some(p.rows[s]) } else { .None }
         .None => .None
     }
 }
@@ -465,6 +480,7 @@ fn CompactProps.get(p: CompactProps, index: u64) -> Option<CompactProp> {
 /// sequential even when rest poses were created far apart (`8bf227edd`).
 @derive(Copy)
 struct CompactProp {
+    valid: bool = true
     slot: u64
     bounds: PieceBounds
     radius: f32
@@ -693,28 +709,37 @@ fn ActorGroup.fill_direct(mut g: ActorGroup, f: ListFrame, models: [DrawModel], 
             g.actors[i].audit_drawn = 0u32
             continue
         }
-        if g.props.slot_of(i) is .Some(slot) {
-            if g.props.rows[slot] is .Some(prop) {
-                let cur = prop
-                let before = g.lists.stats.submitted
-                if cur.draw(mut g.lists, g.index, mut g.actors[i], f, models) {
-                    g.actors[i].audit_drawn = g.lists.stats.submitted - before
-                    g.actors[i].last_parent = g.actors[i].fallback
-                    g.props.rows[slot] = .Some(cur)
-                    continue
-                }
-                g.props.rows[slot] = .None
+        // Update the retained row in place. Its matrices and material
+        // need not be copied into and back out of an option on every draw.
+        let slot = g.props.slots[i]
+        if slot < g.props.rows.len() && g.props.rows[slot].valid {
+            let before = g.lists.stats.submitted
+            if g.props.rows[slot].draw(mut g.lists, g.index, mut g.actors[i], f, models) {
+                g.actors[i].audit_drawn = g.lists.stats.submitted - before
+                g.actors[i].last_parent = g.actors[i].fallback
+                continue
             }
-            g.lists.show(g.index, mut g.actors[i], f, models, states, posed, parts, sections)
-            g.props.rows[slot] = CompactProp.of(g.actors[i], models)
-            continue
+            g.props.rows[slot].valid = false
         }
         g.lists.show(g.index, mut g.actors[i], f, models, states, posed, parts, sections)
+        if slot != PROP_EXCLUDED && CompactProp.of(g.actors[i], models) is .Some(prop) {
+            g.props.store(i, prop)
+        }
     }
 }
 
 priv fn ActorLists.show(mut l: ActorLists, group: u32, mut a: SceneActor, f: ListFrame, models: [DrawModel], states: [ActorState], posed: [PosedPiece], parts: [PosedPart], sections: [SkinSections] = []) {
     a.audit_drawn = 0u32
+    // A dormant driven root still updates the parent used by decals and
+    // inspection. Material, billboard and skin data are irrelevant until it wakes.
+    if a.hidden && a.state is .Some(row) {
+        let old: view ActorState = states[row.to_u64()]
+        if old.known && !old.visible {
+            a.last_parent = pe_math.Mat4.from_scale_rotation_translation(old.scale, old.rotation.normalize(), old.translation).mul_mat4(a.relative)
+            l.stats.hidden += 1u32
+            return
+        }
+    }
     let state = ActorState { visible: a.visible }
     let parent = a.fallback
     let ready = false
@@ -722,12 +747,6 @@ priv fn ActorLists.show(mut l: ActorLists, group: u32, mut a: SceneActor, f: Lis
     if a.state is .Some(k) {
         if states[k.to_u64()].known {
             state = states[k.to_u64()]
-            // Dormant actor fast path: when already hidden and still hidden, keep only placement (ER-113).
-            if a.hidden && !state.visible {
-                a.last_parent = pe_math.Mat4.from_scale_rotation_translation(state.scale, state.rotation.normalize(), state.translation).mul_mat4(a.relative)
-                l.stats.hidden += 1u32
-                return
-            }
             if state.visible {
                 if state.billboard is .Some(b) {
                     if f.facing is .Some(facing) { facing.place_state(mut state, b) }

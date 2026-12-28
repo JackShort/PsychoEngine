@@ -2,6 +2,11 @@
 
 Set PE_LINK_GAME to a JSON manifest when running native.sh or wasm.sh.
 Only the builder chooses packages. A runtime project cannot select local paths.
+
+With "level": true, the package exports a pure level() -> Level constructor.
+start, step and report then receive Level by read-only view as their first
+argument. Only State, streams and call sites are part of tick rollback. A
+fork still owns its level, and an independent player builds its own copy.
 """
 import argparse
 import contextlib
@@ -35,6 +40,9 @@ class Link:
                 raise ValueError("Linked menu needs a package and namespace")
             self.menu = checked(m.get("package"), r"[a-zA-Z0-9_-]+", "menu package")
             self.menu_namespace = checked(m.get("namespace"), r"[a-zA-Z_][a-zA-Z_0-9]*", "menu namespace")
+        self.level = config.get("level", False)
+        if not isinstance(self.level, bool):
+            raise ValueError("Linked level must be a boolean")
         self.files = {}
         entries = config["packages"]
         if not isinstance(entries, dict) or self.package not in entries:
@@ -62,6 +70,8 @@ class Link:
         digest.update(json.dumps([self.game, self.rules, self.package, self.namespace]).encode())
         if self.menu:
             digest.update(json.dumps([self.menu, self.menu_namespace]).encode())
+        if self.level:
+            digest.update(b"level-v1")
         for filename, data in sorted(self.files.items()):
             digest.update(filename.encode() + b"\0" + hashlib.sha256(data).digest())
         self.digest = digest.hexdigest()
@@ -71,6 +81,17 @@ class Link:
 
     def script(self):
         ns = self.namespace
+        if self.level:
+            return f"""{self.directive}
+pub struct Session {{ priv level: Vec<{ns}.Level>, priv state: {ns}.State }}
+pub fn start() -> Session {{
+    let level = {ns}.level()
+    let state = {ns}.start(level)
+    Session {{ level: [move level], state: move state }}
+}}
+pub fn step(mut s: Session, mut frame: pe.Frame) {{ {ns}.step(s.level[0], mut s.state, mut frame) }}
+pub fn report(s: Session) -> str {{ {ns}.report(s.level[0], s.state) }}
+"""
         return f"""{self.directive}
 pub fn start() -> {ns}.State {{ {ns}.start() }}
 pub fn step(mut s: {ns}.State, mut frame: pe.Frame) {{ {ns}.step(mut s, mut frame) }}
@@ -102,6 +123,9 @@ pub fn report(s: {ns}.State) -> str {{ {ns}.report(s) }}
         manifest.write_text(old.replace(needle, needle + '\n        Dep { name: "' +
                                        self.package + '", caps: [] }'), encoding="utf-8")
         ns = self.namespace
+        state = "Session" if self.level else f"{ns}.State"
+        if self.level:
+            self.install_level(link)
         (link / "src/source.blood").write_text(f'''/// Generated from the build-time project manifest.
 namespace pe_linked
 
@@ -110,14 +134,48 @@ priv const RULES: str = "{self.rules}"
 priv const DIRECTIVE: str = r#"{self.script().strip()}"#
 
 {self.script()}
-priv struct Source {{ root: pe.World<{ns}.State> }}
-fn Source.new() -> Source {{ Source {{ root: pe.World.new<{ns}.State>() }} }}
+priv struct Source {{ root: pe.World<{state}> }}
+fn Source.new() -> Source {{ Source {{ root: pe.World.new<{state}>() }} }}
 impl pe.Game for Source {{
     fn enter(mut s: Source, move l: pe.Lent) -> i64 {{
         s.root.enter_recorded(move l, start, step, report)
     }}
 }}
 ''', encoding="utf-8")
+
+    def install_level(self, root):
+        ns = self.namespace
+        (root / "src/checkpoint.blood").write_text(f"""/// Generated from the build-time project manifest. Game hooks only
+/// receive a read-only view of the level. Keep the live level across
+/// checkpoints, including a failed restore. Explicit drops release it.
+namespace pe_linked
+
+priv fn take_level(mut source: Source) -> Vec<{ns}.Level> {{
+    let .Some(s) = source.root.state.take() else {{ return [] }}
+    let level = std.mem.take(mut s.level)
+    source.root.state = .Some(move s)
+    level
+}}
+priv fn put_level(mut source: Source, move level: Vec<{ns}.Level>) {{
+    let .Some(s) = source.root.state.take() else {{ return }}
+    // A checkpoint can outlive the run it was taken from.
+    if level.is_empty() {{ level.push({ns}.level()) }}
+    s.level = move level
+    source.root.state = .Some(move s)
+}}
+fn keep_source(mut program: pe.BuiltIn<Source>) -> u64 {{
+    let level = take_level(mut program.game)
+    let kept = program.keep()
+    put_level(mut program.game, move level)
+    kept
+}}
+fn restore_source(mut program: pe.BuiltIn<Source>, kept: u64) -> bool {{
+    let level = take_level(mut program.game)
+    let ok = program.back(kept)
+    put_level(mut program.game, move level)
+    ok
+}}
+""", encoding="utf-8")
 
     def install_menu(self, root):
         manifest = root / "package.blood"

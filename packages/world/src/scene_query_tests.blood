@@ -191,3 +191,46 @@ test "scene query omits dry and below-ground water and samples at the beginning 
     let .Ok(deep) = inspect_query(a, question) else { assert false; return }
     assert deep.contains("\"waterDepth\":null")
 }
+
+test "scene query narrows a warm batch and recovers every layer" {
+    let a = scene_cast_city()
+    let wall = Body.default()
+    wall.layer = 2u32
+    wall.kind = .Static
+    wall.shape = .Box { half_extents: [0.3f32; 3] }
+    let _ = a.physics.insert("near", wall, [2.0f32, 5.0f32, -1.0f32], IDENTITY_QUAT)
+    let casts = SceneCasts { expected: true }
+    for mask in [1u32, 1u32, 2u32, 0u32, 3u32, 4294967295u32] {
+        let filter = QueryFilter.default()
+        filter.mask = mask
+        let full = PhysicsQuery.Ray {
+            origin: [2.0f32, 5.0f32, -2.0f32], direction: [0.0f32, 0.0f32, 1.0f32], distance: 8.0f32
+            filter: filter.clone()
+        }
+        let .Ok(expected) = a.query_physics(full) else { assert false; return }
+        expected.truncate(1u64)
+        filter.limit = 1u64
+        let ray = PhysicsQuery.Ray {
+            origin: [2.0f32, 5.0f32, -2.0f32], direction: [0.0f32, 0.0f32, 1.0f32], distance: 8.0f32
+            filter
+        }
+        let .Ok(found) = casts.ask(a, ray) else { assert false; return }
+        assert hits_json(found.view_of()) == hits_json(expected.view_of())
+        assert casts.index is .Some(_)
+        if mask == 1u32 { assert casts.indexed_layers == 1u32 }
+        else { assert casts.indexed_layers == 4294967295u32 }
+    }
+    assert a.physics.apply("near", .Teleport {
+        translation: [-2.0f32, 5.0f32, 0.0f32], rotation: IDENTITY_QUAT
+    }) is .Ok(_)
+    let second = SceneCasts { expected: true }
+    let filter = QueryFilter.default()
+    filter.mask = 2u32
+    filter.limit = 1u64
+    let ray = PhysicsQuery.Ray {
+        origin: [2.0f32, 5.0f32, -2.0f32], direction: [0.0f32, 0.0f32, 1.0f32], distance: 8.0f32
+        filter
+    }
+    let .Ok(found) = second.ask(a, ray) else { assert false; return }
+    assert found.is_empty() && second.indexed_layers == 2u32
+}
