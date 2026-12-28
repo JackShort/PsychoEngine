@@ -4,7 +4,7 @@ Open work on the engine: requests from the games, follow-ups from finished work,
 
 - **Taking an item.** Write who has it in its first line. Delete it when the change is on `main`.
 - **Adding an item.** Say what happens, how to see it, where it is in the code, and how to check a fix.
-- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-179. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
+- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-182. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
 - **Paths.** `forest/…` is in the game project (Stillwater and Dreadnaught), not in this repository. Its `work/` folder holds generated evidence that may exist on one machine only, so each item says how to see the problem again.
 - **Size.** Small is about one file, medium is one subsystem with tests, large needs a design first.
 
@@ -18,6 +18,18 @@ Items marked *optional* have a workaround or an accepted limit.
 
 ## Rendering
 
+### ER-181 · Codex (Heralds of Destruction) · Invalid web foundation can silently replace models with triangles
+
+In the Venom player through 9b600c614, omit a part when loading a split foundation with multiple detailed models. `build_web_scene_pack` ignores a decode failure and can use placeholders for all visuals, or report a secondary missing volume error. Return the original failure, retain intentional empty scenes, and avoid duplicate scene buffers. Verify partial and complete reads, multiple stream pages, gas and web activation.
+
+### ER-180 · Codex (Heralds of Destruction) · Cannot supply attribution to the gas bake
+
+In 0.2.2 at b1298fd6d and 0.2.0-venom through 9b600c614 bake a project-owned gas clip with `fluid.bake` and inspect the saved asset and its provenance. Both engines supply fixed 'this project' and 'MIT' with no way to pass through an explicit author and license. This also affects flipbook output. See `plugins/fluid-studio/src/author/{bake,volume_bake}.rs` and `plugins/fluid-studio/src/{author,volume_bake}.blood`. Preserve existing inputs and honor author-supplied attribution through both workflows, validation and export. Check via real fresh bakes.
+
+### ER-179 · Codex (Heralds of Destruction) · Projected levels keep too many small shells
+
+Import a 220,000 triangle detailed vehicle then run `model.levels` at 10,240 and 2,790 triangles with 1,024 and 512 maps. Venom 0.2.0-venom through 9b600c614 keeps 9,831 at the last level while Rust 0.2.2 keeps 2,778. The intermediate levels both report 10,247. Investigate whole loose shells and small fragments in `plugins/modeler/src/levels_queue.blood`. Preserve component boundaries, UVs, map handles, and silhouette features. Verify all five projected level chains, shapes and drawn results.
+
 ### ER-178 · Codex (Heralds of Destruction) · Host-side web policies can differ from native gameplay and presentation
 
 On 0.2.0-venom at 21db25c1d export a linked game and trace a rotating camera, queued ticks, streaming, sound and dynamic resolution. The stock web host still makes game-independent but substantive scheduling, look accumulation, camera and quality decisions in `web/runtime.mjs`, `web/resolution.mjs` and voice dispatch in `web/audio.mjs`. Compare identical input traces with native. The target is an engine-owned platform bridge for DOM, WebGPU, AudioContext, browser transport and initialization, with these decisions in the typed engine. Audit exported bytes, exercise real frame and audio callbacks, and compare dropped-frame and resolution choices. A working menu alone does not establish this.
@@ -25,12 +37,6 @@ On 0.2.0-venom at 21db25c1d export a linked game and trace a rotating camera, qu
 ### ER-177 · Codex (Heralds of Destruction) · Standalone Venom gas worker lacks the system clock
 
 Build the fluid authoring target from 0.2.0-venom including 21db25c1d. The worker entry at `targets/player-desktop/src/fluid_main.blood` omits the clock required by the current GPU worker. Building the full desktop target does not exercise this entry point. Supply the clock in the standalone application and check a complete gas bake through the CLI and on the native GPU.
-
-### ER-176 · Codex (Heralds of Destruction) · Imported terrain lacks spatial pieces and local snow reflectance
-
-On 0.2.0-venom through 39c2312a2, import the 112 original single-primitive terrain GLBs and compare the report with the equal-resolution Rust cook. Rust splits 88 tiles for a total of 2,311 pieces after welding. Venom produces 112. The resulting distance reduction loses local features and whole tiles would share one proxy color instead of using a local reflectance survey.
-
-In `plugins/importers/src`, connect chunk planning and distributed budgets to the post-weld path using the same ordering as Rust's `model/pipeline.rs` and `model/optimize.rs`. Check boundary cases, actual piece order, local color lookup, triangle counts and rendered indirect lighting. Keep the original geometry and survey.
 
 ### ER-172 · Codex (Heralds of Destruction) · Venom player and editor require a Rust GPU command processor
 
