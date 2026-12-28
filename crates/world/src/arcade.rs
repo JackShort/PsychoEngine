@@ -1428,8 +1428,12 @@ impl Arcade{
             // Each batch saves only the exceptional histories, in emitter order.
             // In a single-threaded player the whole table is one ordered walk.
             let width=if crate::parallel::worker_count(jobs.len(),64)==1{jobs.len().max(1)}else{16};
+            // Keep each helper's hold on a draw worker brief while amortizing
+            // the lookup of the first mount and the ordered cursor per batch.
+            #[cfg(all(target_arch="wasm32",target_feature="atomics"))]
+            let width=if jobs.len()>=512&&crate::parallel::web_helpers::available(){64}else{width};
             let mut batches=jobs.chunks_mut(width).map(|chunk|(chunk,Vec::new())).collect::<Vec<_>>();
-            crate::parallel::par_for_each_mut_dynamic(&mut batches,2,|_,(jobs,told)|{
+            crate::parallel::prepare_batches(&mut batches,2,|_,(jobs,told)|{
                 let first=jobs.iter().find_map(|(spec,_,_)|spec.mount_actor.as_deref()).unwrap_or("");
                 let mut mounts=Mounts{poses:Along::from(poses,first),before:previous.along(first),members:members.map(|m|Along::from(m,first)),last:None};
                 // Mount IDs are ordered, possibly repeated. Physics may contain

@@ -111,6 +111,32 @@ impl<V: Refill> Shared<V> {
     /// A copy can be discarded if too many keys changed, so the edit must have
     /// no effects outside its own value.
     pub(crate) fn edit_values(&mut self, edit: impl Fn(&mut V) + Sync) {
+        // A steady, large snapshot can be copied and advanced by idle draw
+        // workers. Check the key order before any edit, then hand out disjoint
+        // destinations. A changing map keeps the normal merge path.
+        #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+        if self.map.len() >= 2048 && crate::parallel::web_helpers::available()
+            && self.try_refill(|from, dest| {
+                let mut rows = Vec::with_capacity(from.len());
+                for ((a, row), (b, out)) in from.iter().zip(dest.iter_mut()) {
+                    if a != b {
+                        return None;
+                    }
+                    rows.push((row, out));
+                }
+                let mut batches = rows.chunks_mut(128).collect::<Vec<_>>();
+                crate::parallel::web_helpers::fill(&mut batches, |_, batch| {
+                    for (row, out) in batch.iter_mut() {
+                        (**out).refill(*row);
+                        debug_assert!(**out == **row, "a refill left something out");
+                        edit(&mut **out);
+                    }
+                });
+                Some(())
+            }).is_some()
+        {
+            return;
+        }
         if !self.reuse(&edit) {
             Arc::make_mut(&mut self.map).values_mut().for_each(edit);
         }

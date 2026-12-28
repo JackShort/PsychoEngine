@@ -1,8 +1,9 @@
 //! Zero-dependency deterministic intra-tick parallelism for the `world` crate.
 //!
 //! All helpers guarantee exact canonical index ordering and identical results
-//! across `1, 2, 4, 8, ...` native threads and `wasm32-unknown-unknown` (which
-//! always runs the identical serial path without spawning threads).
+//! across `1, 2, 4, 8, ...` native threads and `wasm32-unknown-unknown`.
+//! On Wasm only explicit CPU batches on the dedicated tick worker may use
+//! spare draw workers. All general-purpose passes remain serial.
 //!
 //! On native targets a lazy, bounded persistent worker pool avoids per-tick OS
 //! thread creation overhead (`pthread_create`) while supporting scoped borrowed
@@ -813,8 +814,27 @@ mod retire {
 /// Whether `aside` has a thread to run something on.
 pub const ASIDE: bool = cfg!(any(not(target_arch = "wasm32"), target_feature = "atomics"));
 
-/// The optional WebAssembly worker takes ownership of simulation jobs. None of
-/// the scoped passes here borrow data across JavaScript workers.
+/// Opt-in helper registration for the dedicated simulation worker.
+#[cfg(any(test, all(target_arch = "wasm32", target_feature = "atomics")))]
+#[doc(hidden)]
+pub mod web_helpers;
+
+/// Only for short, independent, CPU-only batches with no JS handles or
+/// dependencies on the renderer. The native scheduler is unchanged.
+pub(crate) fn prepare_batches<T: Send>(
+    items: &mut [T],
+    threshold: usize,
+    f: impl Fn(usize, &mut T) + Sync,
+) {
+    #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+    if items.len() >= threshold {
+        web_helpers::fill(items, f);
+        return;
+    }
+    par_for_each_mut_dynamic(items, threshold, f)
+}
+
+/// The optional WebAssembly worker takes ownership of simulation jobs.
 #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
 pub mod background {
     use std::sync::{OnceLock, mpsc::{SyncSender, sync_channel}};

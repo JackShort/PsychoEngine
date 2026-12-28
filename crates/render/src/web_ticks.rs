@@ -5,6 +5,7 @@ use wasm_bindgen::prelude::wasm_bindgen;
 
 #[wasm_bindgen]
 pub fn pe_cpu_run() {
+    crate::prepare::install_tick_helpers();
     world::parallel::background::run()
 }
 

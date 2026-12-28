@@ -1628,10 +1628,19 @@ function startPages(module,memory){
 async function runTicks({module,memory,op}){
   const bindings=await import('./player.js')
   bindings.initSync({module,memory,thread_stack_size:2097152})
-  if(op==='prepare-worker')bindings.pe_prepare_run()
-  else if(op==='discard-worker')bindings.pe_discard_run()
+  if(op==='discard-worker')bindings.pe_discard_run()
   else if(op==='page-worker')bindings.pe_page_run()
-  else bindings.pe_cpu_run()
+  else {
+    // Panic=abort skips Rust destructors. Only this worker can know its
+    // callback has stopped. Never retire a live worker on a timeout.
+    try{
+      if(op==='prepare-worker')bindings.pe_prepare_run()
+      else bindings.pe_cpu_run()
+    }catch(error){
+      bindings.pe_prepare_stopped?.()
+      throw error
+    }
+  }
 }
 self.onmessage=e=>{
   if(readWorker){
