@@ -405,6 +405,102 @@ priv fn place_game(mut result:PlaceResult,game:std.json.Value,mut project:StandP
     if root.text()!=place_fields(game).text() {result.game=root.text()}
 }
 
+priv fn listed_in(value:std.json.Value, key:str, name:str) -> bool {
+    if value.get_view(key) is .Some(.List { items }) {
+        for i in 0..items.len() { if items[i] is .Str { value:s } && s == name { return true } }
+    }
+    false
+}
+
+/// A shared or new root belongs to the opening level. Existing roots may
+/// have a separate scene terrain chosen by their name or tags.
+priv fn place_terrain(game:std.json.Value, project:StandProject) -> (world.Terrain,bool) {
+    let levels = place_child(place_child(game,"play"),"levels")
+    let stream = place_child(levels,"cells").get_view("stream") is .Some(.Object {..})
+    let scenes = place_child(levels,"scenes")
+    let level = text_arg(levels,"initial") ?? ""
+    if !listed_in(levels,"shared",project.label) && project.entries.get_view(project.label) is .Some(root) {
+        if scenes is .Object { keys,values } {
+            for i in 0..keys.len() {
+                let listed = listed_in(values[i],"roots",project.label)
+                if root.get_view("tags") is .Some(.List { items }) {
+                    for k in 0..items.len() {
+                        if items[k] is .Str { value } && listed_in(values[i],"tags",value) { listed=true;break }
+                    }
+                }
+                if listed { level=keys[i].clone();break }
+            }
+        }
+    }
+    let scene = place_child(scenes,level)
+    if scene.get_view("terrain") is .Some(t) && world.Terrain.from_text(t.encode()) is .Ok(ground) {
+        return (move ground,stream)
+    }
+    if game.get_view("terrain") is .Some(t) && world.Terrain.from_text(t.encode()) is .Ok(ground) {
+        return (move ground,stream)
+    }
+    (world.Terrain.default(),stream)
+}
+
+priv fn place_floors(ctx:pe_plugin.AuthorCtx,ground:world.Terrain,at:DVec3) -> Vec<f32> {
+    let .Some(reader)=ctx.terrain_reader else { return [] }
+    if ctx.terrain_documents.is_empty() { return [] }
+    let x=at.x.to_f32()
+    let z=at.z.to_f32()
+    let base=ground.height(x,z)
+    let sample=reader.floors
+    let ys=sample(ctx.terrain_documents,x,z)
+    [y-base for y in ys]
+}
+
+/// A person can change a component or remove it outright. Keep either
+/// decision until another explicit placement asks for a new ground patch.
+priv fn place_clearing(
+    mut result:PlaceResult, mut project:StandProject, game:std.json.Value, model:kernel.Model,
+    pose:[kernel.Affine], scale:DVec3, at:DVec3, rotation:kernel.Quat, fixed:bool,
+    surface:bool, streamed:bool, moved:bool,
+) fails {pe_plugin.PluginError} {
+    let name=project.label.clone()
+    if surface {
+        let area=floor_contact_area(model,pose,scale,at,rotation)
+        if area>=4.0 {
+            let metres=std.f64.round(area).to_u64()
+            result.notices.push("`${name}` has a floor of ${metres} m² in the surface of the ground, which shows through it. If the floor replaces the ground, take that away: terrain.configure {\"value\":{\"form\":\"void\"}}. Another `elevation` does not help, because heights in the scene count from the ground. Or raise the floor by 0.06 with `at`.")
+        }
+    }
+    let draft:Option<str>=if fixed {clearing_draft(model,pose,scale)} else {.None}
+    if draft is .Some(value) { project.stamps.raw("@clearing",value) }
+    let actual=placed_component(project,name,"Clearing")
+    let has=actual.get_view("areas") is .Some(_)
+    if has {
+        let .Some(previous)=project.old.get_view("@clearing") else { return }
+        if !same_clearing(actual,previous) { return }
+    } else if !moved && project.old.get_view("@clearing") is .Some(_) { return }
+    let .Some(record)=project.next.get_view(name) else { return }
+    let root=place_value(record)?
+    let fields=place_fields(root)
+    let components=place_fields(place_child(root,"components"))
+    let op=Fields.new()
+    op.put("entity",name)
+    op.put("component","Clearing")
+    if surface && !streamed && std.f64.abs(at.y)<0.3 && draft is .Some(value) {
+        let draft_value=place_value(value)?
+        if has && same_clearing(actual,draft_value) { return }
+        let component=clearing_component(draft_value)
+        op.put("op","component.set")
+        op.raw("value",component)
+        components.raw("Clearing",component)
+        if !has && f64_arg(place_child(game,"environment"),"vegetation",1.0)>0.0 {
+            result.notices.push("Grass of the ground stays out of the floor of `${name}`, because it has a `Clearing` there now. The component moves with it, and its `areas` can be changed.")
+        }
+    } else if has {
+        op.put("op","component.remove")
+        let _=components.rows.remove("Clearing")
+    } else { return }
+    result.ops.push(op.text())
+    fields.raw("components",components.text())
+    project.next.insert(name.clone(),fields.text())
+}
 
 pub fn build_placement(
     mut ctx:pe_plugin.AuthorCtx,id:str,model:kernel.Model,record:Record,fits:[Vec<FitRow>],
@@ -440,6 +536,24 @@ pub fn build_placement(
     let original=place_quat(start)?
     let before=place_vec(start,"translation",DVec3.ZERO)?+original.vec(place_vec(previous_visual,"translation",DVec3.ZERO)?)
     let at=place_vec(request,"at",before)?
+    let scale=place_vec(start,"scale",DVec3.ONE)?
+    let (ground,streamed)=place_terrain(game,project)
+    let floors=place_floors(ctx,ground,at)
+    let settles=!project.entries.contains(name) || request.get_view("at") is .Some(_)
+    if settles && !floors.is_empty() {
+        let top=floors[floors.len()-1]
+        at.y=(at.y.to_f32()+top).to_f64()
+        if floors.len()>1 {
+            let lower=Vec.new<str>()
+            for k in 1..floors.len() {
+                let y=floors[floors.len()-1-k]-top
+                let n=std.f64.round_ties_even(std.f64.abs(y.to_f64())*100.0).to_u64()
+                let sign=if y<0.0f32 {"-"} else {""}
+                lower.push("${sign}${n/100}.${n/10%10}${n%10}")
+            }
+            result.notices.push("The terrain has ${floors.len()} floors above each other here, and `${name}` stands on the highest. For a lower one, give ${std.text.join(lower," or ")} as the height in `at`.")
+        }
+    }
     let rotation=if request.get_view("turn") is .Some(turn) {
         let .Some(angle)=turn.as_f64() else {fail pe_plugin.refused("invalid_request","place.turn must be degrees about the vertical axis.","{}")}
         kernel.Quat.from_axis_angle(DVec3.Y,kernel.radians(angle))
@@ -484,7 +598,7 @@ pub fn build_placement(
     }
     let world=model.rest()
     let gear=running_gear(model,leads,group,base,world,drive)?
-    if drive && place_vec(start,"scale",DVec3.ONE)?!=DVec3.ONE {fail pe_plugin.refused("invalid_request","A model that drives needs its true size. Set the scale of `$name` to 1.","{}")}
+    if drive && scale!=DVec3.ONE {fail pe_plugin.refused("invalid_request","A model that drives needs its true size. Set the scale of `$name` to 1.","{}")}
     let figure:Option<(pe_pcg.Shape,DVec3)>=if count==1 && request.get_view("fixed") is .None {place_figure(model,world)} else {.None}
     let names:Vec<str>=[]
     let origins:Vec<DVec3>=[]
@@ -580,7 +694,7 @@ pub fn build_placement(
         let transform=Fields.new()
         transform.put("translation",tidy3(at+rotation.vec(origin)))
         transform.put("rotation",tidy_quat(rotation))
-        transform.put("scale",[1.0f64;3])
+        transform.put("scale",tidy3(scale))
         let body=Fields.new()
         body.put("kind",kind);body.raw("shape",shape.to_json().encode())
         if count>1 {body.put("group",collision_group)}
@@ -654,6 +768,8 @@ pub fn build_placement(
         project.put(key,components,mut result.ops)?
         bodies.push(row.text())
     }
+    place_clearing(mut result,mut project,game,model,world,scale,at,rotation,fixed && figure is .None,
+        ground.form!=.Void && floors.is_empty(),streamed,settles)?
     if !screws.is_empty() {
         let table=std.text.join(screws,",\n        ")
         result.script=.Some(SCREW_SCRIPT.replace("// SCREW_TABLE",table).replace("ID_EXAMPLE",first_screw))

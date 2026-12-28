@@ -1,0 +1,284 @@
+/// A placed building suppresses ground vegetation where its fixed floor
+/// would otherwise let grass show through. Keep rectangles in local X,Z so
+/// moving or rotating the building also moves the bare ground.
+namespace pe_modeler
+
+priv struct FloorFace {
+    p: [DVec2; 3]
+}
+
+priv fn low_floors(model: kernel.Model, pose: [kernel.Affine], scale: DVec3) -> Vec<FloorFace> {
+    let out = Vec.new<FloorFace>()
+    for i in 0..model.parts.len() {
+        let part = model.parts[i]
+        if part.joint is .Some(_) || part.reach is .Some(_) { continue }
+        for t in 0..part.solid.triangles.len() {
+            let points = part.solid.corners(t)
+            let p = [DVec3.ZERO; 3]
+            let low = true
+            for k in 0..3 {
+                let a = pose[i].point(points[k])
+                p[k] = DVec3.new(a.x * scale.x, a.y * scale.y, a.z * scale.z)
+                if p[k].y < -0.05 || p[k].y >= 0.35 { low = false; break }
+            }
+            if !low { continue }
+            let up = (p[1] - p[0]).cross(p[2] - p[0])
+            if up.y > 0.7 * up.length() {
+                out.push(FloorFace { p: [
+                    DVec2.new(p[0].x, p[0].z), DVec2.new(p[1].x, p[1].z), DVec2.new(p[2].x, p[2].z)
+                ] })
+            }
+        }
+    }
+    move out
+}
+
+/// Reuse exact model edges unless a dense mesh requires a bounded grid.
+priv fn floor_lines(faces: [FloorFace], x: bool, most: u64) -> Vec<f64> {
+    let values = Vec.with_capacity<f64>(faces.len() * 3)
+    for f in faces {
+        for p in f.p { values.push(if x { p.x } else { p.y }) }
+    }
+    if values.is_empty() { return [] }
+    values.sort_by(|a:f64, b:f64| -> Ordering { if a < b { .Less } else if a > b { .Greater } else { .Equal } })
+    let first = values[0]
+    let last = values[values.len() - 1]
+    let lines = Vec.new<f64>()
+    for v in values {
+        if !lines.is_empty() && v - lines[lines.len() - 1] < 0.005 { continue }
+        lines.push(v)
+        if lines.len() > most {
+            return [first + (last - first) * k.to_f64() / most.to_f64() for k in 0..(most + 1)]
+        }
+    }
+    move lines
+}
+
+priv fn floor_limit(lines: [f64], at: f64) -> u64 {
+    let lo = 0u64
+    let hi = lines.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if lines[mid] < at { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn floor_span(lines: [f64], a: f64, b: f64, c: f64) -> (u64, u64) {
+    let lo = floor_limit(lines, kernel.min(a, kernel.min(b, c)))
+    let hi = floor_limit(lines, kernel.max(a, kernel.max(b, c)))
+    (if lo > 0 { lo - 1 } else { 0 }, if hi < lines.len() { hi } else { hi - 1 })
+}
+
+priv fn floor_cell(f: FloorFace, center: DVec2) -> bool {
+    let above = true
+    let below = true
+    for k in 0..3 {
+        let a = f.p[(k + 1) % 3] - f.p[k]
+        let b = center - f.p[k]
+        let side = a.x * b.y - a.y * b.x
+        if side < -1.0e-12 { above = false }
+        if side > 1.0e-12 { below = false }
+    }
+    above || below
+}
+
+/// Measure only gaps with floor on both sides. An unbounded margin must
+/// stay empty even when the nearest floor is less than a plank away.
+priv fn floor_gaps(mask: [bool], lines: [f64], from: u64, stride: u64, mut gaps: Vec<f64>) {
+    let start = lines.len()
+    for k in 0..(lines.len() - 1) {
+        let here = from + k * stride
+        if !mask[here] { continue }
+        if start < k {
+            let size = lines[k] - lines[start]
+            for n in start..k { gaps[from + n * stride] = size }
+        }
+        gaps[here] = 0.0
+        start = k + 1
+    }
+}
+
+priv struct FloorRect {
+    x0: u64
+    x1: u64
+    z0: u64
+    z1: u64
+}
+
+priv fn floor_regions(faces: [FloorFace], xs: [f64], zs: [f64]) -> Vec<FloorRect> {
+    let width = xs.len() - 1
+    let depth = zs.len() - 1
+    let cells = width * depth
+    let mask = [false for _ in 0..cells]
+    for f in faces {
+        let (left, right) = floor_span(xs, f.p[0].x, f.p[1].x, f.p[2].x)
+        let (bottom, top) = floor_span(zs, f.p[0].y, f.p[1].y, f.p[2].y)
+        for j in bottom..top {
+            for i in left..right {
+                let n = j * width + i
+                if mask[n] { continue }
+                mask[n] = floor_cell(f, DVec2.new((xs[i] + xs[i+1]) * 0.5, (zs[j] + zs[j+1]) * 0.5))
+            }
+        }
+    }
+    // Fill narrow plank gaps before testing whether a larger hole is
+    // enclosed. Both row and column measurements see the same mask.
+    for planks in [true, false] {
+        let across = [1.0e30f64 for _ in 0..cells]
+        let along = [1.0e30f64 for _ in 0..cells]
+        for j in 0..depth { floor_gaps(mask, xs, j * width, 1, mut across) }
+        for i in 0..width { floor_gaps(mask, zs, i, width, mut along) }
+        for k in 0..cells {
+            mask[k] = if planks { kernel.min(across[k], along[k]) < 0.1 }
+                      else { kernel.max(across[k], along[k]) < 1.0 }
+        }
+    }
+    // Keep one active rectangle per starting column. Appending on the
+    // first row naturally orders the rectangles by starting Z then X.
+    let out = Vec.new<FloorRect>()
+    let active = [cells for _ in 0..width]
+    for j in 0..depth {
+        let i = 0u64
+        while i < width {
+            let end = i
+            while end < width && mask[j * width + end] { end += 1 }
+            if end > i {
+                let prev = active[i]
+                if prev < out.len() && out[prev].x1 == end && out[prev].z1 == j {
+                    out[prev].z1 = j + 1
+                } else {
+                    active[i] = out.len()
+                    out.push(FloorRect { x0:i, x1:end, z0:j, z1:j + 1 })
+                }
+            }
+            i = end + 1
+        }
+    }
+    move out
+}
+
+priv fn floor_metres(n: f64) -> f64 { std.f64.round(n * 1000.0) / 1000.0 }
+
+fn clearing_draft(model: kernel.Model, pose: [kernel.Affine], scale: DVec3) -> Option<str> {
+    let faces = low_floors(model, pose, scale)
+    let most = 96u64
+    loop {
+        let xs = floor_lines(faces, true, most)
+        let zs = floor_lines(faces, false, most)
+        if xs.len() < 2 || zs.len() < 2 { return .None }
+        let rows = floor_regions(faces, xs, zs)
+        if rows.len() > world.CLEARING_MAX_AREAS && most > 3 { most /= 2; continue }
+        let areas: Vec<str> = []
+        let total = 0.0f64
+        for r in rows {
+            let w = xs[r.x1] - xs[r.x0]
+            let h = zs[r.z1] - zs[r.z0]
+            if w < 0.05 || h < 0.05 { continue }
+            let item = Fields.new()
+            item.put("center", [floor_metres((xs[r.x0] + xs[r.x1]) * 0.5), floor_metres((zs[r.z0] + zs[r.z1]) * 0.5)])
+            item.put("size", [floor_metres(w), floor_metres(h)])
+            areas.push(item.text())
+            total += w * h
+        }
+        if total < 1.0 { return .None }
+        return .Some("{\"areas\":[${std.text.join(areas, ",")}]}")
+    }
+}
+
+priv fn floor_vector(value: std.json.Value, key: str) -> [f32; 2] {
+    if value.get_view(key) is .Some(.List { items }) && items.len() == 2 {
+        return [(items[0].as_f64() ?? 0.0).to_f32(), (items[1].as_f64() ?? 0.0).to_f32()]
+    }
+    [0.0f32, 0.0f32]
+}
+
+/// Compare as scene fields, so a missing zero centre or a JSON widening
+/// of an f32 cannot turn an untouched rectangle into an apparent user edit.
+fn same_clearing(a: std.json.Value, b: std.json.Value) -> bool {
+    let .Some(.List { items:left }) = a.get_view("areas") else { return false }
+    let .Some(.List { items:right }) = b.get_view("areas") else { return false }
+    if left.len() != right.len() { return false }
+    for i in 0..left.len() {
+        for key in ["center", "size"] {
+            if floor_vector(left[i], key) != floor_vector(right[i], key) { return false }
+        }
+    }
+    true
+}
+
+/// A large upward face already at ground height is likely to flicker.
+fn floor_contact_area(model: kernel.Model, pose: [kernel.Affine], scale: DVec3, at: DVec3,
+    rotation: kernel.Quat) -> f64 {
+    let total = 0.0f64
+    for i in 0..model.parts.len() {
+        let solid = model.parts[i].solid
+        for t in 0..solid.triangles.len() {
+            let points = solid.corners(t)
+            let p = [DVec3.ZERO; 3]
+            let near = true
+            for k in 0..3 {
+                let a = pose[i].point(points[k])
+                p[k] = rotation.vec(DVec3.new(a.x * scale.x, a.y * scale.y, a.z * scale.z)) + at
+                if std.f64.abs(p[k].y) >= 0.05 { near = false; break }
+            }
+            if !near { continue }
+            let up = (p[1] - p[0]).cross(p[2] - p[0]) * 0.5
+            if up.y > 0.99 * up.length() { total += up.y }
+        }
+    }
+    total
+}
+
+
+/// Component geometry is stored as single precision. The model's original
+/// draft stays in the record so a later rebuild can identify previous edits.
+fn clearing_component(draft: std.json.Value) -> str {
+    let areas = Vec.new<str>()
+    if draft.get_view("areas") is .Some(.List { items }) {
+        for i in 0..items.len() {
+            let row = Fields.new()
+            for key in ["center", "size"] {
+                let v = floor_vector(items[i], key)
+                if key == "center" && v == [0.0f32, 0.0f32] { continue }
+                let x = pe_codec.fmt_f64_shortest(v[0].to_f64())
+                let z = pe_codec.fmt_f64_shortest(v[1].to_f64())
+                row.raw(key, "[${x},${z}]")
+            }
+            areas.push(row.text())
+        }
+    }
+    "{\"areas\":[${std.text.join(areas, ",")}]}"
+}
+
+test "placed floor fills plank seams and enclosed holes but keeps open courtyards" {
+    let faces = Vec.new<FloorFace>()
+    let xs = [0.0f64, 1.0, 1.04, 1.6, 2.2, 3.2, 4.2, 5.0]
+    let zs = [0.0f64, 1.0, 1.7, 2.6]
+    for i in 0..7 {
+        for j in 0..3 {
+            if i == 1 || (i == 3 && j == 1) || (i == 5 && j > 0) { continue }
+            let a = DVec2.new(xs[i], zs[j])
+            let b = DVec2.new(xs[i+1], zs[j])
+            let c = DVec2.new(xs[i+1], zs[j+1])
+            let d = DVec2.new(xs[i], zs[j+1])
+            faces.push(FloorFace { p: [a,b,c] })
+            faces.push(FloorFace { p: [a,c,d] })
+        }
+    }
+    let rects = floor_regions(faces, xs, zs)
+    assert rects.len() == 3
+    assert rects[0].x0 == 0 && rects[0].x1 == 7 && rects[0].z1 == 1
+    assert rects[1].x0 == 0 && rects[1].x1 == 5 && rects[1].z0 == 1 && rects[1].z1 == 3
+    assert rects[2].x0 == 6 && rects[2].x1 == 7 && rects[2].z0 == 1 && rects[2].z1 == 3
+    let grid = floor_lines(faces, true, 3)
+    assert grid.len() == 4 && grid[0] == 0.0 && grid[3] == 5.0
+}
+
+test "placed clearing stamps recognize single precision and omitted origins" {
+    let d = std.json.Value.parse("{\"areas\":[{\"center\":[0,0],\"size\":[3.99,4]}]}")?
+    let c = clearing_component(d)
+    assert !c.contains("center") && c.contains("3.990000009536743")
+    assert same_clearing(d, std.json.Value.parse(c)?)
+    assert !same_clearing(d, std.json.Value.parse("{\"areas\":[{\"size\":[4,4]}]}")?)
+}
