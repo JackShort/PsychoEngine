@@ -750,19 +750,28 @@ priv fn str_in_slice(id: str, xs: [str]) -> bool {
     false
 }
 
+/// The world builds mesh bounds when a collider is inserted. Reuse them for
+/// all cloths presented together. Flat games have no depth for fabric to touch.
+fn fabric_candidates(physics: world.Physics, needed: bool) -> world.Nearby {
+    if !needed || physics.config.plane is .Some(_) { return world.Nearby { items: [] } }
+    physics.nearby()
+}
+
 /// Gather the nearest solid bodies (every `world.Shape` variant!) and terrain/triangle-mesh floor
 /// grid around a cloth hanging from `root`, matching `surroundings.rs::Gather::around` 1:1.
 pub fn gather_around(
     physics: world.Physics, terrain: Option<world.Terrain>, tick: u32,
     owners: [str], root: pe_math.Mat4, reach: Reach, last: Around,
 ) -> Around {
-    if terrain is .Some(t) { return gather_around_view(physics, .Some(t), tick, owners, root, reach, last) }
-    gather_around_view(physics, .None, tick, owners, root, reach, last)
+    let index = fabric_candidates(physics, true)
+    if terrain is .Some(t) { return gather_around_view(physics, index, .Some(t), tick, owners, root, reach, last) }
+    gather_around_view(physics, index, .None, tick, owners, root, reach, last)
 }
 
 /// The presentation pass borrows the live terrain, including its streamed window.
 fn gather_around_view(
     physics: world.Physics,
+    index: world.Nearby,
     terrain: Option<view world.Terrain>,
     tick: u32,
     owners: [str],
@@ -780,32 +789,28 @@ fn gather_around_view(
     let found = Vec.new<CandSolid>()
     let floor_entries = Vec.new<u64>()
     let meshes_hash: u64 = 0xcbf2_9ce4_8422_2325u64
-    let lo_x = pins.x - radius; let lo_y = pins.y - radius; let lo_z = pins.z - radius
-    let hi_x = pins.x + radius; let hi_y = pins.y + radius; let hi_z = pins.z + radius
-
-    for ei in 0u64..physics.entries.len() {
+    let envelope = world.Bounds {
+        min: world.vec3_d([pins.x - radius, pins.y - radius, pins.z - radius]),
+        max: world.vec3_d([pins.x + radius, pins.y + radius, pins.z + radius]),
+    }
+    let filter = world.QueryFilter.default()
+    // The nearby list follows body ID order. Use its entry index directly
+    // to keep the floor key stable without another name lookup per hit.
+    for bi in 0u64..index.items.len() {
+        let (bounds, ei) = index.items[bi]
+        if !bounds.intersects(envelope) { continue }
         let e = physics.entries[ei]
-        if !e.pose.enabled || !e.body.enabled || e.body.sensor { continue }
-        if str_in_slice(e.id, owners) { continue }
+        if !e.body.enabled || !filter.admits(e.id, e.body) || str_in_slice(e.id, owners) { continue }
+        if e.body.shape is .Mesh { .. } {
+            floor_entries.push(ei)
+            meshes_hash = hash_mix(meshes_hash, fnv1a_32(e.id).to_u64())
+            continue
+        }
         let now = SurrPlace {
             at: pe_math.Vec3.from_array(e.pose.translation)
             turn: pe_math.Quat.from_array(e.pose.rotation).normalize_or_identity()
         }
         match e.body.shape {
-            .Mesh { vertices, .. } => {
-                // Coarse AABB overlap check against cloth reach sphere
-                let mlo = pe_math.Vec3.new(3.4e38f32, 3.4e38f32, 3.4e38f32)
-                let mhi = pe_math.Vec3.new(-3.4e38f32, -3.4e38f32, -3.4e38f32)
-                for vi in 0u64..vertices.len() {
-                    let wp = now.out(pe_math.Vec3.from_array(vertices[vi]))
-                    mlo = pe_math.Vec3.new(pe_math.f32_min(mlo.x, wp.x), pe_math.f32_min(mlo.y, wp.y), pe_math.f32_min(mlo.z, wp.z))
-                    mhi = pe_math.Vec3.new(pe_math.f32_max(mhi.x, wp.x), pe_math.f32_max(mhi.y, wp.y), pe_math.f32_max(mhi.z, wp.z))
-                }
-                if mhi.x >= lo_x && mlo.x <= hi_x && mhi.y >= lo_y && mlo.y <= hi_y && mhi.z >= lo_z && mlo.z <= hi_z {
-                    floor_entries.push(ei)
-                    meshes_hash = hash_mix(meshes_hash, fnv1a_32(e.id).to_u64())
-                }
-            }
             .Compound { parts } => {
                 for pi in 0u64..parts.len() {
                     if surr_shape_ball(parts[pi]) is .Some((mid, r)) {
@@ -862,7 +867,7 @@ fn gather_around_view(
         }
     }
 
-    let ground = gather_ground(physics, terrain, tick, pins, radius, floor_entries.view_of(), meshes_hash, last)
+    let ground = gather_ground(physics, index, terrain, tick, pins, radius, floor_entries.view_of(), meshes_hash, last)
     Around { solids: move solids, ground: move ground }
 }
 
@@ -872,6 +877,7 @@ priv fn terrain_has_ground(t: world.Terrain) -> bool {
 
 priv fn gather_ground(
     physics: world.Physics,
+    index: world.Nearby,
     terrain_opt: Option<view world.Terrain>,
     tick: u32,
     pins: pe_math.Vec3,
@@ -901,7 +907,7 @@ priv fn gather_ground(
     }
     if old_match is .Some(og) {
         if og.cell_x == cell_x && og.cell_z == cell_z {
-            return .Some(og.clone_ground())
+            return move old_match
         }
     }
 
@@ -940,24 +946,22 @@ priv fn gather_ground(
     }
 
     if !floor_entries.is_empty() && !new_cells.is_empty() {
-        let qidx = physics.query_index()
-        let filter = world.QueryFilter.default()
+        // Submit just the new columns as a packet. Physics traverses each
+        // selected mesh tree directly and shares triangle transforms.
+        let lines = Vec.with_capacity<[f32; 2]>(new_cells.len())
         for ni in 0u64..new_cells.len() {
             let ci = new_cells[ni]
-            let px = from_x + (ci % SURR_SIDE).to_f32() * spacing
-            let pz = from_z + (ci / SURR_SIDE).to_f32() * spacing
-            if qidx.vertical_faces(physics, px, pz, filter.clone_filter()) is .Ok(faces) {
-                for fi in 0u64..faces.len() {
-                    let vf = faces[fi]
-                    let wanted = false
-                    for fe in 0u64..floor_entries.len() {
-                        if floor_entries[fe] == vf.entry { wanted = true; break }
-                    }
-                    if wanted && vf.normal[1u64] > 0.2f32 && vf.point[1u64] <= top {
-                        if vf.point[1u64] > heights[ci] { heights[ci] = vf.point[1u64] }
-                    }
+            lines.push([from_x + (ci % SURR_SIDE).to_f32() * spacing,
+                        from_z + (ci / SURR_SIDE).to_f32() * spacing])
+        }
+        for fe in 0u64..floor_entries.len() {
+            let id = physics.entries[floor_entries[fe]].id
+            index.faces_below(physics, id, lines.view_of(), |k: u64, point: [f32; 3], normal: [f32; 3]| {
+                let cell = new_cells[k]
+                if normal[1] > 0.2f32 && point[1] <= top && point[1] > heights[cell] {
+                    heights[cell] = point[1]
                 }
-            }
+            })
         }
     }
 

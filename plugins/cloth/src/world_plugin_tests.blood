@@ -945,3 +945,52 @@ test "cloth_world_plugin_indexed_surface_anchors_cut_and_convex_world_collision"
     assert run.seek(25u32) == .Ok(d25)
     assert run.seek(35u32) == .Ok(d35)
 }
+
+test "cloth nearby packet heights equal scalar casts for tilted floors, overlap and cache reuse" {
+    let w = world.Physics.default()
+    let names = ["floor", "tilted", "ceiling", "wearer", "sensor", "remote"]
+    let ys = [0.0f32, 0.4f32, 1.8f32, 0.75f32, 0.9f32, 0.5f32]
+    for i in 0u64..names.len() {
+        let span = if i == 1u64 { 0.76f32 } else { 2.0f32 }
+        let (v, t) = make_box_mesh(span, 0.1f32, span)
+        let b = world.Body.default()
+        b.kind = .Static
+        b.shape = .Mesh { vertices: move v, triangles: move t }
+        b.sensor = names[i] == "sensor"
+        let angle = if i == 1u64 { 0.15f32 } else { 0.0f32 }
+        let x = if names[i] == "remote" { 1000.0f32 } else { 0.0f32 }
+        put_world_body(mut w, names[i], move b, pe_math.Vec3.new(x, ys[i], 0.0f32), pe_math.Quat.from_rotation_z(angle))
+    }
+    let reach = Reach { pins: pe_math.Vec3.zero(), radius: 1.3125f32 }
+    let owners = ["wearer"]
+    assert fabric_candidates(w, false).items.is_empty()
+    let nearby = fabric_candidates(w, true)
+    let index = w.query_index()
+    let last = Around.empty()
+    for tick in [0u32, 1u32, 2u32, SURR_STALE] {
+        // One stationary frame, a one-column move and an expiry refresh.
+        let x = if tick < 2u32 { 0.0f32 } else { 0.125f32 }
+        let root = pe_math.Mat4.from_translation(pe_math.Vec3.new(x, 1.0f32, 0.0f32))
+        let result = gather_around_view(w, nearby, .None, tick, owners, root, reach, last)
+        let .Some(grid) = result.ground else { assert false; return }
+        if last.ground is .Some(old) {
+            assert (old.key == grid.key) == (tick < SURR_STALE)
+            assert grid.cell_x == old.cell_x + (if tick == 2u32 { 1i32 } else { 0i32 })
+        }
+        for i in 0u64..grid.heights.len() {
+            let px = grid.from_x + (i % SURR_SIDE).to_f32() * grid.spacing
+            let pz = grid.from_z + (i / SURR_SIDE).to_f32() * grid.spacing
+            let .Ok(faces) = index.vertical_faces(w, px, pz, world.QueryFilter.default()) else { assert false; return }
+            let expected = GROUND_NONE
+            for f in faces {
+                if w.entries[f.entry].id != "wearer" && f.normal[1] > 0.2f32 && f.point[1] <= 1.25f32 {
+                    expected = pe_math.f32_max(expected, f.point[1])
+                }
+            }
+            assert grid.heights[i] == expected
+        }
+        last = move result
+    }
+    w.config.plane = .Some(.Xz)
+    assert fabric_candidates(w, true).items.is_empty()
+}
