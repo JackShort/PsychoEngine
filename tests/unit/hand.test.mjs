@@ -196,6 +196,23 @@ test('sides line up with those of an object nearby',()=>{
   near(H.meet({lo:[0,0,-.55],hi:[1,1,.45]},boxes,[2],.15).by,[0,0,.05])
 })
 
+test('a second pull lines up the touching desks before the edges of a distant desk',()=>{
+  // F1: after moving along X, the desks meet at x=-.8. A rotated third
+  // desk has an edge closer to the pointer in Z, but over 1.5 m away in X.
+  const held={lo:[-2.4,0,.61987],hi:[-.8,.8,1.41987]}
+  const beside={id:'desk-2',lo:[-.8,0,.64],hi:[.8,.8,1.44]}
+  const apart={id:'desk-3',lo:[.78729,-.32176,-1.55271],hi:[2.96631,1.32176,.62631]}
+  for(const boxes of [[beside,apart],[apart,beside]]){
+    const flush=H.meet(held,boxes,[2],.10438)
+    near(flush.by,[0,0,.02013],1e-6)
+    assert.equal(flush.edges[0].id,'desk-2')
+    // Once the neighbouring edge is out of tolerance the other still works.
+    const other=H.meet(held,boxes,[2],.01)
+    near(other.by,[0,0,.00644],1e-6)
+    assert.equal(other.edges[0].id,'desk-3')
+  }
+})
+
 test('an object goes up to the next one, and down on what is below its middle',()=>{
   const boxes=[{id:'desk',lo:[2,0,-1],hi:[4,1,1]},{id:'shelf',lo:[6,0,-1],hi:[7,3,1]}],box={lo:[0,2,-.5],hi:[1,3,.5]}
   assert.deepEqual(H.until(box,boxes,0,1),{by:5,id:'shelf'},'the desk is lower')
