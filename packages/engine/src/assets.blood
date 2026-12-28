@@ -2,9 +2,14 @@
 /// distribution rights checks, and storage budget reporting matching `crates/engine/src/assets.rs`.
 namespace engine
 
-pub const MAX_ASSET_COUNT: u64 = 4096u64
+/// Bound the original source before opening it. Original bytes can differ
+/// from the cooked asset which is subject to the project's own budget.
 pub const MAX_ASSET_FILE_BYTES: u64 = 128u64 * 1024u64 * 1024u64
-pub const MAX_ASSET_TOTAL_BYTES: u64 = 1024u64 * 1024u64 * 1024u64
+
+fn source_allowance(p: Project) -> world.ResolvedAssetBudgets {
+    if p.files.files.get_view("game.json") is .Some(g) { return world.source_asset_budgets(g.text) }
+    world.ResolvedBudgets.default().assets
+}
 
 pub fn canonical_asset_source(digest: str, format: str) -> str {
     "assets/data/${digest}.${format}"
@@ -48,8 +53,9 @@ fn requested_surface_slot(settings: std.json.Value) -> Result<Option<u32>, Engin
 /// material slot uniqueness, and total byte budget (`assets.rs::validate`).
 pub fn validate_assets_list(p: Project) -> Vec<str> {
     let issues = Vec.new<str>()
-    if p.assets.len() > MAX_ASSET_COUNT {
-        issues.push("asset count (${p.assets.len()}) exceeds project budget (${MAX_ASSET_COUNT})")
+    let ab = source_allowance(p)
+    if p.assets.len() > ab.max_assets {
+        issues.push("asset count (${p.assets.len()}) exceeds project budget (${ab.max_assets})")
     }
     let total_bytes: u64 = 0u64
     let used_slots = Vec.filled<bool>(art.MAX_LAYERS, false)
@@ -58,7 +64,7 @@ pub fn validate_assets_list(p: Project) -> Vec<str> {
             if !world.valid_id(k) {
                 issues.push("invalid asset ID '${k}'")
             }
-            if a.bytes == 0u64 || a.bytes > MAX_ASSET_FILE_BYTES || !is_hex_64(a.digest) {
+            if a.bytes == 0u64 || a.bytes > ab.max_file_bytes || !is_hex_64(a.digest) {
                 issues.push("invalid source metadata for asset '${k}'")
             }
             if !is_supported_asset_format(a.format) {
@@ -97,8 +103,8 @@ pub fn validate_assets_list(p: Project) -> Vec<str> {
             }
         }
     }
-    if total_bytes > MAX_ASSET_TOTAL_BYTES {
-        issues.push("total asset bytes (${total_bytes}) exceed budget (${MAX_ASSET_TOTAL_BYTES})")
+    if total_bytes > ab.total_bytes {
+        issues.push("total asset bytes (${total_bytes}) exceed budget (${ab.total_bytes})")
     }
     issues
 }
@@ -191,7 +197,7 @@ pub fn import_asset_bytes(
 
 /// Produces a JSON summary of asset storage usage (`assets.rs::source_usage`).
 pub fn source_usage_json(p: Project) -> str {
-    let limit = pe_project.game_project_playable(p.files).project.budgets().assets.total_bytes
+    let limit = source_allowance(p).total_bytes
     let uses = AssetUses.of(p)
     let rows = Vec.with_capacity<(u64, str)>(p.assets.len())
     let total = 0u64
@@ -230,6 +236,24 @@ pub fn source_usage_json(p: Project) -> str {
     }
     j.push_byte(125u8)
     j.into_str()
+}
+
+test "source asset budgets honor the project for large model authoring and web caps" {
+    let p = Project.blank("atelier", "Assets")
+    let digest = pe_codec.digest_str("content")
+    let model = AssetRecord {
+        id: "bridge", format: "model", source: canonical_asset_source(digest, "model"),
+        digest: digest.clone(), bytes: 171966464u64, author: "fixture", license: "original",
+        distribute: true, settings_json: "{}"
+    }
+    let _ = p.assets.insert("bridge", move model)
+    assert validate_assets_list(p).is_empty()
+    assert source_usage_json(p).contains("\"limit\":null")
+    assert p.files.set_text("game.json", r#"{"budgets":{"target":"web"}}"#).is_ok()
+    assert !validate_assets_list(p).is_empty()
+    assert p.files.set_text("game.json", r#"{"budgets":{"target":"web","assets":{"totalBytes":600000000,"maxFileBytes":200000000}}}"#).is_ok()
+    assert validate_assets_list(p).is_empty()
+    assert source_usage_json(p).contains("\"limit\":600000000")
 }
 
 test "surface asset validation keeps high slots and rejects aliases and malformed slots" {
