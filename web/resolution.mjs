@@ -15,7 +15,7 @@ function settings(request){
 }
 export function connectDisplay(bindings,descriptor){
   Policy=bindings.DisplayPolicy
-  catalog=freeze(descriptor??settings({catalog:true}))
+  catalog=freeze(descriptor??Policy.catalog())
   if(!catalog.profiles)throw Error('Missing compiled display catalog')
   ANTI_ALIASING_MODES=catalog.antiAliasingModes
   QUALITY_MODES=catalog.qualityModes

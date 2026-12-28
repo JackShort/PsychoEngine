@@ -1,0 +1,95 @@
+"""Exercise export.web with an out-of-date installed player and a repaired pair."""
+from argparse import ArgumentParser
+from pathlib import Path
+import os
+import shutil
+import sys
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "scripts"))
+from author import Client, await_build, workplace
+
+
+def check(binary, home, work):
+    client = Client(binary.resolve(), work / "state")
+    client.env.update(ENGINE_RESIDENT="0", ENGINE_HOME=str(home.resolve()))
+    client.env.pop("PE_WEB_THREADS", None)
+    project = work / "game"
+    client("project.create", path=str(project), template="blank", requestKey="blank")
+    opened = client("session.open", project=str(project), requestKey="open")
+    client.session = opened["session"]
+    try:
+        # Only this test installation can be modified. Do not touch the actual
+        # player or the content-addressed files in an existing export.
+        local = work / "installation"
+        shutil.copytree(home / "web", local / "web")
+        player = local / "target/client"
+        player.mkdir(parents=True)
+        for name in ("player.js", "player_bg.wasm"):
+            shutil.copyfile(home / "target/client" / name, player / name)
+        client.env["ENGINE_HOME"] = str(local)
+
+        def export(label):
+            # Both engines capture the browser player while admitting a build.
+            # An already sealed build has its own immutable copy.
+            job = await_build(client, client("build.create", revision=opened["revision"], requestKey="build-" + label))
+            if job["state"] != "succeeded":
+                raise RuntimeError(str(job))
+            return client("export.web", build=job["build"], path="dist/" + label, requestKey=label)
+
+        for name, before in [("player.js", b"export class SoundPlayer "),
+                             ("player_bg.wasm", b"pe_worker_plan"),
+                             ("player_bg.wasm", b"pe_display_catalog")]:
+            source = player / name
+            valid = source.read_bytes()
+            assert before in valid, before
+            # Preserve file size, the Wasm binary format and script version.
+            source.write_bytes(valid.replace(before, b"Z" + before[1:]))
+            label = "missing-" + before.decode().split()[-1]
+            try:
+                export(label)
+            except RuntimeError as failure:
+                message = str(failure)
+                assert name in message and "scripts/wasm.sh web" in message, message
+                assert not (project / "dist" / label / "index.html").exists()
+                print("Refused", name, label)
+            else:
+                raise AssertionError("stale player passed export: " + label)
+            finally:
+                source.write_bytes(valid)
+
+        # The old JS and Wasm can also match one another while missing the
+        # capability required by the freshly installed resolution module.
+        pair = [player / "player.js", player / "player_bg.wasm"]
+        original = [path.read_bytes() for path in pair]
+        try:
+            for path, data in zip(pair, original):
+                path.write_bytes(data.replace(b"pe_display_catalog", b"pe_display_legacyX"))
+            export("old-pair")
+        except RuntimeError as failure:
+            message = str(failure)
+            assert "player.js" in message and "scripts/wasm.sh web" in message, message
+            print("Refused the matching but obsolete display pair")
+        else:
+            raise AssertionError("an obsolete display pair passed export")
+        finally:
+            for path, data in zip(pair, original):
+                path.write_bytes(data)
+
+        export("repaired")
+        assert (project / "dist/repaired/index.html").is_file()
+        print("Exported with the repaired player")
+    finally:
+        client.env["ENGINE_HOME"] = str(home.resolve())
+        client("session.close", requestKey="close")
+
+
+if __name__ == "__main__":
+    parser = ArgumentParser()
+    default = "engine.exe" if os.name == "nt" else "engine"
+    parser.add_argument("--engine", type=Path, default=ROOT / "target/release" / default)
+    parser.add_argument("--home", type=Path, default=ROOT)
+    parser.add_argument("--out", type=Path)
+    args = parser.parse_args()
+    with workplace(args.out, "browser-bindings-") as folder:
+        check(args.engine, args.home, folder)

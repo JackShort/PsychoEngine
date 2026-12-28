@@ -5328,6 +5328,9 @@ export class DisplayPolicy {
       freeBytes(e, slot.ptr, slot.cap)
     }
   }
+  static catalog() {
+    return JSON.parse(readStringExport('pe_display_catalog'))
+  }
   static settings(request) {
     return JSON.parse(decodePlayerText(runTwoPhase('pe_display_settings', toU8(request), [])))
   }
@@ -5374,7 +5377,7 @@ export class StreamPolicy {
   constructor() {
     this.e = requireWasm().exports
     this.slot = { ptr: 0, cap: 0 }
-    this.display = DisplayPolicy.settings('{"catalog":true}')
+    this.display = DisplayPolicy.catalog()
   }
   free() {
     freeBytes(this.e, this.slot.ptr, this.slot.cap)

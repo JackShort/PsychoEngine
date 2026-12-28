@@ -136,3 +136,37 @@ pub fn threaded_player_pages(data: [u8]) -> Option<u32> {
     let .Some(m) = thread_module(data) else { return .None }
     if m.venom { .Some(m.pages) } else { .None }
 }
+
+/// Read just the section headers and the exports. A name in a data segment,
+/// a custom section or a global does not provide a callable binding.
+fn client_functions(data: [u8]) -> Option<std.Set<str>> {
+    if !std.bytes.starts_with(data,b"\x00asm\x01\x00\x00\x00") { return .None }
+    let r = ThreadReader { at:8u64 }
+    let found = false
+    let functions = std.Set.new<str>()
+    while r.at < data.len() {
+        let section = r.byte(data)
+        let size = r.number(data)
+        if r.failed || size > data.len() - r.at { return .None }
+        if section == 7u8 {
+            if found { return .None }
+            found = true
+            let rows = data[r.at..r.at + size]
+            let cursor = ThreadReader {}
+            let count = cursor.number(rows)
+            if count > size { return .None }
+            let names = std.Set.new<str>()
+            for _ in 0u64..count {
+                let name = cursor.name(rows)
+                let kind = cursor.byte(rows)
+                let _ = cursor.number(rows)
+                if cursor.failed || kind > 4u8 || !names.insert(name.clone()) { return .None }
+                if kind == 0u8 { let _ = functions.insert(move name) }
+            }
+            if cursor.failed || cursor.at != size { return .None }
+        }
+        r.at += size
+    }
+    if !found { return .None }
+    .Some(move functions)
+}
