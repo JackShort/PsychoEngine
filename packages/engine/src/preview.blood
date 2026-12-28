@@ -788,40 +788,67 @@ fn is_regular_file(path: str) -> bool needs { std.sys.Fs } {
 }
 
 priv fn path_parent_dir(path: str) -> Option<str> {
-    match rsplit_once_byte(path, 47u8) {
+    let norm = path.replace("\\", "/")
+    match rsplit_once_byte(norm, 47u8) {
         .Some((dir, _)) => if dir.len() > 0u64 { .Some(dir) } else { .None }
         .None => .None
     }
 }
 
 priv fn path_looks_like_shipping_player(path: str) -> bool {
-    let leaf = match rsplit_once_byte(path, 47u8) {
+    let norm = path.replace("\\", "/")
+    let leaf = match rsplit_once_byte(norm, 47u8) {
         .Some((_, tail)) => tail
-        .None => path.clone()
+        .None => norm.clone()
     }
-    let is_player_name = leaf == "psychoengine-player" || leaf == "psychoengine-player.exe"
-    is_player_name && !path.contains("/authoring/") && !path.starts_with("authoring/")
+    let is_player_name = leaf == "psychoengine-player"
+        || leaf == "psychoengine-player.exe"
+        || (DesktopTarget.host().os is .Windows && leaf == "psychoengine-player.cmd")
+    is_player_name && !norm.contains("/authoring/") && !norm.starts_with("authoring/")
+}
+
+priv fn preview_command(program: str) -> std.sys.Command {
+    if DesktopTarget.host().os is .Windows && (program.ends_with(".cmd") || program.ends_with(".bat")) {
+        let cmd = std.sys.command("cmd.exe")
+        std.sys.arg(mut cmd, "/c")
+        std.sys.arg(mut cmd, program)
+        return cmd
+    }
+    std.sys.command(program)
 }
 
 /// Locates the authoring `psychoengine-player` binary (supporting `--preview-worker`) relative
 /// to a shipping player path (`hint_player`, e.g. `target/release/psychoengine-player` or
 /// `target/native/psychoengine-player`) or `repo_root`.
 pub fn discover_authoring_player_bin(repo_root: str, hint_player: str) -> Option<str> needs { std.sys.Fs } {
+    let is_win = DesktopTarget.host().os is .Windows
     if hint_player.len() > 0u64 {
         if path_parent_dir(hint_player) is .Some(parent) {
             let p1 = "${parent}/authoring/psychoengine-player"
             if is_regular_file(p1) { return .Some(p1) }
             let p2 = "${parent}/authoring/psychoengine-player.exe"
             if is_regular_file(p2) { return .Some(p2) }
+            if is_win {
+                let p2c = "${parent}/authoring/psychoengine-player.cmd"
+                if is_regular_file(p2c) { return .Some(p2c) }
+            }
             if path_parent_dir(parent) is .Some(grand) {
                 let p3 = "${grand}/native/authoring/psychoengine-player"
                 if is_regular_file(p3) { return .Some(p3) }
                 let p4 = "${grand}/native/authoring/psychoengine-player.exe"
                 if is_regular_file(p4) { return .Some(p4) }
+                if is_win {
+                    let p4c = "${grand}/native/authoring/psychoengine-player.cmd"
+                    if is_regular_file(p4c) { return .Some(p4c) }
+                }
                 let p5 = "${grand}/authoring/psychoengine-player"
                 if is_regular_file(p5) { return .Some(p5) }
                 let p6 = "${grand}/authoring/psychoengine-player.exe"
                 if is_regular_file(p6) { return .Some(p6) }
+                if is_win {
+                    let p6c = "${grand}/authoring/psychoengine-player.cmd"
+                    if is_regular_file(p6c) { return .Some(p6c) }
+                }
             }
         }
     }
@@ -834,6 +861,17 @@ pub fn discover_authoring_player_bin(repo_root: str, hint_player: str) -> Option
     for i in 0u64..4u64 {
         if is_regular_file(cands[i]) {
             return .Some(cands[i].clone())
+        }
+    }
+    if is_win {
+        let win_cands: [str; 2] = [
+            "${repo_root}/target/native/authoring/psychoengine-player.cmd",
+            "target/native/authoring/psychoengine-player.cmd",
+        ]
+        for i in 0u64..2u64 {
+            if is_regular_file(win_cands[i]) {
+                return .Some(win_cands[i].clone())
+            }
         }
     }
     .None
@@ -1982,7 +2020,7 @@ priv fn run_authoring_preview_worker(
     let retried_auth = false
     let diags = Vec.new<str>()
     loop {
-        let cmd = std.sys.command(attempt_bin)
+        let cmd = preview_command(attempt_bin)
         std.sys.arg(mut cmd, "--preview-worker")
         std.sys.arg(mut cmd, work_base)
         std.sys.arg(mut cmd, "--headless")

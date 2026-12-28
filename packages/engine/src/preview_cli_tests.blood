@@ -148,14 +148,49 @@ test "preview_cli_settings_passes_clips_and_routing_match_origin_main" {
 // 3. Real Warm Unix-Socket Preview Worker Lifecycle: Reuse, Heartbeats, Error, Crash, Restart, Stall
 // ---------------------------------------------------------------------------
 
-priv fn find_python3() -> Option<str> needs { std.sys.Fs } {
+priv fn find_python3() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if DesktopTarget.host().os is .Windows {
+        let path_env = std.sys.Env.var("PATH") ?? std.sys.Env.var("Path") ?? ""
+        let dirs = path_env.split(";")
+        for i in 0u64..dirs.len() {
+            let dir = dirs[i].trim()
+            if dir.len() == 0u64 || dir.contains("WindowsApps") { continue }
+            let p1 = "${dir}\\python.exe"
+            if is_regular_file(p1) { return .Some(p1) }
+            let p2 = "${dir}\\python3.exe"
+            if is_regular_file(p2) { return .Some(p2) }
+        }
+        return .None
+    }
     let candidates: [str; 3] = ["/usr/bin/python3", "/opt/homebrew/bin/python3", "/usr/local/bin/python3"]
     for i in 0u64..3u64 {
         if (std.sys.Fs.exists(candidates[i]) catch { _ => false }) {
             return .Some(candidates[i].clone())
         }
     }
+    let path_env = std.sys.Env.var("PATH") ?? ""
+    let dirs = path_env.split(":")
+    for i in 0u64..dirs.len() {
+        let dir = dirs[i].trim()
+        if dir.len() == 0u64 { continue }
+        let p = "${dir}/python3"
+        if is_regular_file(p) { return .Some(p) }
+    }
     .None
+}
+
+priv fn write_test_wrapper(path: str, py: str, py_script: str) -> Result<(), std.sys.IoError> needs { std.sys.Fs, std.sys.Process } {
+    if DesktopTarget.host().os is .Windows {
+        let cmd_src = "@echo off\r\n\"${py}\" \"${py_script}\" %*\r\n"
+        try std.sys.Fs.write(path, std.bytes.of_str(cmd_src))
+        return .Ok(())
+    }
+    try std.sys.Fs.write(path, std.bytes.of_str("#!/bin/sh\nexec \"${py}\" \"${py_script}\" \"$@\"\n"))
+    let chmod_cmd = std.sys.command("/bin/chmod")
+    std.sys.arg(mut chmod_cmd, "+x")
+    std.sys.arg(mut chmod_cmd, path)
+    let _ = try std.sys.Process.run_status(chmod_cmd)
+    .Ok(())
 }
 
 test "preview_cli_warm_worker_protocol_reuse_errors_crash_restart_and_stall" {
@@ -629,7 +664,8 @@ test "preview_cli_capture_manifest_export_sweep_and_debug_draw_contracts" {
         assert (try std.sys.Fs.make_dir_all(work_root)).is_ok()
 
         // Create an executable mock authoring preview-worker script matching the exact `--preview-worker` protocol
-        let worker_sh = "${work_root}/mock_authoring_player.sh"
+        let is_win = DesktopTarget.host().os is .Windows
+        let worker_sh = if is_win { "${work_root}/mock_authoring_player.cmd" } else { "${work_root}/mock_authoring_player.sh" }
         let worker_py = "${work_root}/mock_authoring_player.py"
         let py_src = std.bytes.Bytes.with_capacity(4096u64)
         py_src.push_str("import hashlib, json, os, struct, sys, zlib\n")
@@ -701,11 +737,7 @@ test "preview_cli_capture_manifest_export_sweep_and_debug_draw_contracts" {
         py_src.push_str("        resp['manifest'] = out_dir\n")
         py_src.push_str("open(os.path.join(wdir, 'preview_response.json'), 'w').write(json.dumps(resp) + '\\n')\n")
         assert (try std.sys.Fs.write(worker_py, py_src.into_vec())).is_ok()
-        assert (try std.sys.Fs.write(worker_sh, std.bytes.of_str("#!/bin/sh\nexec \"${py}\" \"${worker_py}\" \"$@\"\n"))).is_ok()
-        let chmod_cmd = std.sys.command("/bin/chmod")
-        std.sys.arg(mut chmod_cmd, "+x")
-        std.sys.arg(mut chmod_cmd, worker_sh)
-        assert (try std.sys.Process.run_status(chmod_cmd)).is_ok()
+        assert write_test_wrapper(worker_sh, py, worker_py).is_ok()
 
         let proj_root = "${work_root}/project"
         let svc = EngineService.local(proj_root, Project.blank("contracts", "Contracts"))
@@ -857,8 +889,14 @@ test "preview_discover_authoring_player_upgrades_shipping_player_for_sweep_and_c
         std.sys.Fs.make_dir_all(proj_root) catch { _ => { assert false; return } }
 
         // Shipping player rejects `--preview-worker` exactly like `cutscene_pictures.py:132`
-        let ship_bin = "${rel_dir}/psychoengine-player"
-        let ship_src = "#!/bin/sh\necho 'Unknown option --preview-worker' >&2\nexit 1\n"
+        let is_win = DesktopTarget.host().os is .Windows
+        let .Some(py_bin) = find_python3() else { assert false; return }
+        let ship_bin = if is_win { "${rel_dir}/psychoengine-player.cmd" } else { "${rel_dir}/psychoengine-player" }
+        let ship_src = if is_win {
+            "@echo off\r\necho Unknown option --preview-worker 1>&2\r\nexit /b 1\r\n"
+        } else {
+            "#!/bin/sh\necho 'Unknown option --preview-worker' >&2\nexit 1\n"
+        }
         std.sys.Fs.write(ship_bin, std.bytes.of_str(ship_src)) catch { _ => { assert false; return } }
 
         // Authoring sibling handles `--preview-worker` cleanly via Python script (no shell `$` escaping ambiguity)
@@ -876,14 +914,14 @@ test "preview_discover_authoring_player_upgrades_shipping_player_for_sweep_and_c
         py_b.push_str("resp = {'ok': True, 'op': 'sweep', 'image': out, 'width': w, 'height': h, 'columns': 1, 'tiles': [{'index': 0, 'label': 't0', 'tick': 0, 'file': 'tile-0.png'}]}\n")
         py_b.push_str("open(os.path.join(wdir, 'preview_response.json'), 'w').write(json.dumps(resp) + '\\n')\n")
         std.sys.Fs.write(auth_py, py_b.into_vec()) catch { _ => { assert false; return } }
-        let py_bin = if is_regular_file("/usr/bin/python3") { "/usr/bin/python3" } else { "python3" }
-        let auth_bin = "${auth_dir}/psychoengine-player"
-        std.sys.Fs.write(auth_bin, std.bytes.of_str("#!/bin/sh\nexec \"${py_bin}\" \"${auth_py}\" \"$@\"\n")) catch { _ => { assert false; return } }
-        let ch_cmd = std.sys.command("/bin/chmod")
-        std.sys.arg(mut ch_cmd, "+x")
-        std.sys.arg(mut ch_cmd, ship_bin)
-        std.sys.arg(mut ch_cmd, auth_bin)
-        assert (try std.sys.Process.run_status(ch_cmd)).is_ok()
+        let auth_bin = if is_win { "${auth_dir}/psychoengine-player.cmd" } else { "${auth_dir}/psychoengine-player" }
+        assert write_test_wrapper(auth_bin, py_bin, auth_py).is_ok()
+        if !is_win {
+            let ch_cmd = std.sys.command("/bin/chmod")
+            std.sys.arg(mut ch_cmd, "+x")
+            std.sys.arg(mut ch_cmd, ship_bin)
+            assert (try std.sys.Process.run_status(ch_cmd)).is_ok()
+        }
 
         // 1. discover_authoring_player_bin upgrades target/release/psychoengine-player -> target/native/authoring/psychoengine-player
         assert discover_authoring_player_bin(base, ship_bin) == .Some(auth_bin.clone())

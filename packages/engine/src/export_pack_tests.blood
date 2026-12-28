@@ -133,6 +133,16 @@ priv fn test_make_vmd1_model() -> Result<Vec<u8>, EngineFault> {
 }
 
 /// Builds a minimal valid ELF64 x86_64 executable binary.
+priv fn test_make_macho_arm64() -> Vec<u8> {
+    let out = Vec.filled<u8>(256u64, 0u8)
+    test_set_u32_le(mut out, 0u64, 0xfeed_facfu32)  // MH_MAGIC_64
+    test_set_u32_le(mut out, 4u64, 0x0100_000cu32)  // CPU_TYPE_ARM64
+    test_set_u32_le(mut out, 12u64, 2u32)           // MH_EXECUTE
+    let tag: [u8] = "psychoengine-macos-arm64-player"
+    for i in 0u64..tag.len() { out[128u64 + i] = tag[i] }
+    out
+}
+
 priv fn test_make_elf64_x64() -> Vec<u8> {
     let out = Vec.filled<u8>(256u64, 0u8)
     out[0u64] = 0x7fu8; out[1u64] = 69u8; out[2u64] = 76u8; out[3u64] = 70u8
@@ -607,7 +617,16 @@ test "export_desktop_shipping_matrix_macos_linux_windows_pe_branding_and_native_
         // (and verify `find_verified_desktop_player` rejects an authoring-tainted player!).
         let fake_home = "${tmp}/fake-home"
         let mac_target = DesktopTarget { os: .Macos, arm64: true }
-        let real_mac_bin = std.sys.Fs.read("target/native/psychoengine-player") catch { _ => { assert false; return } }
+        let real_mac_bin = match try std.sys.Fs.read("target/native/psychoengine-player") {
+            .Ok(b) => {
+                if identify_binary(b.view_of()) is .Some((DesktopTarget { os: .Macos, arm64: true }, false)) {
+                    move b
+                } else {
+                    test_make_macho_arm64()
+                }
+            }
+            _ => test_make_macho_arm64()
+        }
         let real_mac_notices = std.sys.Fs.read_text("target/native/NATIVE-THIRD-PARTY-NOTICES.txt") catch { _ => "PsychoEngine desktop player\n" }
         // Confirm authoring-leak security gate rejects players containing `fn path_trace(`!
         if !scan_authoring_markers(real_mac_bin.view_of()).is_clean() {
@@ -633,93 +652,115 @@ test "export_desktop_shipping_matrix_macos_linux_windows_pe_branding_and_native_
         assert scan_authoring_markers(clean_mac_bin.view_of()).is_clean()
         assert test_write_player_dir(mac_target.player_folder(fake_home), mac_target, clean_mac_bin.view_of(), real_mac_notices) is .Ok(_)
 
+        let is_win_host = DesktopTarget.host().os is .Windows
         let mac_app_dir = "${tmp}/out-macos-app"
         let mac_opts = NativeExportOptions.defaults(proj_dir, mac_app_dir)
         mac_opts.target = .Some(mac_target)
         mac_opts.engine_home = .Some(fake_home.clone())
         mac_opts.app_bundle = true
-        let mac_rep = match export_native_project(p, mac_opts) {
-            .Ok(r) => move r
-            .Err(f) => { std.test.assert_eq(f.message, "", "macos export_native_project failed"); return }
-        }
-        assert mac_rep.target == "macos-arm64" && mac_rep.icon == "game" && mac_rep.version == .Some("2.7.1-beta.3")
-        let .Some(app_path) = mac_rep.app else { assert false; return }
-        assert app_path.ends_with("bell-yard.app")
-
-        // Verify Info.plist, 10-member icon.icns, squared 96x96 desktop/icon.png, and local-native manifest!
-        let plist = std.sys.Fs.read_text("${app_path}/Contents/Info.plist") catch { _ => "" }
-        assert plist.contains("<key>CFBundleShortVersionString</key><string>2.7.1</string>")
-        assert plist.contains("<key>CFBundleIconFile</key><string>icon.icns</string>")
-        assert plist.contains("<key>NSHumanReadableCopyright</key><string>© 2026 Two Lamps</string>")
-
-        let icns = std.sys.Fs.read("${app_path}/Contents/Resources/icon.icns") catch { _ => { assert false; return } }
-        assert icns.len() > 1000u64 && icns[0u64] == 105u8 && icns[1u64] == 99u8 && icns[2u64] == 110u8 && icns[3u64] == 115u8
-        let icns_tags = pe_codec.SortedMap.new<bool>()
-        let ipos: u64 = 8u64
-        while ipos + 8u64 <= icns.len() {
-            let tag = std.text.from_utf8_lossy(icns[ipos..(ipos + 4u64)])
-            let mlen = (icns[ipos + 4u64].to_u64() << 24u64) | (icns[ipos + 5u64].to_u64() << 16u64) | (icns[ipos + 6u64].to_u64() << 8u64) | icns[ipos + 7u64].to_u64()
-            let _ = icns_tags.insert(tag, true)
-            ipos += mlen
-        }
-        assert icns_tags.len() == 10u64 && icns_tags.contains("icp4") && icns_tags.contains("ic10")
-
-        let content_dir = "${app_path}/Contents/Resources/content"
-        let sq_png = std.sys.Fs.read("${content_dir}/desktop/icon.png") catch { _ => { assert false; return } }
-        let sq_img = art.png_decode_rgba(sq_png.view_of()) catch { _ => { assert false; return } }
-        assert sq_img.width == 96u32 && sq_img.height == 96u32
-
-        let nman = match parse_json_obj(std.sys.Fs.read_text("${content_dir}/manifest.json") catch { _ => "{}" }) {
-            .Ok(v) => move v
-            .Err(_) => { assert false; return }
-        }
-        assert j_opt_str(nman, "kind") == .Some("local-native")
-        match nman.get_view("files") {
-            .Some(.Object { keys, .. }) => {
-                let has_world = false
-                let has_pui = false
-                let has_orders = false
-                for i in 0u64..keys.len() {
-                    assert !is_browser_only_file(keys[i])
-                    if keys[i] == "world.json" { has_world = true }
-                    if keys[i] == "interface.pui" { has_pui = true }
-                    if keys[i] == "orders.venom" { has_orders = true }
-                }
-                assert has_world && has_pui && has_orders
+        if is_win_host {
+            // Windows does not keep POSIX execute bits on unpacked directories; verify honest refusal
+            // AND still exercise full in-memory macOS bundle assembly.
+            match export_native_project(p, mac_opts) {
+                .Err(f) => assert f.code == "invalid_request" && f.message.contains("file permissions that Windows does not keep")
+                .Ok(_) => { assert false; return }
             }
-            _ => { assert false; return }
-        }
+            let mac_pkg = match assemble_desktop_bundle(p, mac_target, clean_mac_bin.view_of()) {
+                .Ok(pkg) => move pkg
+                .Err(_) => { assert false; return }
+            }
+            assert mac_pkg.archive_format == "zip" && mac_pkg.executable == "bell-yard"
+        } else {
+            let mac_rep = match export_native_project(p, mac_opts) {
+                .Ok(r) => move r
+                .Err(f) => { std.test.assert_eq(f.message, "", "macos export_native_project failed"); return }
+            }
+            assert mac_rep.target == "macos-arm64" && mac_rep.icon == "game" && mac_rep.version == .Some("2.7.1-beta.3")
+            let .Some(app_path) = mac_rep.app else { assert false; return }
+            assert app_path.ends_with("bell-yard.app")
 
-        // Plant OS litter `.DS_Store` and verify `export_native_zip` strips it, preserves 0o755, and is deterministic!
-        assert (try std.sys.Fs.write("${mac_app_dir}/.DS_Store", std.bytes.of_str("litter"))).is_ok()
-        let mac_zip1 = match export_native_zip(mac_app_dir, .None) {
-            .Ok(z) => move z
-            .Err(_) => { assert false; return }
+            // Verify Info.plist, 10-member icon.icns, squared 96x96 desktop/icon.png, and local-native manifest!
+            let plist = std.sys.Fs.read_text("${app_path}/Contents/Info.plist") catch { _ => "" }
+            assert plist.contains("<key>CFBundleShortVersionString</key><string>2.7.1</string>")
+            assert plist.contains("<key>CFBundleIconFile</key><string>icon.icns</string>")
+            assert plist.contains("<key>NSHumanReadableCopyright</key><string>© 2026 Two Lamps</string>")
+
+            let icns = std.sys.Fs.read("${app_path}/Contents/Resources/icon.icns") catch { _ => { assert false; return } }
+            assert icns.len() > 1000u64 && icns[0u64] == 105u8 && icns[1u64] == 99u8 && icns[2u64] == 110u8 && icns[3u64] == 115u8
+            let icns_tags = pe_codec.SortedMap.new<bool>()
+            let ipos: u64 = 8u64
+            while ipos + 8u64 <= icns.len() {
+                let tag = std.text.from_utf8_lossy(icns[ipos..(ipos + 4u64)])
+                let mlen = (icns[ipos + 4u64].to_u64() << 24u64) | (icns[ipos + 5u64].to_u64() << 16u64) | (icns[ipos + 6u64].to_u64() << 8u64) | icns[ipos + 7u64].to_u64()
+                let _ = icns_tags.insert(tag, true)
+                ipos += mlen
+            }
+            assert icns_tags.len() == 10u64 && icns_tags.contains("icp4") && icns_tags.contains("ic10")
+
+            let content_dir = "${app_path}/Contents/Resources/content"
+            let sq_png = std.sys.Fs.read("${content_dir}/desktop/icon.png") catch { _ => { assert false; return } }
+            let sq_img = art.png_decode_rgba(sq_png.view_of()) catch { _ => { assert false; return } }
+            assert sq_img.width == 96u32 && sq_img.height == 96u32
+
+            let nman = match parse_json_obj(std.sys.Fs.read_text("${content_dir}/manifest.json") catch { _ => "{}" }) {
+                .Ok(v) => move v
+                .Err(_) => { assert false; return }
+            }
+            assert j_opt_str(nman, "kind") == .Some("local-native")
+            match nman.get_view("files") {
+                .Some(.Object { keys, .. }) => {
+                    let has_world = false
+                    let has_pui = false
+                    let has_orders = false
+                    for i in 0u64..keys.len() {
+                        assert !is_browser_only_file(keys[i])
+                        if keys[i] == "world.json" { has_world = true }
+                        if keys[i] == "interface.pui" { has_pui = true }
+                        if keys[i] == "orders.venom" { has_orders = true }
+                    }
+                    assert has_world && has_pui && has_orders
+                }
+                _ => { assert false; return }
+            }
+
+            // Plant OS litter `.DS_Store` and verify `export_native_zip` strips it, preserves 0o755, and is deterministic!
+            assert (try std.sys.Fs.write("${mac_app_dir}/.DS_Store", std.bytes.of_str("litter"))).is_ok()
+            let mac_zip1 = match export_native_zip(mac_app_dir, .None) {
+                .Ok(z) => move z
+                .Err(_) => { assert false; return }
+            }
+            assert mac_zip1.path.ends_with("bell-yard-2.7.1-beta.3-macos-arm64.zip")
+            assert mac_zip1.skipped.len() == 1u64
+            let mac_zip2 = match export_native_zip(mac_app_dir, .Some("${tmp}/mac-again.zip")) {
+                .Ok(z) => move z
+                .Err(_) => { assert false; return }
+            }
+            assert mac_zip2.sha256 == mac_zip1.sha256
         }
-        assert mac_zip1.path.ends_with("bell-yard-2.7.1-beta.3-macos-arm64.zip")
-        assert mac_zip1.skipped.len() == 1u64
-        let mac_zip2 = match export_native_zip(mac_app_dir, .Some("${tmp}/mac-again.zip")) {
-            .Ok(z) => move z
-            .Err(_) => { assert false; return }
-        }
-        assert mac_zip2.sha256 == mac_zip1.sha256
 
         // --- B. linux-x64 full export + USTAR TAR bundle with 0o755 executable mode! ---
         let lin_target = DesktopTarget { os: .Linux, arm64: false }
         let elf_bin = test_make_elf64_x64()
-        assert test_write_player_dir("${fake_home}/target/native/linux-x64", lin_target, elf_bin.view_of(), "PsychoEngine desktop player for x86_64-unknown-linux-gnu\n") is .Ok(_)
+        assert test_write_player_dir(lin_target.player_folder(fake_home), lin_target, elf_bin.view_of(), "PsychoEngine desktop player for x86_64-unknown-linux-gnu\n") is .Ok(_)
 
         let lin_out = "${tmp}/out-linux-x64"
         let lin_opts = NativeExportOptions.defaults(proj_dir, lin_out)
         lin_opts.target = .Some(lin_target)
         lin_opts.engine_home = .Some(fake_home.clone())
-        let lin_rep = match export_native_project(p, lin_opts) {
-            .Ok(r) => move r
-            .Err(_) => { assert false; return }
+        if is_win_host {
+            match export_native_project(p, lin_opts) {
+                .Err(f) => assert f.code == "invalid_request" && f.message.contains("file permissions that Windows does not keep")
+                .Ok(_) => { assert false; return }
+            }
+        } else {
+            let lin_rep = match export_native_project(p, lin_opts) {
+                .Ok(r) => move r
+                .Err(_) => { assert false; return }
+            }
+            assert lin_rep.target == "linux-x64" && lin_rep.executable == "${lin_out}/bell-yard"
+            assert (std.sys.Fs.exists("${lin_out}/content/scenery.json") catch { _ => false })
+            assert (std.sys.Fs.exists("${lin_out}/content/interface.pui") catch { _ => false })
         }
-        assert lin_rep.target == "linux-x64" && lin_rep.executable == "${lin_out}/bell-yard"
-        assert (std.sys.Fs.exists("${lin_out}/content/scenery.json") catch { _ => false })
-        assert (std.sys.Fs.exists("${lin_out}/content/interface.pui") catch { _ => false })
 
         // Verify in-memory `assemble_desktop_bundle` emits valid USTAR TAR with 0o755 mode for Linux!
         let lin_pkg = match assemble_desktop_bundle(p, lin_target, elf_bin.view_of()) {
@@ -738,7 +779,7 @@ test "export_desktop_shipping_matrix_macos_linux_windows_pe_branding_and_native_
         // --- C. windows-x64 full export + real PE32+ `.rsrc` branding + `SegmentHeap` + UTF-16LE Version Info + 256px PNG icon + `export_native_zip`! ---
         let win_target = DesktopTarget { os: .Windows, arm64: false }
         let pe_bin = test_make_pe32plus_x64_gui()
-        assert test_write_player_dir("${fake_home}/target/native/windows-x64", win_target, pe_bin.view_of(), "PsychoEngine desktop player for x86_64-pc-windows-gnu\n") is .Ok(_)
+        assert test_write_player_dir(win_target.player_folder(fake_home), win_target, pe_bin.view_of(), "PsychoEngine desktop player for x86_64-pc-windows-gnu\n") is .Ok(_)
 
         // Reject macOS .app flag for Windows
         let bad_app = NativeExportOptions.defaults(proj_dir, "${tmp}/bad-win-app")
