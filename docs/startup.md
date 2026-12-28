@@ -18,17 +18,19 @@ When no valid prepared copy exists, a clean export pays the full encoder cost. A
 
 ## Gzip-only origins
 
-On a server that supports gzip and lacks HTTP Brotli negotiation, expose the files marked `brotli.direct: 1` at their literal `.br` paths. Return these copies as `application/octet-stream` with no `Content-Encoding`. The built-in static server already does this. No extra asset archive, Wasm runtime, CDN dependency or shared compression dictionary is required. Continue to serve the canonical paths, MIME types and gzip variants. Explicit copies are also usable on a plain static host. The remaining response sizes on that host depend on its HTTP compression settings.
+If a static host lacks HTTP Brotli negotiation, expose the streams marked `brotli.direct: 1` at their literal `.br` paths. Set `Content-Type` to `application/octet-stream` and omit `Content-Encoding` for these copies. The built-in static server already does this. Continue to serve canonical paths with their original MIME types and gzip where available. A resource marked `brotli.only: 1` ships only as a sidecar.
 
 [Optional 4096 sky detail](atmosphere.md#photographed-backgrounds) adds a separate deferred file. The player first draws the ordinary sky. The Standard stream waits for conventional and finer material transfers to drain before decoding that background. Compact skips it entirely.
 
-The packer considers startup player, geometry, scene description, level index, script bytecode, actor, interface, sky and material payloads between 32 KiB and 64 MiB. It disables the shared dictionary for those streams. An explicit copy must save at least 8 KiB over gzip. For files up to 2 MiB that save at least 32 KiB over a completely uncompressed response, the minimum saving over gzip is 1 KiB. The on-demand worker decoder supports this bounded subset of RFC 7932. On a raw sidecar response it checks the exact encoded length and SHA-256 before decoding. Decoded length and SHA-256 must match the canonical resource before the result reaches the engine. Missing or access-denied sidecars and unsupported valid streams can retry the canonical URL. A repeated integrity failure blocks startup.
+The packer considers modules, geometry, scene descriptions, level indexes, scripts, actors, interfaces, skies and materials from 32 KiB through 512 MiB for standalone delivery. An explicit copy must save at least 8 KiB over gzip. For files up to 2 MiB that save at least 32 KiB over an uncompressed response, the minimum saving over gzip is 1 KiB. These streams may reference the standard Brotli dictionary.
+
+The worker checks the encoded length and SHA-256 before decoding. It checks the decoded length and SHA-256 before handing the result to the player. An optional sidecar can fall back to the canonical URL on a missing, denied or unsupported response. Compressed-only resources require a usable sidecar. A repeated integrity failure blocks startup.
 
 ### Distribution
 
-Ship `web/transfer.mjs` with the other first-party engine scripts. It implements the stream subset above directly in JavaScript. It embeds no third-party decoder, compiled library, dictionary or runtime download. The [release inventory](release-licenses.md) records third-party dependencies separately. The native encoder and verifier still use the existing Rust Brotli crates. Retain their notices in CLI distributions and follow the release review for the exact build. No separate license or redistribution grant for engine or game content is implied by this transport change. A `.br` copy conveys the same content as its canonical resource and stays within the same export boundary.
+`scripts/wasm.sh web` builds a self-contained `target/client/transfer.mjs` with an embedded Venom WebAssembly decoder. Ship the generated file alongside `player.js` and `player_bg.wasm`. The source file at `web/transfer.mjs` points to this build for checkout tests. Exports include the generated module in their manifest. The [release inventory](release-licenses.md) records the decoder and its license.
 
-The final integrity test below runs the decoder in a separate browser page that disables both `WebAssembly` and `DecompressionStream`, then verifies both SHA-256 pins for every direct stream. The game itself still needs WebAssembly and WebGPU. This fallback covers HTTP transfer and decompression.
+The browser loads the decoder on demand. It can decode the player before compiling that player, including on hosts without shared memory. Each input and output is capped at 512 MiB. The adapter transfers the result through a 256 KiB window and releases Wasm arenas above 32 MiB after use. Desktop uses the same decoder with a 4 GiB output ceiling and verifies both representations. These limits apply per file.
 
 ### Measuring transfer
 
@@ -58,7 +60,7 @@ Use a fresh output directory for each benchmark trial. A trial reads a project a
 python3 scripts/benchmark.py target/receipt --out target/cold --cold 5 --warm 0
 ```
 
-The second and third commands are instrumented diagnostics for an exported portable game with a start button. They also accept an export folder. The trace uses the same public controls and shaped link as the benchmark. It records browser and worker resource entries, frame callbacks, control transitions and Web Audio setup. The integrity check tests a transient or permanent module mismatch, an incomplete response, recovery after a missing response, a host without Wasm MIME, and unavailable silent output. It serves the unchanged game locally and injects faults only into test responses.
+The linked actor test runs the published player from the encoded bytes, compares ordinary and compressed-only desktop playback with the browser module, and checks that a damaged world fails to open. With `--browser`, Chromium starts the game twice under a policy that permits WebAssembly compilation and blocks evaluation of script strings. One host negotiates HTTP Brotli. The other serves direct copies alongside gzip. The test checks the request count and response encoding for the player, interface and scenery.
 
 `wire` counts every declared startup item, including the entry and the manifest, using the delivered representations. It also reserves the estimated response size of declared helpers missing at the first frame. `delivery.declared` independently totals all published startup responses for the tested host. `observedBytes` counts HTTP response body bytes sent by the local link by the first interactive frame. Those totals can differ when the manifest conservatively counts an optional helper or if deferred loads begin behind the loading overlay. `firstMs` includes the first accepted gameplay action. Retain both byte counts and both the first interactive frame and first accepted action times.
 
@@ -67,7 +69,9 @@ The short cold route evaluates startup. Full G7 qualification additionally requi
 For a controlled release comparison, use the matching toolchain and a fresh private output directory. The old and new exports should use identical project inputs and source gameplay. Each browser command opens a separate cold test.
 
 ```sh
-node --test tests/unit/startup-transfer.test.mjs
+scripts/wasm.sh web
+node --test tests/unit/startup-transfer.test.mjs tests/unit/compressed-only-runtime.test.mjs
+scripts/with-env python3 -B tests/e2e/linked_actors.py --browser
 ```
 
 ## Four Banners transfer comparison

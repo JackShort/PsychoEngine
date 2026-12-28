@@ -99,6 +99,11 @@ def build(root, database, output, threaded, compiler):
         wasm = pending / "player_bg.wasm"
         adapter = pending / "player.js"
         shutil.copyfile(root / "web/player.mjs", adapter)
+        # Compile the bootstrap before configuring an atomics-only toolchain.
+        # The transfer module has to run even when shared memory is unavailable.
+        from transfer import build as build_transfer
+        decoder = pending / "transfer.mjs"
+        build_transfer(root, compiler[0], decoder)
         if threaded:
             configure_threads(root, stage, database)
         run([*compiler, "--db", str(compiler_db), "-o", str(wasm)], stage)
@@ -116,6 +121,7 @@ def build(root, database, output, threaded, compiler):
         run([sys.executable, "-B", root / "scripts/release_env.py", "game", wasm], root)
         if link:
             link.verify_player(wasm)
+        os.replace(decoder, output / decoder.name)
         os.replace(wasm, output / wasm.name)
         os.replace(adapter, output / adapter.name)
         # The analyzer holds exactly the inode we installed. Later builds can

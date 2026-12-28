@@ -1,16 +1,57 @@
 // The linked game must work from the published module with no compiler.
 import assert from 'node:assert/strict'
-import { readFileSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { createHash } from 'node:crypto'
+import { readFileSync, writeFileSync, mkdirSync } from 'node:fs'
+import { brotliCompressSync, constants } from 'node:zlib'
+import { dirname, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
-const [app, work] = process.argv.slice(2)
+const [app, work, native, packed] = process.argv.slice(2)
 const file = name => readFileSync(join(app, name))
+const { files } = JSON.parse(file('manifest.json'))
+const verify = (name, data, pin) => {
+  assert.equal(data.byteLength, pin.bytes, name)
+  assert.equal(createHash('sha256').update(data).digest('hex'), pin.sha256, name)
+  return data
+}
+// Build a separate compressed-only copy with an independent encoder. Leave
+// the ordinary desktop export intact for the same route and checkpoints.
+if (native && packed) {
+  const manifest = JSON.parse(readFileSync(join(native, 'manifest.json')))
+  for (const [name, pin] of Object.entries(manifest.files)) {
+    assert.ok(/^[\w./-]+$/.test(name) && !name.startsWith('/') && !name.includes('..'))
+    assert.equal(name, pin.path)
+    const raw = verify(name, readFileSync(join(native, name)), pin)
+    const dest = join(packed, name)
+    mkdirSync(dirname(dest), { recursive: true })
+    if (name.endsWith('.txt')) {
+      writeFileSync(dest, raw)
+    } else {
+      const data = brotliCompressSync(raw, {params:{[constants.BROTLI_PARAM_QUALITY]:5}})
+      pin.brotli = {bytes:data.length, sha256:createHash('sha256').update(data).digest('hex'), direct:1, only:1}
+      writeFileSync(dest + '.br', data)
+    }
+  }
+  writeFileSync(join(packed, 'manifest.json'), JSON.stringify(manifest))
+}
+verify('transfer.mjs', file('transfer.mjs'), files['transfer.mjs'])
+const { unpack } = await import(pathToFileURL(join(app, 'transfer.mjs')))
+const payload = name => {
+  const pin = files[name]
+  if (!pin.brotli) return verify(name, file(name), pin)
+  const encoded = verify(name + '.br', file(name + '.br'), pin.brotli)
+  return verify(name, unpack(encoded, pin.bytes), pin)
+}
+// Start from the actual encoded player. Re-reading its plain copy would
+// mask the very failure users see on a static host with no negotiation.
+assert.ok(files['player_bg.wasm'].brotli && files['interface.pui'].brotli)
+payload('interface.pui')
+payload('scenery.json')
 const { initSync, Game } = await import(pathToFileURL(join(app, 'player.js')))
-const module = new WebAssembly.Module(file('player_bg.wasm'))
+const module = new WebAssembly.Module(payload('player_bg.wasm'))
 assert.deepEqual(WebAssembly.Module.imports(module), [])
 const { exports: worker } = initSync({module})
-const world = file('world.json').toString(), source = file('orders.venom')
+const world = Buffer.from(payload('world.json')).toString(), source = payload('orders.venom')
 const scene = JSON.parse(world).scene
 assert.equal(scene.entities.length, 24265)
 assert.equal(scene.entities.find(x => x.id === 'mothership').components.Driver.receive, false)

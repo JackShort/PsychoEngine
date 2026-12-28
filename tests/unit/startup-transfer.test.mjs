@@ -37,7 +37,7 @@ test('uncompressed blocks and long distance history',()=>{
   const repeated=Buffer.concat([run,run,run])
   for(let p=0;p<4;p++)assert.ok(repeated.equals(unpack(encode(repeated,8,p),repeated.length)))
 })
-test('size, truncation, trailing bytes, window and dictionary are guarded',()=>{
+test('size, truncation and trailing bytes are guarded across dictionary and ordinary streams',()=>{
   const src=Buffer.alloc(50000,77)
   const encoded=encode(src,8)
   assert.ok(src.equals(unpack(encoded,src.length)))
@@ -48,9 +48,14 @@ test('size, truncation, trailing bytes, window and dictionary are guarded',()=>{
   altered[0]^=1
   assert.throws(()=>unpack(altered,src.length))
   assert.throws(()=>unpack(Buffer.concat([encoded,Buffer.of(0)]),src.length))
-  // The browser path permits only independently decodable streams.
+  // The RFC static dictionary is part of an independent Brotli stream.
   const text=Buffer.from('compression algorithm transformation structured dictionary')
   const dictionary=Buffer.from('GzkA4KVAyPoQYISBRqpML78UaSyDcpEB','base64')
   assert.ok(text.equals(brotliDecompressSync(dictionary)))
-  assert.throws(()=>unpack(dictionary,text.length))
+  assert.ok(text.equals(unpack(dictionary,text.length)))
+  assert.throws(()=>unpack(dictionary,text.length-1))
+  assert.throws(()=>unpack(dictionary.subarray(0,-1),text.length))
+  assert.throws(()=>unpack(Buffer.concat([dictionary,Buffer.of(0)]),text.length))
+  // A refused stream must not poison the next successful request.
+  assert.ok(text.equals(unpack(dictionary,text.length)))
 })

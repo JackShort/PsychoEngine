@@ -8,6 +8,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 
@@ -78,8 +79,11 @@ def build_project(client, work):
 
 
 def verify(app, game, work):
+    packed = work/"compressed"
+    shutil.copytree(game.parent, packed, ignore=shutil.ignore_patterns("content"))
     subprocess.run(["node", "--disallow-code-generation-from-strings",
-                    ROOT/"tests/e2e/linked-actors.mjs", app, work], check=True, timeout=300)
+                    ROOT/"tests/e2e/linked-actors.mjs", app, work, game.parent/"content", packed/"content"],
+                   check=True, timeout=300)
     expected = json.loads((work/"browser.json").read_text())
     missing = work/"no-tools"
     env = dict(HOME=str(work), USERPROFILE=str(work), ENGINE_HOME=str(missing),
@@ -87,10 +91,25 @@ def verify(app, game, work):
     for name in ("SystemRoot", "WINDIR", "TEMP", "TMPDIR"):
         if name in os.environ:
             env[name] = os.environ[name]
-    p = subprocess.run([game, "--route", work/"route.json", "--report", work/"report.json",
-                        "--data", work/"userdata"], cwd=work, env=env, capture_output=True, text=True, timeout=300)
+    verify_desktop(game, work, "plain", env, expected)
+    verify_desktop(packed/game.name, work, "packed", env, expected)
+    damaged = packed/"content/world.json.br"
+    data = bytearray(damaged.read_bytes())
+    data[len(data)//2] ^= 1
+    damaged.write_bytes(data)
+    verify_desktop(packed/game.name, work, "damaged", env, expected)
+
+
+def verify_desktop(game, work, name, env, expected):
+    report = work/f"report-{name}.json"
+    p = subprocess.run([game, "--route", work/"route.json", "--report", report,
+                        "--data", work/f"userdata-{name}"], cwd=work, env=env, capture_output=True,
+                       text=True, timeout=300)
+    if name == "damaged":
+        assert p.returncode > 0 and "world.json" in p.stderr, (p.returncode, p.stderr[-800:], p.stdout[-600:])
+        return
     assert p.returncode == 0, (p.stderr[-2200:], p.stdout[-600:])
-    result = json.loads((work/"report.json").read_text())
+    result = json.loads(report.read_text())
     assert result["restored"] and result["verdict"] == "pass", result
     assert result["status"]["entities"] == COUNT and result["status"]["tick"] == 6, result["status"]
     assert result["recording"] == expected["recording"], result["recording"]
@@ -98,13 +117,14 @@ def verify(app, game, work):
     assert len(result["checkpoints"]) == 3 and all(c["match"] for c in result["checkpoints"]), result
     for checkpoint in result["checkpoints"]:
         assert checkpoint["at"] == expected["checkpoints"][checkpoint["tick"]], checkpoint
-    print(f"{COUNT} entities, linked desktop route, rewind and restore: {result['digest']}")
+    print(f"{COUNT} entities, {name} linked desktop route, rewind and restore: {result['digest']}")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--engine", type=Path, default=ROOT/"target/release"/("engine.exe" if os.name=="nt" else "engine"))
     parser.add_argument("--players", type=Path)
+    parser.add_argument("--browser", action="store_true", help="also test both delivery paths on WebGPU")
     parser.add_argument("--out", type=Path)
     args = parser.parse_args()
     with workplace(args.out, "linked-receivers-") as work:
@@ -112,6 +132,9 @@ def main():
         client = make_client(args.engine, players, work)
         app, game = build_project(client, work)
         verify(app, game, work)
+        if args.browser:
+            subprocess.run(["node", ROOT/"tests/e2e/linked-actors-delivery.mjs", app.parent],
+                           check=True, timeout=150)
 
 
 if __name__ == "__main__":

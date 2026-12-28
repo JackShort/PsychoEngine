@@ -30,7 +30,7 @@ function loadRuntimeHelpers(baseUrl, manifest, fetchImpl) {
     .replaceAll('self.location.origin', JSON.stringify(new URL(baseUrl).origin))
     .replaceAll(
       "import('./transfer.mjs')",
-      `import(${JSON.stringify(new URL('../../web/transfer.mjs', import.meta.url).href)})`
+      `import(${JSON.stringify(new URL('../../target/client/transfer.mjs', import.meta.url).href)})`
     )
   const factory = new Function(
     'manifest',
@@ -50,7 +50,7 @@ test('runtime loads compressed-only .br asset even when world.json uses Content-
 
   const worldJson = Buffer.from(JSON.stringify({game: {}, scene: {entities: []}}))
   const worldBr = encodeStandalone(worldJson)
-  const transferJs = fs.readFileSync(path.resolve('web/transfer.mjs'))
+  const transferJs = fs.readFileSync(path.resolve('target/client/transfer.mjs'))
 
   const manifest = {
     files: {
@@ -138,4 +138,34 @@ test('a file is read into the room that it is given', async () => {
       await assert.rejects(() => read(new Uint8Array(plain.length)), message)
     }
   }
+})
+
+test('a dictionary-encoded interface loads once and verifies both identities', async () => {
+  const root = 'https://psychoengine.ai/app-0123456789abcdef0123/'
+  const plain = Buffer.from('compression algorithm transformation structured dictionary')
+  const encoded = Buffer.from('GzkA4KVAyPoQYISBRqpML78UaSyDcpEB', 'base64')
+  const wire = {bytes: encoded.length, sha256: sha(encoded), direct: 1}
+  const ui = {bytes: plain.length, sha256: sha(plain), startup: true, brotli: wire}
+  const manifest = {files: {
+    'transfer.mjs': {}, 'world.json': {brotli: {}}, 'interface.pui': ui
+  }}
+  const seen = []
+  const rt = loadRuntimeHelpers(root, manifest, async url => {
+    const name = new URL(url).pathname.split('/').at(-1)
+    seen.push(name)
+    assert.equal(name, 'interface.pui.br')
+    return new Response(encoded)
+  })
+  rt.setExplicit(rt.transferFor(new Response('world')))
+  for (const only of [0, 1]) {
+    wire.only = only
+    seen.length = 0
+    assert.ok(plain.equals(await rt.asset('interface.pui')))
+    assert.deepEqual(seen, ['interface.pui.br'])
+  }
+  wire.sha256 = sha(plain)
+  await assert.rejects(rt.asset('interface.pui'), /Content has changed • interface\.pui\.br$/)
+  wire.sha256 = sha(encoded)
+  ui.sha256 = sha(encoded)
+  await assert.rejects(rt.asset('interface.pui'), /Content has changed • interface\.pui$/)
 })

@@ -299,7 +299,7 @@ def common(out, source, host, player, installers, public_key, version, fixture):
                 )
                 write(out / "templates" / name / k, safe_source(project, k).read_bytes())
 
-    for f in ("player.js", "player_bg.wasm"):
+    for f in ("player.js", "player_bg.wasm", "transfer.mjs"):
         src = safe_source(player, f)
         release_env.verify(src)
         if f == "player_bg.wasm":
@@ -424,6 +424,7 @@ def allow_common(key):
         "package.json",
         "target/client/player_bg.wasm",
         "target/client/player.js",
+        "target/client/transfer.mjs",
         "target/client/player.transfer",
     }:
         return True

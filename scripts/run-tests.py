@@ -98,12 +98,12 @@ def prepare_player(env):
     target = ROOT / "target" / "client"
     binary = target / "player_bg.wasm"
     adapter = target / "player.js"
-    if binary.is_file() and adapter.is_file():
+    if binary.is_file() and adapter.is_file() and (target / "transfer.mjs").is_file():
         built = binary.stat().st_mtime_ns
-        sources = [ROOT / "pkg", ROOT / "targets" / "player-web"]
+        sources = [ROOT / "pkg", ROOT / "targets" / "player-web", ROOT / "tools" / "transfer"]
         sources += [ROOT / "packages" / item for item in wasm_stage.PACKAGES]
         sources += [ROOT / "plugins" / item for item in wasm_stage.PLUGINS]
-        scripts = ["venom.pin", "wasm.sh", "wasm_stage.py"]
+        scripts = ["venom.pin", "wasm.sh", "wasm_stage.py", "transfer.py", "../tools/transfer/adapter.mjs"]
         current = all((ROOT / "scripts" / name).stat().st_mtime_ns <= built for name in scripts)
         if current and adapter.read_bytes() == (ROOT / "web" / "player.mjs").read_bytes():
             if all(p.stat().st_mtime_ns <= built for root in sources for p in root.rglob("*.blood")):

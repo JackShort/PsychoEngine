@@ -426,6 +426,7 @@ class FullPureVenomAssemblyAndInstallTests(unittest.TestCase):
         player_dir = work / "client"
         player_dir.mkdir(parents=True)
         (player_dir / "player_bg.wasm").write_bytes(make_wasm_module(import_count=0))
+        (player_dir / "transfer.mjs").write_text("export function unpack() { throw Error() }\n", encoding="utf-8")
         (player_dir / "player.js").write_text("export function boot() { return 0; }\n", encoding="utf-8")
 
         native_cli = make_fake_pe_script(work / "host/pe", version, support_guard=support_guard)
@@ -514,6 +515,7 @@ class FullPureVenomAssemblyAndInstallTests(unittest.TestCase):
                     "psychoengine/target/native/NATIVE-THIRD-PARTY-NOTICES.txt",
                     "psychoengine/target/client/player_bg.wasm",
                     "psychoengine/target/client/player.js",
+                    "psychoengine/target/client/transfer.mjs",
                     "psychoengine/THIRD-PARTY-NOTICES.txt",
                     "psychoengine/web/THIRD-PARTY-NOTICES.txt",
                     "psychoengine/licenses/manifest.json",
