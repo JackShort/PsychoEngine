@@ -4,7 +4,7 @@ Open work on the engine: requests from the games, follow-ups from finished work,
 
 - **Taking an item.** Write who has it in its first line. Delete it when the change is on `main`.
 - **Adding an item.** Say what happens, how to see it, where it is in the code, and how to check a fix.
-- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-195. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
+- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-196. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
 - **Paths.** `forest/…` is in the game project (Stillwater and Dreadnaught), not in this repository. Its `work/` folder holds generated evidence that may exist on one machine only, so each item says how to see the problem again.
 - **Size.** Small is about one file, medium is one subsystem with tests, large needs a design first.
 
@@ -17,6 +17,10 @@ Items marked *optional* have a workaround or an accepted limit.
 3. [Shadow specks and trails](#shadow-specks-and-trails-behind-moving-things) once somebody can compare them in Dreadnaught or Meridian. The drawn scenes show little more.
 
 ## Rendering
+
+### ER-195 · Codex (Heralds of Destruction) · Optional browser tick worker skips linked gameplay
+
+PsychoEngine 0.2.0-venom through linked build 3cc1c5186ddac2e9e68d. Create a fresh linked world twice with the same seed and no inputs. Compare advance(1) with pe_tick_begin, pe_tick_record(1), pe_tick_calculate and pe_tick_publish. Publish returns 1 but the first digest changes from da99fc00…f936ca to daa74e74…269e05 and play.march disappears. Repeated in both orders through three ticks. In targets/player-web/src/web_ticks.blood WebGameSession.can_predict checks the separate guest module but misses linked, so the ahead calculation clones a different dispatcher. The default inline worker is unaffected. Guard the incompatible prediction path and verify the authoritative linked state before enabling the split, including replay, pending inputs, seeds and HUD.
 
 ### ER-194 · Codex (Heralds of Destruction) · Near-field spatial mix differs between players
 
