@@ -882,3 +882,38 @@ test "compact light passes between raised sections of large skins" {
         before = move next
     }
 }
+
+test "compact probe cells preserve open space on broad scenery and respect the global budget" {
+    let g = art.VisualStream.new()
+    let piece = lit_triangle(mut g, 0.0f32, 3.0f32, 4.0f32, 0u16)
+    piece.max = [179.0f32, 15.0f32, 182.0f32]
+    piece.boxes = [
+        [[0.0f32; 3], [3.0f32, 4.0f32, 4.0f32]]
+        [[165.0f32, 1.0f32, 161.0f32], piece.max]
+    ]
+    let b = BouncePiece.of(piece)
+    let rotate = pe_math.Mat4.from_scale_rotation_translation(pe_math.Vec3.one(), pe_math.Quat.from_rotation_y(1.4f32), pe_math.Vec3.zero())
+    assert b.probe_budget(pe_math.Mat4.identity(), 0u64, 48u64) == 48u64
+    assert b.probe_budget(rotate, 0u64, 48u64) == 48u64
+    for scale in [pe_math.vec3(0.1f32, 1.0f32, 1.0f32), pe_math.vec3(1.0f32, 0.1f32, 1.0f32), pe_math.vec3(1.0f32, 1.0f32, 0.1f32)] {
+        assert b.probe_budget(pe_math.Mat4.from_scale(scale), 0u64, 48u64) == 0u64
+    }
+    let m = lit_model("tile")
+    m.pieces.push(piece.clone())
+    piece.boxes.truncate(1u64)
+    assert BouncePiece.of(piece).probe_budget(pe_math.Mat4.identity(), 0u64, 48u64) == 0u64
+
+    // The parallel gather feeds the ordered splice even for fixed props.
+    // Changing the shared limit must invalidate a previously cached split.
+    let s = lit_stage(lit_alone("tile", .None), [move m], move g)
+    let empty = pe_codec.SortedMap.new<world.ActorPose>()
+    for limit in [2u64, 2u64, 1u64, 2u64] {
+        s.light.set_model_bias(limit, 3.0f32)
+        s.crowd_picture(empty, empty, 0.0f32, false)
+        assert s.light.boxes.boxes.len() == limit
+        if limit == 2u64 {
+            assert s.light.boxes.boxes[0].max[0] == 3.0f32
+            assert s.light.boxes.boxes[1].min[0] == 165.0f32
+        }
+    }
+}
