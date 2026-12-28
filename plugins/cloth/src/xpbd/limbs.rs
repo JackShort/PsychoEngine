@@ -197,6 +197,7 @@ mod tests {
     }
 
     /// Only the coarsest levels of a large model are in memory when a level opens.
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn a_model_whose_roots_stream_has_the_same_limbs() {
         let mut model = art::visual::Imported::default();
