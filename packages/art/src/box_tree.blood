@@ -970,13 +970,18 @@ priv fn BoxWalk.node(w: BoxWalk, mut out: Vec<BoxProxy>, mut sums: Vec<u64>, mut
     a && b
 }
 
+@inline(always)
+priv fn box_order(x: f32) -> u32 {
+    if std.f32.is_nan(x) { total_order(std.f32.from_bits(0x7fc0_0000u32)) } else { total_order(x) }
+}
+
 /// Sort `items` into two halves along the longest side of what bounds them.
 priv fn halve_boxes(mut items: [BoxItem], around: BoxRoom) -> u64 {
     let size = std.simd.f32x4.to_array(around.hi - around.lo)
     let axis = if size[0] > size[1] && size[0] > size[2] { 0u64 } else if size[1] > size[2] { 1u64 } else { 2u64 }
     let k = items.len() / 2u64
     select_nth<BoxItem>(mut items, k, |a: BoxItem, b: BoxItem| -> bool {
-        total_order(std.simd.f32x4.to_array(a.mid)[axis]) < total_order(std.simd.f32x4.to_array(b.mid)[axis])
+        box_order(std.simd.f32x4.to_array(a.mid)[axis]) < box_order(std.simd.f32x4.to_array(b.mid)[axis])
     })
     k
 }
@@ -1009,7 +1014,8 @@ priv fn split_boxes(mut items: [BoxItem], mids: BoxRoom) -> Option<BoxCut> {
         // An axis without extent has all in its first bin, and so no cut.
         let place = std.simd.f32x4.to_array((v.mid - mids.lo) * scales)
         for a in 0u64..3u64 {
-            let k = std.num.min(place[a].to_u32(), BOX_BINS - 1u32)
+            let p = place[a]
+            let k = if p >= (BOX_BINS - 1u32).to_f32() { BOX_BINS - 1u32 } else if p > 0.0f32 { p.to_u32() } else { 0u32 }
             v.bins[a] = k.to_u8()
             used[a] |= 1u32 << k
             let bin = bins[a][k.to_u64()]
