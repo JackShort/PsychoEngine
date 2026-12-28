@@ -1,0 +1,63 @@
+namespace pe_importers
+
+/// Split all corners at the box faces, like a textured crate with a separate
+/// UV island for each side. Signed zero must not separate adjacent triangles.
+priv fn shell_box(mut s: art.VisualStream, at: pe_math.Vec3, size: pe_math.Vec3) {
+    let h = size.scale(0.5f32)
+    for axis in 0u64..3u64 {
+        for side in [-1i8,1i8] {
+            let start = s.vertices.len().to_u32()
+            for uv in [[-1i8,-1i8],[1i8,-1i8],[1i8,1i8],[-1i8,1i8]] {
+                let v = art.ModelVertex.zeroed()
+                let q = at.to_array()
+                let a = (axis+1u64)%3u64
+                let b = (axis+2u64)%3u64
+                q[axis] += side.to_f32()*h.to_array()[axis]
+                q[a] += side.to_f32()*uv[0u64].to_f32()*h.to_array()[a]
+                q[b] += uv[1u64].to_f32()*h.to_array()[b]
+                v.pos = q
+                v.normal[axis] = 127i8*side
+                v.uv = [uv[0u64].to_f32(),uv[1u64].to_f32()]
+                s.vertices.push(v)
+            }
+            for offset in [0u32,1u32,2u32,0u32,2u32,3u32] { s.indices.push(start+offset) }
+        }
+    }
+}
+
+test "shell reduction groups split UV seams and drops tiny disconnected pieces" {
+    let s = art.VisualStream.new()
+    shell_box(mut s,pe_math.vec3(0.5f32,0.5f32,0.5f32),pe_math.vec3(1.0f32,1.0f32,1.0f32))
+    for i in 0u64..s.vertices.len() {
+        if i%2u64==0u64 && s.vertices[i].pos[0u64]==0.0f32 { s.vertices[i].pos[0u64] = -0.0f32 }
+    }
+    assert large_shells(shell_points(s.vertices.view_of()).view_of(), s.indices.view_of()).is_empty()
+    let whole = s.indices.clone()
+    shell_box(mut s,pe_math.vec3(0.5f32,1.2f32,0.5f32),pe_math.vec3(0.004f32,0.004f32,0.004f32))
+    let kept = large_shells(shell_points(s.vertices.view_of()).view_of(), s.indices.view_of())
+    assert kept==whole
+    let trimmed = trim_shells(shell_points(s.vertices.view_of()).view_of(), s.indices.clone(), 36u64)
+    assert trimmed==whole
+}
+
+test "shell reduction protects planks under a very small coarse budget" {
+    let s = art.VisualStream.new()
+    for i in 0u64..6u64 {
+        let z = i.to_f32()*0.18f32
+        shell_box(mut s,pe_math.vec3(0.0f32,0.0f32,z),pe_math.vec3(1.2f32,0.03f32,0.15f32))
+        for x in [-0.5f32,0.5f32] {
+            shell_box(mut s,pe_math.vec3(x,0.02f32,z),pe_math.vec3(0.004f32,0.004f32,0.004f32))
+        }
+    }
+    let plan = ImportLevels { fine:500u64, coarse:8u64, threshold:30.0f32, lock_borders:false, max_error:.None, between:[] }
+    let mesh = import_reduce(s.vertices.view_of(),s.indices.view_of(),[],[],false,art.Finish {},plan,8u64,true)?
+    let kept = [0u64;6]
+    for j in mesh.indices {
+        let v = mesh.vertices[j.to_u64()]
+        assert std.f32.abs(v.pos[0u64])>0.59f32
+        let i = std.f32.round(v.pos[2u64]/0.18f32).to_u64()
+        assert i<6u64
+        kept[i] += 1u64
+    }
+    for points in kept { assert points>=6u64 }
+}

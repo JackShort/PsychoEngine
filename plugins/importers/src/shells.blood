@@ -1,0 +1,34 @@
+/// Preserve the large connected surfaces of a coarse rigid or skinned mesh.
+/// Tiny loose shells can disappear as a whole before a plank or a box loses
+/// one of its faces. UV seams and split normals do not disconnect a surface.
+namespace pe_importers
+
+const TORN_SHELL_ERROR: f32 = 0.03f32
+
+fn shell_points(vertices: [art.ModelVertex]) -> Vec<pe_math.Vec3> {
+    let points = Vec.with_capacity<pe_math.Vec3>(vertices.len())
+    for v in vertices { points.push(pe_math.Vec3.from_array(v.pos)) }
+    move points
+}
+
+/// A second simplification pass over the largest connected shells avoids
+/// reducing a loose plank or a face of a prop to scattered fragments.
+fn ReductionInput.recover_shells(
+    data: ReductionInput, vertices: [art.ModelVertex], indices: [u32], limit: u64,
+    flags: u32, chain: bool, coarse: bool, stuck: bool,
+) -> Vec<u32> fails { ImportError } {
+    let points = shell_points(vertices)
+    if coarse {
+        let kept = large_shells(points.view_of(), indices)
+        if !kept.is_empty() {
+            for trial in 0u64..2u64 {
+                let options = if trial == 0u64 { art.MESHOPT_OPT_REGULARIZE | art.MESHOPT_OPT_PRUNE } else { flags }
+                let (out, _) = data.simplify(kept.view_of(), limit, 0.02f32, options)?
+                let full = trim_shells(points.view_of(), move out, limit)
+                if !full.is_empty() && (full.len() <= limit * 2u64 || (trial > 0u64 && !chain)) { return move full }
+            }
+        }
+    }
+    if stuck { return art.meshopt_simplify_sloppy(points.view_of(), indices, limit) }
+    []
+}
