@@ -4,7 +4,7 @@ Open work on the engine: requests from the games, follow-ups from finished work,
 
 - **Taking an item.** Write who has it in its first line. Delete it when the change is on `main`.
 - **Adding an item.** Say what happens, how to see it, where it is in the code, and how to check a fix.
-- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-177. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
+- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-179. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
 - **Paths.** `forest/…` is in the game project (Stillwater and Dreadnaught), not in this repository. Its `work/` folder holds generated evidence that may exist on one machine only, so each item says how to see the problem again.
 - **Size.** Small is about one file, medium is one subsystem with tests, large needs a design first.
 
@@ -18,29 +18,19 @@ Items marked *optional* have a workaround or an accepted limit.
 
 ## Rendering
 
+### ER-178 · Codex (Heralds of Destruction) · Host-side web policies can differ from native gameplay and presentation
+
+On 0.2.0-venom at 21db25c1d export a linked game and trace a rotating camera, queued ticks, streaming, sound and dynamic resolution. The stock web host still makes game-independent but substantive scheduling, look accumulation, camera and quality decisions in `web/runtime.mjs`, `web/resolution.mjs` and voice dispatch in `web/audio.mjs`. Compare identical input traces with native. The target is an engine-owned platform bridge for DOM, WebGPU, AudioContext, browser transport and initialization, with these decisions in the typed engine. Audit exported bytes, exercise real frame and audio callbacks, and compare dropped-frame and resolution choices. A working menu alone does not establish this.
+
+### ER-177 · Codex (Heralds of Destruction) · Standalone Venom gas worker lacks the system clock
+
+Build the fluid authoring target from 0.2.0-venom including 21db25c1d. The worker entry at `targets/player-desktop/src/fluid_main.blood` omits the clock required by the current GPU worker. Building the full desktop target does not exercise this entry point. Supply the clock in the standalone application and check a complete gas bake through the CLI and on the native GPU.
+
 ### ER-176 · Codex (Heralds of Destruction) · Imported terrain lacks spatial pieces and local snow reflectance
 
 On 0.2.0-venom through 39c2312a2, import the 112 original single-primitive terrain GLBs and compare the report with the equal-resolution Rust cook. Rust splits 88 tiles for a total of 2,311 pieces after welding. Venom produces 112. The resulting distance reduction loses local features and whole tiles would share one proxy color instead of using a local reflectance survey.
 
 In `plugins/importers/src`, connect chunk planning and distributed budgets to the post-weld path using the same ordering as Rust's `model/pipeline.rs` and `model/optimize.rs`. Check boundary cases, actual piece order, local color lookup, triangle counts and rendered indirect lighting. Keep the original geometry and survey.
-
-### ER-175 · Codex (Heralds of Destruction) · Venom menu handlers run in a different language in the browser
-
-Through 39c2312a2 the 0.2.0-venom web host in `web/player.mjs` dynamically constructs a function to evaluate interface code. A native game built with a menu still depends on JavaScript for authored UI behavior even though the desktop player has a Venom evaluator. In the flight menu, test right-button down and inspect fields added to the event. The original native path also loses mutations to local event properties.
-
-Use the same native interface package for the two players, expose pure Venom menu rendering and event handling to linked games, and keep platform imports confined to presentation, browser API calls and transport. Check that an exported project with no authored JavaScript can load, start, set preferences, move the camera, pause and restore through both players. Include replayed mouse, keyboard, resize and focus changes.
-
-### ER-174 · Codex (Heralds of Destruction) · Baked level maps point to the preceding emission layer
-
-On 0.2.0-venom through 39c2312a2 import a GLB with a base surface and a separate emissive map, then run `model.levels` with two additional mapped levels. The workshop writes six streams correctly but the piece binds layers 0/1, 1/2 and 3/4 where the reference binds 0/1, 2/3 and 4/5. Reproduced on all five mapped Darous vehicles. The first reduced level uses glow as paint and the last glow layer goes unused. The independent stream check alone missed this.
-
-Investigate preserved-map counting and reindexing in `plugins/modeler/src`. Validate all level material handles, repeated authoring, base maps and switched model appearance. Keep the six independent streams and restore the reference thresholds.
-
-### ER-173 · Codex (Heralds of Destruction) · Goal options are lost between the Venom world and navigation
-
-On 0.2.0-venom through 48417a924 use the typed world navigation API for a squad with priority steering, with avoidance disabled and partial routes allowed. The lower-level goal supports both flags but the world adapter in `packages/world/src/walk_ground.blood` omits them, applying default avoidance and rejecting partial routes. Active routes also need a floating-origin shift through the adapter.
-
-Forward both flags with current defaults and the shift operation. Exercise a route with both overrides, default paths and restored state. The optional mobile Units adapter requires these controls. The Capital static posts do not use that adapter.
 
 ### ER-172 · Codex (Heralds of Destruction) · Venom player and editor require a Rust GPU command processor
 
@@ -48,16 +38,6 @@ The 0.2.0-venom builds through 48417a924 invoke Cargo through `scripts/wgpu.sh` 
 
 Implement the command processor in Venom on top of a platform graphics API, keep GPU object lifetimes explicit, and replace the Naga-specific authoring boundary with native validation and reflection. A WebGPU C driver probe reached Metal on Apple M3 Max. It establishes device availability only. Validate both runtime and authoring, all required formats and features, existing diagnostics, actual game output and frame costs before claiming independence.
 
-### ER-165 · Codex (Heralds of Destruction) · Venom drops high surface slots, streamed audio and high-output lights
-
-In the 0.2.0-venom authoring CLI from d1d6e8e78 and the player port through 0472b4101, import a surface ZIP with slot 158 or a FLAC with stream enabled and codec flac. The surface fails slot validation despite the 2016-layer art limit. The sound fails with a missing CodecsRaw path. In a recorded world, set a fire light to 3,000,000 lumens. The first tick fails on a Venom-only million-lumen ceiling. The corresponding Rust game has all three.
-
-Check `packages/engine/src/assets.blood`, `targets/pe/src/plugins.blood`, `packages/world/src/actor_changes.blood` and the matching custom authoring entry. Use the existing slot limit, native codec service, metered importer and the reference light bounds. Verify with positive and negative fixtures plus the independently imported city, playback and ignition. Avoid remapping slots, changing source media or reducing scene brightness.
-### ER-163 · Codex (Heralds of Destruction) · Venom players lose movement and timed effect commands
-
-On the Venom port at d1d6e8e78, compare a linked game with the 0.2.2 Rust reference at 14c96184f. Submit a nonzero Bézier flight, an axial muzzle billboard and a flickering light for a driven actor, advance several ticks and inspect the pose and component state. Clear the light modulation and hold the flight, then seek and replay. In the checkout, `packages/world/src/actor_changes.blood` stores the flight JSON but has no corresponding stepper and the light edits omit flicker. `packages/world/src/lens.blood` lacks the axis field used by the game. These gaps affect rockets, plume orientation and changing firelight. The frequency of each in the full scene is still under investigation.
-
-Implement the missing runtime behavior in Venom and verify it in native and freestanding WebAssembly players with the same commands and times, including clear, hold, replay and failure paths. Also check the rendered muzzle axis while turning. Porting a game by replacing these operations with per-frame host writes is not acceptable. The main branch is the reference. Track the port fixes on origin/venom.
 ### ER-158 · Codex (Heralds of Destruction) · GPU cost of packed vertex reads on large articulated scenes
 
 PsychoEngine 0.2.2 on be55d23d1, Chrome 150 on M3 Max. Fly through The Capital at 1280×800, 1,000 units, compact profile, scale 1. The player still misses 60 fps on the approach even after the tick worker catches up. Median GPU 12.9 ms, p95 15.4 ms. In crates/render/src/shaders/global.wgsl, model_vertex performs seven individual packed reads even on rigid parts that vary only their first joint. Of 9.41M packed vertices with variable skin in this scene, 8.53M vary only the first joint.
