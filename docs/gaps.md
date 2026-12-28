@@ -18,10 +18,6 @@ Items marked *optional* have a workaround or an accepted limit.
 
 ## Rendering
 
-### ER-244 · Codex (Heralds of Destruction) · Venom desktop reader rejects compressed-only exports
-
-Venom 0.2.0 at 0d0bea5a0. Load a spatial package whose pinned page.mesh is distributed solely as a 19-byte Brotli stream with 1,048,576 decoded bytes through PackManifest.read and PackManifest.load. Even when the encoded and plain sizes and hashes agree, packages/art/src/pack_files.blood rejects only_packed with Unsupported compressed file. Rust's render bundle reader handles compressed-only members and both native-player guides promise these can stay compressed. Check every native opener and use the engine's codec backend without adding platform dependencies to art. Validate both hashes, output bounds, fallback and invalid data in tests.
-
 ### ER-238 · Codex (Heralds of Destruction) · Investigate two long first-pass render stalls in The Capital
 
 Rust 0.2.2 dfcc68e55 plus local film, shader, input and admission changes. Open the sealed 1,000-unit guided flight (seed 1, scale 1, 1280×800, 90 cap) on M3 Max. Near ticks 195 and 421, native encode took 1,756 and 1,686 ms. In Chrome, near 197 and 423, encode took 1,870 and 1,936 ms. A second pass missed these multi-second stalls. Other activity overlapped part of the first run, so isolate late resource preparation, pipelines and scene changes in crates/render and packages/render before assigning cause. Check startup, wide, route, manual turns and both players from a fresh cache. A warm repeat alone is insufficient.
@@ -38,10 +34,6 @@ The 0.2.0-venom official browser export at 03b56abf7, before the latest simulati
 
 The 0.2.0-venom Apple Dawn player at 03b56abf7 plus local bridge work took 89.879 s to start a cold run of the Capital. Native telemetry assigned 68.544 s to Metal pipeline preparation. Clear only a disposable run's shader caches, launch a release project and compare cold and warm player timings. Investigate targets/player-desktop and the pipeline setup in packages/render and ffi/wgpu/dawn for serial creation and redundant work. Verify the initial menu, first rendered battle, a warm restart and matching image quality. No reduced-quality startup preset. Timing attribution is provisional.
 
-### ER-186 · Codex (Heralds of Destruction) · Reduced model levels exceed their culling bounds
-
-With 0.2.0-venom through 0aa58e24f generate projected levels for a long armored machine and compare the combined bounds with every resident vertex. A far Bastion shell reaches 0.156 m past an extent taken from the original. Rust importers/model/prep/levels.rs grows the bound when installing a level. Check plugins/modeler/src/cook_levels.blood and extend the conservative bound across all levels before culling or saving. Verify ordered thresholds, primary vertices, material maps and edge-of-screen visibility.
-
 ### ER-178 · Codex (Heralds of Destruction) · Browser runtime must share compiled policies with both native players
 
 At Rust 0.2.2 ed4ed9c88 and Venom 0.2.0-venom 1f7bb98c3, build a playable web release and inspect the modules shipped beside Wasm. `web/resolution.mjs` and `web/audio.mjs` implement engine behavior in the page, with identical audio sources across branches. `web/runtime.mjs`, `web/platform.mjs`, the input, UI, network, audio graph and GPU bridges also require review. The desktop paths already own much of this behavior. In a moving scene compare identical frame intervals, gestures, camera interpolation, settings, stream budgets, worker queues, sound cues, GPU residency, lost devices and menu transitions. A working menu or native compilation alone does not establish parity.
@@ -50,19 +42,7 @@ Move frame scheduling and simulation timing, camera and input interpretation, qu
 
 Rust 789410474 and Venom 7341c6cf3 move the browser sound mixer, cue and graph decisions, timing and event reporting, sequence playback, portions of network and display control to the compiled players. The matched camera and sound checks include real browser, native and film paths. The exported modules still contain behavior in scheduling, platform, menu, presentation, streaming, XR and rendering paths. Continue tracing worker and linked-game ownership in actual final exports. Passing the focused suites does not establish engine-wide completion or the 1,000-unit target.
 
-On the shared compiled audio candidates based on main 984f5ce06 and venom a0c859721, issue play, pause partway through a packet, consume 73 device blocks, resume and compare to uninterrupted playback. Also reset during a loud reverberant cue and request 2,048 silent frames. The first candidates dropped about 25 ms and carried limiter or room history across reset. Keep the queued portion through pause and discard it on replacement or seeking. Exercise 44.1 and 48 kHz, graph and file voices, sample budgets, previews and live browser output. The former browser file inspection also reported source rates and decode sizes that were absent in the compiled reports. Use one source inventory from the verified decoder in each engine. These are local integration issues. Neither audio migration is released.
-
-Venom 0d400d52a has a confirmed lifetime error in `web/player.mjs`. Create a renderer for a 40 × 28 surface, initialize a second Wasm instance from the same module, open a 56 × 37 surface that reuses the handle, then dispose of the first renderer. The second session closes and the original remains open. Tie destruction and all other GPU calls to the instance that allocated the handle. Verify both surface queries and repeated disposal on a real two-instance build. The same revision has stale `orders.psbc` defaults in web/runtime.mjs and web/network.mjs plus authoring paths. The exported game carries `orders.venom` and linked code. The filename alone does not demonstrate an interpreter. Check negative and missing-manifest paths in the packaged engine.
-
 Rust 4a0773bb9 and Venom bf8c957c0 put frame feedback, event history and cursor advancement into the compiled owners. Both packagers now check the required bindings. In 880 sampled delivery records the content and order matched each branch's pre-change output. Rebuilt gameplay adapters passed 65 Rust and 70 Venom tests. This covers one part of the host boundary. Continue inspecting the actual exports for transfers, quality, rendering, GPU lifetime, input, audio and UI decisions that still execute in JavaScript.
-
-### ER-172 · Codex (Heralds of Destruction) · Venom player and editor require a Rust GPU command processor
-
-The 0.2.0-venom builds through 48417a924 invoke Cargo through `scripts/wgpu.sh` for the command processor and shader compiler in `ffi/wgpu/native`. `scripts/native.sh` and `scripts/build.sh` cannot build a standalone Venom toolchain without it. The player interprets render commands outside Venom. The editor also consumes a Naga-specific serialization to obtain diagnostics and shader costs. This conflicts with the requirement for a fully independent native toolchain.
-
-Implement the command processor in Venom on top of a platform graphics API, keep GPU object lifetimes explicit, and replace the Naga-specific authoring boundary with native validation and reflection. A WebGPU C driver probe reached Metal on Apple M3 Max. It establishes device availability only. Validate both runtime and authoring, all required formats and features, existing diagnostics, actual game output and frame costs before claiming independence.
-
-Apple Silicon is now on Dawn with Metal in Venom 020fd8015. Its WebGPU command decoder runs in Venom. The clean archive matched the tested build and all 92 binding checks passed. The material fixture matched Rust cb55a67d5 in 38 linked checks. Linux and Windows still use the existing Rust graphics dependency including the older specialization path. Leave this item open until the supported native targets are independently verified.
 
 ### ER-158 · Codex (Heralds of Destruction) · GPU cost of packed vertex reads on large articulated scenes
 
