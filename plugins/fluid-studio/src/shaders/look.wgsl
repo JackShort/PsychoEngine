@@ -47,12 +47,17 @@ fn gas_near(p:vec3f)->vec4f{
  if b==0u{return vec4f(0.);}
  return gas_of((b-1u)*512u+inside(c&vec3i(7)));
 }
+// Trilinear taps 4..7 belong to the next z plane. On an exact
+// slice they all have weight zero. Keep the contributing samples in
+// x-first order so the painter rounds them in the same sequence.
+fn sample_taps(z:f32)->i32{return select(8,4,z==0.);}
 fn gas_at(p:vec3f)->vec4f{
  let q=p-.5;let base=floor(q);let f=q-base;let c=vec3i(base);let l=c&vec3i(7);
  var sum=vec4f(0.);
  let own=brick_at(c>>vec3u(3u));let whole=all(l<vec3i(7));
  if whole&&own==0u{return sum;}
- for(var k=0;k<8;k++){
+ let taps=sample_taps(f.z);
+ for(var k=0;k<taps;k++){
   let o=vec3i(k&1,(k>>1u)&1,k>>2u);
   let w=select(1.-f,f,o==vec3i(1));
   var b=own;if !whole{b=brick_at((c+o)>>vec3u(3u));}
