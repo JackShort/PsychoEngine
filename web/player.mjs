@@ -2441,7 +2441,7 @@ export class Renderer {
     if (this._info.mode === 'planar') {
       // A stable HUD can share its view while the game camera and sprites
       // still interpolate between consecutive committed samples.
-      this._uiAlpha = alpha
+      this._uiAlpha = safeJsonParse(arg1)?.alpha
       this._uiDirty = true
       this._uiLastFrame ??= { model: {}, viewport: { size: [this._info.width, this._info.height] }, events: [] }
     }
@@ -3521,7 +3521,7 @@ export class Renderer {
     const started = globalThis.performance?.now()
     const game = gameOverride ?? this._game
     const frame = JSON.stringify({
-      program: true, validating, model: parsed.model ?? {}, alpha: this._uiAlpha ?? 1,
+      program: true, validating, model: parsed.model ?? {}, alpha: this._uiAlpha,
       viewport: parsed.viewport ?? { size: [this._info.width, this._info.height] },
       timeMs: parsed.timeMs ?? parsed.time ?? 0, diegetic: parsed.diegetic ?? null,
       events: pending ? (parsed.events ?? (parsed.event ? [parsed.event] : [])) : [],

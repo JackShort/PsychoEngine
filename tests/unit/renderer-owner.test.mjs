@@ -54,3 +54,22 @@ test('a module switch during device admission releases the newly acquired device
     else delete globalThis.navigator
   }
 })
+
+test('planar drawing forwards the supplied alpha to the compiled UI on every draw', () => {
+  initSync({module})
+  const renderer = new Renderer(0n, null, null, { mode: 'planar' })
+  // Stop at the UI bridge. The planar browser fixture covers actual submission.
+  const sampled = new Error('sampled')
+  renderer._flushInterfaceFrame = () => { throw sampled }
+  const game = { _handle: 1n }
+  for (const [options, expected] of [
+    [{ alpha: 0 }, 0],
+    ['{"alpha":0.375}', 0.375],
+    [{}, undefined],
+    ['{"alpha":1}', 1],
+    [undefined, undefined],
+  ]) {
+    assert.throws(() => renderer.draw(game, options), error => error === sampled)
+    assert.equal(renderer._uiAlpha, expected)
+  }
+})
