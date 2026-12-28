@@ -4,7 +4,7 @@ Open work on the engine: requests from the games, follow-ups from finished work,
 
 - **Taking an item.** Write who has it in its first line. Delete it when the change is on `main`.
 - **Adding an item.** Say what happens, how to see it, where it is in the code, and how to check a fix.
-- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-236. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
+- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-240. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
 - **Paths.** `forest/…` is in the game project (Stillwater and Dreadnaught), not in this repository. Its `work/` folder holds generated evidence that may exist on one machine only, so each item says how to see the problem again.
 - **Size.** Small is about one file, medium is one subsystem with tests, large needs a design first.
 
@@ -18,41 +18,29 @@ Items marked *optional* have a workaround or an accepted limit.
 
 ## Rendering
 
+### ER-239 · Codex (Heralds of Destruction) · Investigate ownership of oversized virtual texture pages
+
+Rust 0.2.2 e079f9775 and Venom 0.2.0 7017ec6db. Inspect repeated requests in web/levels.mjs when a single compressed page exceeds the resident cache budget. The current browser selection can evict that page on insertion before its waiting consumer receives it. Reproduce with a one-page scene and a smaller cache, recording transfers and decodes over subsequent frames. Compare native VirtualPageStream and TextureFeed behavior. Test shared compiled admission, one-shot handoff, duplicate requests, stale cancellations and retry under ER-178. No runtime workaround proposed. Verification pending.
+
+### ER-238 · Codex (Heralds of Destruction) · Investigate two long first-pass render stalls in The Capital
+
+Rust 0.2.2 dfcc68e55 plus local film, shader, input and admission changes. Open the sealed 1,000-unit guided flight (seed 1, scale 1, 1280×800, 90 cap) on M3 Max. Near ticks 195 and 421, native encode took 1,756 and 1,686 ms. In Chrome, near 197 and 423, encode took 1,870 and 1,936 ms. A second pass missed these multi-second stalls. Other activity overlapped part of the first run, so isolate late resource preparation, pipelines and scene changes in crates/render and packages/render before assigning cause. Check startup, wide, route, manual turns and both players from a fresh cache. A warm repeat alone is insufficient.
+
+### ER-237 · Codex (Heralds of Destruction) · Browser checks reject desktop staging but can allow broken clients
+
+Rust 0.2.2 b0fa19f7c. Use a matched native player and a web client predating pe_display_catalog. Both pe export --target native and the native budget service request fail during temporary web packing. Conversely a present-day client missing a required import can pass the web checks then fail with LinkError. Reproduced with the shipping CLI, including a commented-out SoundPlayer declaration and wrong clock arity. Check crates/engine/src/pack_client.rs, jobs.rs and pack.rs. Local candidate keeps desktop artifacts independent, enforces actual contracts on web builds and is under test in both ports. Rebuild every paired wrapper and module for now.
+
+### ER-236 · Codex (Heralds of Destruction) · Short-circuit WGSL budgets diverge
+
+Rust 0.2.2 through dfcc68e55 and Venom 0.2.0 through 7017ec6db with local void and return fixes. Pass a surface assigning `o.opacity=select(0.0,1.0,(p.position.x > 0.0) && (p.position.x > 1.0));` between initialization and return of `o` to the shipping material.validate. The paired test estimates 31 vs 29 operations, or 32 vs 29 with OR. The atlas in The Capital is 15,636 vs 15,600 despite identical shader fingerprints. Investigate binary handling in packages/engine/src/shader_semantics.blood and shader_ir.blood against Naga control flow. No workaround in the game. Verify chained expressions, nested branches, effects and a full material differential.
+
 ### ER-235 · Codex (Heralds of Destruction) · Tint undercounts implicit returns in material budgets
 
 Venom 0.2.0 after the ER-231 reflection correction, Rust 0.2.2 baseline. In a translucent unlit material, precede `return oe_surface(p);` with 17 repeated calls to `oe_bend_scene(vec2f(1.0));`. Rust counts 81 operations and Venom 64. The same wave material counts 9,285 versus 9,284. packages/engine/src/shader_semantics.blood lowers the call but omits implicit exits from its helper. Include function exits in the operation budget, preserving explicit returns, nested branches, loop bodies and rejected programs. Local native CLIs agree for 0, 1, 3 and 17 calls and the city shader.
 
-### ER-234 · Codex (Heralds of Destruction) · Venom desktop modifier capture diverges from browser and Rust
-
-Venom 0.2.0 through 0a7dd2bc8 with the pointer release fix under test. Run tests/e2e/modifier-input.mjs against the desktop player and compare the conflict response to Rust desktop and both browser players. The Venom desktop inspector omits input error, remap, listening and mode. The scripted input driver bypasses key and modified-button capture and live SDL uses different side-specific chords. Check targets/player-desktop input and inspection paths with the common controls resolver, preserving individual held keys and portable binding semantics.
-
-### ER-233 · Codex (Heralds of Destruction) · Venom can ship an gameplay session that fails to start
-
-Venom 0.2.0 at 020fd8015. Take first-game with game.play configured, remove scripts, then remove game.rules or set it to empty. The browser exporter accepts both and the native exporter accepts the missing field, but constructing the shipped Game fails with a missing rules field or script.missing. Check the shared project validator and exporter against targets/player-web/src/game_session.blood. Preserve pure scene projects without game.play, which start and advance without a gameplay program. Require failure before packaging and test both players with valid linked games.
-
-### ER-232 · Codex (Heralds of Destruction) · Extra Venom world digest allocation
-
-Venom 0.2.0, packages/world/src/sim.blood. Run a fixed-seed Capital replay and inspect allocations for SimState.digest while retaining all state checks. Hashing the serialized string creates copies of the full state and intermediate physics data. Rust can feed bytes directly. Reuse the serialization buffer. On a local linked build, 42 full digests agreed across 1,200 worker publications and median transient live storage per digest fell from 132.1 to 68.2 MiB. Verify extended playback, shared snapshot text and unchanged behavior.
-
 ### ER-231 · Codex (Heralds of Destruction) · Tint rejects valid material side effects as unsupported locals
 
 Venom 0.2.0 on Apple Silicon through c7b90dc87, Rust 0.2.2 accepts the same shader. Call material.validate for a translucent unlit surface with `oe_bend_scene(vec2f(1.0)); return oe_surface(p);`. Rust reports 17 operations. Venom reports material.shader with unsupported locals, also blocking project.validate on The Capital. ffi/wgpu/dawn/wgsl.mm reflects the void result of the call as a local "other" type. Exclude only expressions typed Void from the type list, retaining the function call, arguments and real type restrictions. Five local native tests passed. Check the full CLI and project before closing.
-
-### ER-230 · Codex (Heralds of Destruction) · Deferred cursor lock outlives a mouse button chord
-
-Rust 0.2.2 and Venom 0.2.0 through 4c007b1bd and 020fd8015. In a playing Chrome build with hold-to-look, press Shift and W, press right then left and release right before the game acknowledges the press. Release left. Both builds can lock after right mouseup and stay locked with no buttons down. Chrome delivers the intermediate button transition as a pointermove with buttons=1 plus mouseup. web/platform.mjs and PlayCursor in web/input.mjs miss the release. Cover delayed and active locks and preserve actual movement input. Move policy to the compiled input path under ER-178. Verified the failure on both stock exports.
-
-### ER-229 · Codex (Heralds of Destruction) · Venom browser game-open slots accumulate
-
-Venom 0.2.0, confirmed through 020fd8015. Repeat pe_game_begin_open, pe_game_finish_open and close on the same Wasm instance, including rejected games. In targets/player-web/src/lib.blood the final try_box_take<GameOpening> moves the payload but never retires its table slot. The old direct open entry and Rust return the game without this intermediary. Release consumed slots once, reject stale tickets and preserve the returned game. The isolated native regression passes locally. Check repeated opens in a real export, including failure and reuse.
-
-### ER-225 · Codex (Heralds of Destruction) · Pinned scale changes can miss the render target
-
-Rust 0.2.2 at 789410474 and Venom 0.2.0 integrating over 4aa11d3e2. At 7680×4320 hold the display extent fixed and change the requested scale from 0.800 to 0.801. web/runtime.mjs configureTarget checks for a change greater than .002, so an internal grid change of 8×4 pixels can be skipped. In Venom targets/player-web/src/scene_render.blood also check creation and resize against the even-grid, mobile and device constraints in Rust crates/render/src/render.rs. Source finding, GPU reproduction in progress. Compare the actual derived extents in the compiled renderer and skip only identical targets.
-
-### ER-222 · Codex (Heralds of Destruction) · A late save failure can cancel a newer restore
-
-Rust 0.2.2 and Venom 0.2.0, web/arcade.mjs. Start loading a slot, cancel it, start loading another slot and deliver the original failure after the second operation begins. The invalid handler checks the cancelled ID only if no operation is active. A stale failure can mark the new slot invalid and send the player back to the menu. Keep the pending request identity in the compiled flow, match the response before changing the slot and check cancellation during replay or device recovery. The first controller tests pass in Rust. Both platforms and the integrated browser remain under test.
 
 ### ER-215 · Codex (Heralds of Destruction) · Linked browser worker snapshot costs can slow the game clock
 
