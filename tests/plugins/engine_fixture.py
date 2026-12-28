@@ -46,7 +46,13 @@ class Project:
         if self.client:
             home = temp / "engine"
             (home / "target").mkdir(parents=True)
-            link_folder(home / "target" / "client", self.client)
+            staged = home / "target" / "client"
+            # A prepared transfer must be inside the installation. A directory
+            # symlink would make the packer ignore it and recompress the module.
+            if (self.client / "player.transfer").is_file():
+                shutil.copytree(self.client, staged, symlinks=True)
+            else:
+                link_folder(staged, self.client)
             # Copies, as a film plan takes no links.
             for folder in ["web", "tests", "tools"]:
                 shutil.copytree(ROOT / folder, home / folder, ignore=shutil.ignore_patterns("__pycache__", "node_modules"))
