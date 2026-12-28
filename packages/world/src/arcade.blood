@@ -412,8 +412,7 @@ pub fn Shown.get_at(mut s: Shown, a: Arcade, id: str, mut hint: u64) -> Option<A
         hidden.visible = false
         return .Some(move hidden)
     }
-    let .Some(root) = a.root_with_enabled(row.place, s.alpha, row.enabled) else { return .None }
-    .Some(a.with_pieces(id, move root, s.alpha))
+    a.root_with_enabled(row.place, s.alpha, row.enabled)
 }
 
 /// Samples an actor's root pose without requesting fracture piece joints
@@ -427,15 +426,31 @@ pub fn ActorPose.sample_root(
 ) -> ActorPose {
     let pose = p.sample(previous, old_seconds, alpha)
     pose.visible = pose.visible && enabled
-    pose.pieces_queried = false
     pose
 }
 
-/// Attaches fracture piece lookup for `id` when drawing the model itself
-/// (`origin/main:crates/world/src/arcade.rs::Arcade::with_pieces`, `a2fcfd164`).
-pub fn Arcade.with_pieces(_a: Arcade, _id: str, move pose: ActorPose, _alpha: f32) -> ActorPose {
-    pose.pieces_queried = true
-    pose
+/// A full sample pairs the pose with a caller-owned joint list. Keeping the list outside
+/// ActorPose lets the plugin retain unchanged matrices without growing every actor in the scene.
+/// Lights, decals and emitters use root_presentation and never ask for joints.
+pub fn Run.presentation_into<M: GameplayModule, P: PluginSet + PluginServices>(
+    r: Run<M, P>, id: str, alpha: f32, mut out: ShownPieces,
+) -> Option<ActorPose> {
+    let t = pe_math.f32_clamp(alpha, 0.0f32, 1.0f32)
+    let .Some(root) = r.state.root_presentation(id, t) else { out.clear(); return .None }
+    let _ = r.pieces_into(id, t, mut out)
+    .Some(move root)
+}
+
+/// Samples a row of a prepared picture, keeping hidden actors off the fragment path.
+/// Pass the same per-actor list to each call and forget it when seeking.
+pub fn Shown.get_into<M: GameplayModule, P: PluginSet + PluginServices>(
+    mut s: Shown, r: Run<M, P>, id: str, mut out: ShownPieces,
+) -> Option<ActorPose> {
+    let .Some(root) = s.get(r.state.play, id) else { out.clear(); return .None }
+    if r.state.play.poses.get_view(id) is .Some(actor) && actor.visible {
+        let _ = r.pieces_into(id, s.alpha, mut out)
+    } else { out.clear() }
+    .Some(move root)
 }
 
 /// Whether an actor can be seen: its pose says so, and its body is not switched off. Builds nothing.
@@ -466,13 +481,11 @@ pub fn Arcade.shown(a: Arcade, place: u64, alpha: f32) -> Option<ActorPose> {
     }
     let enabled = a.is_shown(place)
     let clamped = pe_math.f32_clamp(alpha, 0.0f32, 1.0f32)
-    let .Some(root) = a.root_with_enabled(place, clamped, enabled) else { return .None }
-    let id = match a.poses.key_at(place) { .Some(k) => k.to_owned(), .None => "" }
-    .Some(a.with_pieces(id, move root, clamped))
+    a.root_with_enabled(place, clamped, enabled)
 }
 
 /// Sample the actor without asking any plugin to interpolate each fragment.
-/// Attached lights and decals need only this pose. Use `Arcade.presentation` to draw the model itself
+/// Attached lights and decals need only this pose. Use Run.presentation_into for the model and its joints
 /// (`origin/main:crates/world/src/arcade.rs::State::root_presentation`, `a2fcfd164`).
 pub fn Arcade.root_presentation(a: Arcade, id: str, alpha: f32) -> Option<ActorPose> {
     let .Some(who) = a.poses.ref_of(id) else { return .None }
@@ -492,9 +505,7 @@ pub fn SimState.root_presentation(s: SimState, id: str, alpha: f32) -> Option<Ac
 
 /// Looks up one actor's interpolated display pose by ID (`crates/world/src/arcade.rs::State::presentation`).
 pub fn Arcade.presentation(a: Arcade, id: str, alpha: f32) -> Option<ActorPose> {
-    let clamped = pe_math.f32_clamp(alpha, 0.0f32, 1.0f32)
-    let .Some(root) = a.root_presentation(id, clamped) else { return .None }
-    .Some(a.with_pieces(id, move root, clamped))
+    a.root_presentation(id, alpha)
 }
 
 /// Collects the display pose table for all actors once, scanning disabled physics bodies in one
@@ -3054,19 +3065,16 @@ priv fn root_mover_project() -> Project {
 test "actor_root_never_requests_fracture_joints" {
     let .Ok(run) = Run.from_project(root_mover_project(), "", RootMoverModule {}) else { assert false; return }
     assert run.step_n(3u32) is .Ok(_)
-    let reads: u64 = 0u64
+    let pieces = ShownPieces.new()
     for _ in 0u64..16u64 {
         let .Some(root) = run.state.root_presentation("mover", 0.5f32) else { assert false; return }
         std.test.assert_eq("root translation", root.at.translation, [2.5f32, 1.0f32, 0.0f32])
-        if root.pieces_queried { reads += 1u64 }
     }
-    std.test.assert_eq("root_presentation reads", reads, 0u64)
-    let .Some(p) = run.state.presentation("mover", 0.5f32) else { assert false; return }
-    if p.pieces_queried { reads += 1u64 }
+    let .Some(p) = run.presentation_into("mover", 0.5f32, mut pieces) else { assert false; return }
     let shown = run.state.shown(0.5f32)
-    let .Some(s) = shown.get(run.state.play, "mover") else { assert false; return }
-    if s.pieces_queried { reads += 1u64 }
-    std.test.assert_eq("presentation + shown.get reads", reads, 2u64)
+    let .Some(s) = shown.get_into(run, "mover", mut pieces) else { assert false; return }
+    assert s.at.translation == p.at.translation && s.at.translation == [2.5f32, 1.0f32, 0.0f32]
+    assert pieces.version == 0u64 && pieces.joints.is_empty()
 }
 
 test "a_picture_root_presentation_matches_full_presentation" {

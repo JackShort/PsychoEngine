@@ -337,8 +337,6 @@ pub struct ActorPose {
     pub roughness: Option<f32>
     pub metallic: Option<f32>
     pub wetness: Option<f32>
-    /// Whether `Arcade.with_pieces` was invoked on this sampled pose (ER-133, never serialized).
-    pub pieces_queried: bool = false
     pub wetness_direct: Option<bool>
     pub layer_blend: Option<f32>
     pub layer_blend_offset: Option<f32>
@@ -480,7 +478,9 @@ fn ActorPose.sample(p: ActorPose, old: ActorPose, old_seconds: f32, t: f32) -> A
             .toward(pe_math.Quat.from_xyzw(b[0u64], b[1u64], b[2u64], b[3u64]), t)
         rotation = [turned.x, turned.y, turned.z, turned.w]
     }
-    let seconds = if p.clip == old.clip && p.seconds >= old_seconds {
+    // Motion matching can jump forward to another sample in the very same clip.
+    let jumped = if p.animation is .Some(anim) && anim.locomotion is .Some(gait) { gait.jumped } else { false }
+    let seconds = if !jumped && p.clip == old.clip && p.seconds >= old_seconds {
         old_seconds + (p.seconds - old_seconds) * t
     } else {
         p.seconds
@@ -542,4 +542,23 @@ test "SDK camera position aliases eye and refuses conflicting viewpoints" {
     assert Lens.from_json(r#"{"position":[1,2,3],"eye":[0,2,3],"target":[0,0,0],"fov":60}"#) is .Err(e) && e.contains("conflicts")
     assert Lens.from_json(r#"{"position":[1,2],"target":[0,0,0],"fov":60}"#) is .Err(_)
     assert Lens.from_json(r#"{"position":[1,2,3],"fov":60}"#) is .Err(_)
+}
+
+test "a gait can jump forward within one clip without playing the skipped part" {
+    let before = ActorPose.new(Presentation {
+        translation: [1.0f32, 2.0f32, 3.0f32], rotation: IDENTITY_QUAT, scale: [1.0f32, 1.0f32, 1.0f32]
+    })
+    before.clip = .Some("walk")
+    before.seconds = 0.25f32
+    let now = before.clone_pose()
+    now.seconds = 2.25f32
+    now.at.translation[0u64] = 3.0f32
+    now.animation = .Some(Animation { locomotion: .Some(Locomotion { jumped: true }) })
+    for t in [0.0f32, 0.25f32, 0.5f32, 0.75f32, 1.0f32] {
+        let sample = now.sample_root(before, before.seconds, t, true)
+        assert sample.seconds == 2.25f32
+        assert sample.at.translation[0u64] == 1.0f32 + 2.0f32 * t
+    }
+    now.animation = .Some(Animation { locomotion: .Some(Locomotion {}) })
+    assert now.sample_root(before, before.seconds, 0.5f32, true).seconds == 1.25f32
 }
