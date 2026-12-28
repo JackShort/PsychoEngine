@@ -393,6 +393,11 @@ impl Source {
         };
         #[cfg(fault = "coarse_drop_lock_borders")]
         let lock_borders = false;
+        let preserve_shells = match settings.get("preserveShells") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(v)) => *v,
+            Some(_) => bail!("preserveShells must be true or false"),
+        };
         let max_coarse_error = match settings.get("maxCoarseError") {
             None | Some(Value::Null) => None,
             Some(v) => {
@@ -420,6 +425,7 @@ impl Source {
             lock_borders,
             max_error: max_coarse_error,
             chain: !levels.is_empty(),
+            preserve_shells,
         };
         let mut coarse_achieved_error = 0.0f32;
         art::refinement::Settings::resolve(settings).map_err(anyhow::Error::msg)?;
@@ -969,12 +975,15 @@ impl Source {
         if welded_vertices > 0 {
             report["weldedVertices"] = json!(welded_vertices);
         }
-        if lock_borders || max_coarse_error.is_some() {
+        if lock_borders || max_coarse_error.is_some() || preserve_shells {
             report["coarsePolicy"] = json!({
                 "lockBorders": lock_borders,
                 "maxCoarseError": max_coarse_error,
                 "achievedError": coarse_achieved_error,
             });
+            if preserve_shells {
+                report["coarsePolicy"]["preserveShells"] = json!(true);
+            }
         }
         if let Some(kept) = &foliage {
             report["foliage"] = kept.clone();
@@ -1174,9 +1183,11 @@ fn append_shared(
 struct SimplifyPolicy {
     lock_borders: bool,
     max_error: Option<f32>,
-    /// The model names several levels. A change of vertex colour counts as an error, and the number
-    /// of triangles matters more than whole planks.
+    /// The model names several levels. A change of vertex colour counts as an error.
     chain: bool,
+    /// Let the fallback keep a large disconnected component intact even if
+    /// a level in a chain exceeds twice its requested triangle budget.
+    preserve_shells: bool,
 }
 /// What a change of a vertex colour from none to all of one channel costs, as
 /// a part of the size of the piece.
@@ -1371,8 +1382,11 @@ fn simplify_piece_with(
             let firm = if coarse {
                 keep(S::Regularize | S::Prune)
                     .filter(|f| f.len() <= max * 2)
-                    // Each level of a chain has to stay under the one before it.
-                    .or_else(|| keep(initial_flags).filter(|f| !policy.chain || f.len() <= max * 2))
+                    .or_else(|| {
+                        keep(initial_flags).filter(|f| {
+                            !policy.chain || policy.preserve_shells || f.len() <= max * 2
+                        })
+                    })
             } else {
                 None
             };

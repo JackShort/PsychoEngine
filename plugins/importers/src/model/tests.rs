@@ -1689,6 +1689,19 @@ fn coarse_lock_borders_and_error_bound_preserve_open_terrain_boundary() {
 }
 
 #[test]
+fn preserve_shells_is_optional_validated_and_reported() {
+    let raw = terrain_tile(12, 10.);
+    let settings = json!({"triangles": 500, "coarseTriangles": 8, "preserveShells": true});
+    let made = convert("tile.glb", &raw, &settings).unwrap();
+    assert_eq!(made.report["coarsePolicy"]["preserveShells"], true);
+    assert!(convert("tile.glb", &raw, &json!({"preserveShells": "yes"})).is_err());
+    let regular = convert("tile.glb", &raw, &json!({})).unwrap();
+    let off = convert("tile.glb", &raw, &json!({"preserveShells": false})).unwrap();
+    assert_eq!(regular.imported.stream.indices, off.imported.stream.indices);
+    assert!(regular.report.get("coarsePolicy").is_none());
+}
+
+#[test]
 fn locked_terrain_preserves_boundaries_after_spatial_chunking() {
     // An entire strip of a larger terrain tile can be visible at its coarse LOD.
     // Check both sides of internal seams, even when the adjacent chunk is detailed.

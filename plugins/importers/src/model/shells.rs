@@ -172,6 +172,27 @@ mod tests {
         }
     }
     #[test]
+    fn preserve_shells_relaxes_only_the_chain_budget_guard() {
+        use super::super::{SimplifyPolicy, reduce_with};
+        let (full, _) = stack();
+        let policy = SimplifyPolicy {
+            chain: true,
+            preserve_shells: true,
+            ..Default::default()
+        };
+        let large = reduce_with(&full, 20, true, policy, &mut 0.).unwrap();
+        assert!(large.indices.len() > 20 * 6);
+        let strict = |preserve_shells| SimplifyPolicy {
+            preserve_shells,
+            max_error: Some(0.01),
+            ..policy
+        };
+        let a = reduce_with(&full, 20, true, strict(false), &mut 0.).unwrap();
+        let b = reduce_with(&full, 20, true, strict(true), &mut 0.).unwrap();
+        assert_eq!(a.indices, b.indices);
+    }
+
+    #[test]
     fn the_result_is_the_same_each_time_and_uses_only_old_vertices() {
         let (full, _) = stack();
         let low = reduce(&full, 100, true).unwrap();
