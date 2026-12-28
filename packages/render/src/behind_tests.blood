@@ -20,3 +20,24 @@ test "a camera cut does not stop a view that leaves out what is hidden" {
     }
     assert !pays.on
 }
+
+test "piece occlusion shares the depth pyramid shader module when models enter a scene" {
+    let k = Keeper.new(640u32, 360u32, 64u64 * 1024u64 * 1024u64)
+    let text = visibility_text() catch { _ => { assert false; return } }
+    let module = k.dev.create_shader_module("visibility", text) catch { _ => { assert false; return } }
+    let first = k.dev.stream.cmds.len()
+    let _ = Behind.with_visibility(mut k, module) catch { _ => { assert false; return } }
+    let commands = k.dev.stream.cmds.view_of()
+    let i = first
+    let pipelines = 0u32
+    while i < commands.len() {
+        let op = commands[i] & 65535u32
+        assert op != pe_gpu_abi.OP_CREATE_SHADER_MODULE
+        if op == pe_gpu_abi.OP_CREATE_COMPUTE_PIPELINE {
+            assert commands[i+3u64] == module.id
+            pipelines += 1u32
+        }
+        i += (commands[i] >> 16u32).to_u64()
+    }
+    assert pipelines == 4u32
+}
