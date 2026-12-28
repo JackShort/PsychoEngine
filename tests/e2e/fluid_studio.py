@@ -184,6 +184,7 @@ def main():
             return answer
 
         first = whole(c("fluid.build", base=head(), id="fire", source=FIRE, requestKey="fire"))
+        assert first["revision"] == head(), "a worker must return a revision from the project history"
         print("built", {k: first[k] for k in ("digest", "bricks", "divergence", "hottest", "took", "card")})
         assert first["hottest"] > 1000 and first["divergence"]["share"] < .05 and len(first["previews"]) == 2, first
         assert all(spread(p) > 60 for p in first["previews"])
@@ -199,7 +200,7 @@ def main():
         more = whole(c("fluid.build", base=head(), id="fire", params=dict(fuel=1.2), channels=["temperature"], requestKey="more"))
         assert more["digest"] != first["digest"]
         old = whole(c("fluid.inspect", id="fire", revision=first["revision"], channels=["temperature"]))
-        assert old["digest"] == first["digest"], "an old revision shows its own fire"
+        assert old["revision"] == first["revision"] and old["digest"] == first["digest"], "an old revision shows its own fire"
         assert c("fluid.inspect", id="fire", what="recipe")["params"] == dict(fuel=1.2)
 
         # Bumps finer than a cell. How deep they are is a matter of drawing.

@@ -1213,7 +1213,7 @@ priv fn execute_direct_cli_waitms_job_unlocked(
 ) -> Result<str, engine.EngineFault>
 needs { engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, pe.ffi.sqlite.SqliteRaw } {
     let args = engine.parse_json_obj(payload_json)?
-    let wait_ms = engine.j_opt_u64(args, "waitMs", 60_000u64)?
+    let wait_ms = fluid_wait_time(args)?
     let (cached_or_q, spawn_opt) = enqueue_and_stage_direct_bg_job_inner(mut svc, direct_db, home, op, payload_json, false)?
     let .Some((project_root, job_id)) = spawn_opt else {
         return .Ok(cached_or_q)
@@ -2790,7 +2790,7 @@ fn handle_program_tools(
 }
 
 fn mcp_hosted_op(op: str) -> bool {
-    program_request(op) || op == "script.submit" ||
+    program_request(op) || op == "script.submit" || op == "fluid.build" || op == "fluid.inspect" || op == "fluid.bake" ||
         op == "job.status" || op == "job.list" || op == "job.wait" || op == "job.cancel"
 }
 
@@ -2831,10 +2831,15 @@ needs { std.sys.Threads, ModelProgress, AuthorCache, engine.Errands, std.sys.Env
         }
         (move dotted, move checked)
     }
-    if op_name.starts_with("job.") || op_name == "script.submit" {
+    if host_fluid_job(svc, op_name) {
+        eff_args = inject_session_into_json(eff_args, mcp.active_session)
+    }
+    if op_name.starts_with("job.") || op_name == "script.submit" || host_fluid_job(svc, op_name) {
         reconcile_detached_cli_jobs(mut svc, direct_db)
     }
-    let outcome = if op_name == "run.sweep" {
+    let outcome = if host_fluid_job(svc, op_name) {
+        run_direct_fluid(pdir, mut svc, mut direct_db, home, bundle, op_name, eff_args)
+    } else if op_name == "run.sweep" {
         let sweep = run_compiled_op(mut svc, home, op_name, eff_args)
         submit_checked_sweep(pdir, mut svc, mut direct_db, home, move sweep)
     } else if op_name == "script.submit" {
@@ -4975,13 +4980,15 @@ needs { std.sys.Threads, ModelProgress, AuthorCache, engine.Errands,
             }
         }
     }
-    if direct_db is .Some(_) && (is_direct_bg || is_direct_waitms || op == "job.status" || op == "job.wait" || op == "job.cancel" || op == "job.list") {
+    if direct_db is .Some(_) && (is_direct_bg || is_direct_waitms || host_fluid_job(svc, op) || op == "job.status" || op == "job.wait" || op == "job.cancel" || op == "job.list") {
         reconcile_detached_cli_jobs(mut svc, direct_db)
     }
 
     let direct_res: Result<str, engine.EngineFault> = if op == "run.sweep" && direct_db is .Some(_) {
         let sweep = run_compiled_op(mut svc, home, op, payload_json)
         submit_checked_sweep(direct_proj_dir, mut svc, mut direct_db, home, move sweep)
+    } else if direct_db is .Some(_) && host_fluid_job(svc, op) {
+        run_direct_fluid(direct_proj_dir, mut svc, mut direct_db, home, bundle, op, payload_json)
     } else if is_direct_bg {
         execute_direct_cli_background_job_unlocked(direct_proj_dir, mut svc, mut direct_db, home, op, payload_json)
     } else if is_direct_waitms {

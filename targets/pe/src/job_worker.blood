@@ -1366,6 +1366,18 @@ needs { engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process,
 // 5. Plugin Background Jobs (`fluid.*`, `film.*`, `model.*`)
 // ---------------------------------------------------------------------------
 
+// A worker imports the requested tree into an isolated store. The local
+// import id is not a revision clients can open in the original project.
+// Only translate the worker's own top-level revision on a read. Nested
+// references and results that intentionally omit a revision stay intact.
+priv fn published_read_revision(body: str, local: str, original: str) -> Option<str> {
+    if original.is_empty() || original == local || !body.contains(local) { return .None }
+    let .Ok(reply) = engine.parse_json_obj(body) else { return .None }
+    let .Some(rev) = engine.j_opt_str(reply, "revision") else { return .None }
+    if rev != local { return .None }
+    .Some(rewrite_request_json(reply, [], [("revision", original.clone())], []))
+}
+
 priv fn work_plugin_job(
     folder: str, op: str, input: std.json.Value,
     run_compiled_op: |mut engine.EngineService, str, str, str| -> Result<str, engine.EngineFault>,
@@ -1412,6 +1424,9 @@ needs { std.sys.Threads, ModelProgress, AuthorCache, engine.Errands, std.sys.Env
         if engine.j_field_json(reply, "result") is .Some(result) { return .Ok(result) }
     }
     tell_progress_in(folder, op, 2u64, 2u64, "")?
+    if !is_edit && engine.j_opt_str(input, "revision") is .Some(requested) {
+        if published_read_revision(out, head_rev, requested) is .Some(published) { return .Ok(move published) }
+    }
     .Ok(out)
 }
 

@@ -433,6 +433,7 @@ fn commit_plugin_changes(
     next: engine.Project,
     details: str,
     lean: bool,
+    publish_receipt: bool = true,
 ) -> Result<str, engine.EngineFault> {
     let dry = engine.j_opt_bool(args, "dryRun", false)
     let staged = engine.j_opt_bool(args, "stage", false)
@@ -477,7 +478,7 @@ fn commit_plugin_changes(
     }
     jb.push_byte(125u8)
     let out = jb.into_str()
-    if !dry { out = svc.store.commit_receipt(svc.actor, op, key, engine.request_hash(args_json), out)? }
+    if !dry && publish_receipt { out = svc.store.commit_receipt(svc.actor, op, key, engine.request_hash(args_json), out)? }
     .Ok(out)
 }
 
@@ -2946,6 +2947,7 @@ fn execute_plugin_job_observed(
     compiled_op: |mut engine.EngineService, str, str, str| -> Result<str, engine.EngineFault>,
     listener_secret: str,
     watch: |str| -> bool,
+    prepare_fluid: bool = false,
 ) -> Result<str, engine.EngineFault> needs { std.sys.Threads, ModelProgress, AuthorCache, engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process } {
     if svc.try_live_plugin_op(op, payload) is .Some(res) { return res }
     let args = engine.parse_json_obj(payload)?
@@ -3004,6 +3006,9 @@ fn execute_plugin_job_observed(
     ctx.model_reader = svc.plugins.model_reader
     ctx.terrain_reader = svc.plugins.terrain_reader
     let before = svc.store.author_snapshot(mut ctx, op, args)?
+    if prepare_fluid {
+        let _ = ctx.plugin_configs.insert("fluid.prepare", "yes")
+    }
     if op == "network.listen" {
         if listener_secret.is_empty() { return .Err(engine.EngineFault.new("missing_host", "network.listen requires a live host")) }
         let _ = ctx.plugin_configs.insert("network.listenerSecret", listener_secret.clone())
@@ -3146,7 +3151,7 @@ fn execute_plugin_job_observed(
         }
 
         // Materialize `.engine/fluid/<simKey>/run.json` when fluid-studio reports a simulation key.
-        if !dry && op.starts_with("fluid.") && has_disk_project_root(root) {
+        if !dry && !prepare_fluid && op.starts_with("fluid.") && has_disk_project_root(root) {
             if ctx.plugin_configs.get_view("fluid.simKey") is .Some(sim_key) && !sim_key.is_empty() {
                 let fpath = safe_join_under(root, ".engine/fluid/${sim_key}/run.json")?
                 let _ = write_file_atomic(fpath, std.bytes.of_str(out))
@@ -3189,7 +3194,7 @@ fn execute_plugin_job_observed(
                     }
                     next.validate_since(old)?
                     if !dry && !svc.jobs.hold.ours { return .Err(host_held_elsewhere()) }
-                    commit_plugin_changes(mut svc, s, op, args, payload, at, old, next, out_resolved, ctx.lean)?
+                    commit_plugin_changes(mut svc, s, op, args, payload, at, old, next, out_resolved, ctx.lean, !prepare_fluid)?
                 }
             }
         }

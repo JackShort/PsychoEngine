@@ -1,0 +1,209 @@
+/// The project edit and the picture request have different lifetimes. Persist
+/// the validated edit first, then schedule an inspection of that revision.
+/// The worker can finish after another edit, or be cancelled, without changing
+/// which recipe every session sees.
+namespace pe
+
+struct PendingFluid {
+    job: str
+    about: str
+}
+
+priv enum FluidDispatch {
+    Complete { result: str }
+    Launch { operation: str, request: str, about: str }
+}
+
+fn host_fluid_job(svc: engine.EngineService, op: str) -> bool {
+    (op == "fluid.build" || op == "fluid.inspect" || op == "fluid.bake") && svc.plugins.commands.contains(op)
+}
+
+fn fluid_wait_time(args: std.json.Value) -> Result<u64, engine.EngineFault> {
+    if engine.j_opt_bool(args, "background", false) { return .Ok(0u64) }
+    engine.j_opt_u64(args, "waitMs", 60000u64)
+}
+
+/// This is only a scheduling hint. The same GPU host always checks the actual
+/// run and volume data before drawing, even when the quick check succeeds.
+priv fn has_fluid_frames(svc: engine.EngineService, look: std.json.Value) -> bool needs { std.sys.Fs } {
+    let .Some(folder) = svc.folder else { return false }
+    let .Some(key) = engine.j_opt_str(look, "key") else { return false }
+    if key.len() != 24u64 { return false }
+    let bytes: [u8] = key
+    for digit in bytes {
+        if !(digit >= 48u8 && digit <= 57u8 || digit >= 97u8 && digit <= 102u8) { return false }
+    }
+    let dir = "${folder.root}/.engine/fluid/${key}"
+    if !(std.sys.Fs.exists("${dir}/gpu-run.json") catch { _ => false }) { return false }
+    let .Some(.List { items }) = look.get_view("frames") else { return false }
+    for i in 0u64..items.len() {
+        let .Some(n) = items[i].as_u64() else { return false }
+        let digits = "${n}"
+        let name = ""
+        while name.len() + digits.len() < 5u64 { name.push("0") }
+        if !(std.sys.Fs.exists("${dir}/${name}${digits}.volume") catch { _ => false }) { return false }
+    }
+    true
+}
+
+priv fn fluid_build_inspect(args: std.json.Value, revision: str) -> str {
+    let q = std.json.object()
+    q.push("revision", .Str { value: revision.clone() })
+    for field in ["id", "session", "views", "moments", "channels", "waitMs", "background"] {
+        if args.get_view(field) is .Some(v) { q.push(field.clone(), v.to_owned()) }
+    }
+    q.finish().encode()
+}
+
+priv fn fluid_reply(
+    mut svc: engine.EngineService, op: str, payload: str, about: str, result: Result<str,engine.EngineFault>,
+) -> Result<str, engine.EngineFault> {
+    let args = engine.parse_json_obj(payload)?
+    let done = match result {
+        .Ok(text) => engine.parse_json_obj(text)?
+        .Err(f) => {
+            if op != "fluid.build" { return .Err(f.clone_fault()) }
+            let failed = std.json.object()
+            failed.push("failed", engine.parse_json_obj(f.to_envelope_json("fluid.inspect"))?)
+            failed.finish()
+        }
+    }
+    let header = engine.parse_json_obj(about)?
+    let out = std.json.object()
+    if header is .Object { keys, values } {
+        for i in 0u64..keys.len() {
+            let k = keys[i]
+            if k == "look" || k == "waitMs" || k == "receipt" || done.get_view(k) is .Some(_) { continue }
+            out.push(k.clone(), values[i].clone())
+        }
+    }
+    if done is .Object { keys, values } {
+        for i in 0u64..keys.len() {
+            let k = keys[i]
+            if k != "receipt" && k != "waitMs" { out.push(k.clone(), values[i].clone()) }
+        }
+    }
+    let body = out.finish().encode()
+    if op == "fluid.inspect" && args.get_view("requestKey") is .None && args.get_view("key") is .None {
+        return .Ok(move body)
+    }
+    svc.store.commit_receipt(svc.actor, op, engine.extract_request_key(args)?, engine.request_hash(payload), body)
+}
+
+priv fn prepare_fluid_job(
+    mut svc: engine.EngineService, bundle: StockPluginBundle, op: str, payload: str,
+) -> Result<FluidDispatch, engine.EngineFault>
+needs { std.sys.Threads, ModelProgress, AuthorCache, engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let args = engine.parse_json_obj(payload)?
+    if engine.j_opt_bool(args, "dryRun", false) || engine.j_opt_bool(args, "stage", false) ||
+       (op == "fluid.inspect" && engine.j_opt_str(args, "what") == .Some("recipe")) ||
+       engine.j_opt_str(args, "session") is .None {
+        return .Ok(.Complete { result: execute_plugin_job_loop(mut svc, bundle, op, payload, "")? })
+    }
+    let _ = fluid_wait_time(args)?
+    let session = svc.store.get_session(svc.actor, engine.j_req_str(args, "session")?)?
+    if !session.active { return .Err(engine.EngineFault.new("session_closed", "Session is already closed")) }
+    session.grants = pe_plugin.GrantSet { bits: session.grants.bits & svc.allowed_grants.bits }
+    if svc.plugins.commands.get_view(op) is .Some(def) && def.grant is .Some(g) { session.require_grant(g)? }
+    if op != "fluid.inspect" || args.get_view("requestKey") is .Some(_) || args.get_view("key") is .Some(_) {
+        let key = engine.extract_request_key(args)?
+        if svc.store.check_receipt(svc.actor, op, key, engine.request_hash(payload))? is .Some(previous) {
+            return .Ok(.Complete { result: previous })
+        }
+    }
+
+    let about = execute_plugin_job_observed(mut svc, bundle, op, payload, "", source_plugin_replay, "", |_line| true, true)?
+    if op == "fluid.bake" { return .Ok(.Launch { operation: op.clone(), request: payload.clone(), about }) }
+    let details = engine.parse_json_obj(about)?
+    let rev = engine.j_req_str(details, "revision")?
+    let request = if op == "fluid.build" { fluid_build_inspect(args, rev) } else { payload.clone() }
+    if !session.grants.has(.Execute) || (details.get_view("look") is .Some(view) && has_fluid_frames(svc, view)) {
+        let shown = execute_plugin_job_loop(mut svc, bundle, "fluid.inspect", request, "")
+        return .Ok(.Complete { result: fluid_reply(mut svc, op, payload, about, shown)? })
+    }
+    .Ok(.Launch { operation: "fluid.inspect", request, about })
+}
+
+
+priv fn current_fluid_job(job: engine.JobRecord) -> Result<str, engine.EngineFault> {
+    if job.state is .Succeeded { return .Ok(match job.result_json { .Some(raw) => raw.clone(), .None => "{}" }) }
+    if job.state is .Cancelled {
+        return .Err(engine.EngineFault.new("cancelled", "The simulation was stopped."))
+    }
+    if job.state is .Failed {
+        let why = engine.parse_json_obj(job.error_json ?? "{}")?
+        return .Err(engine.EngineFault.with_detail(
+            engine.j_opt_str(why, "code") ?? "job_failed",
+            engine.j_opt_str(why, "message") ?? "background job failed",
+            engine.j_field_json(why, "detail") ?? "{}",
+        ))
+    }
+    let jb = engine.JsonOut.with_capacity(256u64)
+    jb.push_raw("{\"job\":")
+    jb.push_str(job.id)
+    jb.push_raw(",\"state\":\"running\",\"progress\":")
+    jb.push_raw(job.progress_json ?? "null")
+    jb.push_raw(",\"next\":\"job.wait returns the answer when it is done. job.cancel stops the simulation.\"}")
+    .Ok(jb.into_str())
+}
+
+fn run_direct_fluid(
+    folder: str, mut svc: engine.EngineService, mut db: Option<engine.SqliteProjectStore>,
+    home: str, bundle: StockPluginBundle, op: str, payload: str,
+) -> Result<str, engine.EngineFault>
+needs { std.sys.Threads, ModelProgress, AuthorCache, engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, pe.ffi.sqlite.SqliteRaw } {
+    let action = prepare_fluid_job(mut svc, bundle, op, payload)?
+    let answer = match action {
+        .Complete { result } => result
+        .Launch { operation, request, about } => {
+            let reply = execute_direct_cli_waitms_job_unlocked(folder, mut svc, mut db, home, operation, request)
+            fluid_reply(mut svc, op, payload, about, reply)?
+        }
+    }
+    if save_changes(db, mut svc) is .Some(f) { return .Err(f) }
+    .Ok(move answer)
+}
+
+/// The daemon must remain able to service job.cancel and unrelated requests
+/// while this caller waits. Keep the original request buffered and wake it
+/// from the event loop on job completion or at its requested deadline.
+fn run_service_fluid(
+    mut client: DaemonClient, mut svc: engine.EngineService, bundle: StockPluginBundle,
+    op: str, payload: str,
+) -> Result<str, engine.EngineFault>
+needs { std.sys.Threads, ModelProgress, AuthorCache, engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let args = engine.parse_json_obj(payload)?
+    let .Some(sid) = engine.j_opt_str(args, "session") else { return execute_plugin_job_loop(mut svc, bundle, op, payload, "") }
+    if client.fluid.take() is .Some(pending) {
+        let finished = svc.jobs.job_of_session(sid, pending.job)?
+        return fluid_reply(mut svc, op, payload, pending.about, current_fluid_job(finished))
+    }
+    if !svc.jobs.has_worker && svc.jobs.hold.ours {
+        if engine.j_opt_bool(args, "background", false) {
+            return .Err(engine.EngineFault.new("needs_service", "Nothing here works on jobs, so '${op}' with background=true would never begin. Send it to a running pe serve that works on them"))
+        }
+        return execute_plugin_job_loop(mut svc, bundle, op, payload, "")
+    }
+    let action = prepare_fluid_job(mut svc, bundle, op, payload)?
+    match action {
+        .Complete { result } => .Ok(move result)
+        .Launch { operation, request, about } => {
+            let req = engine.parse_json_obj(request)?
+            let revision = match engine.j_opt_str(req, if operation == "fluid.bake" { "base" } else { "revision" }) {
+                .Some(value) => value
+                .None => engine.j_req_str(engine.parse_json_obj(about)?, "revision")?
+            }
+            let job = match svc.jobs.enqueue(svc.actor, sid, revision, operation, request) {
+                .Ok(job) => job
+                .Err(f) => return fluid_reply(mut svc, op, payload, about, .Err(move f))
+            }
+            let answer = fluid_reply(mut svc, op, payload, about, current_fluid_job(job))?
+            let wait = std.num.min(fluid_wait_time(args)?, LONGEST_JOB_WAIT_MS)
+            if wait > 0u64 {
+                client.waiting = .Some(JobWait { job_id: job.id.clone(), until_ns: std.perf.now_ns() + wait * 1000000u64 })
+                client.fluid = .Some(PendingFluid { job: job.id.clone(), about })
+            }
+            .Ok(move answer)
+        }
+    }
+}

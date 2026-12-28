@@ -51,17 +51,21 @@ priv fn told_text(answer: str, key: str) -> str {
 }
 
 test "a queued build outlives the service that took it" {
-    provide { std.sys.Threads.Live, ModelProgress.Silent, AuthorCache.Live, engine.Errands.Folderless, std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, pe.ffi.sqlite.SqliteRaw, pe.ffi.codecs.CodecsRaw, pe_script.ScriptDlRaw } {
+    provide {
+        std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Live, pe.ffi.sqlite.SqliteRaw, pe.ffi.pipe.PipeRaw,
+        pe.ffi.codecs.CodecsRaw, pe_script.ScriptDlRaw, pe_script.LibraryScripts.Live, pe.ffi.wgpu.WgslRaw, NativeShaderCompiler, std.sys.Threads.Live, ModelProgress.Silent, AuthorCache.Live, engine.Errands.Folder(script_libraries()),
+    } {
         let root = "${SERVICE_JOBS_DIR}/queued"
         let _ = try std.sys.Fs.remove_tree(root)
         assert (try std.sys.Fs.make_dir_all(root)).is_ok()
         assert engine.write_project_dir(root, engine.Project.blank("jobs", "Jobs")) is .Ok(_)
 
         let build = "{\"session\":\"@s\",\"requestKey\":\"one\"}"
-        let first = one_service(root, "a", [("session.open", "{}"), ("build.create", build)])
+        let first = one_service(root, "a", [("session.open", "{\"project\":${json_path(root)},\"requestKey\":\"open-a\"}"), ("build.create", build)])
         assert first.len() == 2u64
         let session = told_text(first[0u64], "session")
         let id = told_text(first[1u64], "id")
+        assert !session.is_empty()
         assert id.starts_with("job_") && told_text(first[1u64], "state") == "queued"
 
         let same = "{\"session\":\"${session}\",\"requestKey\":\"one\"}"
@@ -331,4 +335,13 @@ test "ServiceJobs passes previousBuild across restarts and publishes mutating no
         if db2 is .Some(d) { close_project_database(d, mut svc2) }
         let _ = try std.sys.Fs.remove_tree(root)
     }
+}
+
+test "plugin worker reads report the requested revision without changing nested data" {
+    let body = "{\"revision\":\"import\",\"saved\":{\"revision\":\"import\"}}"
+    let changed = published_read_revision(body, "import", "committed")
+    assert changed == .Some("{\"saved\":{\"revision\":\"import\"},\"revision\":\"committed\"}")
+    assert published_read_revision(body, "other", "committed") is .None
+    assert published_read_revision(body, "import", "") is .None
+    assert published_read_revision("{}", "import", "committed") is .None
 }

@@ -1968,6 +1968,21 @@ impl pe_plugin.AuthorPlugin for FluidStudioAuthorPlugin {
     }
 }
 
+// A queued look is a read against the saved revision. Describe the actual
+// required frames so the host can show an already-computed look immediately.
+priv fn describe_fluid_frames(doc: Doc, sheets: [ViewSheet]) -> std.json.Value {
+    let frames = std.buf.new<std.json.Value>()
+    for s in sheets {
+        for shot in s.shots {
+            frames.push(std.json.Value.from_u64(shot.frame.to_u64()))
+        }
+    }
+    let out = std.json.object()
+    out.push("key", .Str { value: doc.sim_key() })
+    out.push("frames", .List { items: move frames })
+    out.finish()
+}
+
 priv fn exec_fluid_build(mut ctx: pe_plugin.AuthorCtx, args: std.json.Value) -> str fails { pe_plugin.PluginError } {
     ctx.require_grant(.Stage, OP_FLUID_BUILD)?
     let id: str = match args.get_view("id") {
@@ -2053,6 +2068,10 @@ priv fn exec_fluid_build(mut ctx: pe_plugin.AuthorCtx, args: std.json.Value) -> 
     out.push("seconds", std.json.Value.from_f64(made.doc.frames().to_f64() / made.doc.fps.to_f64()))
     out.push("params", merge_param_values(made.params, rec.params))
     if !made.logs.is_empty() { out.push("logs", json_str_list(made.logs.view_of())) }
+    if ctx.plugin_configs.get_cloned("fluid.prepare") == .Some("yes") {
+        out.push("look", describe_fluid_frames(made.doc, sheets.view_of()))
+        return out.finish().encode()
+    }
     out.push("waitMs", std.json.Value.from_u64(effective_wait_ms(args)))
 
     if dry_run || stage_only {
@@ -2115,6 +2134,14 @@ priv fn exec_fluid_inspect(mut ctx: pe_plugin.AuthorCtx, args: std.json.Value) -
         Vec.new<ViewSheet>()
     } else {
         build_view_sheets(made.doc, args) catch { f => fail fault_to_plugin_error(f) }
+    }
+    if ctx.plugin_configs.get_cloned("fluid.prepare") == .Some("yes") {
+        let about = std.json.object()
+        about.push("id", .Str { value: id })
+        about.push("revision", .Str { value: ctx.revision.clone() })
+        about.push("what", .Str { value: what })
+        about.push("look", describe_fluid_frames(made.doc, sheets.view_of()))
+        return about.finish().encode()
     }
     let (work, previews, thumbs) = match run_build_or_inspect_sheets(mut ctx, made.doc, sheets.view_of())? {
         .Ok(r) => r
@@ -2343,6 +2370,12 @@ priv fn exec_fluid_bake(mut ctx: pe_plugin.AuthorCtx, args: std.json.Value) -> s
 
     // Step 1: Simulate on real GPU host to get full run & moments (reuses cached `.engine/fluid/<simKey>/gpu-run.json`)
     let sim_key = doc.sim_key()
+    if ctx.plugin_configs.get_cloned("fluid.prepare") == .Some("yes") {
+        let about = std.json.object()
+        about.push("id", .Str { value: id })
+        about.push("asset", .Str { value: asset_id })
+        return about.finish().encode()
+    }
     let sim_order = Order { doc: doc.clone_doc(), run_dir: "", keep: Vec.new<u32>(), shots: Vec.new<Shot>(), passing: false }
     let sim_res = match execute_order_via_gpu_host(mut ctx, move sim_order, sim_key.clone())? {
         .Ok(r) => r

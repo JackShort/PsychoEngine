@@ -441,7 +441,9 @@ priv fn OpenProject.try_answer_host_envelope(
                 is_bg_req = engine.j_opt_bool(av, "background", false)
             }
         }
-        let cli_res_opt: Option<Result<str, engine.EngineFault>> = if is_bg_req {
+        let cli_res_opt: Option<Result<str, engine.EngineFault>> = if host_fluid_job(p.svc, cli_op) {
+            .Some(run_service_fluid(mut c, mut p.svc, bundle, cli_op, cli_payload))
+        } else if is_bg_req {
             .Some(enqueue_host_background_job(mut p, cli_op, cli_payload))
         } else if p.games.should_handle_op(p.svc, cli_op, cli_payload) {
             read_named_builds(cli_payload, mut p.svc)
@@ -454,7 +456,11 @@ priv fn OpenProject.try_answer_host_envelope(
         }
         let .Some(cli_res) = cli_res_opt else { return .None }
         reply = if save_changes(p.db, mut p.svc) is .Some(sf) {
+            c.fluid = .None
+            c.waiting = .None
             fault_envelope(p.svc.actor, id_json, schema, op_name, sf)
+        } else if c.waiting is .Some(_) {
+            return .Some((0u64, false))
         } else {
             match cli_res {
                 .Ok(val) => cli_envelope(p.svc.actor, id_json, schema, 0u8, .Some(val), .None)
@@ -469,7 +475,9 @@ priv fn OpenProject.try_answer_host_envelope(
             }
         }
 
-        let res_opt: Option<Result<str, engine.EngineFault>> = if is_bg_req {
+        let res_opt: Option<Result<str, engine.EngineFault>> = if host_fluid_job(p.svc, op_name) {
+            .Some(run_service_fluid(mut c, mut p.svc, bundle, op_name, args_json))
+        } else if is_bg_req {
             .Some(enqueue_host_background_job(mut p, op_name, args_json))
         } else if p.games.should_handle_op(p.svc, op_name, args_json) {
             read_named_builds(trimmed, mut p.svc)
@@ -486,7 +494,11 @@ priv fn OpenProject.try_answer_host_envelope(
         let .Some(res) = res_opt else { return .None }
 
         reply = if save_changes(p.db, mut p.svc) is .Some(sf) {
+            c.fluid = .None
+            c.waiting = .None
             fault_envelope(p.svc.actor, id_json, schema, op_name, sf)
+        } else if c.waiting is .Some(_) {
+            return .Some((0u64, false))
         } else {
             match res {
                 .Ok(r) => {
@@ -561,7 +573,7 @@ priv fn OpenProject.answer(
         }
         p.svc.live.broker_service = .Some(std.json.encode<std.json.Value>(endpoint.finish()))
     }
-    if !has_waited {
+    if !has_waited || c.fluid is .Some(_) {
         if p.try_answer_host_envelope(mut poller, mut c, mut slots, opts, actual_http_port, web_token, bundle) is .Some(done) {
             return done
         }
@@ -629,7 +641,7 @@ needs { engine.Errands, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, 
     all.open(folder, mut poller, opts, bundle)
 }
 
-priv fn OpenProjects.place_of_folder(all: OpenProjects, folder: str) -> Option<u64> {
+fn OpenProjects.place_of_folder(all: OpenProjects, folder: str) -> Option<u64> {
     for i in 0u64..all.list.len() { if all.list[i].folder == folder { return .Some(i) } }
     .None
 }
