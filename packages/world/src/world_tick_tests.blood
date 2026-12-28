@@ -443,7 +443,7 @@ impl pe.Game for ArcadeTestProgram {
     }
 }
 
-test "arcade_executes_pe_play_scripts_with_all_outputs_and_atomic_rollback" {
+priv fn arcade_bound_program_project() -> Project needs { std.test.Asserts } {
     let game = r##"{
         "schema":1,"id":"scripted-world","name":"Scripted World","scene":"main","seed":9,"tickLimit":600,"rules":"game",
         "environment":{},"terrain":{"form":"flat"},
@@ -483,6 +483,46 @@ test "arcade_executes_pe_play_scripts_with_all_outputs_and_atomic_rollback" {
     let Reading { project, issues, .. } = read_project_playable(texts)
     std.test.assert_eq("scripted playable issues", issues.len(), 0u64)
 
+    move project
+}
+
+priv struct RecordedArcadeTest {
+    inner: pe.BuiltIn<ArcadeTestProgram>
+}
+
+impl pe.Program for RecordedArcadeTest {
+    fn recording_only(_p: RecordedArcadeTest) -> bool { true }
+    fn enter(mut p: RecordedArcadeTest, move lent: pe.Lent) -> i64 { p.inner.enter(move lent) }
+    fn stopped(_p: RecordedArcadeTest) -> str { "" }
+    fn keep(mut p: RecordedArcadeTest) -> u64 { p.inner.keep() }
+    fn back(mut p: RecordedArcadeTest, kept: u64) -> bool { p.inner.back(kept) }
+    fn forget(mut p: RecordedArcadeTest, kept: u64) { p.inner.forget(kept) }
+    fn close(mut p: RecordedArcadeTest) { p.inner.close() }
+}
+
+test "Recording-only programs publish actor state and lifecycle without serializing the whole actor directory" {
+    let project = arcade_bound_program_project()
+    let .Ok((arc, _)) = opening_runtime(project, NoPlugins {}, 9u32) else { assert false; return }
+    let guest = RecordedArcadeTest { inner: pe.BuiltIn.new(ArcadeTestProgram { fail_on_tick: 0u32 }) }
+    let .Ok(module) = CompiledProgramModule.start(project, move guest, [], 9u32) else { assert false; return }
+    defer { module.close() }
+    let .Some(ai) = arc.actor_index("sled") else { assert false; return }
+    assert arc.sdk.actors[ai].bindings.len() == 1u64 && module.run.store.instances.len() == 1u64
+    arc.sdk.actors[ai].bindings[0u64].state_json = "null"
+    module.run.store.instances[0u64] = InstanceRow { version: 3u32, started: true, active: true, enabled: true }
+    let staged = arc.stage_tick(true)
+    let .Ok((root, report)) = module.run.state_and_save_for_play(mut staged) else { assert false; return }
+    assert root == "{}" && report == r#"{"state":{},"streams":{}}"#
+    let b = staged.sdk.actors[ai].bindings[0u64]
+    assert b.state_json == "{}" && b.version == 3u32 && b.started && b.active && b.enabled
+    assert staged.sdk.undo.rows.len() == 1u64
+    arc.reject_tick(mut staged)
+    assert arc.sdk.actors[ai].bindings[0u64].state_json == "null"
+    assert !arc.sdk.actors[ai].bindings[0u64].started
+}
+
+test "arcade_executes_pe_play_scripts_with_all_outputs_and_atomic_rollback" {
+    let project = arcade_bound_program_project()
     // Verify `npc_json`, `sdk_json`, `Policy`, and `Spot` were preserved cleanly!
     let .Some(play) = project.game.play else { assert false; return }
     assert play.npc_json is .Some(_) && play.sdk_json is .Some(_)

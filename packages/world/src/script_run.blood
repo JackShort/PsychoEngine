@@ -865,7 +865,7 @@ pub fn ScriptRun.save_for_play<P: pe.Program>(mut r: ScriptRun<P>, mut game: Arc
 /// Timer, message and sequence callbacks all run before this point. A step
 /// may mutate the state in place or replace it completely.
 pub fn ScriptRun.state_and_save_for_play<P: pe.Program>(mut r: ScriptRun<P>, mut game: Arcade) -> Result<(str, str), str> {
-    let (text, root, states) = r.collect_save()?
+    let (text, root, states) = r.collect_save(true)?
     let data = r.plan.config.components
     if data.is_empty() && r.plan.bindings.is_empty() { return .Ok((move root, move text)) }
     for actor in r.plan.order {
@@ -888,9 +888,17 @@ pub fn ScriptRun.state_and_save_for_play<P: pe.Program>(mut r: ScriptRun<P>, mut
             let key = r.plan.bindings[b].key
             for bi in 0u64..game.sdk.actors[ai].bindings.len() {
                 if game.sdk.actors[ai].bindings[bi].name != key { continue }
-                if game.sdk.actors[ai].bindings[bi].state_json != states[b].0 {
+                let row = r.store.instances[b]
+                let binding = game.sdk.actors[ai].bindings[bi]
+                let changed = binding.state_json != states[b].0
+                if changed || binding.version != row.version || binding.enabled != row.enabled ||
+                    binding.started != row.started || binding.active != row.active {
                     game.sdk.editing_actor(ai)
-                    game.sdk.actors[ai].bindings[bi].state_json = states[b].0.clone()
+                    if changed { game.sdk.actors[ai].bindings[bi].state_json = states[b].0.clone() }
+                    game.sdk.actors[ai].bindings[bi].version = row.version
+                    game.sdk.actors[ai].bindings[bi].enabled = row.enabled
+                    game.sdk.actors[ai].bindings[bi].started = row.started
+                    game.sdk.actors[ai].bindings[bi].active = row.active
                 }
                 break
             }
@@ -901,7 +909,7 @@ pub fn ScriptRun.state_and_save_for_play<P: pe.Program>(mut r: ScriptRun<P>, mut
 
 fn world_state_prefix() -> str { "{\"state\":" }
 
-priv fn ScriptRun.collect_save<P: pe.Program>(mut r: ScriptRun<P>) -> Result<(str, str, Vec<(str, str)>), str> {
+priv fn ScriptRun.collect_save<P: pe.Program>(mut r: ScriptRun<P>, publish: bool = false) -> Result<(str, str, Vec<(str, str)>), str> {
     let world = match r.state_of(OWNER_WORLD) {
         .Ok(t) => move t
         .Err(e) => { return .Err(move e) }
@@ -909,15 +917,13 @@ priv fn ScriptRun.collect_save<P: pe.Program>(mut r: ScriptRun<P>) -> Result<(st
     if !r.plan.limits.is_unconstrained() {
         check_state_size("state", world.0, 64u64 * r.plan.limits.vm_scale().to_u64())?
     }
-    // A linked game's durable save is its input recording. Avoid encoding
-    // the actor directory, components and generations on every frame.
-    if r.program.recording_only() {
-        let (root, streams) = move world
-        let report = "{\"state\":${root},\"streams\":${streams}}"
-        return .Ok((move report, move root, []))
-    }
-    let states: Vec<(str, str)> = []
-    for b in 0u32..r.plan.bindings.len().to_u32() {
+    // A linked game restores from inputs, but the live inspector still
+    // needs the guest state of every bound owner. Keep the binding indexes
+    // aligned even for inactive pooled owners.
+    let recorded = r.program.recording_only()
+    let count = if recorded && !publish { 0u32 } else { r.plan.bindings.len().to_u32() }
+    let states = Vec.with_capacity<(str, str)>(count.to_u64())
+    for b in 0u32..count {
         if !r.store.live[r.plan.bindings[b.to_u64()].actor.to_u64()] {
             states.push(("null", "{}"))
             continue
@@ -926,6 +932,11 @@ priv fn ScriptRun.collect_save<P: pe.Program>(mut r: ScriptRun<P>) -> Result<(st
             .Ok(t) => states.push(move t)
             .Err(e) => { return .Err(move e) }
         }
+    }
+    if recorded {
+        let (root, streams) = move world
+        let report = "{\"state\":${root},\"streams\":${streams}}"
+        return .Ok((move report, move root, move states))
     }
     let out = std.bytes.Bytes.new()
     out.push_str(world_state_prefix())
