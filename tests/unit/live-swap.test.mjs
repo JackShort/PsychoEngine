@@ -11,10 +11,10 @@ const describe=files=>Object.fromEntries(Object.entries(files).map(([name,text])
 const origin='https://game.test/'
 
 /** The worker of a game as far as a swap touches it, and a host that serves the files of builds. */
-function page(first){
+function page(first,heldFoundation){
   const log=[],served=new Map(),fetched=[],gates=new Map()
   const scope={
-    self:{location:{origin:origin.slice(0,-1)}},log,
+    self:{location:{origin:origin.slice(0,-1)}},log,heldFoundation,
     fetch:async url=>{
       const {href}=new URL(url)
       await gates.get(href)
@@ -29,7 +29,7 @@ function page(first){
   const game=Function(...Object.keys(scope),`
     let asset=async name=>'first '+name
     let suspended=false,loadGeneration=1,levelPrefix='',mustRefresh=false,skyMap=null
-    let source={world:0},scenery=JSON.parse(first['scenery.json']),base='foundation of first',coarseMaterials=null
+    let source={world:0},scenery=JSON.parse(first['scenery.json']),base,coarseMaterials=null
     let work=Promise.resolve()
     const held=new Set([0,3]),failed=new Set(),complete=[]
     const text=bytes=>new TextDecoder().decode(bytes)
@@ -39,6 +39,7 @@ function page(first){
       replaceScene:async(g,tick,meta,foundation)=>{log.push('replaced with '+(typeof foundation==='string'?foundation:text(foundation)));return JSON.stringify({modelGeneration:3})},
     }
     const globalThis={};(${installModelHooks})()
+    base=heldFoundation??'foundation of first'
     return {swap:globalThis.__replaceScene,asset:name=>asset(name),at:()=>({source,held:[...held],loadGeneration,mustRefresh}),enter:prefix=>levelPrefix=prefix}
   `)(...Object.values(scope))
   const build=(name,files,changed={})=>{
@@ -135,4 +136,57 @@ test('a large sealed HUD reaches the worker intact, and only once complete',asyn
   await truncate(path,128*1024*1024+1)
   await assert.rejects(swapInterface(worker,{path,digest}),/exceeds 128 MiB/)
   assert.equal(allocations,2)
+})
+
+test('a split foundation keeps verified parts, loads new slices once and drops retired parts',async()=>{
+  const source=(id,base,blocks)=>{
+    const files={'world.json':JSON.stringify({world:id}),'scenery/foundation.mesh':base}
+    const parts=Object.entries(blocks).map(([key,text])=>{
+      const name='foundation-'+key.repeat(32)
+      files['scenery/'+name+'.mesh']=text
+      return {name,bytes:Buffer.byteLength(text)}
+    })
+    files['scenery.json']=JSON.stringify({pages:[{bytes:Buffer.byteLength(base),parts}]})
+    return files
+  }
+  const first=source(0,'a',{a:'kept',b:'retire'})
+  const held=new TextEncoder().encode('akeptretire')
+  const p=page(first,held)
+  const second=source(1,'bc',{a:'kept',c:'new'})
+  const part=key=>'scenery/foundation-'+key.repeat(32)+'.mesh'
+  await p.swap(p.build('second',second,{[part('a')]:'should not be read'}))
+  assert.deepEqual(p.log,['game a>b','replaced with bckeptnew'])
+  assert.deepEqual(p.fetched.sort(),['second/world.json','second/scenery.json',
+    'second/scenery/foundation.mesh','second/'+part('c')].sort())
+  assert.equal(new TextDecoder().decode(held),'akeptretire')
+  const third=source(2,'def',{c:'new',d:'added'})
+  await assert.rejects(p.swap(p.build('third',third,{[part('d')]:'wrong'})),/checksum mismatch/)
+  assert.equal(p.log.length,2)
+  assert.equal(p.at().source.world,1)
+  await p.swap(p.build('third',third))
+  assert.equal(p.log.at(-1),'replaced with defnewadded')
+  assert.equal(p.fetched.includes('third/'+part('c')),false)
+
+  // A path alone is not a verification. If the manifest changes a digest
+  // at an existing name, a held slice cannot satisfy that entry.
+  const fourth=source(3,'gh',{c:'old',d:'added'})
+  await assert.rejects(p.swap(p.build('fourth',fourth,{[part('c')]:'bad'})),/checksum mismatch/)
+  assert.equal(p.at().source.world,2)
+  await p.swap(p.build('fourth',fourth))
+  assert.equal(p.log.at(-1),'replaced with gholdadded')
+
+  // Equal digest with the wrong declared length cannot reuse the old
+  // allocation or take the fast rearrangement path.
+  const badSize=p.build('fifth',fourth)
+  badSize.files[part('d')].bytes++
+  await assert.rejects(p.swap(badSize),/checksum mismatch/)
+  assert.equal(p.at().source.world,3)
+  const truncated=page(first,held.subarray(0,4))
+  await truncated.swap(truncated.build('second',second))
+  assert.equal(truncated.log.at(-1),'replaced with bckeptnew')
+  assert(truncated.fetched.includes('second/'+part('a')))
+  const away=page(first,held)
+  away.enter('levels/other/')
+  await away.swap(away.build('second',second))
+  assert(away.fetched.includes('second/'+part('a')))
 })

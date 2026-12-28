@@ -150,19 +150,38 @@ export function installModelHooks(){
     if(bytes.byteLength!==file.bytes||hash!==file.sha256)throw Error('Replacement checksum mismatch '+name)
     return new Uint8Array(bytes)
   }
+  const same=(a,b)=>!!a&&!!b&&a.bytes===b.bytes&&a.sha256===b.sha256
+  const parts=files=>Object.keys(files).filter(name=>name.startsWith('scenery/foundation-')).sort()
+  // Match the order in web/levels.mjs. Remember the seal of the actual
+  // allocation, which can outlive its build across material and level swaps.
+  const foundations=new WeakMap()
+  const initial=()=>typeof levelPrefix==='undefined'||!levelPrefix
+  // The hooks are installed before the game finishes loading.
+  const rememberInitial=()=>{
+    if(!active&&initial()&&base instanceof Uint8Array)foundations.set(base,manifest.files)
+  }
   const readBase=async candidate=>{
-    const names=Object.keys(candidate.files).filter(name=>name.startsWith('scenery/foundation-')).sort()
-    // Each large model has a file named by its contents. The game holds those that did not change.
-    const [first]=scenery?.pages??[],have=new Map(),old=base
-    let at=first?.bytes,end=0
-    for(const {name,bytes} of first?.parts??[]){have.set('scenery/'+name+'.mesh',old.subarray(at,at+bytes));at+=bytes}
-    if(!names.length)return read(candidate,'scenery/foundation.mesh')
-    names.unshift('scenery/foundation.mesh')
+    const names=parts(candidate.files),head='scenery/foundation.mesh'
+    if(!names.length)return read(candidate,head)
+    rememberInitial()
+    const old=base,files=initial()&&foundations.get(old),have=new Map()
+    if(files?.[head]){
+      let at=files[head].bytes
+      for(const name of parts(files)){
+        const file=files[name]
+        if(same(file,candidate.files[name]))have.set(name,old.subarray(at,at+file.bytes))
+        at+=file.bytes
+      }
+      if(at!==old.byteLength)have.clear()
+    }
+    let end=0
+    names.unshift(head)
     const out=new Uint8Array(names.reduce((sum,name)=>sum+candidate.files[name].bytes,0))
     await Promise.all(names.map(async name=>{
       const place=out.subarray(end,end+=candidate.files[name].bytes)
       place.set(have.get(name)??await read(candidate,name))
     }))
+    foundations.set(out,candidate.files)
     return out
   }
   asset=async function(name,module=false,signal){
@@ -178,9 +197,9 @@ export function installModelHooks(){
   /** Whether the game has loaded all of this but the world. Each of its files was checked then. */
   const loaded=candidate=>{
     // In another level it has loaded the files of that one.
-    if(typeof levelPrefix!=='undefined'&&levelPrefix)return false
+    if(!initial())return false
     const files=active?.files??manifest.files
-    return Object.entries(candidate.files).every(([name,file])=>name==='world.json'||files[name]?.sha256===file.sha256)
+    return Object.entries(candidate.files).every(([name,file])=>name==='world.json'||same(files[name],file))
   }
   // Pages cached or refused under the old build may share a name with the
   // new build's pages: a slot number can be reused for another material.
@@ -328,6 +347,7 @@ export function installModelHooks(){
       const answer=JSON.parse(await renderer.replaceMaterials(g,tick,description,maps??new Uint8Array()))
       ++loadGeneration
       forgetPages()
+      rememberInitial()
       active={...candidate,modelBuild:candidate.materialBuild,modelRevision:candidate.materialRevision}
       generations.set(answer.modelGeneration,{modelBuild:candidate.materialBuild,modelRevision:candidate.materialRevision})
       if(generations.size>32)generations.delete(generations.keys().next().value)
