@@ -39,13 +39,13 @@ def render(book, root=ROOT):
         web_target["ffiPackages"] == 0
         and web_target["rustCrates"] == 0
         and web_target["wasmBindgen"] is False
-        and web_target["vendoredPackages"] == ["abi", "gpu"],
+        and web_target["vendoredPackages"] == ["abi", "brotli", "gpu"],
         "browser player must be 100% pure Venom (zero Rust crates, zero C FFI, zero wasm-bindgen)",
     )
 
     web_vendored = [p for p in data["vendoredPackages"] if "web" in p["uses"]]
     require(
-        {p["name"] for p in web_vendored} == {"abi", "gpu"},
+        {p["name"] for p in web_vendored} == {"abi", "brotli", "gpu"},
         "unexpected browser vendored package set",
     )
     web_stdlib = [a for a in data["stdlibAttributions"] if "web" in a["uses"]]
@@ -66,7 +66,7 @@ def render(book, root=ROOT):
         "  - 0 native C/C++ libraries, 0 ffi/* packages, 0 host imports",
         f"  - Workspace digest (SHA-256): {data['workspaceSha256']}",
         f"  - Compiled packages: {web_target['totalPackages']} ({web_target['corePackages']} core, "
-        f"{web_target['pluginCount']} runtime plugins, vendored pkg/{{abi,gpu}})",
+        f"{web_target['pluginCount']} runtime plugins, vendored pkg/{{abi,brotli,gpu}})",
         "",
         "Game content, third-party plugins, and imported assets keep their own terms.",
         "First-party engine core, 15 runtime plugins, and web/*.mjs host modules use the MIT license below.",

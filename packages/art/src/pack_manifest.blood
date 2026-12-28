@@ -5,6 +5,35 @@
 /// Port of `crates/desktop/src/bundle.rs`.
 namespace art
 
+/// A standalone .br stream is a second, separately pinned file. The
+/// compressed bytes are checked before any decompression is attempted.
+@derive(Copy)
+pub struct PackTransfer {
+    bytes: u64
+    digest: Option<[u8; 32]>
+    pub only: bool
+    direct: bool
+}
+
+pub fn PackTransfer.of(bytes: u64, sha256: str, only: bool, direct: bool) -> PackTransfer {
+    PackTransfer { bytes, digest: digest_of(sha256), only, direct }
+}
+
+pub fn PackTransfer.unpack(
+    t: PackTransfer, name: str, raw: [u8], expected: u64,
+) -> Result<Vec<u8>, str> {
+    if !t.direct { return .Err("Unsupported compressed file • ${name}") }
+    if expected == 0u64 || expected > 4294967296u64 { return .Err("Invalid transfer • ${name}") }
+    if raw.len() != t.bytes { return .Err("Incomplete file • ${name}.br") }
+    if t.digest is .None || t.digest != .Some(pe_codec.sha256_bytes(raw)) {
+        return .Err("Content has changed • ${name}.br")
+    }
+    let .Some(data) = pe_codec.transfer_bytes(raw, expected, 4294967296u64) else {
+        return .Err("Invalid transfer • ${name}")
+    }
+    .Ok(move data)
+}
+
 /// What the list says about a file.
 @derive(Copy)
 pub struct PackPin {
@@ -14,8 +43,10 @@ pub struct PackPin {
     sound: bool
     /// It lies in the folder that several previews share
     shared: bool
-    /// There is only a compressed copy of it
-    only_packed: bool
+    /// One-based index so a plain entry carries no extra digest.
+    transfer: u32 = 0u32
+    /// Only a remapped delivery path requires an extra owned name.
+    location: u32 = 0u32
     /// It lies in memory, so nothing can have changed it
     held: bool = false
 }
@@ -28,6 +59,8 @@ pub struct PackManifest {
     /// In the order of their bytes
     names: Vec<str>
     pins: Vec<PackPin>
+    transfers: Vec<PackTransfer> = []
+    locations: Vec<str> = []
     /// The files that lie in memory, by their names
     held: pe_codec.SortedMap<Vec<u8>> = pe_codec.SortedMap.new<Vec<u8>>()
 }
@@ -36,6 +69,7 @@ pub struct PackManifest {
 struct PackSource {
     path: str
     held: Option<Vec<u8>>
+    transfer: Option<PackTransfer> = .None
 }
 
 /// The list of files in memory.
@@ -43,7 +77,7 @@ pub fn PackManifest.of_files(move files: pe_codec.SortedMap<Vec<u8>>) -> PackMan
     let (names, pins) = (files.keys_cloned(), Vec.with_capacity<PackPin>(files.len()))
     for i in 0u64..files.len() {
         let bytes = match files.val_at_view(i) { .Some(b) => b.len(), .None => 0u64 }
-        pins.push(PackPin { bytes, sha256: [0u8; 32], sound: false, shared: false, only_packed: false, held: true })
+        pins.push(PackPin { bytes, sha256: [0u8; 32], sound: false, shared: false, held: true })
     }
     PackManifest { root: "", pages: .None, build: "", names, pins, held: move files }
 }
@@ -53,10 +87,12 @@ priv struct PackedRow {
     bytes: Option<u64> = .None
     sha256: Option<str> = .None
     only: u64 = 0u64
+    direct: u64 = 0u64
 }
 
 @derive(std.Json)
 priv struct PinRow {
+    path: Option<str> = .None
     bytes: Option<u64> = .None
     sha256: Option<str> = .None
     shared: bool = false
@@ -108,15 +144,26 @@ priv fn digest_of(hex: str) -> Option<[u8; 32]> {
     .Some(out)
 }
 
-priv fn pin_of(text: [u8], m: JsonMember, shares: bool) -> Option<PackPin> {
+priv struct ParsedPin { pin: PackPin, transfer: Option<PackTransfer>, path: Option<str> }
+
+priv fn pin_of(text: [u8], m: JsonMember, shares: bool) -> Option<ParsedPin> {
     let at = m.value.from
     let row: PinRow = try { std.Json.from_json_at(text, mut at, 1u64)? } catch { std.json.Bad { .. } => return .None }
     let .Some(bytes) = row.bytes else { return .None }
     let .Some(hex) = row.sha256 else { return .None }
     if at != m.value.to || hex.len() != 64u64 || !is_plain_name(m.name) { return .None }
     let digest = digest_of(hex)
-    let only = match row.brotli { .Some(b) => b.only == 1u64 && b.bytes is .Some(_) && b.sha256 is .Some(_), .None => false }
-    .Some(PackPin { bytes, sha256: digest ?? [0u8; 32], sound: digest is .Some(_), shared: shares && row.shared, only_packed: only })
+    let transfer: Option<PackTransfer> = .None
+    if row.brotli is .Some(b) && b.bytes is .Some(size) && b.sha256 is .Some(hash) && (b.direct == 1u64 || b.only == 1u64) {
+        transfer = .Some(PackTransfer.of(size, hash, b.only == 1u64, b.direct == 1u64))
+    }
+    let pin = PackPin { bytes, sha256: digest ?? [0u8; 32], sound: digest is .Some(_), shared: shares && row.shared }
+    let path: Option<str> = .None
+    if move row.path is .Some(rel) {
+        if !is_plain_name(rel) { return .None }
+        if rel != m.name { path = .Some(move rel) }
+    }
+    .Some(ParsedPin { pin, transfer, path: move path })
 }
 
 /// Reads the text of `manifest.json`, which lies in `folder` beside the files.
@@ -166,9 +213,13 @@ priv fn pack_manifest_of(folder: str, text: [u8]) -> PackManifest fails { ArtErr
 
     let list = outline.entries(text, span.from)?
     let n = list.len()
-    let found: Vec<Option<PackPin>> = Vec.filled<Option<PackPin>>(n, .None)
+    let found: Vec<Option<ParsedPin>> = [.None for _ in 0u64..n]
+    let locations = Vec.new<str>()
+    let prefix = "app-${made}/"
+    let nested = folder.ends_with("/app-${made}") || folder.ends_with("\\app-${made}") || folder == "app-${made}"
+    let transfers = Vec.new<PackTransfer>()
     let list_v = list.view_of()
-    std.sync.SimPool.par_chunks_mut<Option<PackPin>>(mut found.items.slice_mut(0u64, n), 1024u64, |i: u64, mut some: [Option<PackPin>]| {
+    std.sync.SimPool.par_chunks_mut<Option<ParsedPin>>(mut found.items.slice_mut(0u64, n), 1024u64, |i: u64, mut some: [Option<ParsedPin>]| {
         for k in 0u64..some.len() { some[k] = pin_of(text, list_v[i * 1024u64 + k], kind == 2u64) }
     })
     let names = Vec.with_capacity<str>(n)
@@ -176,7 +227,20 @@ priv fn pack_manifest_of(folder: str, text: [u8]) -> PackManifest fails { ArtErr
     let sorted = true
     for m in move list {
         let JsonMember { name, .. } = move m
-        let .Some(pin) = found[names.len()] else { fail .InvalidData("Invalid manifest entry • ${name}") }
+        let .Some(parsed) = std.mem.replace(mut found[names.len()], Option<ParsedPin>.None) else { fail .InvalidData("Invalid manifest entry • ${name}") }
+        let pin = parsed.pin
+        if parsed.transfer is .Some(transfer) {
+            transfers.push(transfer)
+            pin.transfer = transfers.len().to_u32()
+        }
+        // Web exports have the same manifest at the outer root and
+        // inside app-<build>. Resolve its prefix exactly once.
+        if move parsed.path is .Some(path) {
+            if !nested || !path.starts_with(prefix) || path[prefix.len()..path.len()] != name {
+                locations.push(move path)
+                pin.location = locations.len().to_u32()
+            }
+        }
         if names.len() > 0u64 && names[names.len() - 1u64] >= name { sorted = false }
         names.push(move name)
         pins.push(pin)
@@ -196,7 +260,7 @@ priv fn pack_manifest_of(folder: str, text: [u8]) -> PackManifest fails { ArtErr
         names = move own
         pins = move sizes
     }
-    PackManifest { root: folder.clone(), pages, build: made, names, pins }
+    PackManifest { root: folder.clone(), pages, build: made, names, pins, transfers: move transfers, locations: move locations }
 }
 
 pub fn PackManifest.len(m: PackManifest) -> u64 { m.names.len() }
@@ -221,12 +285,14 @@ priv fn pack_path(m: PackManifest, name: str, pin: PackPin) -> str {
         while from > 0u64 && b[from - 1u64] != '/' { from -= 1u64 }
         return joined(pages, std.text.from_utf8_lossy(b[from..b.len()]))
     }
+    if pin.location != 0u32 { return joined(m.root, m.locations[pin.location.to_u64() - 1u64]) }
     joined(m.root, name)
 }
 
 fn PackManifest.source(m: PackManifest, name: str, pin: PackPin) -> PackSource {
     if pin.held { return PackSource { path: "", held: m.held.get_cloned(name) } }
-    PackSource { path: pack_path(m, name, pin), held: .None }
+    let transfer: Option<PackTransfer> = if pin.transfer == 0u32 { .None } else { .Some(m.transfers[pin.transfer.to_u64() - 1u64]) }
+    PackSource { path: pack_path(m, name, pin), held: .None, transfer }
 }
 
 /// Whether these are the bytes that the list means. If not, says why.

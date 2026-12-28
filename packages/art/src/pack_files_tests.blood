@@ -132,3 +132,74 @@ test "a withdrawn wish has no answer" {
         PackFiles.close(move p)
     }
 }
+
+priv fn pack_test_refusal(m: PackManifest, name: str) -> str needs { std.sys.Fs } {
+    try { let _ = m.load(name)?; "" } catch { e => pack_said(e) }
+}
+
+test "standalone sidecars check both pins, plain fallback and the expansion ceiling before reading" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/transfer")?
+        let seal = pe_codec.sha256("abc")
+        let wire: [u8] = [11, 1, 128, 97, 98, 99, 3]
+        let br = pe_codec.sha256(wire)
+        let entry = |size: u64, plain: str, stream: str, only: u32, direct: u32| -> str {
+            "{\"bytes\":${size},\"sha256\":\"${plain}\",\"brotli\":{\"bytes\":7,\"sha256\":\"${stream}\",\"only\":${only},\"direct\":${direct}}}"
+        }
+        let text = "{\"schema\":1,\"build\":\"b\",\"files\":{"
+        for (name, row) in [
+            ("wrong", entry(3u64, seal, seal, 1u32, 1u32)),
+            ("edited", entry(3u64, br, br, 1u32, 1u32)),
+            ("fallback", entry(3u64, seal, br, 0u32, 1u32)),
+            ("zero", entry(0u64, seal, br, 1u32, 1u32)),
+            ("huge", entry(4294967297u64, seal, br, 1u32, 1u32)),
+            ("wire", entry(3u64, seal, br, 1u32, 0u32)),
+            ("only", entry(3u64, seal, br, 1u32, 1u32)),
+        ] {
+            text.push("\"${name}\":${row},")
+            std.sys.Fs.write("/transfer/${name}.br", wire.to_vec())?
+        }
+        text.push("\"plain\":{\"bytes\":3,\"sha256\":\"${seal}\"}}}")
+        std.sys.Fs.write("/transfer/only", std.bytes.of_str("bad"))?
+        let m = PackManifest.read("/transfer", text)?
+        assert m.load("only")? == std.bytes.of_str("abc")
+        assert m.load("fallback")? == std.bytes.of_str("abc")
+        std.sys.Fs.write("/transfer/fallback", std.bytes.of_str("bad"))?
+        assert pack_test_refusal(m, "fallback") == "Content has changed • fallback"
+        assert pack_test_refusal(m, "wrong") == "Content has changed • wrong.br"
+        assert pack_test_refusal(m, "edited") == "Content has changed • edited"
+        assert pack_test_refusal(m, "huge") == "Invalid transfer • huge"
+        assert pack_test_refusal(m, "zero") == "Invalid transfer • zero"
+        assert pack_test_refusal(m, "wire") == "Unsupported compressed file • wire"
+        let p = PackFiles.new(move m)
+        let reader = p.reader(.Tiles)
+        let ticket = p.ask(.Tiles, "only", .Raw)
+        assert reader.step()
+        let got = Vec.new<PackArrival>()
+        assert p.take(.Tiles, 1u64, mut got) == 1u64
+        assert got[0].ticket == ticket && got[0].bytes == .Ok(std.bytes.of_str("abc"))
+        PackReader.close(move reader)
+        PackFiles.close(move p)
+    }
+}
+
+test "standalone sidecars accept the same export manifest at the app and root paths" {
+    provide { std.sys.MemFs } {
+        let wire: [u8] = [11, 1, 128, 97, 98, 99, 3]
+        let hash = pe_codec.sha256("abc")
+        let stream = pe_codec.sha256(wire)
+        let row = |path: str| -> str {
+            "{\"schema\":1,\"build\":\"42\",\"files\":{\"page.mesh\":{\"bytes\":3,\"path\":\"${path}\",\"sha256\":\"${hash}\",\"brotli\":{\"direct\":1,\"only\":1,\"bytes\":7,\"sha256\":\"${stream}\"}}}}"
+        }
+        std.sys.Fs.make_dir_all("/www/app-42")?
+        std.sys.Fs.write("/www/app-42/page.mesh.br", wire.to_vec())?
+        for root in ["/www", "/www/app-42"] {
+            let index = PackManifest.read(root, row("app-42/page.mesh"))?
+            assert index.load("page.mesh")? == std.bytes.of_str("abc")
+        }
+        assert refusal("/www", row("../page.mesh")) == "Invalid manifest entry • page.mesh"
+        std.sys.Fs.write("/www/app-42/page.mesh.br", std.bytes.of_str("damaged"))?
+        let index = PackManifest.read("/www", row("app-42/page.mesh"))?
+        assert pack_test_refusal(index, "page.mesh") == "Content has changed • page.mesh.br"
+    }
+}

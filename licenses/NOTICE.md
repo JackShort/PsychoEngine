@@ -8,10 +8,10 @@ Node.js, Playwright Core, and Chromium are provisioned separately. Demo games, e
 
 ## Architecture Summary
 
-- **Venom Workspace (`workspace.blood`):** 67 packages (zero `wasm-bindgen`). Apple Silicon uses Dawn with Metal. Linux and Windows use wgpu.
-- **Browser WebGPU Player (`player-web`, `wasm32-unknown-unknown`):** 35 packages (16 core, 16 runtime plugins, vendored `pkg/{abi,gpu}`), `0` C-FFI packages, `0` Rust crates, `0` host imports. See [web/THIRD-PARTY-NOTICES.txt](web/THIRD-PARTY-NOTICES.txt).
-- **Desktop Player (`player-desktop`):** 45 packages (19 core, 17 runtime plugins, vendored `pkg/*`, 5 isolated `ffi/*` shims). See [native/NATIVE-THIRD-PARTY-NOTICES.txt](native/NATIVE-THIRD-PARTY-NOTICES.txt).
-- **Native CLI & MCP Daemon (`pe`):** 52 packages (21 core, 22 plugins, vendored `pkg/{abi,gpu}`, 5 isolated `ffi/*` shims + `pe-script` dynamic loader).
+- **Venom Workspace (`workspace.blood`):** 68 packages (zero `wasm-bindgen`). Apple Silicon uses Dawn with Metal. Linux and Windows use wgpu.
+- **Browser WebGPU Player (`player-web`, `wasm32-unknown-unknown`):** 36 packages (16 core, 16 runtime plugins, vendored `pkg/{abi,brotli,gpu}`), `0` C-FFI packages, `0` Rust crates, `0` host imports. See [web/THIRD-PARTY-NOTICES.txt](web/THIRD-PARTY-NOTICES.txt).
+- **Desktop Player (`player-desktop`):** 46 packages (19 core, 17 runtime plugins, vendored `pkg/*`, 5 isolated `ffi/*` shims). See [native/NATIVE-THIRD-PARTY-NOTICES.txt](native/NATIVE-THIRD-PARTY-NOTICES.txt).
+- **Native CLI & MCP Daemon (`pe`):** 53 packages (21 core, 22 plugins, vendored `pkg/{abi,brotli,gpu}`, 5 isolated `ffi/*` shims + `pe-script` dynamic loader).
 - **Complete Combined Notice:** [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt).
 
 ## Review Status
@@ -26,6 +26,7 @@ For Windows releases shipping `dxcompiler.dll`, also verify Microsoft's shader c
 | Vendored Package (`pkg/*`) | Uses | Declared License | Notices |
 |---|---|---|---|
 | [`abi`](https://github.com/anomalyco/blood/tree/main/pkg/abi) | native, desktop, web | MIT | [LICENSE](venom/LICENSE) |
+| [`brotli`](https://github.com/anomalyco/blood/tree/main/pkg/brotli) | native, desktop, web | MIT | [LICENSE](venom/LICENSE) |
 | [`gpu`](https://github.com/anomalyco/blood/tree/main/pkg/gpu) | native, desktop, web | MIT | [LICENSE](venom/LICENSE) |
 | [`objc`](https://github.com/anomalyco/blood/tree/main/pkg/objc) | desktop | MIT | [LICENSE](venom/LICENSE) |
 | [`regex`](https://github.com/anomalyco/blood/tree/main/pkg/regex) | workspace-test | MIT AND Unicode-3.0 | [LICENSE](venom/LICENSE) · [UNICODE-LICENSE.txt](venom/UNICODE-LICENSE.txt) |

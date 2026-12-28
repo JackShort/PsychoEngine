@@ -363,7 +363,7 @@ def inspect_workspace(root=ROOT):
                 "player-web must link zero C sources, libraries, or frameworks: " + name,
             )
     web_vendored = sorted(n for n in closures["web"] if manifests[n]["category"] == "pkg")
-    require(web_vendored == ["abi", "gpu"], "player-web vendored pkg/* mismatch: " + ", ".join(web_vendored))
+    require(web_vendored == ["abi", "brotli", "gpu"], "player-web vendored pkg/* mismatch: " + ", ".join(web_vendored))
 
     for pkg in manifests.values():
         cat = pkg["category"]
@@ -749,9 +749,9 @@ def render_notice_markdown(data):
         "## Architecture Summary",
         "",
         f"- **Venom Workspace (`workspace.blood`):** {data['workspace']['totalPackages']} packages (zero `wasm-bindgen`). Apple Silicon uses Dawn with Metal. Linux and Windows use wgpu.",
-        f"- **Browser WebGPU Player (`player-web`, `{WEB}`):** {web_t['totalPackages']} packages ({web_t['corePackages']} core, {web_t['pluginCount']} runtime plugins, vendored `pkg/{{abi,gpu}}`), `0` C-FFI packages, `0` Rust crates, `0` host imports. See [web/THIRD-PARTY-NOTICES.txt](web/THIRD-PARTY-NOTICES.txt).",
+        f"- **Browser WebGPU Player (`player-web`, `{WEB}`):** {web_t['totalPackages']} packages ({web_t['corePackages']} core, {web_t['pluginCount']} runtime plugins, vendored `pkg/{{abi,brotli,gpu}}`), `0` C-FFI packages, `0` Rust crates, `0` host imports. See [web/THIRD-PARTY-NOTICES.txt](web/THIRD-PARTY-NOTICES.txt).",
         f"- **Desktop Player (`player-desktop`):** {desk_t['totalPackages']} packages ({desk_t['corePackages']} core, {desk_t['pluginCount']} runtime plugins, vendored `pkg/*`, {desk_t['ffiPackages']} isolated `ffi/*` shims). See [native/NATIVE-THIRD-PARTY-NOTICES.txt](native/NATIVE-THIRD-PARTY-NOTICES.txt).",
-        f"- **Native CLI & MCP Daemon (`pe`):** {pe_t['totalPackages']} packages ({pe_t['corePackages']} core, {pe_t['pluginCount']} plugins, vendored `pkg/{{abi,gpu}}`, {pe_t['ffiPackages']} isolated `ffi/*` shims + `pe-script` dynamic loader).",
+        f"- **Native CLI & MCP Daemon (`pe`):** {pe_t['totalPackages']} packages ({pe_t['corePackages']} core, {pe_t['pluginCount']} plugins, vendored `pkg/{{abi,brotli,gpu}}`, {pe_t['ffiPackages']} isolated `ffi/*` shims + `pe-script` dynamic loader).",
         "- **Complete Combined Notice:** [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt).",
         "",
         "## Review Status",

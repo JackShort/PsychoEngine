@@ -118,9 +118,19 @@ pub fn material_tiles_file(prefix: str, slot: u32, level: u32, x: u32, y: u32) -
 
 /// The bytes of a file as they are.
 priv fn pack_fetch(name: str, move source: PackSource, pin: PackPin) -> Result<Vec<u8>, str> needs { std.sys.Fs } {
-    let PackSource { path, held } = move source
+    let PackSource { path, held, transfer } = move source
     if move held is .Some(data) { return .Ok(data) }
-    if pin.only_packed { return .Err("Unsupported compressed file • ${name}") }
+    if transfer is .Some(t) {
+        // A broken plain file must be reported. Only absence can select
+        // the alternate representation when both were advertised.
+        if t.only || t.direct && !(std.sys.Fs.exists(path) catch { _ => true }) {
+            if !t.direct { return .Err("Unsupported compressed file • ${name}") }
+            let raw = try { std.sys.Fs.read("${path}.br")? } catch {
+                std.sys.IoError { kind, .. } => return .Err("Could not load ${name}.br (${kind})")
+            }
+            return t.unpack(name, raw.view_of(), pin.bytes)
+        }
+    }
     let data = try { std.sys.Fs.read(path)? } catch {
         std.sys.IoError { kind, .. } => return .Err("Could not load ${name} (${kind})")
     }
@@ -328,7 +338,7 @@ pub fn PackFiles.ask(mut p: PackFiles, lane: PackLane, name: str, work: PackWork
 pub fn PackFiles.ask_held(mut p: PackFiles, lane: PackLane, name: str, move file: Vec<u8>, work: PackWork) -> PackTicket {
     let id = p.next
     p.next += 1u64
-    let pin = PackPin { bytes: file.len(), sha256: [0u8; 32], sound: false, shared: false, only_packed: false }
+    let pin = PackPin { bytes: file.len(), sha256: [0u8; 32], sound: false, shared: false }
     let job = PackJob { id, name: name.clone(), source: PackSource { path: "", held: .None }, pin, work, held: .Some(file) }
     match lane { .Maps => p.maps.put(id, move job), .Tiles => p.tiles.put(id, move job), .Cells => p.cells.put(id, move job) }
     PackTicket { id }

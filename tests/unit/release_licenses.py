@@ -53,37 +53,37 @@ def build_synthetic_venom_book(target="aarch64-apple-darwin"):
         book.put(rel, raw)
 
     book.data["workspace"] = {
-        "totalPackages": 51,
-        "categories": {"ffi": 5, "packages": 17, "pkg": 5, "plugins": 22, "targets": 3},
+        "totalPackages": 52,
+        "categories": {"ffi": 5, "packages": 17, "pkg": 6, "plugins": 22, "targets": 3},
         "targets": {
             "web": {
-                "totalPackages": 27,
+                "totalPackages": 28,
                 "corePackages": 9,
                 "plugins": ["pe-ocean", "pe-vfx"],
                 "pluginCount": 15,
-                "vendoredPackages": ["abi", "gpu"],
+                "vendoredPackages": ["abi", "brotli", "gpu"],
                 "ffiPackages": 0,
                 "ffiPackageNames": [],
                 "rustCrates": 0,
                 "wasmBindgen": False,
             },
             "desktop": {
-                "totalPackages": 35,
+                "totalPackages": 36,
                 "corePackages": 10,
                 "plugins": ["pe-ocean", "pe-vfx"],
                 "pluginCount": 15,
-                "vendoredPackages": ["abi", "gpu", "objc"],
+                "vendoredPackages": ["abi", "brotli", "gpu", "objc"],
                 "ffiPackages": 5,
                 "ffiPackageNames": ["pe.ffi.codecs", "pe.ffi.crash", "pe.ffi.net-tls", "pe.ffi.sdl3", "pe.ffi.wgpu"],
                 "rustCrates": 0,
                 "wasmBindgen": False,
             },
             "native": {
-                "totalPackages": 45,
+                "totalPackages": 46,
                 "corePackages": 16,
                 "plugins": ["pe-ocean", "pe-vfx"],
                 "pluginCount": 22,
-                "vendoredPackages": ["abi", "gpu"],
+                "vendoredPackages": ["abi", "brotli", "gpu"],
                 "ffiPackages": 2,
                 "ffiPackageNames": ["pe.ffi.codecs", "pe.ffi.net-tls"],
                 "rustCrates": 0,
@@ -318,7 +318,10 @@ class Distribution(unittest.TestCase):
         native_raw, review = native_notices.render(self.book, ROOT)
         self.assertEqual(review, [])
         self.assertTrue(native_raw.startswith(b"PsychoEngine desktop player for aarch64-apple-darwin\n"))
-        self.assertIn(b"wgpu 31", native_raw)
+        self.assertIn(b"Dawn and Tint", native_raw)
+        self.assertNotIn(b"wgpu 31", native_raw)
+        self.assertIn(b"pkg/brotli", native_raw)
+        self.assertIn(b"pkg/brotli", web_raw)
 
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

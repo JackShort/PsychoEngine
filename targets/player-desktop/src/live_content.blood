@@ -1,6 +1,19 @@
 /// Seals used by interactive play, the editor pipe and headless playback.
 namespace pe_player_desktop
 
+priv fn desktop_transfer(manifest: std.json.Value, name: str) -> Option<art.PackTransfer> {
+    let .Some(files) = manifest.get_view("files") else { return .None }
+    let .Some(row) = files.get_view(name) else { return .None }
+    let .Some(b) = row.get_view("brotli") else { return .None }
+    let .Some(size) = b.get_view("bytes") else { return .None }
+    let .Some(bytes) = size.as_u64() else { return .None }
+    let .Some(hash) = opt_str_field(b, "sha256") else { return .None }
+    let only = b.get_view("only") is .Some(o) && o.as_u64() == .Some(1u64)
+    let direct = b.get_view("direct") is .Some(d) && d.as_u64() == .Some(1u64)
+    if !only && !direct { return .None }
+    .Some(art.PackTransfer.of(bytes, hash, only, direct))
+}
+
 /// The main script can import helpers or bind one behavior per actor.
 priv fn project_program_sha(p: world.Project) -> str {
     let h = pe_codec.Sha256Hasher.new()
@@ -19,6 +32,9 @@ priv fn desktop_sealed_bytes(
 ) -> Result<Vec<u8>,str> needs { std.sys.Fs } {
     if !art.is_plain_name(name) { return .Err("Invalid build file name '${name}'") }
     let path = manifest_file_path(root,manifest,name)
+    let packed = desktop_transfer(manifest, name)
+    let sidecar = packed is .Some(t) && (t.only || !(std.sys.Fs.exists(path) catch { _ => true }))
+    if sidecar { path = "${path}.br" }
     let folder = std.sys.Fs.resolve(root) catch { _ => return .Err("Cannot resolve build '${root}'") }
     let actual = std.sys.Fs.resolve(path) catch { _ => return .Err("Missing ${name} in sealed build '${root}'") }
     if !actual.starts_with("${folder}/") && !actual.starts_with("${folder}\\") {
@@ -26,6 +42,15 @@ priv fn desktop_sealed_bytes(
     }
     let bytes = std.sys.Fs.read(actual) catch { _ => return .Err("Cannot read ${name} in sealed build '${root}'") }
     if manifest.get_view("files") is .Some(rows) && rows.get_view(name) is .Some(pin) {
+        if sidecar && packed is .Some(transfer) {
+            let .Some(size) = pin.get_view("bytes") else { return .Err("Missing length for ${name}") }
+            let expected = size.as_u64() ?? 0u64
+            if name == "interface.pui" && expected > interface.NATIVE_MAX_PACKAGE_BYTES {
+                return .Err("UI package exceeds ${interface.NATIVE_MAX_PACKAGE_BYTES >> 20u64} MiB")
+            }
+            let unpacked = transfer.unpack(name, bytes.view_of(), expected)?
+            bytes = move unpacked
+        }
         if pin.get_view("bytes") is .Some(length) && length.as_u64() != .Some(bytes.len()) {
             return .Err("Length mismatch for ${name} in '${root}'")
         }
@@ -35,6 +60,37 @@ priv fn desktop_sealed_bytes(
         }
     }
     .Ok(move bytes)
+}
+
+/// A live-swap snapshot must describe the same layout and graph whether
+/// a file was opened from its ordinary name or its pinned sidecar.
+priv fn desktop_snapshot_text(root: str, manifest: std.json.Value, name: str) -> str needs { std.sys.Fs } {
+    if desktop_transfer(manifest, name) is .Some(_) {
+        let .Ok(data) = desktop_sealed_bytes(root, manifest, name) else { return "" }
+        return std.text.from_utf8(data) catch { _ => "" }
+    }
+    text_or(manifest_file_path(root, manifest, name), "")
+}
+
+/// Settings and level selection may need the world before a running
+/// scene exists. Use the pinned representation in content directories.
+fn desktop_world_text(root: str) -> str needs { std.sys.Fs } {
+    let header = text_or("${root}/manifest.json", "")
+    if !header.is_empty() {
+        let manifest = std.json.Value.parse(header) catch { _ => return "" }
+        return desktop_snapshot_text(root, manifest, "world.json")
+    }
+    text_or("${root}/world.json", "")
+}
+
+fn desktop_world_present(root: str) -> bool needs { std.sys.Fs } {
+    if std.sys.Fs.exists("${root}/world.json") catch { _ => false } { return true }
+    let header = text_or("${root}/manifest.json", "")
+    if header.is_empty() { return false }
+    let manifest = std.json.Value.parse(header) catch { _ => return false }
+    let .Some(_) = desktop_transfer(manifest, "world.json") else { return false }
+    let path = manifest_file_path(root, manifest, "world.json")
+    std.sys.Fs.exists("${path}.br") catch { _ => false }
 }
 
 /// Resolve and verify the source files before loading native code. An older
@@ -153,7 +209,7 @@ priv fn desktop_asset_seals(
     let materials = pe_codec.Sha256Hasher.new()
     let tiles = pe_codec.Sha256Hasher.new()
     let count = 0u64
-    let scenery = text_or(manifest_file_path(root,manifest,"scenery.json"),"")
+    let scenery = desktop_snapshot_text(root, manifest, "scenery.json")
     if !scenery.is_empty() { models.update_str(desktop_geometry_layout(scenery)) }
     for i in 0u64..pins.len() {
         let name = pins.keys_view()[i]
@@ -257,7 +313,7 @@ pub fn prepare_live_sealed_scene(
     let level = desktop_active_level_id(project,play)
     let prefix = desktop_level_prefix(root,level)
     let text = text_or("${root}/manifest.json","")
-    let manifest = art.PackManifest.read(root,std.bytes.of_str(text)) catch {
+    let manifest = art.PackManifest.read(root, std.bytes.of_str(text)) catch {
         e => return .Err("Invalid scene manifest: ${e}")
     }
     let bytes = manifest.load("world.json") catch { e => return .Err("Cannot load scene: ${e}") }

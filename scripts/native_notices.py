@@ -85,7 +85,7 @@ def render(book, root=ROOT, runtime=()):
         for p in data["vendoredPackages"]
         if ({"native", "desktop"} & set(p["uses"])) and p.get("activeForTarget", True)
     ]
-    require({"abi", "gpu"} <= {p["name"] for p in native_vendored}, "incomplete Venom vendored pkg/* set")
+    require({"abi", "brotli", "gpu"} <= {p["name"] for p in native_vendored}, "incomplete Venom vendored pkg/* set")
 
     title = "PsychoEngine desktop player for " + target
     lines = [

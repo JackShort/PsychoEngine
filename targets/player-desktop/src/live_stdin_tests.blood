@@ -1286,3 +1286,58 @@ test "live_stdin: desktop UI field reads follow JavaScript enumeration, object w
         assert later[0u64].text=="3" && rt.settled
     }
 }
+
+test "standalone sidecars use the engine Brotli codec in both native readers" {
+    provide { std.sys.MemFs } {
+        let root = "/sealed-sidecars"
+        std.sys.Fs.make_dir_all(root)?
+        // A complete Brotli stream for 1 MiB of 'A', encoded independently.
+        let wire: [u8] = [91, 255, 255, 143, 95, 34, 40, 30, 11, 4, 114, 239, 31, 0]
+        let digest = "4e29ad18ab9f42d7c233500771a39d7c852b200baf328fd00fbbe3fecea1eb56"
+        let br = pe_codec.sha256(wire)
+        let empty = pe_codec.sha256("{}")
+        for id in ["world.json", "levels.json"] {
+            std.sys.Fs.write("${root}/${id}", std.bytes.of_str("{}"))?
+        }
+        let header = "{\"bytes\":2,\"sha256\":\"${empty}\"}"
+        let text = "{\"schema\":1,\"build\":\"x\",\"files\":{\"world.json\":${header},\"levels.json\":${header},\"page.mesh\":{\"bytes\":1048576,\"sha256\":\"${digest}\",\"brotli\":{\"direct\":1,\"only\":1,\"bytes\":14,\"sha256\":\"${br}\"}}}}"
+        std.sys.Fs.write("${root}/manifest.json", std.bytes.of_str(text))?
+        std.sys.Fs.write("${root}/page.mesh.br", wire.to_vec())?
+        let .Ok(m) = stream_pack_manifest(root) else { assert false; return }
+        let data = m.load("page.mesh") catch { _ => { assert false; return } }
+        assert data.len() == 1048576u64 && pe_codec.sha256(data.view_of()) == digest
+        let manifest = std.json.Value.parse(text) catch { _ => { assert false; return } }
+        let .Ok(live) = desktop_sealed_bytes(root, manifest, "page.mesh") else { assert false; return }
+        assert live == data
+        let compressed = art.PackTransfer.of(wire.len(), br, true, true)
+        assert compressed.unpack("page.mesh", wire, 1048575u64) is .Err(_)
+        assert compressed.unpack("page.mesh", wire, 1048577u64) is .Err(_)
+        let invalid: [u8] = [255, 255, 255]
+        let broken = art.PackTransfer.of(invalid.len(), pe_codec.sha256(invalid), true, true)
+        assert broken.unpack("page.mesh", invalid, 128u64) is .Err(_)
+        std.sys.Fs.write("${root}/page.mesh.br", invalid.to_vec())?
+        assert desktop_sealed_bytes(root, manifest, "page.mesh") is .Err(_)
+    }
+}
+
+test "standalone sidecars locate nested content and read controls from the same world as the player" {
+    provide { std.sys.MemFs } {
+        let root = "/game/content"
+        std.sys.Fs.make_dir_all("/game/content/files")?
+        let wire: [u8] = [27,34,0,0,140,212,98,205,25,238,140,80,233,41,178,215,23,58,45,136,36,154,152,162,151,10,211,196,102,236,82,3,59,106,245,3]
+        let plain = "{\"play\":{\"controls\":{\"move\":true}}}"
+        let hash = pe_codec.sha256(plain)
+        let br = pe_codec.sha256(wire)
+        let manifest = "{\"schema\":1,\"build\":\"x\",\"files\":{\"world.json\":{\"path\":\"files/level\",\"bytes\":${plain.len()},\"sha256\":\"${hash}\",\"brotli\":{\"only\":1,\"direct\":1,\"bytes\":${wire.len()},\"sha256\":\"${br}\"}}}}"
+        std.sys.Fs.write("${root}/manifest.json", std.bytes.of_str(manifest))?
+        std.sys.Fs.write("${root}/files/level.br", wire.to_vec())?
+        assert resolve_sealed_content_root("/game") == root
+        let index = art.PackManifest.read(root, manifest)?
+        assert index.load("world.json")? == std.bytes.of_str(plain)
+        assert desktop_world_text(root) == plain
+        assert desktop_control_layout(root, interface.j_empty_obj()) == "{\"move\":true}"
+        std.sys.Fs.write("${root}/files/level.br", std.bytes.of_str("bad"))?
+        assert desktop_world_text(root) == ""
+        assert desktop_control_layout(root, interface.j_empty_obj()) == "null"
+    }
+}

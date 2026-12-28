@@ -262,7 +262,7 @@ pub fn report(_data: Level, s: State) -> str { std.json.encode(s.n) }
     def test_native_notices_render_and_detect_tamper(self):
         # Verify tracked native notices file exists, is non-empty, and documents the Venom + C-FFI stack.
         tracked = (ROOT / "licenses/native/NATIVE-THIRD-PARTY-NOTICES.txt").read_bytes()
-        for expected in (b"SDL3", b"wgpu 31", b"OpenSSL", b"Brotli", b"one Rust library is wgpu"):
+        for expected in (b"SDL3", b"Dawn and Tint", b"OpenSSL", b"Brotli", b"pkg/brotli"):
             self.assertIn(expected, tracked)
         self.assertIsNone(licenses.PRIVATE.search(tracked))
 
@@ -272,18 +272,18 @@ pub fn report(_data: Level, s: State) -> str { std.json.encode(s.n) }
         book.data["workspaceSha256"] = "a" * 64
         book.data["lockSha256"] = "a" * 64
         book.data["workspace"] = {
-            "totalPackages": 51,
-            "categories": {"ffi": 5, "packages": 17, "pkg": 5, "plugins": 22, "targets": 3},
+            "totalPackages": 52,
+            "categories": {"ffi": 5, "packages": 17, "pkg": 6, "plugins": 22, "targets": 3},
             "targets": {
-                "web": {"totalPackages": 27, "corePackages": 9, "pluginCount": 15, "vendoredPackages": ["abi", "gpu"], "ffiPackages": 0, "rustCrates": 0, "wasmBindgen": False},
-                "desktop": {"totalPackages": 35, "corePackages": 10, "pluginCount": 15, "vendoredPackages": ["abi", "gpu"], "ffiPackages": 5, "rustCrates": 0, "wasmBindgen": False},
-                "native": {"totalPackages": 45, "corePackages": 16, "pluginCount": 22, "vendoredPackages": ["abi", "gpu"], "ffiPackages": 2, "rustCrates": 0, "wasmBindgen": False},
+                "web": {"totalPackages": 28, "corePackages": 9, "pluginCount": 15, "vendoredPackages": ["abi", "brotli", "gpu"], "ffiPackages": 0, "rustCrates": 0, "wasmBindgen": False},
+                "desktop": {"totalPackages": 36, "corePackages": 10, "pluginCount": 15, "vendoredPackages": ["abi", "brotli", "gpu"], "ffiPackages": 5, "rustCrates": 0, "wasmBindgen": False},
+                "native": {"totalPackages": 46, "corePackages": 16, "pluginCount": 22, "vendoredPackages": ["abi", "brotli", "gpu"], "ffiPackages": 2, "rustCrates": 0, "wasmBindgen": False},
             },
         }
         book.data["venom"] = dict(catalog["toolchain"])
         book.data["vendoredPackages"] = [dict(r, manifestSha256="b" * 64, activeForTarget=True) for r in catalog["vendoredPackages"]]
         book.data["stdlibAttributions"] = [dict(r) for r in catalog["stdlibAttributions"]]
-        book.data["ffiLibraries"] = [dict(r, activeForTarget=True) for r in catalog["ffiLibraries"]]
+        book.data["ffiLibraries"] = [dict(r, activeForTarget="macos" in r["platforms"]) for r in catalog["ffiLibraries"]]
         book.data["systemLibraries"] = {"platform": "macos", "libs": sorted(catalog["systemLibraries"]["macos"]), "frameworks": ["Metal"]}
         book.data["webRuntime"] = licenses.inspect_web_runtime(ROOT)
         book.data["fonts"] = [dict(f, noticeSha256=licenses.digest(catalog_files[f["notice"]])) for f in catalog["fonts"]]
@@ -291,7 +291,7 @@ pub fn report(_data: Level, s: State) -> str { std.json.encode(s.n) }
             book.put(rel, raw)
         body, open_review = notices.render(book, ROOT)
         self.assertEqual(open_review, [])
-        for expected in (b"SDL3", b"wgpu 31", b"OpenSSL", b"Brotli", b"one Rust library is wgpu"):
+        for expected in (b"SDL3", b"Dawn and Tint", b"OpenSSL", b"Brotli", b"pkg/brotli"):
             self.assertIn(expected, body)
 
 
