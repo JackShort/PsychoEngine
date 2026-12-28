@@ -1117,3 +1117,99 @@ test "live_stdin: a display turn bridges time between ticks without changing inp
         assert turn.display(0.0f32,false) is .None
     }
 }
+
+test "live_stdin: committed view tracks just the fields read by the desktop JSX script" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = "/tmp/pe-retained-ui-${std.sys.Process.pid()}"
+        let _ = try std.sys.Fs.remove_tree(dir)
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        assert write_live_fixture(dir,"ui-reads","1","dark")
+        let code = r#"
+          function handle(e,s,u){
+            if(e.action==="log") command("inspect",{x:u.game.state.deep.x})
+          }
+          function show(g){return g.n+g.list.length}
+          function view(u){
+            return <screen><button id="line" onPress="log">{show(u.game.state)}</button></screen>
+          }
+        "#
+        assert (try std.sys.Fs.write("${dir}/ui/game.jsx",std.bytes.of_str(code))).is_ok()
+        let .Ok(first) = read_live_target(dir) else { assert false; return }
+        let ui = PlayerUi.new(first.reading.project)
+        let .Some(bytes) = first.ui_bytes else { assert false; return }
+        assert ui.install_pui(bytes.view_of(),true).is_ok()
+        let settings = PlayerSettings.default()
+        let counts = [1u64,1u64,1u64,2u64,2u64,3u64,3u64,4u64]
+        let numbers = [1u32,1u32,1u32,2u32,2u32,1u32,1u32,1u32]
+        for i in 0u64..counts.len() {
+            let deep = if i==2u64 { "null" } else { "{\"x\":${i}}" }
+            let list = if i==7u64 { "[3]" } else { "[1,2]" }
+            let n = numbers[i]
+            let model = script_step_options("{\"tick\":${i},\"state\":{\"n\":${n},\"list\":${list},\"deep\":${deep}}}")
+            assert ui.update_scripted(model.clone(),settings,320u32,180u32,1.0f32,i.to_f32()).is_ok()
+            std.test.assert_eq("desktop view evaluations",ui.surface.view_evals,counts[i])
+            assert interface.json_same_order(ui.surface.model,model)
+            assert ui.surface.last_state_reads.contains("n") && ui.surface.last_state_reads.contains("list")
+            assert !ui.surface.last_state_reads.contains("deep")
+            if i==1u64 {
+                let out = ui.route_event(script_step_options(r#"{"type":"activate","node":"line"}"#),model)
+                assert out.len()==1u64
+                assert interface.j_get_u64(interface.j_get(out[0u64],"data"),"x")==.Some(1u64)
+                assert ui.surface.view_evals==1u64
+            }
+        }
+        let resize = ui.surface.model.clone()
+        assert ui.update_scripted(resize,settings,480u32,180u32,1.0f32,16.0f32).is_ok()
+        assert ui.surface.view_evals==5u64
+        let opening = interface.j_set(ui.surface.model,"opening",script_step_options(r#"{"kind":"replay","tick":2,"ticks":8}"#))
+        assert ui.update_scripted(opening,settings,480u32,180u32,1.0f32,20.0f32).is_ok()
+        assert ui.surface.shown_opening == .Some(interface.Opening { replay:true,percent:25u64 })
+        assert ui.surface.tree.find_index("engine-opening-cancel") is .Some(_)
+        let opening_model = ui.surface.model.clone()
+        let cancel = script_step_options(r#"{"type":"activate","node":"engine-opening-cancel"}"#)
+        ui.surface.advance_opening_clock(419.0f32)
+        assert ui.route_event(cancel,opening_model).is_empty()
+        ui.surface.advance_opening_clock(420.0f32)
+        let commands = ui.route_event(cancel,opening_model)
+        assert commands.len()==1u64 && interface.j_get_str(commands[0u64],"name")==.Some("cancelLoad")
+    }
+}
+
+test "live_stdin: desktop UI field reads follow JavaScript enumeration, object writes and frozen records" {
+    let one = script_step_options(r#"{"state":{"n":1,"list":[1,2],"deep":{"x":1}}}"#)
+    let sources = [
+        "Object.keys(g).join()", "JSON.stringify(g)", "Object.values(g).length", "({...g}).n",
+        "Object.entries(g).length", "Object.assign({},g).n", "structuredClone(g).n",
+        "JSON.stringify(structuredClone(g))", "typeof g.later", "g.n+g.list.length",
+    ]
+    let expected = ["n,list,deep",r#"{"n":1,"list":[1,2],"deep":{"x":1}}"#,"3","1","3","1","1",
+        r#"{"n":1,"list":[1,2],"deep":{"x":1}}"#,"undefined","3"]
+    for i in 0u64..sources.len() {
+        let expr = sources[i]
+        let pkg = interface.Package.empty()
+        pkg.code = std.bytes.of_str("function view(u){const g=u.game.state;return __jsx('text',{},[${expr}],'line')}")
+        let rt = UiScriptRuntime.from_package(pkg)
+        assert rt.active
+        let (pieces,_) = rt.eval_view(one)
+        assert rt.error.is_empty() && pieces.len()==1u64
+        std.test.assert_eq(expr,pieces[0u64].text,expected[i])
+        if i==0u64 { assert !rt.whole_state && rt.read_state.is_empty() }
+        if i>0u64 && i<8u64 { assert rt.whole_state || rt.read_state.contains("deep") }
+    }
+    for handler in ["g.n=5","g.n=g.n+1","g.more=1","delete g.deep","Object.freeze(g)","g.list.push(3)","s.kept=g.list"] {
+        let pkg = interface.Package.empty()
+        pkg.code = std.bytes.of_str("function handle(e,s,u){const g=u.game.state;${handler}} function view(u){const g=u.game.state;return __jsx('text',{},[g.n+g.list.length],'line')}")
+        let rt = UiScriptRuntime.from_package(pkg)
+        rt.local = interface.j_empty_obj()
+        let (_,_) = rt.eval_view(one)
+        assert rt.settled
+        let _ = rt.eval_handle(interface.j_empty_obj(),one)
+        assert !rt.settled
+        let (now,_) = rt.eval_view(one)
+        assert now.len()==1u64 && !rt.settled
+        if handler=="g.n=5" { assert now[0u64].text=="7" }
+        if handler=="g.list.push(3)" { assert now[0u64].text=="4" }
+        let (later,_) = rt.eval_view(one)
+        assert later[0u64].text=="3" && rt.settled
+    }
+}
