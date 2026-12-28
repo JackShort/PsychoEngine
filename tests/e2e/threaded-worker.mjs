@@ -32,7 +32,7 @@ self.onmessage = async ({data}) => {
     }
     const world = {game:{schema:1,id:'parallel',name:'Parallel',scene:'main',seed:3,rules:'game',
         terrain:{form:'flat',water:'dry'},environment:{},play:{state:{},controls:{move:false,actions:[]}}},
-        scene:{schema:1,scene:'main',entities},assets:{},scripts:{}}
+        scene:{schema:1,scene:'main',entities},assets:{},scripts:{game:''}}
     const game = new p.Game(JSON.stringify(world),new Uint8Array())
     const serial = new p.Game(JSON.stringify(world),new Uint8Array())
     const base = new Uint8Array(20)

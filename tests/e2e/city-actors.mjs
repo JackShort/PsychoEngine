@@ -18,6 +18,14 @@ async function player(root, orders) {
   delete world.files
   world.scene.entities.length = 1
   assert.ok(world.scene.entities[0].components.Camera)
+  // The orders alone cannot provide a missing game.rules declaration.
+  for (const scripts of [undefined, {}, { other: '' }]) {
+    assert.throws(() => new mod.Game(JSON.stringify({ ...world, scripts }), code),
+      /"rule":"script.missing","path":"game.rules","message":"Gameplay script is missing"/)
+  }
+  const game = { ...world.game }
+  delete game.rules
+  assert.throws(() => new mod.Game(JSON.stringify({ ...world, game }), code), /missing field `rules`/)
   function open(actors, sdk, budget) {
     const w = structuredClone(world)
     w.scene.entities.push(...actors)
@@ -84,4 +92,4 @@ compare('at slot budget', [...pair, entity('post')], v1, checkpoints, 2)
 for (const open of [rust, venom]) {
   assert.throws(() => open(pair, v1, 1), /simulation\.sdkSlots budget exceeded: observed 2 scripted slots, limit 1/)
 }
-console.log(JSON.stringify({ matched, budgetRejections: 2 }))
+console.log(JSON.stringify({ matched, budgetRejections: 2, scriptRejections: 8 }))

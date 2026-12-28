@@ -7,11 +7,11 @@ import {pathToFileURL} from 'node:url'
 const client=resolve(process.argv[2]||'target/client')
 const {Game,initSync}=await import(pathToFileURL(resolve(client,'player.js')))
 const project={
-  game:{schema:1,id:'owner',name:'One owner',scene:'main',seed:8,tickLimit:120,
+  game:{schema:1,id:'owner',rules:'game',name:'One owner',scene:'main',seed:8,tickLimit:120,
     terrain:{form:'flat',water:'dry'},environment:{},play:{state:{},physics:{}}},
   scene:{schema:1,scene:'main',entities:[
     {id:'eye',name:'Eye',components:{Transform:{translation:[1,2,6]},Camera:{target:[0,2,0],fov:45}}}
-  ]},scripts:{},assets:{}
+  ]},scripts:{game:''},assets:{}
 }
 const open=()=>new Game(project)
 assert.throws(open,/not initialized/)

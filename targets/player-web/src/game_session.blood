@@ -110,10 +110,6 @@ pub fn read_web_project(world_text: str) -> world.Reading {
             let _ = texts.scenes.insert(scene_key, scene_text)
             if root.get_view("scripts") is .Some(scv) {
                 texts.scripts = collect_text_map(scv)
-            } else if gv.get_view("rules") is .Some(rv) {
-                if rv.as_str() is .Some(rules_id) && !rules_id.is_empty() {
-                    let _ = texts.scripts.insert(rules_id, "")
-                }
             }
             if root.get_view("assets") is .Some(av) { texts.assets = collect_text_map(av) }
             if root.get_view("materialFunctions") is .Some(mv) { texts.material_functions = collect_text_map(mv) }
@@ -475,8 +471,24 @@ priv fn is_scene_rearranged_only(old_p: world.Project, new_p: world.Project) -> 
     true
 }
 
+/// A loaded program cannot supply a missing declaration in the project.
+/// Empty editor views may precede a game. An explicit empty source slot is
+/// valid, including for a built-in program or a separately supplied guest.
+fn check_web_rules(reading: world.Reading) -> Result<(), str> {
+    let game = reading.project.game
+    if game.rules.is_empty() && game.play is .None { return .Ok(()) }
+    for issue in reading.issues {
+        if issue.path == "game.rules" && issue.message == "is missing" { return .Err("missing field `rules`") }
+    }
+    if !reading.project.scripts.contains(game.rules) {
+        return .Err(r#"[{"rule":"script.missing","path":"game.rules","message":"Gameplay script is missing"}]"#)
+    }
+    .Ok(())
+}
+
 pub fn WebGameSession.open(world_text: str, code_bytes: [u8]) -> Result<WebGameSession, str> {
     let reading = read_web_project(world_text)
+    check_web_rules(reading)?
     let project = move reading.project
     let issues = move reading.issues
 
@@ -1490,6 +1502,7 @@ pub fn WebGameSession.swap_scene_json(
 ) -> Result<str, str> {
     let .Some(authored) = g.run.template else { return .Err("web session has no authored project") }
     let reading = read_web_project(next_world_json)
+    check_web_rules(reading)?
     let mode_name = if pose_mode_str == "authored" {
         "authored"
     } else if pose_mode_str == "bakeSettled" {

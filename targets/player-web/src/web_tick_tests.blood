@@ -13,7 +13,7 @@ priv const WORKER_WORLD: str = """
       "Emitter":{"kind":"smoke","color":"#ffaa33","rate":120,"simulation":{"space":"world","capacity":30,"lifetime":1}}}},
     {"id":"local","name":"Local","components":{"Transform":{"translation":[2,1,2]},"Driver":{},
       "Emitter":{"kind":"smoke","color":"#0088ee","rate":10,"simulation":{"space":"local","capacity":9,"lifetime":1}}}}
-  ]},"scripts":{},"assets":{}
+  ]},"scripts":{"game":""},"assets":{}
 }
 """
 
@@ -127,4 +127,17 @@ test "An authoritative batch transfers one owner through completion or cancellat
     assert pe_game_tick(owner) == 4u32
     assert pe_game_advance(owner, 1u32) == 5i64
     assert pe_game_close(owner)
+}
+
+test "a missing gameplay script fails before opening or replacing a running web game" {
+    let bad = r#"{"game":{"schema":1,"id":"workers","name":"Worker ticks","scene":"main","seed":4,"tickLimit":60,"rules":"game","terrain":{"form":"flat","water":"dry"},"environment":{},"play":{"state":{}}},"scene":{"schema":1,"scene":"main","entities":[]}}"#
+    let code: [u8] = "// supplied separately"
+    let missing = r#"[{"rule":"script.missing","path":"game.rules","message":"Gameplay script is missing"}]"#
+    assert WebGameSession.open(bad, code) is .Err(why) && why == missing
+    let .Ok(g) = WebGameSession.open(WORKER_WORLD, []) else { assert false; return }
+    let before = g.digest()
+    assert g.swap_scene_json(bad, "bad", "preserve") == .Err(missing.clone())
+    assert g.reload_program_json(bad, code, "bad") == .Err(missing.clone())
+    assert g.digest() == before
+    assert g.run.step() is .Ok(_)
 }

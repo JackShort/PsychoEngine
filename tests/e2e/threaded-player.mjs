@@ -28,7 +28,7 @@ function project(actors, emitters) {
   return JSON.stringify({game:{schema:1, id:'detach', name:'Detached game', scene:'main', seed:1,
     tickLimit:2000, terrain:{form:'flat', water:'dry'}, environment:{}, rules:'game',
     play:{state:{}, controls:{move:false, actions:[]}}},
-    scene:{schema:1, scene:'main', entities}, scripts:{}, assets:{}})
+    scene:{schema:1, scene:'main', entities}, scripts:{game:''}, assets:{}})
 }
 
 async function until(done, label) {
