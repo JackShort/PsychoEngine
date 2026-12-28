@@ -66,6 +66,10 @@ fn DeviceInput.commit_controls(mut d:DeviceInput, folder:SaveFolder,game:str) ne
 
 fn DeviceInput.control_model(d:DeviceInput,listening:Option<str>) -> std.json.Value {
     let out=std.json.Value.parse(d.input.plan.mapping_json()) catch { _ => interface.j_empty_obj() }
+    d.binding_state(listening,move out)
+}
+
+fn DeviceInput.binding_state(d:DeviceInput,listening:Option<str>,move out:std.json.Value) -> std.json.Value {
     out=interface.j_set(out,"mode",interface.j_str(d.binding_mode))
     if d.remap.is_object() { out=interface.j_set(out,"remap",d.remap) }
     if listening is .Some(reference) { out=interface.j_set(out,"listening",interface.j_str(reference)) }
@@ -90,16 +94,40 @@ fn PlayerUi.ask_binding(mut ui:PlayerUi,mut devices:DeviceInput,data:std.json.Va
     if devices.change_controls(data) is .Err(why) { devices.binding_error=why.clone() }
 }
 
-fn PlayerUi.listen_key(mut ui:PlayerUi,mut devices:DeviceInput,ev:pe.ffi.sdl3.PeSdlEvent)->bool {
-    let .Some(reference)=ui.rebinding else {return false}
-    if ev.kind!=pe.ffi.sdl3.EV_KEY_DOWN && ev.kind!=pe.ffi.sdl3.EV_KEY_UP { return false }
-    if devices.capture_key(ev) is .Some(chord) {
-        let request=std.json.object()
-        request.push("ref",interface.j_str(reference))
-        request.push("key",interface.j_str(chord))
-        ui.ask_binding(mut devices,request.finish())
+/// Physical input and recorded input share the same listening state,
+/// conflict checks and persistent binding changes.
+fn PlayerUi.listen_code(mut ui:PlayerUi,mut devices:DeviceInput,code:str,down:bool,repeated:bool,mods:world.Modifiers)->bool {
+    let .Some(reference)=ui.rebinding else { return false }
+    if repeated { return true }
+    let .Some(key)=devices.capture.capture_code(code,down,mods) else { return true }
+    if key=="Escape" {
+        ui.rebinding=.None
+        return true
     }
+    let request=std.json.object()
+    request.push("ref",interface.j_str(reference))
+    request.push("key",if key=="Backspace" { std.json.Value.Null } else { interface.j_str(key) })
+    ui.ask_binding(mut devices,request.finish())
     true
+}
+
+fn PlayerUi.listen_button(mut ui:PlayerUi,mut devices:DeviceInput,button:i64,mods:world.Modifiers)->bool {
+    if ui.rebinding is .None || button<0i64 || button>4i64 { return false }
+    let held=devices.input.held_with(mods).union(devices.capture)
+    if held.count()==0u32 { return false }
+    ui.listen_code(mut devices,"Mouse${button}",true,false,held)
+}
+
+fn PlayerUi.listen_key(mut ui:PlayerUi,mut devices:DeviceInput,ev:pe.ffi.sdl3.PeSdlEvent)->bool {
+    if ui.rebinding is .None { return false }
+    if ev.kind==pe.ffi.sdl3.EV_MOUSE_DOWN {
+        return ui.listen_button(mut devices,ev.id_b,event_flags(ev))
+    }
+    let down=ev.kind==pe.ffi.sdl3.EV_KEY_DOWN
+    if !down && ev.kind!=pe.ffi.sdl3.EV_KEY_UP { return false }
+    let .Some(code)=pe.ffi.sdl3.scancode_to_browser_code(ev.id_a.to_u32()) else { return true }
+    if !down { devices.input.key_up(code) }
+    ui.listen_code(mut devices,code,down,down && ev.id_b!=0i64,event_flags(ev))
 }
 
 fn PlayerUi.apply_display_settings(mut ui:PlayerUi,data:std.json.Value) {

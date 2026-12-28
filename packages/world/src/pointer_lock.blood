@@ -1,0 +1,282 @@
+/// Physical mouse ownership across queued interface feedback. The desktop
+/// and the page share the press, matching button and continuous position.
+namespace world
+
+@derive(Copy, Eq)
+pub struct DragHold {
+    pub id: i64, pub button: i64
+    pub x: f64, pub y: f64
+    /// Relative input without a new modifier snapshot keeps the press.
+    pub mods: Modifiers
+}
+
+pub fn observe_drag(mut held: Option<DragHold>, kind: str, sample: DragHold, buttons: Option<u32> = .None) -> Option<DragHold> {
+    if kind == "pointerdown" { held = .Some(sample); return .None }
+    let .Some(d) = held else { return .None }
+    if d.id != sample.id { return .None }
+    if kind == "pointermove" {
+        let next = DragHold { id:d.id,button:d.button,x:sample.x,y:sample.y,mods:d.mods }
+        // Pointer Events emits pointerup only for the last button. Releasing
+        // the initiating button in a chord arrives as a move instead.
+        let mask = match d.button {
+            0i64 => 1u32, 1i64 => 4u32, 2i64 => 2u32, 3i64 => 8u32, 4i64 => 16u32, _ => 0u32
+        }
+        if mask != 0u32 && buttons is .Some(bits) && (bits & mask) == 0u32 {
+            held = .None
+            return .Some(next)
+        }
+        held = .Some(next)
+    } else if kind=="pointerup" || kind=="pointercancel" { held = .None }
+    .None
+}
+pub fn drag_eligible(held: Option<DragHold>, active: bool, captured: bool, button: i64) -> bool {
+    if active && !captured && held is .Some(d) { return button == d.button }
+    false
+}
+pub fn DragHold.motion(d: DragHold, dx: f64, dy: f64) -> DragHold {
+    DragHold { id:d.id,button:d.button,x:d.x+dx,y:d.y+dy,mods:d.mods }
+}
+
+/// Matches SDL's 100 input units per line. Pixel input, including
+/// fractional trackpad movement, is already measured in input units.
+pub fn wheel_delta(delta: f64, units: u64, page: f64) -> f64 {
+    if units == 1u64 { return delta*100.0 }
+    if units == 2u64 { return delta*std.num.max(page,1.0) }
+    delta
+}
+
+struct PriorCursor { mode: str, cancel: bool }
+struct PointerEffects {
+    exit: bool = false
+    ask: u64 = 0u64
+    lost: std.json.Value = .Null
+    report: std.json.Value = .Null
+    up: Option<DragHold> = .None
+}
+
+/// A grant must match a live request. A cancelled request and its delayed
+/// promise cannot acquire the cursor or cancel a subsequent gesture.
+pub struct PointerLock {
+    mode: str = "visible"
+    active: bool = false
+    armed: bool = false
+    acquired: bool = false
+    attempts: u64 = 0u64
+    pending: u64 = 0u64
+    error: str = ""
+    held: Option<DragHold> = .None
+    restore: Option<PriorCursor> = .None
+}
+fn DragHold.point(d: DragHold) -> std.json.Value {
+    let o = std.json.object()
+    o.push("id",tv_num(d.id.to_f64()))
+    o.push("button",tv_num(d.button.to_f64()))
+    o.push("x",tv_num(d.x)); o.push("y",tv_num(d.y))
+    o.finish()
+}
+fn PointerLock.policy(c: PointerLock) -> std.json.Value {
+    let o = std.json.object()
+    let cancel = match c.restore { .Some(r) => r.cancel, _ => false }
+    o.push("temporary",tv_bool(c.restore is .Some(_)))
+    o.push("cancelOnLoss",tv_bool(cancel))
+    o.finish()
+}
+fn PointerLock.view(c: PointerLock, q: std.json.Value, exit: bool) -> std.json.Value {
+    let locked = c.active && c.mode=="captured" && tracked_flag(q,"owns") && !exit
+    let actual = if locked { "captured" } else if c.active && c.mode!="visible" { "hidden" } else { "visible" }
+    let o = std.json.object()
+    o.push("mode",tv_str(c.mode)); o.push("actual",tv_str(actual))
+    o.push("supported",tv_bool(tracked_flag(q,"supported")))
+    o.push("locked",tv_bool(locked)); o.push("pending",tv_bool(c.pending!=0u64))
+    o.push("error",if c.error=="" { std.json.Value.Null } else { tv_str(c.error) })
+    o.push("attempts",tv_num(c.attempts.to_f64()))
+    o.finish()
+}
+fn PointerLock.result(c: PointerLock,q: std.json.Value,e: PointerEffects) -> std.json.Value {
+    let o = std.json.object()
+    if e.exit { o.push("exit",tv_bool(true)) }
+    if e.ask!=0u64 { o.push("ask",tv_num(e.ask.to_f64())) }
+    if !(e.lost is .Null) { o.push("lost",e.lost.clone()) }
+    if !(e.report is .Null) { o.push("report",e.report.clone()) }
+    if e.up is .Some(up) { o.push("up",up.point()) }
+    o.push("view",c.view(q,e.exit))
+    o.push("pending",if c.pending==0u64 { std.json.Value.Null } else { tv_num(c.pending.to_f64()) })
+    o.push("active",tv_bool(c.active)); o.push("acquired",tv_bool(c.acquired))
+    o.push("held",match c.held { .Some(d) => d.point(), _ => .Null })
+    if c.restore is .Some(r) {
+        let prior = std.json.object()
+        prior.push("mode",tv_str(r.mode)); prior.push("cancelOnLoss",tv_bool(r.cancel))
+        o.push("restore",prior.finish())
+    } else { o.push("restore",.Null) }
+    o.push("policy",c.policy())
+    o.finish()
+}
+
+fn PointerLock.unlock(mut c: PointerLock,q: std.json.Value,mut e: PointerEffects) {
+    c.pending=0u64
+    c.acquired=false
+    if tracked_flag(q,"owns") { e.exit=true }
+}
+fn PointerLock.resume(mut c: PointerLock,q: std.json.Value,mut e: PointerEffects) {
+    if c.restore.take() is .Some(old) {
+        c.unlock(q,mut e)
+        c.mode=old.mode
+        c.error=""
+    }
+}
+fn PointerLock.release(mut c: PointerLock,q: std.json.Value,mut e: PointerEffects) {
+    c.resume(q,mut e)
+    c.active=false
+    c.held=.None
+    c.armed=false
+    c.error=""
+    c.unlock(q,mut e)
+}
+fn PointerLock.deny(mut c: PointerLock,q: std.json.Value,mut e: PointerEffects,error: str) {
+    c.pending=0u64
+    c.error=error.clone()
+    e.report=c.view(q,e.exit)
+    c.resume(q,mut e)
+}
+fn PointerLock.sync(mut c: PointerLock,q: std.json.Value,mut e: PointerEffects) {
+    if !c.active || c.mode!="captured" || tracked_flag(q,"owns") || c.pending!=0u64 || c.error!="" { return }
+    if !tracked_flag(q,"supported") { c.deny(q,mut e,"unsupported");return }
+    if !c.armed { return }
+    c.armed=false
+    if tracked_flag(q,"occupied") || !tracked_flag(q,"activation",true) { return }
+    c.attempts+=1u64
+    c.pending=c.attempts
+    e.ask=c.attempts
+}
+
+pub fn PointerLock.request(mut c: PointerLock, q: std.json.Value) -> std.json.Value {
+    let e = PointerEffects {}
+    let mode = tracked_string(q,"mode")
+    let button = tracked_number(q,"button",-1.0).to_i64()
+    let owns = tracked_flag(q,"owns")
+    let attempt = tracked_number(q,"attempt").to_u64()
+    match mode {
+        "arm" => {
+            if action_arm(q) is .Bool { value } { c.armed=value }
+            return .Null
+        }
+        "set" => {
+            let next=tracked_string(q,"cursor")
+            if !action_cursor_valid(next) { return .Null }
+            c.restore=.None
+            if c.mode!=next {
+                if c.mode=="captured" { c.unlock(q,mut e) }
+                c.mode=next
+                c.error=""
+                c.sync(q,mut e)
+            }
+        }
+        "sync" => {
+            if tracked_flag(q,"active") { c.active=true;c.sync(q,mut e) }
+            else if c.active { c.release(q,mut e) }
+        }
+        "press" => {
+            if tracked_string(q,"device")!="mouse" || owns { return .Null }
+            let kind=tracked_string(q,"type")
+            let sample=DragHold {
+                id:tracked_number(q,"id").to_i64(),button,x:tracked_number(q,"x"),y:tracked_number(q,"y"),mods:Modifiers.none()
+            }
+            let prior=c.held is .Some(_)
+            let mask: Option<u32> = match tracked_field(q,"buttons").as_u64() {
+                .Some(n) if n<=4294967295u64 => Option<u32>.Some(n.to_u32())
+                _ => Option<u32>.None
+            }
+            e.up=observe_drag(mut c.held,kind,sample,mask)
+            if prior && c.held is .None { c.resume(q,mut e) }
+            else if kind!="pointerdown" { return .Null }
+        }
+        "drag" => {
+            if !drag_eligible(c.held,c.active,c.mode=="captured",button) { return .Null }
+            c.restore=.Some(PriorCursor {mode:c.mode,cancel:tracked_flag(q,"cancelOnLoss")})
+            c.mode="captured"
+            c.error=""
+            c.sync(q,mut e)
+            if c.pending==0u64 && !c.acquired { c.resume(q,mut e) }
+        }
+        "motion" => {
+            if owns && c.restore is .Some(_) && c.held is .Some(d) {
+                let next=d.motion(tracked_number(q,"dx"),tracked_number(q,"dy"))
+                c.held=.Some(next)
+                return next.point()
+            }
+            return .Null
+        }
+        "end" => {
+            let .Some(d)=c.held else { return .Null }
+            if d.button!=button { return .Null }
+            if owns && c.restore is .Some(_) { e.up=.Some(d) }
+            c.held=.None
+            c.resume(q,mut e)
+        }
+        "reject" => {
+            if c.pending==0u64 || attempt!=c.pending { return .Null }
+            c.deny(q,mut e,tracked_string(q,"error"))
+        }
+        "changed" | "granted" => {
+            if mode=="granted" && attempt!=c.pending {
+                if owns && (!c.active || c.mode!="captured") { e.exit=true }
+                else { return .Null }
+            } else if owns {
+                if c.acquired { return .Null }
+                if c.active && c.mode=="captured" && c.pending!=0u64 {
+                    c.pending=0u64
+                    c.acquired=true
+                    c.error=""
+                    e.report=c.view(q,e.exit)
+                } else { c.unlock(q,mut e) }
+            } else if c.acquired {
+                e.lost=c.policy()
+                c.acquired=false
+                c.armed=false
+                c.held=.None
+                c.resume(q,mut e)
+            } else { return .Null }
+        }
+        "release" => c.release(q,mut e)
+        _ => return .Null
+    }
+    c.result(q,e)
+}
+
+priv fn lock_event(mut c: PointerLock, wire: str) -> std.json.Value {
+    let input = std.json.Value.parse(wire) catch { _ => { assert false; return .Null } }
+    c.request(input)
+}
+test "pointer lock releases a chord before queued camera feedback" {
+    let c = PointerLock {}
+    let _ = lock_event(mut c,r#"{"mode":"sync","active":true}"#)
+    let down = r#"{"mode":"press","type":"pointerdown","device":"mouse","button":2,"buttons":2,"id":7}"#
+    let arm = r#"{"mode":"arm","trusted":true,"type":"pointerdown","device":"mouse"}"#
+    let drag = r#"{"mode":"drag","button":2,"supported":true,"cancelOnLoss":true}"#
+    let _ = lock_event(mut c,down)
+    let _ = lock_event(mut c,arm)
+    let _ = lock_event(mut c,r#"{"mode":"press","type":"pointermove","device":"mouse","button":0,"buttons":3,"id":7}"#)
+    let up = lock_event(mut c,r#"{"mode":"press","type":"pointermove","device":"mouse","button":2,"buttons":1,"id":7,"x":5}"#)
+    assert tracked_number(tracked_field(up,"up"),"button")==2.0
+    assert tracked_number(tracked_field(up,"up"),"x")==5.0
+    assert lock_event(mut c,drag) is .Null
+    let _ = lock_event(mut c,down)
+    let _ = lock_event(mut c,arm)
+    assert tracked_number(lock_event(mut c,drag),"ask")==1.0
+    let _ = lock_event(mut c,r#"{"mode":"end","button":2}"#)
+    let _ = lock_event(mut c,down)
+    let _ = lock_event(mut c,arm)
+    assert tracked_number(lock_event(mut c,drag),"ask")==2.0
+    assert lock_event(mut c,r#"{"mode":"reject","attempt":1,"error":"old"}"#) is .Null
+    let grant=lock_event(mut c,r#"{"mode":"granted","attempt":2,"owns":true}"#)
+    assert tracked_flag(tracked_field(grant,"view"),"locked")
+    let motion=lock_event(mut c,r#"{"mode":"motion","owns":true,"dx":12,"dy":-6}"#)
+    assert tracked_number(motion,"x")==12.0 && tracked_number(motion,"y")==-6.0
+    let lost=lock_event(mut c,r#"{"mode":"changed"}"#)
+    assert tracked_flag(tracked_field(lost,"lost"),"cancelOnLoss")
+}
+test "pointer lock keeps pixel motion and normalizes wheel lines and pages" {
+    assert wheel_delta(-0.25,0u64,480.0)==-0.25
+    assert wheel_delta(2.0,1u64,480.0)==200.0
+    assert wheel_delta(-1.0,2u64,480.0)==-480.0
+}

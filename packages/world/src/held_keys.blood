@@ -32,6 +32,26 @@ pub fn Modifiers.without(held: Modifiers, released: Modifiers) -> Modifiers {
     Modifiers { bits: sides | (((sides >> 4u32) | (sides >> 8u32)) & EITHER_SIDE) }
 }
 
+/// A modifier pressed on its own keeps the physical side on release.
+/// A chord waits for its trigger and uses the families of held modifiers.
+pub fn Modifiers.capture_code(mut captured: Modifiers, code: str, down: bool, flags: Modifiers) -> Option<str> {
+    if Modifiers.code(code) is .Some(modifier) {
+        if down {
+            captured = captured.union(modifier)
+            return .None
+        }
+        if !captured.contains(modifier) { return .None }
+        captured = captured.without(modifier)
+        if captured.count() == 0u32 { return .Some(modifier.with_key("")) }
+        return .None
+    }
+    if !down { return .None }
+    let families = Modifiers { bits: (captured.bits | flags.bits) & EITHER_SIDE }
+    captured = Modifiers.none()
+    if code == "Escape" || code == "Backspace" { return .Some(code.clone()) }
+    .Some(families.with_key(code))
+}
+
 /// Whether one of these was held `before` and is no more
 pub fn Modifiers.lost(required: Modifiers, before: Modifiers, now: Modifiers) -> bool {
     (required.bits & before.bits & (now.bits ^ ALL_HELD)) != 0u32
@@ -111,4 +131,20 @@ fn KeyMap.mouse(m: KeyMap, button: u32, held: Modifiers) -> Option<KeyHit> {
         if c.mouse == .Some(button) && held.contains(c.required) { keep_closer(mut best, m.entries[i].binding, c.required) }
     }
     best
+}
+
+test "rebinding waits for the modifier side or a chord trigger" {
+    let m = Modifiers.none()
+    let none = Modifiers.none()
+    assert m.capture_code("ShiftRight",true,none) is .None
+    assert m.capture_code("ShiftLeft",false,none) is .None
+    assert m.capture_code("ShiftRight",false,none)==.Some("ShiftRight")
+    assert m.capture_code("ControlLeft",true,none) is .None
+    assert m.capture_code("KeyM",true,none)==.Some("Control+KeyM")
+    assert m.capture_code("ControlLeft",false,none) is .None
+    assert m.capture_code("Mouse2",true,Modifiers.flags(false,false,true,false))==.Some("Alt+Mouse2")
+    assert m.capture_code("MetaLeft",true,none) is .None
+    assert m.capture_code("Escape",true,none)==.Some("Escape")
+    assert m.capture_code("Backspace",true,Modifiers.flags(true,false,false,false))==.Some("Backspace")
+    assert m==none
 }

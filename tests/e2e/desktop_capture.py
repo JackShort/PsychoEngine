@@ -7,7 +7,7 @@ import subprocess
 from cursor_capture import Client, ROOT, project, workplace
 
 
-def play(player, content, folder, name, x, interruption):
+def trace(player, content, folder, name, actions):
     run_dir = folder / name
     run_dir.mkdir(parents=True)
     script = run_dir / "actions.json"
@@ -16,6 +16,23 @@ def play(player, content, folder, name, x, interruption):
         {"press": "start"},
         {"wait": {"phase": "playing", "tick": 3}, "within": 60},
         {"wait": {"frames": 2}},
+        *actions,
+        {"exit": True},
+    ]
+    script.write_text(json.dumps(steps))
+    run = subprocess.run([player.resolve(), content.resolve(), "--size", "720x400",
+                          "--audio", "null", "--data", run_dir/"data", "--script", script],
+                         cwd=run_dir, capture_output=True, text=True, timeout=180)
+    assert run.returncode == 0, (name, run.returncode, run.stderr[-1000:], run.stdout[-400:])
+    records = [json.loads((run_dir / step["inspect"]).read_text())
+               for step in actions if "inspect" in step]
+    for frame in records:
+        print(name, frame["phase"], frame["tick"], frame["input"]["cursor"], frame["input"]["levels"])
+    return records
+
+
+def play(player, content, folder, name, x, interruption):
+    return trace(player, content, folder, name, [
         {"pointer": "pointerdown", "button": 2, "x": x, "y": 200},
         {"key": "KeyW"}, {"key": "ShiftLeft"},
         {"motion": [40, -12]}, {"wait": {"frames": 5}},
@@ -27,21 +44,41 @@ def play(player, content, folder, name, x, interruption):
         {"wait": {"frames": 5}}, {"inspect": "back.json"},
         {"pointer": "pointerup", "button": 2, "x": x, "y": 200},
         {"wait": {"frames": 3}}, {"inspect": "late.json"},
-        {"exit": True},
+    ])
+
+
+def handoff(player, content, folder):
+    # Ordinary wheel, temporary right-button look, then a physical Shift
+    # handoff. Releasing the mouse must leave the held keyboard levels alone.
+    rows = trace(player, content, folder, "handoff", [
+        {"wheel": -100, "x": 120, "y": 200},
+        {"wait": {"frames": 4}}, {"inspect": "single.json"},
+        {"pointer": "pointerdown", "button": 2, "x": 120, "y": 200},
+        {"wait": {"frames": 3}}, {"key": "KeyW"}, {"key": "ShiftLeft"},
+        {"motion": [40, -12]}, {"wheel": 100, "x": 120, "y": 200},
+        {"wait": {"frames": 5}}, {"inspect": "held.json"},
+        {"key": "ShiftRight"}, {"key": "ShiftLeft", "down": False},
+        {"wait": {"frames": 3}}, {"inspect": "switch.json"},
+        {"pointer": "pointerup", "button": 2, "x": 160, "y": 188},
+        {"wait": {"frames": 3}}, {"inspect": "up.json"},
+    ])
+    expected = [
+        (False, {}, "Wheel -100"),
+        (True, {"fast": 1, "moveY": 1}, "Wheel 100"),
+        (True, {"slow": 1, "moveY": 1}, "Wheel 100"),
+        (False, {"slow": 1, "moveY": 1}, "Wheel 100"),
     ]
-    script.write_text(json.dumps(steps))
-    run = subprocess.run([player.resolve(), content.resolve(), "--size", "720x400",
-                          "--audio", "null", "--data", run_dir/"data", "--script", script],
-                         cwd=run_dir, capture_output=True, text=True, timeout=180)
-    assert run.returncode == 0, (name, run.returncode, run.stderr[-1000:], run.stdout[-400:])
-    records = [json.loads((run_dir / (key + ".json")).read_text())
-               for key in ("held", "lost", "back", "late")]
-    for frame in records:
-        print(name, frame["phase"], frame["tick"], frame["input"]["cursor"], frame["input"]["levels"])
-    return records
+    assert len(rows) == len(expected)
+    for row, (locked, levels, wheel) in zip(rows, expected):
+        state = row["input"]
+        assert row["phase"] == "playing" and state["cursor"]["locked"] == locked, state
+        assert state["levels"] == levels, state
+        names = [n["name"] for n in row["ui"]["semantics"] if n.get("id") == "wheel-value"]
+        assert names == [wheel], names
 
 
 def verify(player, content, folder):
+    handoff(player, content, folder)
     for name, x, step in [("cancel", 120, {"focus": False}),
                           ("normal", 360, {"focus": False}),
                           ("always", 600, {"focus": False}),

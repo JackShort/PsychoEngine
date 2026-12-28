@@ -1,6 +1,6 @@
 // Browser adapters only. The portable engine tree owns focus, hit testing,
 // layout, typography, animation, semantic actions and all visible game UI.
-import {PadHub,Haptics,ActionQueue,PlayCursor,XrInput,afterRules,playerBindings,keyFlags,pointerFlags,systemKey} from './input.mjs'
+import {PadHub,Haptics,ActionQueue,PlayCursor,XrInput,afterRules,playerBindings,keyFlags,pointerFlags,wheelDelta} from './input.mjs'
 import {Mixer,audioConfig} from './audio.mjs'
 import {Saves,States,Loading,told} from './storage.mjs'
 import {Progress,Keeper} from './progress.mjs'
@@ -737,7 +737,7 @@ function actions(){
       if(!result.cancel)send('rebind',{ref,key:result.bind})
     }
   }
-  const capture=(e,down,code=e.code)=>binding(intent('capture',{code,down,...keyFlags(e)}))
+
   addEventListener('keydown',e=>{
      sound()
      if(e.isComposing||composing||!ready)return
@@ -757,7 +757,7 @@ function actions(){
   })
   addEventListener('keyup',e=>{
      if(input)input.keyUp(e)
-     if(bindingState.listening)capture(e,false)
+     if(bindingState.listening)binding(intent('capture',{code:e.code,down:false,...keyFlags(e)}))
   })
   entry.addEventListener('input',e=>{
     if(e.isComposing||composing||!lastEditor)return
@@ -783,7 +783,12 @@ function actions(){
     setTimeout(()=>{justCommitted=null},0)
   })
   surface.addEventListener('contextmenu',e=>e.preventDefault())
-  surface.addEventListener('wheel',e=>{e.preventDefault();route({type:'wheel',x:e.clientX,y:e.clientY,delta:e.deltaY,...pointerFlags(e)})},{passive:false})
+  surface.addEventListener('wheel',e=>{
+    e.preventDefault()
+    if(!rules)return
+    const delta=wheelDelta(e,rules)
+    route({type:'wheel',x:e.clientX,y:e.clientY,delta,...pointerFlags(e)})
+  },{passive:false})
   const look=e=>rules.look(e.movementX,e.movementY,cursor.locked)
   // Pointer lock delivers mouse deltas even at a display boundary. Raw
   // mouse events also include every button in a chord. Never route the
@@ -807,13 +812,13 @@ function actions(){
   function point(e){
      const {clientX:x,clientY:y,button,pointerType:device,type}=e
      if(device==='mouse'&&cursor.locked)return
-     cursor.press?.(e)
+     const up=cursor.press?.(e)
+     if(up){route({type:'pointerup',device,...up,...pointerFlags(e)});return}
      let clicks
      if(type==='pointerdown'){
-       if(bindingState.listening&&device==='mouse'&&(e.shiftKey||systemKey(e))){
-         e.preventDefault()
-         capture(e,true,'Mouse'+button)
-         return
+       if(bindingState.listening&&device==='mouse'){
+         const result=intent('mouseBinding',{button,...keyFlags(e)})
+         if(result){e.preventDefault();binding(result);return}
        }
        cursor.arm(e)
        try{surface.setPointerCapture(e.pointerId)}catch{}

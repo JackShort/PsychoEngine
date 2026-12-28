@@ -131,7 +131,7 @@ export class SeatControls{
     on(this.#surface,'contextmenu',e=>e.preventDefault())
     on(this.#surface,'wheel',e=>{
       e.preventDefault()
-      this.#route({type:'wheel',x:e.clientX,y:e.clientY,delta:e.deltaY,...devices.pointerFlags?.(e)})
+      this.#route({type:'wheel',x:e.clientX,y:e.clientY,delta:devices.wheelDelta(e),...devices.pointerFlags?.(e)})
     },{passive:false})
     on(document,'mousemove',e=>{
       if(this.#cursor.locked)this.#call('motion',{context:this.#context(),locked:true,dx:e.movementX,dy:e.movementY})

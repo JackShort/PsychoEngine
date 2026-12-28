@@ -1136,7 +1136,7 @@ pub fn build_inspect_json(
     out.push("display", disp.finish())
     out.push("ui", ui_obj.finish())
     out.push("audio", build_audio_inspect_json(speaker, session))
-    out.push("input", inp_obj.finish())
+    out.push("input", devices.binding_state(session.ui.rebinding,inp_obj.finish()))
     let stages = std.json.object()
     stages.push("pipelines", interface.j_f64(backend.pipelines_ns.to_f64() / 1000000.0))
     let launch = std.json.object()
@@ -1213,6 +1213,9 @@ pub fn step_desktop_script(
     for i in 0u64..to_release.len() {
         let code = to_release[i]
         devices.input.key_up(code)
+        if session.ui.script_rt.active {
+            let _=session.ui.listen_code(mut devices,code,false,false,script.modifiers)
+        }
         if world.Modifiers.code(code) is .Some(m) {
             script.modifiers = script.modifiers.without(m)
         }
@@ -1273,14 +1276,17 @@ pub fn step_desktop_script(
             if world.Modifiers.code(code) is .Some(m) {
                 script.modifiers = if down { script.modifiers.union(m) } else { script.modifiers.without(m) }
             }
-            if !down { devices.input.key_up(code); continue }
+            let mods = script.held(step)
+            let repeated = !tap && down && interface.j_get_flag(step,"repeat")
+            if tap { script.release_keys.push(code.clone()) }
+            if !down { devices.input.key_up(code) }
+            if session.ui.script_rt.active && session.ui.listen_code(mut devices,code,down,repeated,mods) { continue }
+            if !down { continue }
             if code == "Escape" && session.ui.script_rt.active && session.escape_capture(0u64,mut devices,mut hold,now_ns) {
                 script.modifiers = world.Modifiers.none()
                 continue
             }
             devices.using_pad = false
-            let mods = script.held(step)
-            let repeated = !tap && interface.j_get_flag(step,"repeat")
             if session.is_playing() && devices.input.is_bound(code,mods) {
                 if !repeated { devices.key_press(code,mods,now_ns) }
             } else {
@@ -1295,12 +1301,13 @@ pub fn step_desktop_script(
                     dispatch_desktop_command(cmds[ci], mut session, mut closing, mut window, mut devices, mut speaker, mut hold, mut pools, now_ns)
                 }
             }
-            if tap { script.release_keys.push(code.clone()) }
         }
         let packets = script_pointers(step,semantics.view_of())?
         let mods = script.held(step)
         for p in packets {
             screen.used(now_ns,false)
+            if p.kind=="pointerdown" && p.device=="mouse" && session.ui.script_rt.active
+                && session.ui.listen_button(mut devices,p.button,mods) { continue }
             if script.pointer(p,semantics.view_of(),mut devices,mut hold,session.is_playing(),mods,now_ns) is .Some(event) {
                 let cmds = session.route_ui(event,game_model)
                 for ci in 0u64..cmds.len() {

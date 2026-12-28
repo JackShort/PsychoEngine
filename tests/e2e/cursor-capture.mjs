@@ -17,8 +17,9 @@ async function scenario(mode, operation, shift = 'ShiftLeft') {
     read = await page.evaluateHandle(async () => {
       const { inspect } = await import(document.querySelector('script[type=module]').src)
       return () => {
-        const { phase, tick, errors, failure, input } = inspect()
+        const { phase, tick, errors, failure, input, ui } = inspect()
         return { phase, tick, errors, failure, cursor: input.cursor, values: input.levels,
+                 wheel: ui.semantics.find(n => n.id === "wheel-value")?.name,
                  locked: !!document.pointerLockElement, focused: document.hasFocus(), hidden: document.hidden }
       }
     })
@@ -32,6 +33,54 @@ async function scenario(mode, operation, shift = 'ShiftLeft') {
     assert.equal(initial.cursor.mode, 'visible')
     assert.equal(initial.locked, false)
     await page.mouse.move({ cancel: 120, normal: 360, always: 600 }[mode], 200)
+    if (operation === 'release') {
+      // The camera receives down-positive pixel deltas. Dispatch one browser
+      // line as well, using the desktop convention of 100 units per line.
+      await page.mouse.wheel(0, 62)
+      await wait(([fn]) => fn().wheel === 'Wheel 62')
+      await page.locator('#world').dispatchEvent('wheel', {
+        deltaMode: 1, deltaY: -1, clientX: 120, clientY: 200, bubbles: true,
+      })
+      await wait(([fn]) => fn().wheel === 'Wheel -100')
+    }
+    if (operation === 'chord') {
+      await page.keyboard.down('ShiftLeft')
+      await page.keyboard.down('w')
+      const moving = await wait(([fn]) => fn().values.fast === 1 && fn().values.moveY === 1)
+      const protocol = await context.newCDPSession(page)
+      // CDP can send a real chord without waiting a frame for each button.
+      // Blink issues a pointermove instead of pointerup for the right release.
+      const mouse = (type, button, buttons) => protocol.send('Input.dispatchMouseEvent', {
+        type, x: 120, y: 200, button, buttons, modifiers: 8, clickCount: 1,
+      })
+      await Promise.all([
+        mouse('mousePressed', 'right', 2),
+        mouse('mousePressed', 'left', 3),
+        mouse('mouseReleased', 'right', 1),
+      ])
+      const released = await wait(([fn,t]) => fn().tick >= t + 12, moving.tick)
+      await mouse('mouseReleased', 'left', 0)
+      await protocol.detach()
+      const clear = await wait(([fn,t]) => fn().tick >= t + 6, released.tick)
+      for (const s of [released, clear]) {
+        assert.equal(s.locked, false, JSON.stringify(s))
+        assert.equal(s.cursor.pending, false)
+        assert.equal(s.cursor.mode, 'visible')
+        assert.equal(s.values.fast, 1)
+        assert.equal(s.values.moveY, 1)
+        assert.equal(s.phase, 'playing')
+      }
+      await page.keyboard.down('ShiftRight')
+      await wait(([fn]) => fn().values.fast === 1 && fn().values.slow === 1)
+      await page.keyboard.up('ShiftLeft')
+      await wait(([fn]) => !fn().values.fast && fn().values.slow === 1 && fn().values.moveY === 1)
+      await page.keyboard.up('ShiftRight')
+      await page.keyboard.up('w')
+      await wait(([fn]) => !fn().values.slow && !fn().values.moveY)
+      assert.deepEqual(errors, [])
+      console.log('chord release and both physical Shift keys passed')
+      return
+    }
     await page.mouse.down(right)
     const grab = await wait(([fn]) => fn().locked && fn().cursor.locked)
     assert.equal(grab.focused, true)
@@ -47,7 +96,11 @@ async function scenario(mode, operation, shift = 'ShiftLeft') {
     assert.equal(held.values[modifier], 1)
     assert.equal(held.values.moveY, 1)
 
-    if (operation === 'release') await page.mouse.up(right)
+    if (operation === 'release') {
+      await page.mouse.wheel(0, 100)
+      await wait(([fn]) => fn().wheel === 'Wheel 100' && fn().cursor.locked)
+      await page.mouse.up(right)
+    }
     if (operation === 'external') await page.evaluate(() => document.exitPointerLock())
     if (operation === 'escape') await page.keyboard.press('Escape')
     if (operation === 'blur') {
@@ -118,6 +171,7 @@ async function scenario(mode, operation, shift = 'ShiftLeft') {
 }
 
 try {
+  await scenario('cancel', 'chord')
   await scenario('normal', 'external')
   await scenario('always', 'external')
   await scenario('cancel', 'release')

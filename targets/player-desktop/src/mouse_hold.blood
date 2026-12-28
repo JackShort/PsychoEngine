@@ -7,16 +7,6 @@
 /// pointer input when interrupted, without leaving gameplay.
 namespace pe_player_desktop
 
-@derive(Copy, Eq)
-pub struct DragHold {
-    pub id: i64
-    pub button: i64
-    pub x: f64
-    pub y: f64
-    /// Relative motion has no current key snapshot. Keep the initiating press.
-    pub mods: world.Modifiers
-}
-
 @derive(Copy)
 struct DragRestore {
     mode: world.CursorMode
@@ -36,7 +26,7 @@ pub struct MouseHold {
     /// Why it cannot be had. Empty if it can
     pub error: str
     /// Active mouse button press observed outside lock (for `untilRelease` viewport drag)
-    held: Option<DragHold>
+    held: Option<world.DragHold>
     /// Previous cursor mode to restore once a temporary viewport drag ends or is interrupted
     restore: Option<DragRestore>
     /// Ignore the second Escape delivered just after leaving mouse capture.
@@ -104,17 +94,7 @@ pub fn MouseHold.observe(
     mut h: MouseHold, kind: str, button: i64, id: i64, x: f64, y: f64, mods: Option<world.Modifiers> = .None,
 ) {
     if h.locked { return }
-    if kind == "pointerdown" {
-        h.held = .Some(DragHold { id, button, x, y, mods: mods ?? world.Modifiers.none() })
-    } else if h.held is .Some(d) {
-        if d.id == id {
-            if kind == "pointermove" {
-                h.held = .Some(DragHold { id: d.id, button: d.button, x, y, mods: d.mods })
-            } else if kind == "pointerup" || kind == "pointercancel" {
-                h.held = .None
-            }
-        }
-    }
+    let _ = world.observe_drag(mut h.held, kind, world.DragHold { id, button, x, y, mods: mods ?? world.Modifiers.none() })
 }
 
 /// Changes persistent cursor mode; clears any pending temporary drag restore.
@@ -134,9 +114,7 @@ pub fn MouseHold.set_mode(mut h: MouseHold, mode: world.CursorMode) -> Option<u3
 /// Requests temporary unbounded pointer capture for a currently held mouse button (`0..=4`).
 /// A tap already released before this command arrives is ignored.
 pub fn MouseHold.drag(mut h: MouseHold, button: i64, cancel_on_loss: bool = false) -> Option<u32> {
-    if !h.active || h.mode == .Captured { return .None }
-    let .Some(held) = h.held else { return .None }
-    if held.button != button { return .None }
+    if !world.drag_eligible(h.held,h.active,h.mode == .Captured,button) { return .None }
     let prev = h.mode
     h.mode = .Captured
     h.locked = true
@@ -147,17 +125,17 @@ pub fn MouseHold.drag(mut h: MouseHold, button: i64, cancel_on_loss: bool = fals
 
 /// Accumulates relative mouse displacement during a temporary viewport drag and returns the
 /// continuous virtual pointer position. Returns `.None` during ordinary persistent capture.
-pub fn MouseHold.drag_by(mut h: MouseHold, dx: f64, dy: f64) -> Option<DragHold> {
+pub fn MouseHold.drag_by(mut h: MouseHold, dx: f64, dy: f64) -> Option<world.DragHold> {
     if !h.locked || (h.restore is .None) { return .None }
     let .Some(d) = h.held else { return .None }
-    let next = DragHold { id: d.id, button: d.button, x: d.x + dx, y: d.y + dy, mods: d.mods }
+    let next = d.motion(dx,dy)
     h.held = .Some(next)
     .Some(next)
 }
 
 /// Ends an active temporary viewport drag when its initiating button is released, restoring the
 /// previous cursor mode and returning the continuous virtual release position plus any SDL mode update.
-pub fn MouseHold.end_drag(mut h: MouseHold, button: i64) -> (Option<DragHold>, Option<u32>) {
+pub fn MouseHold.end_drag(mut h: MouseHold, button: i64) -> (Option<world.DragHold>, Option<u32>) {
     let .Some(d) = h.held else { return (.None, .None) }
     if d.button != button { return (.None, .None) }
     let .Some(prev) = h.restore.take() else { return (.None, .None) }

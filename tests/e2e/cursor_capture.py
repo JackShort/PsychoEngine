@@ -13,7 +13,9 @@ from author import Client, await_build, workplace
 MENU = """
 function view(u) {
   if (u.game.phase === "playing") return <screen id="look">
-    <panel id="cancel" onPointerDown="cancel" onPointerUp="end" onDrag="turn"/>
+    <panel id="cancel" onPointerDown="cancel" onPointerUp="end" onDrag="turn" onWheel="wheel">
+      <text id="wheel-value" role="status">{"Wheel " + (u.state.wheel || 0)}</text>
+    </panel>
     <panel id="normal" onPointerDown="normal" onPointerUp="end" onDrag="turn"/>
     <panel id="always" onPointerDown="always"/>
   </screen>
@@ -23,6 +25,7 @@ function view(u) {
   return <screen><button autofocus id="start" onPress="start">Start</button></screen>
 }
 function handle(e, s, u) {
+  if (e.action === "wheel") s.wheel = e.detail.delta
   if (e.action === "start") command("start")
   if (e.action === "resume") command("resume")
   if (e.action === "back") {
