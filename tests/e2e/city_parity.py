@@ -1,0 +1,160 @@
+"""Compare the two exported browser players with identical city geometry.
+
+Run with --rust-home /path/to/main --rust-engine /path/to/main/target/release/engine
+and --out target/city-run, or supply --rust-web and --venom-web export roots.
+Use an empty output directory. The JSON files include raw samples and reports.
+"""
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import shutil
+import struct
+import subprocess
+
+from linked_turn import ROOT, add_city
+from author import Client, await_build
+from output_switch import png
+
+
+def export(engine, home, base):
+    """Register an already authored project in a new database on each side."""
+    base.mkdir()
+    client = Client(engine.resolve(), base / "state")
+    client.env.update(ENGINE_HOME=str(home.resolve()), ENGINE_RESIDENT="0")
+    template, project = base / "blank", base / "city"
+    client("project.create", path=str(template), id="city", template="blank", requestKey="city")
+    shutil.copytree(template, project, ignore=shutil.ignore_patterns(".engine", "dist"))
+    add_city(project, roster=0, foreground=0)
+    opened = client("session.open", project=str(project), requestKey="open")
+    client.session = opened["session"]
+    job = await_build(client, client("build.create", revision=opened["revision"],
+                                     requestKey="build"), timeout=1600)
+    if job["state"] != "succeeded":
+        raise RuntimeError(job)
+    client("export.web", build=job["build"], path="dist/web", requestKey="web")
+    return project / "dist/web"
+
+
+def f32(text):
+    # The players read transforms and visual sizes into 32-bit floats.
+    return struct.unpack("<f", struct.pack("<f", float(text)))[0]
+
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def check_projects(roots):
+    projects = {}
+    inputs = {}
+    for label, root in roots.items():
+        (app,) = root.glob("app-*")
+        world = (app / "world.json").read_bytes()
+        projects[label] = json.loads(world, parse_float=f32)
+        inputs[label] = dict(build=app.name, world=sha(world),
+                             wasm=sha((app / "player_bg.wasm").read_bytes()),
+                             js=sha((app / "player.js").read_bytes()),
+                             mesh=sha((app / "scenery/foundation.mesh").read_bytes()))
+    rust, venom = projects["rust"], projects["venom"]
+    assert rust["game"] == venom["game"], "different game settings"
+    for p in (rust, venom):
+        assert len(p["scene"]["entities"]) == 24265
+    for a, b in zip(rust["scene"]["entities"], venom["scene"]["entities"]):
+        assert a == b, (a, b)
+    assert inputs["rust"]["mesh"] == inputs["venom"]["mesh"], "different foundation mesh"
+    return inputs
+
+
+def compare_images(a, b):
+    one, two = png(a), png(b)
+    assert one[:3] == two[:3] and one[:2] == (960, 540)
+    w, h, n, rows = one
+    x, y = b"".join(rows), b"".join(two[3])
+    assert len(x) == len(y) == w * h * n
+    if x == y:
+        return dict(changed=0, maxError=0, meanError=0)
+    total = changed = maximum = 0
+    for i in range(0, len(x), n):
+        red, green, blue = (abs(x[i+k] - y[i+k]) for k in range(3))
+        total += red + green + blue
+        changed += bool(red or green or blue)
+        maximum = max(maximum, red, green, blue)
+    return dict(changed=changed, maxError=maximum, meanError=total / (w*h*3))
+
+
+def workload(row):
+    report = row["report"]
+    objects = report["geometry"]["visuals"]
+    return dict(adapter=row["info"]["adapter"], tick=row["tick"], size=report["internal"],
+                entities=objects["entities"], visible=objects["visible"],
+                triangles=objects["opaqueTriangles"], opaque=report["opaqueTriangles"],
+                shadows=report["shading"]["sunShadows"]["refresh"]["totalCascadePasses"],
+                screenSpaceGi=report["shading"]["screenSpaceGi"])
+
+
+def measure(roots, out, clock, args):
+    # Two independent runs for each player with reversed order to expose
+    # order effects and within-engine variation.
+    samples, problems = [], []
+    for i, label in enumerate(["venom", "rust", "rust", "venom"]):
+        prefix = out / f"{clock}-{i}-{label}"
+        orders = "orders.venom" if label == "venom" else "orders.psbc"
+        subprocess.run(["node", Path(__file__).with_name("city-parity.mjs"),
+                        roots[label], prefix, orders, clock, str(args.frames), str(args.warmup)],
+                       cwd=ROOT, check=True, timeout=max(240, args.frames + args.warmup))
+        row = json.loads(prefix.with_suffix(".json").read_text())
+        work = workload(row)
+        if work["visible"] == 0 or not work["triangles"] or work["size"][:2] != [960, 540]:
+            problems.append(f"{prefix.name} has an invalid picture")
+        if samples and work != samples[0]["workload"]:
+            problems.append(f"{prefix.name} submitted different work")
+        samples.append(dict(engine=label, file=prefix.name, workload=work, **row["summary"]))
+    pixels = {}
+    for a, b in [(0, 1), (3, 2), (0, 3), (1, 2)]:
+        diff = compare_images(*(out / (samples[i]["file"] + ".png") for i in (a, b)))
+        pixels[f"{a}-{b}"] = diff
+        if diff["maxError"] > args.channel_tolerance:
+            problems.append(f"{clock} frames {a} and {b} differ by {diff['maxError']} levels")
+    print(clock, "pixel differences", pixels, flush=True)
+    return dict(samples=samples, pixels=pixels, problems=problems)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--out", required=True, type=Path)
+    parser.add_argument("--rust-engine", type=Path)
+    parser.add_argument("--rust-home", type=Path)
+    parser.add_argument("--engine", type=Path, default=ROOT / "target/release/engine")
+    parser.add_argument("--rust-web", type=Path)
+    parser.add_argument("--venom-web", type=Path)
+    parser.add_argument("--clock", choices=["tick", "omitted", "fixed"], action="append")
+    parser.add_argument("--warmup", type=int, default=60)
+    parser.add_argument("--frames", type=int, default=96)
+    parser.add_argument("--channel-tolerance", type=int, default=0,
+                        help="maximum absolute per-channel difference, default zero")
+    args = parser.parse_args()
+    if not args.rust_web and not (args.rust_engine and args.rust_home):
+        parser.error("provide --rust-home and --rust-engine or an existing --rust-web")
+    if min(args.frames, args.warmup) < 1 or not 0 <= args.channel_tolerance <= 255:
+        parser.error("use positive frame counts and a byte-sized channel tolerance")
+    out = args.out.resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    if any(out.iterdir()):
+        parser.error("choose an empty output directory")
+    roots = dict(rust=args.rust_web or export(args.rust_engine, args.rust_home, out / "rust"),
+                 venom=args.venom_web or export(args.engine, ROOT, out / "venom"))
+    roots = {label: path.resolve() for label, path in roots.items()}
+    report = dict(inputs=check_projects(roots), channelTolerance=args.channel_tolerance, runs={})
+    errors = []
+    for clock in dict.fromkeys(args.clock or ["tick", "omitted"]):
+        result = measure(roots, out, clock, args)
+        errors.extend(result["problems"])
+        report["runs"][clock] = result
+        (out / "comparison.json").write_text(json.dumps(report, indent=2) + "\n")
+    if errors:
+        raise SystemExit("\n".join(errors))
+
+
+if __name__ == "__main__":
+    main()

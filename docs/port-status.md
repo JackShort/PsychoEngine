@@ -1,40 +1,59 @@
-# What works on this branch
+# Venom port verification
 
-This branch replaces the Rust code of the engine with Venom. This page says for each system whether a game can use it today. **Whoever closes a row, or a part of it, changes the row in the same commit.**
+**28 December 2026.** Linked games run on macOS and in Chromium. A successful build or a matching simulation digest establishes only part of the comparison with Rust. The port still has open differences in memory use, rendering, authoring and platform coverage.
 
-*Read on 26 December 2026 at `025a081a` and compared with the Rust version at `585ebc80`, the last commit of `main` that the port covers. The code was read, not built or run. Lines are those of `025a081a`, in row 3 those of `b8d41192`.*
+Use the same project, assets, controls, camera clock, graphics settings and build profile on each side. For each subsystem, record four kinds of evidence.
 
-- **Trust this page, not a commit message.** "Parity" and "verified" in the messages of this branch speak of tests of single parts.
-- **Open work with owners** is in [gaps.md](gaps.md#a-game-does-not-run-on-this-branch-yet), and so are the steps to see the largest gaps for yourself.
-- **The other pages in `docs` still describe the Rust version.** They say what the engine should do, not what this branch does. 97 of their links lead to files that are gone, most of them `.psy` and `.rs`.
+1. Compare outputs, rejected operations, side effects and recovery after failure.
+2. Follow a real request from the public entry point to the implementation. Check the owner of each resource, when work runs, what invalidates a cache and where the CPU and GPU do the work.
+3. Count live and reserved bytes, work per tick or draw, I/O, submissions and growth under load.
+4. Measure startup, steady state and spikes on the same machine. Keep raw samples and complementary native and browser runs. Report each test's scope and remaining differences.
 
-| State | Meaning |
-| --- | --- |
-| **Works** | A person or an agent gets the result with a program of this branch, from their own project or file. No row is there yet. |
-| **Parts** | The code is there and tests use it, or one piece of the way works. The way from a project to the result is not joined. |
-| **Missing** | There is no code for it, or the answer is fixed. |
+The table lists evidence on this branch and checks still needed. An open cell has no paired measurement sufficient to close it. The numbered rows refer to the earlier source review below.
 
-## In short
+## Current evidence
 
-1. **No program runs a project.** A project can be opened, edited and packed. Everything that plays uses one built-in level or one fixed scene.
-2. **Plugins do not see the game.** They get a seed and a text, not the scene, the physics or each other.
-3. **Scripts do not reach the world.** They turn one text into another.
-4. **Commands of plugins do not use the project yet.** They can since 26 December 2026, but only `model.build` asks for something.
-5. **Solid parts are waiting to be joined:** physics, most of the plugins' calculations, the texture encoders, the modeler's geometry, five readers of model files, and revisions with undo and merge.
+| Rows and subsystem | Observed behavior | Implementation to check | Resource evidence or gap | Runtime evidence or gap |
+| --- | --- | --- | --- | --- |
+| 1–3, 15–16. Project, plugins, scripts, saves and replays | `linked_turn.py` and `linked_menu.py` compare playback, save, seek and restore across players. | Compiled programs use the same world tick and plugin phases. Linked code changes need a rebuild. | Rollback tests cover rejected ticks and actor edits. Measure long replay histories separately. | Browser city timings below cover one stock scene. A linked battle needs its own native and browser runs. |
+| 4, 7–9. Commands, validation and jobs | `command_contract.py` compares operation schemas. CLI and service suites cover restarts and job recovery. | Follow plugin calls through the service and workers. Check returned revision and project side effects. | Check recipe, page and job reuse and memory limits per operation. | Open for large concurrent authoring sessions. |
+| 5. Games and kits | A linked menu and a city exercise the compiled script path. | Check each shipped kit and example against its actual project. | Open per kit. | Open per kit. |
+| 6, 21. Project persistence, Studio and live editing | F1 hand editing, history recovery, live edit and UI trials exercise real projects. | Verify imports, revisions, focus, snapping and draft recovery across processes. Reopening a folder after an external edit still needs comparison. | Shared preview pages have damage and retention tests. Editor memory over long sessions is open. | Paired input-to-picture latency and large-project startup are open. |
+| 10–14, 34–35. Service, players, exports and releases | `native_standalone.py`, linked menu and custom-player tests exercise exported artifacts. | Verify shipped plugin sets, generated entry points and runtime dependencies for each OS. | Check packaged size, decoded assets and resident memory on every platform. | macOS and Chromium have smoke runs. Windows, Linux and mobile coverage is incomplete. |
+| 17. Audio | Browser and native tests cover graph playback, recording and pause. | Compare decoding, worker handoff, reset, routing and limiter history. | Check fractional source duration, file count and decoded byte limits. | Live output peaks, dropped blocks and callback timing need matched runs. |
+| 18–19. Network and game interface | `network-projected.mjs`, linked menu and `ui_trial.py` cover selected paths. | Check prediction, reset, view ownership and event order. | Check update bytes, retention and overlay allocations. | Open for many clients and dense HUDs. |
+| 20, 31–33. Simulation and world plugins | Destruction pause, streaming, navigation, effects and actor tests exercise individual systems. | Verify each live call path. Fine cloth and batched GPU solving remain open in ER-200. | Compare simulated, visible and shadow-casting geometry before using timings. | Full-detail linked content needs paired runs, including cameras that move through a battle. |
+| 22–23. Renderer and preview | The city comparison checks visible props, triangles, cascades, GI and pixels. | Renderer time comes from the caller. Compare culling, caching, submission, resource retirement and GPU recovery. | The browser still reserves more linear memory in this test. GPU resource estimates are separate. | See the measured workload below. |
+| 24–26, 29. Tracing, textures, film and baked light | `path_tracer_world.py`, film and baked-light fixtures cover selected views and exports. | Verify tile ordering, material fidelity, light transport, texture residency and output encoders. | Full-size working sets and bytes per tile are open. | Paired quality, convergence and throughput runs are open. |
+| 27–28. Modeler and import | Model build, exchange, topology, character and refinement tests cover individual operations. | Compare hierarchy, masks, shells, attributes, LODs and exported geometry. | Check constructed mesh sizes and peak memory on production assets. | Paired import, edit and rebuild timings are open. |
+| 30. Fluid Studio | `fluid_studio.py` covers collision, volume, glow, film, memory exhaustion, cancellation and revision recovery. | Long builds pin their worker to the requested revision. | A constrained run checks the memory diagnostic. Compare bytes per brick with Rust. | Controlled simulation and render timings remain open. |
 
-**Use this branch only on a copy of a real project.** Its code for reading and changing projects is new and has not run on real ones yet (row 6). What it saves goes into a database of its own, `.engine/venom.sqlite`. It leaves the history of the Rust version, `.engine/journal.sqlite`, as it is.
+## Reproducing the browser comparison
 
-Rows 1 to 4 come first, since most of the others need them.
+Build the stock web player and CLI in a Rust checkout and in this checkout. Use a new output directory for each comparison.
 
-## How a row is closed
+```sh
+scripts/with-env python3 -B tests/e2e/city_parity.py \
+  --rust-home "$RUST_HOME" --rust-engine "$RUST_ENGINE" \
+  --engine target/release/engine --out target/city-comparison
+```
 
-**The proof is a result that changes with the project,** seen from outside. A test that calls the function is not enough, and neither is a number that the test itself wrote down.
+For previously exported cities, pass `--rust-web` and `--venom-web` pointing to their respective `dist/web` directories. Each export must contain one app. The driver checks the game settings, every entity at the engine's 32-bit coordinate precision and the exact foundation mesh. Each new project is populated before its first session. This avoids accidentally measuring the blank revision of one project against the city revision of the other.
 
-The last column names a script or a Rust test that passes on `main`. Read the Rust tests with `git grep -n <name> 585ebc80`, and port them with what they check. The scripts in `tests/e2e` and `tests/plugins` drive the finished program from outside and need two changes here: they look for `target/release/engine` (most take `--engine`), and some still read `.psy` files or expect `.psbc`, which this branch calls `.venom`. Their operations and answers should stay as they are.
+The default comparison requires exact RGB equality. The report retains all differences even with an explicit `--channel-tolerance 1`. Each clock runs Venom, Rust, Rust, Venom in independent Chromium processes. The 60 warmup frames and 96 measured frames use the same stationary camera, one tick per frame and 960 × 540 internal resolution. The `tick` clock advances at 60 ticks per second and the `omitted` clock leaves the renderer time unspecified. Use `--clock fixed` to request zero explicitly.
 
-## Core
+`comparison.json` records artifact hashes, work counts and each run's median and 95th percentile. The individual JSON files retain raw CPU and GPU samples, linear memory changes and renderer reports. PNGs show one extra draw at the last tick. GPU timings can be absent on hardware without timestamp queries. CPU frame time covers the synchronous advance and draw calls. Display intervals are reported separately. A Wasm reservation includes allocator slack and differs from live heap use, process RSS and estimated GPU bytes.
 
-### Linked Venom games on 28 December 2026
+On 28 December 2026 the Rust browser player from `573084364` and the Venom player with sparse actor rollback ran the following scene on Apple Metal in Chromium. The Rust export CLI was from `20ec7b64c`. The two runs per engine produced identical images within each engine. The cross-engine comparison used a one-level channel tolerance. Other compilation was in progress during these measurements, so repeat on an idle machine before inferring a speed advantage.
+
+| Clock | Median frame CPU in Rust | Median frame CPU in Venom | Cascades per run | Pixel differences out of 518,400 |
+| --- | --- | --- | --- | --- |
+| Advancing | 13.41 and 13.58 ms | 12.93 and 13.18 ms | 366 | 9, maximum one level |
+| Omitted | 12.63 and 13.27 ms | 12.42 and 13.09 ms | 5 | 11, maximum one level |
+
+The advancing runs had 5,418 visible props, 65,016 opaque visual triangles and 249,560 total opaque triangles. End-of-run reservations were 343.4 MiB for Rust and 378.1 MiB for Venom. The active memory gap and the pixel differences remain open. The synthetic city contains no combat logic or animated roster. Use `tests/e2e/linked_turn.py --city` separately for the animated roster, and compare the actual game on matching hardware before making a frame rate claim.
+
+## Linked game setup
 
 Rows 1–3 and 13–16 have a working path for a game compiled with its player. Set `PE_LINK_GAME` to the absolute path of a manifest containing `game`, `rules`, `package`, `namespace` and a `packages` map from package names to relative paths. Generate the project’s rules file with `python3 scripts/link_game.py --script "$PE_LINK_GAME" > "$PROJECT/scripts/$RULES.venom"` from the engine checkout, where `PROJECT` is the game directory and `RULES` is the manifest’s rules name. Build the desktop and web players with the same manifest. A change to a linked package requires regenerating the binding and rebuilding both players.
 
@@ -43,6 +62,10 @@ The game supplies `start`, `step` and `report` in a pure Venom package. `Run.ste
 A project with 24,265 entities and the stock destruction and navigation plugins reached 1,920 ticks in the native simulation and the WebAssembly player. The simulation digests agreed at seven checkpoints. A second run with movement, pause and resume agreed at four checkpoints. In both runs the web player reproduced tick 120 by seeking back to tick 75 and by restoring a save from tick 75. These checks covered simulation, controls and camera values.
 
 A smaller project with a surface asset and a menu exported through `export.native` and `export.web`. The standalone macOS folder, the app extracted from its zip and the web player under Node replayed the same six ticks. The web player accepted a desktop recording and the app accepted the web recording. Both exports contained identical interface data. In the web player, the menu emitted start, pause and resume commands, and mixing a generated sound produced nonzero samples. These checks do not cover the finished scene on screen or sound from a device.
+
+## Earlier source review
+
+The following tables began as a review of `025a081a` against Rust `585ebc80` on 26 December 2026. They retain the original row numbers, some subsequent updates and the suggested tests. Statements about missing functionality describe the reviewed revisions. Use the evidence above for current coverage and [gaps.md](gaps.md) for outstanding requests.
 
 | # | System | State | What is there | What is not | Done when |
 | --- | --- | --- | --- | --- | --- |

@@ -4,13 +4,18 @@ Open work on the engine: requests from the games, follow-ups from finished work,
 
 - **Taking an item.** Write who has it in its first line. Delete it when the change is on `main`.
 - **Adding an item.** Say what happens, how to see it, where it is in the code, and how to check a fix.
-- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-144. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
+- **Numbers.** Use the request log on `origin/main` for the next ER number. The list on this branch predates several requests from the games.
 - **Paths.** `forest/…` is in the game project (Stillwater and Dreadnaught), not in this repository. Its `work/` folder holds generated evidence that may exist on one machine only, so each item says how to see the problem again.
 - **Size.** Small is about one file, medium is one subsystem with tests, large needs a design first.
 
 Items marked *optional* have a workaround or an accepted limit.
 
-## A game does not run on this branch yet
+## Linked game integration
+
+The native and browser players now run linked projects. See [current verification and open comparisons](port-status.md). Check `git show origin/main:docs/gaps.md` for new requests, including the fine cloth and audio issues in ER-200 through ER-202.
+
+<details>
+<summary>Initial integration findings from 26 December 2026</summary>
 
 *Large. Seen on 26 December 2026 at `8b40c4a8d` on an M2 Max. The parts have tests, but little joins them. The Rust version on `main` stays the reference: same project, same camera, same digests.*
 
@@ -48,6 +53,8 @@ To check a fix, open a scene of `tests/fixtures`, capture it, and compare the pi
 1. The [smaller character items](#smaller-character-items).
 2. The rest in any order. ER-51 covers adapters with fewer layers than the level needs.
 3. [Shadow specks and trails](#shadow-specks-and-trails-behind-moving-things) once somebody can compare them in Dreadnaught or Meridian. The drawn scenes show little more.
+
+</details>
 
 ## Rendering
 

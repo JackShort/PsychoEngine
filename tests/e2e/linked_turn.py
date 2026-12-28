@@ -19,13 +19,13 @@ from author import await_build, workplace
 FIXTURE = ROOT / 'tests/fixtures/linked-turn/binding.json'
 
 
-def add_city(project, roster):
+def add_city(project, roster, foreground=2):
     # Synthetic rendering stress case. It intentionally does not represent
     # the combat behavior, terrain, or art of a particular production game.
     scene_file = project / 'scenes/main.scene.json'
     scene = json.loads(scene_file.read_text())
     entities = scene['entities']
-    count = 24265 - len(entities) - roster - 2  # two authored foreground props
+    count = 24265 - len(entities) - roster - foreground
     colors = ["#78654b", "#867558", "#6d7761", "#616473", "#85584b"]
     for n in range(count):
         x, z = n % 154 - 77, n // 154 - 75
