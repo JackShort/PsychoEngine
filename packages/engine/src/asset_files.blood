@@ -464,42 +464,58 @@ priv fn find_archive_map(
     .Ok(.None)
 }
 
-priv fn sample_rgba_bilinear(img: art.RgbaImage, dst_x: u32, dst_y: u32, dst_n: u32) -> [u8; 4] {
-    let sw = img.width.to_u64()
-    let sh = img.height.to_u64()
-    if sw == 0u64 || sh == 0u64 { return [0u8, 0u8, 0u8, 255u8] }
-    if sw == dst_n.to_u64() && sh == dst_n.to_u64() {
-        let off = (dst_y.to_u64() * sw + dst_x.to_u64()) * 4u64
-        return [img.rgba[off], img.rgba[off + 1u64], img.rgba[off + 2u64], img.rgba[off + 3u64]]
+priv fn surface_extent(source: Option<art.RgbaImage>) -> u32 {
+    let .Some(img) = source else { return 0u32 }
+    if img.width > img.height { img.width } else { img.height }
+}
+
+/// The sharpest channel selects the detail tier, even when the base
+/// color is lower resolution than the normal or material maps.
+priv fn SurfaceMaps.limit(maps: SurfaceMaps) -> u32 {
+    let limit = surface_extent(maps.color)
+    for edge in [surface_extent(maps.normal), surface_extent(maps.orm), surface_extent(maps.roughness),
+                 surface_extent(maps.metallic), surface_extent(maps.ao), surface_extent(maps.alpha)] {
+        if edge > limit { limit = edge }
     }
-    let u = ((dst_x.to_f32() + 0.5f32) / dst_n.to_f32()) * sw.to_f32() - 0.5f32
-    let v = ((dst_y.to_f32() + 0.5f32) / dst_n.to_f32()) * sh.to_f32() - 0.5f32
-    let fx = std.f32.floor(u)
-    let fy = std.f32.floor(v)
-    let tx = u - fx
-    let ty = v - fy
-    let x0 = if fx < 0.0f32 { 0u64 } else if fx.to_u64() >= sw { sw - 1u64 } else { fx.to_u64() }
-    let y0 = if fy < 0.0f32 { 0u64 } else if fy.to_u64() >= sh { sh - 1u64 } else { fy.to_u64() }
-    let x1 = if x0 + 1u64 < sw { x0 + 1u64 } else { sw - 1u64 }
-    let y1 = if y0 + 1u64 < sh { y0 + 1u64 } else { sh - 1u64 }
-    let i00 = (y0 * sw + x0) * 4u64
-    let i10 = (y0 * sw + x1) * 4u64
-    let i01 = (y1 * sw + x0) * 4u64
-    let i11 = (y1 * sw + x1) * 4u64
-    let w00 = (1.0f32 - tx) * (1.0f32 - ty)
-    let w10 = tx * (1.0f32 - ty)
-    let w01 = (1.0f32 - tx) * ty
-    let w11 = tx * ty
-    let out: [u8; 4] = [0u8; 4]
-    for c in 0u64..4u64 {
-        let val = img.rgba[i00 + c].to_f32() * w00
-            + img.rgba[i10 + c].to_f32() * w10
-            + img.rgba[i01 + c].to_f32() * w01
-            + img.rgba[i11 + c].to_f32() * w11
-        let clamped = pe_math.f32_clamp(std.f32.round(val), 0.0f32, 255.0f32)
-        out[c] = clamped.to_u8()
+    limit
+}
+
+/// Decode the requested level from each source map. A small texture
+/// footprint can include many source pixels, especially on distant props.
+priv fn surface_pixels(image: Option<art.RgbaImage>, n: u32) -> Vec<u8> {
+    let .Some(img) = image else { return [] }
+    resize_surface_rgba(img.rgba.view_of(), img.width, img.height, n)
+}
+
+priv fn SurfaceMaps.level(
+    maps: SurfaceMaps, n: u32, flip: bool, gain: f32, def_rough: u8, def_metal: u8,
+) -> (Vec<u8>, Vec<u8>) {
+    let color = surface_pixels(maps.color, n)
+    let norm = surface_pixels(maps.normal, n)
+    let orm = surface_pixels(maps.orm, n)
+    let ao = surface_pixels(maps.ao, n)
+    let rough = surface_pixels(maps.roughness, n)
+    let metal = surface_pixels(maps.metallic, n)
+    let alpha = surface_pixels(maps.alpha, n)
+    let response = Vec.with_capacity<u8>(color.len())
+    for i in 0u64..(color.len() / 4u64) {
+        let off = i * 4u64
+        let occ = if !ao.is_empty() { ao[off] } else if !orm.is_empty() { orm[off] } else { 255u8 }
+        let r = if !rough.is_empty() { rough[off] } else if !orm.is_empty() { orm[off + 1u64] } else { def_rough }
+        let m = if !metal.is_empty() { metal[off] } else if !orm.is_empty() { orm[off + 2u64] } else { def_metal }
+        let nx = if norm.is_empty() { 128u8 } else { norm[off] }
+        let ny = if norm.is_empty() { 128u8 } else { norm[off + 1u64] }
+        let shade = std.f32.sqrt(0.37f32 + 0.63f32 * occ.to_f32() / 255.0f32) * gain
+        for c in 0u64..3u64 {
+            color[off + c] = pe_math.f32_clamp(std.f32.round(color[off + c].to_f32() * shade), 0.0f32, 255.0f32).to_u8()
+        }
+        if !alpha.is_empty() { color[off + 3u64] = alpha[off] }
+        response.push(nx)
+        response.push(if flip { 255u8 - ny } else { ny })
+        response.push(r)
+        response.push(m)
     }
-    out
+    (move color, move response)
 }
 
 priv fn read_surface_asset(
@@ -610,18 +626,6 @@ priv fn read_surface_asset(
     if cap != 512u32 && cap != 1024u32 && cap != 2048u32 && cap != 4096u32 && cap != 8192u32 {
         return .Err(wrong_file("textureEdge must be 512, 1024, 2048, 4096 or 8192"))
     }
-    let max_dim = if src_w > src_h { src_w } else { src_h }
-    let work_edge: u32 = if cap <= 512u32 {
-        512u32
-    } else {
-        let clamped = if max_dim < cap { max_dim } else { cap }
-        if clamped >= 8192u32 { 8192u32 }
-        else if clamped >= 4096u32 { 4096u32 }
-        else if clamped >= 2048u32 { 2048u32 }
-        else if clamped >= 1024u32 { 1024u32 }
-        else { 512u32 }
-    }
-
     let flip = j_opt_bool(settings, "flipGreen", false)
     let gain = pe_math.f32_clamp(j_opt_f64(settings, "gain", 1.0).to_f32(), 0.05f32, 4.0f32)
     let def_rough = pe_math.f32_clamp(j_opt_f64(settings, "roughness", 0.74).to_f32(), 0.0f32, 1.0f32)
@@ -629,55 +633,14 @@ priv fn read_surface_asset(
     let def_rough_u8 = (def_rough * 255.0f32).to_u8()
     let def_metal_u8 = (def_metal * 255.0f32).to_u8()
 
-    let px_count = work_edge.to_u64() * work_edge.to_u64()
-    let color_plane = Vec.with_capacity<u8>(px_count * 4u64)
-    let resp_plane = Vec.with_capacity<u8>(px_count * 4u64)
-    let ao_plane = Vec.filled<u8>(px_count * 4u64, 255u8)
-
-    for y in 0u32..work_edge {
-        for x in 0u32..work_edge {
-            let bpx = sample_rgba_bilinear(base, x, y, work_edge)
-            let occ = 255u8
-            let r = def_rough_u8
-            let m = def_metal_u8
-            if maps.orm is .Some(om) {
-                let op = sample_rgba_bilinear(om, x, y, work_edge)
-                occ = op[0u64]; r = op[1u64]; m = op[2u64]
-            }
-            if maps.ao is .Some(am) { occ = sample_rgba_bilinear(am, x, y, work_edge)[0u64] }
-            if maps.roughness is .Some(rm) { r = sample_rgba_bilinear(rm, x, y, work_edge)[0u64] }
-            if maps.metallic is .Some(mm) { m = sample_rgba_bilinear(mm, x, y, work_edge)[0u64] }
-            let nx = 128u8
-            let ny = 128u8
-            if maps.normal is .Some(nm) {
-                let np = sample_rgba_bilinear(nm, x, y, work_edge)
-                nx = np[0u64]; ny = np[1u64]
-            }
-            let a_out = match maps.alpha {
-                .Some(alm) => sample_rgba_bilinear(alm, x, y, work_edge)[0u64]
-                .None => bpx[3u64]
-            }
-            let shade = std.f32.sqrt(0.37f32 + 0.63f32 * (occ.to_f32() / 255.0f32)) * gain
-            let cr = pe_math.f32_clamp(std.f32.round(bpx[0u64].to_f32() * shade), 0.0f32, 255.0f32).to_u8()
-            let cg = pe_math.f32_clamp(std.f32.round(bpx[1u64].to_f32() * shade), 0.0f32, 255.0f32).to_u8()
-            let cb = pe_math.f32_clamp(std.f32.round(bpx[2u64].to_f32() * shade), 0.0f32, 255.0f32).to_u8()
-            color_plane.push(cr); color_plane.push(cg); color_plane.push(cb); color_plane.push(a_out)
-            resp_plane.push(nx); resp_plane.push(if flip { 255u8 - ny } else { ny }); resp_plane.push(r); resp_plane.push(m)
+    let virtual_req = j_opt_bool(settings, "virtual", false)
+    let content = encode_surface_levels(maps.limit(), slot, flags, cap, virtual_req, |n: u32| -> (Vec<u8>, Vec<u8>) {
+        let (color, response) = maps.level(n, flip, gain, def_rough_u8, def_metal_u8)
+        if n > 512u32 && !virtual_req && cap < 4096u32 && (flags & art.MAT_FLAG_ALPHA) != 0u32 {
+            art.pad_tile(mut color.items.slice_mut(0u64, color.len()), mut response.items.slice_mut(0u64, response.len()), n.to_u64())
         }
-    }
-
-    let planes = BakedSurfacePlanes {
-        edge: work_edge
-        color: move color_plane
-        response: move resp_plane
-        ao: move ao_plane
-        has_alpha
-        has_emission: false
-        blend: if has_alpha { "masked" } else { "opaque" }
-        cutoff: if has_alpha { 0.5f32 } else { 0.0f32 }
-        default_flags: flags
-    }
-    let content = encode_surface_mat1_stream(planes, slot, flags, cap, j_opt_bool(settings, "virtual", false))?
+        (move color, move response)
+    })?
 
     let spans = art.parse_material_stream(content.view_of()) catch {
         e => return .Err(art_fault(e))

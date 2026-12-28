@@ -673,6 +673,18 @@ pub fn encode_surface_mat1_stream(
     texture_edge: u32,
     virtual_req: bool,
 ) -> Result<Vec<u8>, EngineFault> {
+    encode_surface_levels(planes.edge, slot, flags, texture_edge, virtual_req, |n: u32| -> (Vec<u8>, Vec<u8>) {
+        (resize_rgba8_square(planes.color.view_of(), planes.edge, n),
+         resize_rgba8_square(planes.response.view_of(), planes.edge, n))
+    })
+}
+
+/// Ask for each level independently. Imported channels must be filtered
+/// before applying shading. An authored material already has baked planes.
+fn encode_surface_levels(
+    source_edge: u32, slot: u32, flags: u32, texture_edge: u32, virtual_req: bool,
+    sample: |u32| -> (Vec<u8>, Vec<u8>),
+) -> Result<Vec<u8>, EngineFault> {
     if slot.to_u64() >= art.MAX_LAYERS {
         return .Err(EngineFault.new("invalid_request", "material slot ${slot} exceeds MAX_LAYERS"))
     }
@@ -688,8 +700,7 @@ pub fn encode_surface_mat1_stream(
     // 1. Base 64 / 256 / 512 MAT1 stack
     if (flags & art.MAT_FLAG_ALPHA) != 0u32 {
         // Alpha/cutout surfaces build 512->256->64 from one padded source so silhouette coverage holds.
-        let c512 = resize_rgba8_square(planes.color.view_of(), planes.edge, 512u32)
-        let r512 = resize_rgba8_square(planes.response.view_of(), planes.edge, 512u32)
+        let (c512, r512) = sample(512u32)
         art.pad_tile(mut c512.items.slice_mut(0u64, c512.len()), mut r512.items.slice_mut(0u64, r512.len()), 512u64)
         let levels = art.tile_build_levels(art.MaterialTile { slot, edge: 512u32, flags, color: move c512, response: move r512 })
         let want: [u32; 3] = [64u32, 256u32, 512u32]
@@ -706,8 +717,7 @@ pub fn encode_surface_mat1_stream(
         let base_edges: [u32; 3] = [64u32, 256u32, 512u32]
         for i in 0u64..3u64 {
             let n = base_edges[i]
-            let cn = resize_rgba8_square(planes.color.view_of(), planes.edge, n)
-            let rn = resize_rgba8_square(planes.response.view_of(), planes.edge, n)
+            let (cn, rn) = sample(n)
             let pkt = encode_one_mat1(n, slot, flags, cn.view_of(), rn.view_of())?
             out.push_bytes(pkt.view_of())
         }
@@ -715,7 +725,7 @@ pub fn encode_surface_mat1_stream(
 
     // 2. Detail (1024/2048) or Virtual Texture (`MVP1`, 1024..8192) extension
     if texture_edge > 512u32 {
-        let limit = if planes.edge < texture_edge { planes.edge } else { texture_edge }
+        let limit = if source_edge < texture_edge { source_edge } else { texture_edge }
         let use_virtual = texture_edge >= 4096u32 || virtual_req
         if use_virtual {
             let v_edge: Option<u32> = .None
@@ -726,8 +736,7 @@ pub fn encode_surface_mat1_stream(
             if v_edge is .Some(ve) {
                 let lvls = art.vt_levels(ve)
                 if (flags & art.MAT_FLAG_ALPHA) != 0u32 {
-                    let cv = resize_rgba8_square(planes.color.view_of(), planes.edge, ve)
-                    let rv = resize_rgba8_square(planes.response.view_of(), planes.edge, ve)
+                    let (cv, rv) = sample(ve)
                     art.pad_tile(mut cv.items.slice_mut(0u64, cv.len()), mut rv.items.slice_mut(0u64, rv.len()), ve.to_u64())
                     let mips = art.tile_build_levels(art.MaterialTile { slot: 0u32, edge: ve, flags, color: move cv, response: move rv })
                     for l in 0u32..lvls {
@@ -743,8 +752,7 @@ pub fn encode_surface_mat1_stream(
                 } else {
                     for l in 0u32..lvls {
                         let target_side = ve >> l
-                        let cl = resize_rgba8_square(planes.color.view_of(), planes.edge, target_side)
-                        let rl = resize_rgba8_square(planes.response.view_of(), planes.edge, target_side)
+                        let (cl, rl) = sample(target_side)
                         let pages = encode_virtual_level_pages(ve, l, flags, cl.view_of(), rl.view_of())?
                         out.push_bytes(pages.view_of())
                     }
@@ -753,8 +761,7 @@ pub fn encode_surface_mat1_stream(
         } else {
             let d_edge: Option<u32> = if limit >= 2048u32 { .Some(2048u32) } else if limit >= 1024u32 { .Some(1024u32) } else { .None }
             if d_edge is .Some(de) {
-                let cd = resize_rgba8_square(planes.color.view_of(), planes.edge, de)
-                let rd = resize_rgba8_square(planes.response.view_of(), planes.edge, de)
+                let (cd, rd) = sample(de)
                 let pkt = encode_one_mat1(de, slot, flags, cd.view_of(), rd.view_of())?
                 out.push_bytes(pkt.view_of())
             }

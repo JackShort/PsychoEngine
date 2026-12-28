@@ -559,3 +559,20 @@ pub fn step(state: str, input: str) -> Result<str, str> {
         close_all(move m, mut v)
     }
 }
+
+test "host_wiring native asset import decodes a streamed FLAC" {
+    provide { pe.ffi.codecs.CodecsRaw } {
+        let pcm = Vec.filled<[f32; 2]>(4096u64, [0.0f32; 2])
+        pcm[200u64] = [0.125f32, -0.25f32]
+        let .Ok(wav) = engine.encode_wav_48k_stereo(pcm.view_of()) else { assert false; return }
+        let settings = std.json.Value.parse(r##"{"stream":true,"codec":"flac"}"##)?
+        let .Ok(source) = engine.read_asset_file("click.wav", "wav", wav.view_of(), move settings) else {
+            assert false; return
+        }
+        let .Some(flac) = move source.cooked else { assert false; return }
+        let header = std.json.Value.parse(r##"{"kind":"stream","id":"click","name":"click.flac","settings":{"stream":true,"codec":"flac"}}"##)?
+        let .Ok(asset) = cook_host_recording(header, flac.view_of()) else { assert false; return }
+        let text = std.json.encode<std.json.Value>(asset.report)
+        assert text.contains("\"codec\":\"flac\"") && text.contains("\"frames\":4096") && text.contains("\"channels\":2")
+    }
+}

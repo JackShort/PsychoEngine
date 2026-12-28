@@ -1,0 +1,73 @@
+namespace engine
+
+/// A destination sample covers a triangle at least one source pixel wide.
+/// Normalize each weight separately to keep edge texels deterministic.
+priv struct SurfaceTaps {
+    first: u64
+    weights: Vec<f32>
+}
+
+@deterministic
+priv fn surface_taps(src: u64, dst: u64, at: u64) -> SurfaceTaps {
+    let ratio = src.to_f32() / dst.to_f32()
+    let width = pe_math.f32_max(ratio, 1.0f32)
+    let mid = (at.to_f32() + 0.5f32) * ratio
+    let first = pe_math.f32_clamp(std.f32.floor(mid - width), 0.0f32, (src - 1u64).to_f32()).to_u64()
+    let end = pe_math.f32_clamp(std.f32.ceil(mid + width), (first + 1u64).to_f32(), src.to_f32()).to_u64()
+    let weights = Vec.with_capacity<f32>(end - first)
+    let total = 0.0f32
+    for i in first..end {
+        let d = std.f32.abs((i.to_f32() - (mid - 0.5f32)) / width)
+        let weight = pe_math.f32_max(0.0f32, 1.0f32 - d)
+        weights.push(weight)
+        total += weight
+    }
+    for i in 0u64..weights.len() { weights[i] /= total }
+    SurfaceTaps { first, weights: move weights }
+}
+
+/// Filter vertically first. Keep one row in floating point through both
+/// passes to avoid quantization and a full-resolution scratch image.
+@deterministic
+fn resize_surface_rgba(src: [u8], src_w: u32, src_h: u32, edge: u32) -> Vec<u8> {
+    if src_w == edge && src_h == edge { return src.to_vec() }
+    let sw = src_w.to_u64()
+    let sh = src_h.to_u64()
+    let n = edge.to_u64()
+    if sw == 0u64 || sh == 0u64 || n == 0u64 { return [] }
+    let columns = Vec.with_capacity<SurfaceTaps>(n)
+    for dx in 0u64..n { columns.push(surface_taps(sw, n, dx)) }
+    let row = Vec.filled<[f32; 4]>(sw, [0.0f32; 4])
+    let out = Vec.with_capacity<u8>(n * n * 4u64)
+    for dy in 0u64..n {
+        let v = surface_taps(sh, n, dy)
+        for x in 0u64..sw {
+            let sample = [0.0f32; 4]
+            for j in 0u64..v.weights.len() {
+                let index = ((v.first + j) * sw + x) * 4u64
+                let weight = v.weights[j]
+                sample[0u64] += src[index].to_f32() * weight
+                sample[1u64] += src[index + 1u64].to_f32() * weight
+                sample[2u64] += src[index + 2u64].to_f32() * weight
+                sample[3u64] += src[index + 3u64].to_f32() * weight
+            }
+            row[x] = sample
+        }
+        for dx in 0u64..n {
+            let sample = [0.0f32; 4]
+            let h = columns[dx]
+            for j in 0u64..h.weights.len() {
+                let value = row[h.first + j]
+                let weight = h.weights[j]
+                sample[0u64] += value[0u64] * weight
+                sample[1u64] += value[1u64] * weight
+                sample[2u64] += value[2u64] * weight
+                sample[3u64] += value[3u64] * weight
+            }
+            for channel in 0u64..4u64 {
+                out.push(pe_math.f32_clamp(std.f32.round(sample[channel]), 0.0f32, 255.0f32).to_u8())
+            }
+        }
+    }
+    out
+}
