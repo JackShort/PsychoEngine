@@ -563,3 +563,53 @@ test "a script that asks for what the world cannot do is told so" {
         let _ = wrong(s.step(), if tick == 1u32 { "this version of the engine cannot change b.flight yet" } else if tick == 2u32 { "this version of the engine cannot change b.light yet" } else if tick == 3u32 { "this version of the engine cannot carry out weather yet" } else { "this version of the engine cannot carry out joint yet" })
     }
 }
+
+impl GameFork for Toy<Waiting, Nothing, Motion> {
+    fn fork_game(g: Toy<Waiting, Nothing, Motion>) -> Toy<Waiting, Nothing, Motion> { g.clone() }
+}
+
+test "a watched body wakes a binding while falling and stays quiet on retries and after settling" {
+    let game = r##"{
+      "schema":1,"id":"watch","name":"Watch","scene":"main","seed":21,"tickLimit":500,"rules":"game",
+      "environment":{},"terrain":{"form":"flat"},
+      "play":{"controls":{"move":false},"physics":{"gravity":[0,-9.81,0]},
+        "sdk":{"version":1,"events":{"ping":{"type":"number"}},"behaviors":{
+          "motion":{"script":"motion","read":["Transform"],"write":["Transform"],
+                    "subscribe":["ping"],"params":{"type":"object","properties":{"kind":{"type":"integer","default":0}}}}
+        }}
+      }
+    }"##
+    let texts = ProjectTexts.new(game)
+    let _ = texts.scenes.insert("main", r##"{
+      "schema":1,"scene":"main","entities":[
+        {"id":"cam","name":"Cam","components":{"Transform":{"translation":[0,3,8]},"Camera":{"target":[0,0,0],"fov":50}}},
+        {"id":"a","name":"A","components":{"Transform":{},"Driver":{"bindings":{"move":{"module":"motion","watch":["ball"]}}}}},
+        {"id":"b","name":"B","components":{"Transform":{},"Driver":{}}},
+        {"id":"ball","name":"Ball","components":{"Transform":{"translation":[30,51,0]},"Body":{"kind":"dynamic","terrain":false,"shape":{"type":"box","halfExtents":[0.3,0.3,0.3]}}}},
+        {"id":"floor","name":"Floor","components":{"Transform":{"translation":[30,50,0]},"Body":{"kind":"static","terrain":false,"shape":{"type":"box","halfExtents":[0.3,0.3,0.3]}}}}
+      ]
+    }"##)
+    let _ = texts.scripts.insert("game", "")
+    let _ = texts.scripts.insert("motion", "")
+    let Reading { project, .. } = read_project_playable(texts)
+    let engine = toy<Waiting, Nothing, Motion>(Waiting {})
+    let game_run = match Run.start_compiled<pe.BuiltIn<Toy<Waiting, Nothing, Motion>>>(project, "", move engine, 21u32) {
+        .Ok(r) => move r
+        .Err(problem) => { std.test.assert_eq("watch fixture", problem, ""); return }
+    }
+    defer { game_run.close_compiled() }
+    let .Some(owner) = game_run.module.run.plan.owner_named("a/move") else { assert false; return }
+    let .Some(ball) = game_run.module.run.plan.names.get_cloned("ball") else { assert false; return }
+    assert game_run.step_compiled_n(200u32) is .Ok(200u32)
+    let .Ok((before, _)) = game_run.module.run.state_of(owner) else { assert false; return }
+    let .Ok(m) = try std.json.decode<Motion>(before) else { assert false; return }
+    assert m.n >= 10i64 && m.n < 150i64 && m.starts == 1i64
+    // A replaying player can have a stale script frame from a previous
+    // branch. Re-reading a committed world must give the same wake mask.
+    let stale = ScriptSeen.of(game_run.module.run.plan)
+    game_run.state.play.fill_script_seen_full(mut game_run.module.run, 201u32, 0u8, mut stale)
+    assert !stale.stirs[ball.to_u64()]
+    assert game_run.step_compiled_n(200u32) is .Ok(400u32)
+    let .Ok((after, _)) = game_run.module.run.state_of(owner) else { assert false; return }
+    assert after == before
+}

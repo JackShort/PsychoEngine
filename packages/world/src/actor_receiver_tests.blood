@@ -79,3 +79,39 @@ test "direct lookup of silent actors preserves broadcasts, local bindings, compo
     assert state(mut restored, "world")? == expected
     assert changes(restored) == changes(s)
 }
+
+struct ActorNames {}
+impl ToyScripts<Counter, Motion> for ActorNames {
+    fn root(_k: ActorNames) -> pe.WorldHooks<Counter> {
+        pe.WorldHooks.of<Counter>({ => Counter { n: 0i64 } }, { mut s: Counter, mut f: pe.Frame =>
+            for i in 0u64..f.count() {
+                let who = f.actor(i)
+                let label = f.name(who)
+                if f.find(label) == .Some(who) && f.valid(label) && f.has(who, "Transform") {
+                    s.n += 1i64
+                    f.set_translation(label, [i.to_f32(), f.tick.to_f32(), 0.0f32])
+                }
+            }
+        })
+    }
+    fn motion(_k: ActorNames) -> pe.Hooks<Motion, Choice> { pe.Hooks.none<Motion, Choice>() }
+}
+
+test "direct lookup and enumeration preserve actor names inherited from Object.prototype" {
+    let list = Vec.new<ScriptActor>()
+    for name in ["valueOf", "constructor", "toString", "propertyIsEnumerable", "isPrototypeOf", "toLocaleString", "hasOwnProperty"] {
+        list.push(ScriptActor.of(name))
+    }
+    let s = stage_of(plan_of(toy_config()?, list)?, toy<ActorNames, Counter, Motion>(ActorNames {}))?
+    fine(s.step())
+    assert state(mut s, "world")? == "{\"n\":7}"
+    assert changes(s) == [
+        "constructor.translation 0.0 1.0 0.0", "hasOwnProperty.translation 1.0 1.0 0.0",
+        "isPrototypeOf.translation 2.0 1.0 0.0", "propertyIsEnumerable.translation 3.0 1.0 0.0",
+        "toLocaleString.translation 4.0 1.0 0.0", "toString.translation 5.0 1.0 0.0",
+        "valueOf.translation 6.0 1.0 0.0"
+    ]
+    fine(s.step())
+    assert state(mut s, "world")? == "{\"n\":14}"
+    s.run.close()
+}
