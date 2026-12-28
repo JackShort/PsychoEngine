@@ -10,6 +10,7 @@ import math
 import struct
 import sys
 import tempfile
+import time
 import wave
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
@@ -477,16 +478,23 @@ def voyage(client, folder):
 if __name__ == "__main__":
     parser = ArgumentParser(description=__doc__)
     parser.add_argument("--engine", type=Path, default=root / "target/release/engine")
+    parts = {part.__name__: part for part in (check, voyage, room, wall, tension, trip, crossing)}
+    parser.add_argument("parts", nargs="*", metavar="part", help=", ".join(parts))
+    options = parser.parse_args()
+    if unknown := set(options.parts) - set(parts):
+        parser.error(f"no part {', '.join(sorted(unknown))}, there are {', '.join(parts)}")
     with tempfile.TemporaryDirectory(prefix="film-audio-") as tmp:
         folder = Path(tmp)
-        client = Client(parser.parse_args().engine.resolve(), folder / "state")
+        client = Client(options.engine.resolve(), folder / "state")
         client.env.pop("ENGINE_SOCKET", None)
         try:
-            for test in check, voyage, room, wall, tension, trip, crossing:
+            for name in options.parts or parts:
+                began = time.monotonic()
                 try:
-                    test(client, folder)
+                    parts[name](client, folder)
+                    print(name, "passed in", round(time.monotonic() - began), "s", flush=True)
                 finally:
                     if client.session:
-                        client("session.close", requestKey="close-"+test.__name__)
+                        client("session.close", requestKey="close-"+name)
         finally:
             client.session = None
