@@ -333,18 +333,36 @@ pub fn ArcadeRuntime.game_render_targets(rt: ArcadeRuntime, alpha: f32) -> str {
     jb.into_str()
 }
 
+/// A listener glides across a floating-origin change. A game-authored cut,
+/// a level entry or a leap of a kilometre per second still resets velocity.
+/// Both committed eyes are already expressed in the new coordinate frame.
+pub fn Arcade.listener_jumps(a: Arcade, tick: u32) -> bool {
+    if tick == 1u32 { return true }
+    if !a.camera.cut { return false }
+    if !a.runtime.cameras.rebased || a.runtime.cameras.main_cut == tick { return true }
+    if a.runtime.levels is .Some(lv) && lv.entered_tick == tick { return true }
+    let delta = pe_math.Vec3.from_array(a.camera.eye).sub(pe_math.Vec3.from_array(a.previous_camera.eye))
+    delta.length() >= 1000.0f32 / HZ.to_f32()
+}
+
 pub fn ArcadeRuntime.missed_cuts(rt: ArcadeRuntime, shown: u32, tick: u32) -> str {
     if tick <= shown || tick - shown <= 1u32 { return "" }
+    rt.cuts_between(shown + 1u32, tick - 1u32)
+}
+
+/// Inclusive bounds allow logging the game's cuts before a rebase forces
+/// every snapshot camera to be marked as cut.
+fn ArcadeRuntime.cuts_between(rt: ArcadeRuntime, first_tick: u32, last_tick: u32) -> str {
     let jb = JsonBuf.with_capacity(80u64)
     let any = false
-    if rt.cameras.main_cut > shown && rt.cameras.main_cut < tick {
+    if rt.cameras.main_cut >= first_tick && rt.cameras.main_cut <= last_tick {
         jb.push_raw("{\"camera\":true")
         any = true
     }
     let first = true
     for i in 0u64..rt.cameras.now.len() {
         let last = rt.cameras.last_cut[i]
-        if last <= shown || last >= tick { continue }
+        if last < first_tick || last > last_tick { continue }
         if first {
             jb.push_raw(if any { ",\"views\":[" } else { "{\"views\":[" })
             any = true
@@ -356,7 +374,7 @@ pub fn ArcadeRuntime.missed_cuts(rt: ArcadeRuntime, shown: u32, tick: u32) -> st
     first = true
     for i in 0u64..rt.cameras.targets.len() {
         let last = rt.cameras.targets.val(i).last_cut
-        if last <= shown || last >= tick { continue }
+        if last < first_tick || last > last_tick { continue }
         if first {
             jb.push_raw(if any { ",\"targets\":[" } else { "{\"targets\":[" })
             any = true
