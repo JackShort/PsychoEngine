@@ -4,7 +4,7 @@ Open work on the engine: requests from the games, follow-ups from finished work,
 
 - **Taking an item.** Write who has it in its first line. Delete it when the change is on `main`.
 - **Adding an item.** Say what happens, how to see it, where it is in the code, and how to check a fix.
-- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-168. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
+- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-170. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
 - **Paths.** `forest/…` is in the game project (Stillwater and Dreadnaught), not in this repository. Its `work/` folder holds generated evidence that may exist on one machine only, so each item says how to see the problem again.
 - **Size.** Small is about one file, medium is one subsystem with tests, large needs a design first.
 
@@ -17,6 +17,18 @@ Items marked *optional* have a workaround or an accepted limit.
 3. [Shadow specks and trails](#shadow-specks-and-trails-behind-moving-things) once somebody can compare them in Dreadnaught or Meridian. The drawn scenes show little more.
 
 ## Rendering
+
+### ER-169 · Codex (Heralds of Destruction) · Compressed recordings import but the player rejects them
+
+On 0.2.0-venom 0f3e6abe4, import a streamed FLAC, bind a cue and load it via `Conductor.load_file`. Both The Capital sources pass graph decoding but the native mixer reports `Expected RIFF/WAVE`. See `packages/sound/src/{decode,conductor}.blood`. The direct browser game path in `targets/player-web/src/sound_session.blood` drops the error and lacks asset binding. This does not establish failure of the separate browser worklet path.
+
+Heralds owns native streamed block decoding and graph binding, explicit errors and browser mixer binding. Check actual decoded frames, seek/loop behavior, all project graphs, unsupported input, and native and browser playback. Use the engine's FLAC index and reader in Venom.
+
+### ER-168 · Codex (Heralds of Destruction) · Independent cameras reuse the same particle history
+
+In 0.2.0-venom through 0f3e6abe4, view a stationary thermal volume through two simultaneous cameras, one inside it and the other looking away. After eight stable frames on Metal the dark view takes the bright view's colors. `packages/render/src/{particle_layer,seat_views,painter,scene_particles}.blood` share the particle layer across eyes and restore composited color as temporal history.
+
+Heralds has a local per-seat separation with lazy allocation and release on resize and split exit. The isolated fix passed split, unequal, resized and single-camera return cases in native Metal and Chrome WebGPU. Repeat `ffi/wgpu/gas_seat_tests.blood` and check both graphics tiers after integration. No game workaround.
 
 ### ER-167 · Codex (Heralds of Destruction) · Venom scene rays scan every body for repeated queries
 
@@ -33,22 +45,11 @@ The Heralds integration owns the fix in `plugins/importers/src/{scene_ir,cook}.b
 In the 0.2.0-venom authoring CLI from d1d6e8e78 and the player port through 0472b4101, import a surface ZIP with slot 158 or a FLAC with stream enabled and codec flac. The surface fails slot validation despite the 2016-layer art limit. The sound fails with a missing CodecsRaw path. In a recorded world, set a fire light to 3,000,000 lumens. The first tick fails on a Venom-only million-lumen ceiling. The corresponding Rust game has all three.
 
 Check `packages/engine/src/assets.blood`, `targets/pe/src/plugins.blood`, `packages/world/src/actor_changes.blood` and the matching custom authoring entry. Use the existing slot limit, native codec service, metered importer and the reference light bounds. Verify with positive and negative fixtures plus the independently imported city, playback and ignition. Avoid remapping slots, changing source media or reducing scene brightness.
-### ER-164 · Codex (Heralds of Destruction) · Venom macOS packaging rejects its own linked libraries
-
-Venom 0.2.0-venom at 3043e879b on Apple silicon, SDL 3.4.22, OpenSSL 3.6 and Brotli 1.2. Run `scripts/native.sh` and inspect `otool -L target/native/psychoengine-player.unstripped`. The native link succeeds with libssl.3, libcrypto.3, libbrotlidec and libbrotlienc. Relocation fails looking for libssl.3 under openssl@4. `scripts/macos_runtime.py` also omits the required Brotli libraries. No runnable local package results.
-
-Resolve the linked major from approved Homebrew origins, cover transitive Brotli, preserve checks for unexpected paths and verify signatures and package closure after the build. Check desktop launch without external search paths, and regression-test bad origins. The fix belongs to the Venom packager.
 ### ER-163 · Codex (Heralds of Destruction) · Venom players lose movement and timed effect commands
 
 On the Venom port at d1d6e8e78, compare a linked game with the 0.2.2 Rust reference at 14c96184f. Submit a nonzero Bézier flight, an axial muzzle billboard and a flickering light for a driven actor, advance several ticks and inspect the pose and component state. Clear the light modulation and hold the flight, then seek and replay. In the checkout, `packages/world/src/actor_changes.blood` stores the flight JSON but has no corresponding stepper and the light edits omit flicker. `packages/world/src/lens.blood` lacks the axis field used by the game. These gaps affect rockets, plume orientation and changing firelight. The frequency of each in the full scene is still under investigation.
 
 Implement the missing runtime behavior in Venom and verify it in native and freestanding WebAssembly players with the same commands and times, including clear, hold, replay and failure paths. Also check the rendered muzzle axis while turning. Porting a game by replacing these operations with per-frame host writes is not acceptable. The main branch is the reference. Track the port fixes on origin/venom.
-### ER-162 · Codex (Heralds of Destruction) · Street light flashes under a fixed camera
-
-PsychoEngine 0.2.2 at f6ef6cb1e, also observed in an earlier web player. In The Capital hold the camera at (−384.23, 6.84, −469.41) facing (−320.81, 7.56, −518.17), vertical field 30.55°, 2048 × 1186 CSS pixels at Compact. Watch the crossing and road near (−350, −490) for several seconds. The shadows jump in patches even when the battle is paused. Frame pairs in the recording and Chrome 150 on Apple M3 Max reproduce it.
-
-Investigation: the road, stripes and tire tracks have clearance in the loaded meshes. The same effect survives disabling surface layers, contact shadows, sun cascades, screen reflections, and local lights individually. In a WebGPU diagnostic build, replacing both `told_light.bounce` and `told_light.toward` from `crates/render/src/shaders/main.wgsl` with constants eliminated the flashes. Investigate `indirect_pair` in `shaders/light.wgsl` and the probe updates. Constants discard real bounced light and are unsuitable for play. Verify with fixed and moving views in both players and retain response to local damage and moving lights.
-
 ### ER-158 · Codex (Heralds of Destruction) · GPU cost of packed vertex reads on large articulated scenes
 
 PsychoEngine 0.2.2 on be55d23d1, Chrome 150 on M3 Max. Fly through The Capital at 1280×800, 1,000 units, compact profile, scale 1. The player still misses 60 fps on the approach even after the tick worker catches up. Median GPU 12.9 ms, p95 15.4 ms. In crates/render/src/shaders/global.wgsl, model_vertex performs seven individual packed reads even on rigid parts that vary only their first joint. Of 9.41M packed vertices with variable skin in this scene, 8.53M vary only the first joint.
