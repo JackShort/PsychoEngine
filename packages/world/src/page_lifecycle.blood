@@ -1,0 +1,155 @@
+/// Launch, restore and presentation transitions. Only the browser can supply
+/// a session seed or redeem the event selected by a window command.
+namespace world
+
+priv fn launch_parameters(q: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    let d = tracked_field(q,"request")
+    let seed = tracked_field(d,"seed")
+    if tracked_string(d,"seed") == "session" {
+        let n = tracked_number(q,"session",-1.0)
+        if n < 0.0 {
+            out.push("draw",tv_bool(true))
+            return out.finish()
+        }
+        seed = tv_num(std.num.max(n,1.0))
+    } else if seed is .Null { seed = tracked_field(q,"seed") }
+    let seat = tracked_field(d,"seat")
+    if seat is .Null {
+        seat = if tracked_flag(q,"restart") { tracked_field(q,"seat") } else { tv_num(0.0) }
+    }
+    out.push("seed",seed)
+    out.push("seat",seat)
+    out.push("camera",tracked_field(d,"camera"))
+    out.push("speed",tv_num(1.0))
+    out.push("nextId",tv_num(1.0))
+    out.finish()
+}
+
+priv fn offered(q: std.json.Value, key: str, name: str) -> bool {
+    let .Some(.List { items }) = q.get_view(key) else { return false }
+    for i in 0u64..items.len() {
+        if items[i] is .Str { value } && value == name { return true }
+    }
+    false
+}
+
+priv fn window_request(q: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    let target = tracked_string(q,"target")
+    if tracked_flag(q,"pending") {
+        out.push("ignore",tv_bool(true))
+    } else if !offered(q,"choices",target) {
+        out.push("error",tv_str("Window mode unavailable"))
+    } else if target != tracked_string(q,"current") {
+        let trusted = tracked_flag(q,"trusted")
+        out.push("consume",tv_bool(trusted))
+        if !trusted || !tracked_flag(q,"active",true) || tracked_flag(q,"hidden") || !tracked_flag(q,"focused") {
+            out.push("error",tv_str("Use a click or key press"))
+        } else { out.push("target",tv_str(target)) }
+    }
+    out.finish()
+}
+
+priv fn bound_cursor(q: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    let normal = tracked_string(q,"cursor")
+    let saved = tracked_string(q,"stored")
+    out.push("normal",tv_str(if action_cursor_valid(normal) { normal } else { "visible" }))
+    out.push("preference",if action_cursor_valid(saved) { tv_str(saved) } else { std.json.Value.Null })
+    out.finish()
+}
+
+priv fn selected_cameras(q: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    let opening = tracked_string(q,"opening")
+    let main = tracked_string(q,"camera")
+    out.push("opening",if offered(q,"names",opening) { tv_str(opening) } else { arcade_element(tracked_field(q,"names"),0u64) })
+    out.push("camera",if offered(q,"names",main) { tv_str(main) } else { std.json.Value.Null })
+    out.finish()
+}
+
+priv fn restored_session(q: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    let id = tracked_string(q,"id")
+    out.push("phase",tv_str(if id == "menu" || id == "replay" { id } else { "playing" }))
+    if tracked_flag(q,"restored") {
+        let next = std.json.Value.Null
+        for name in ["savedId","workerId","priorId"] {
+            if tracked_number(q,name) > 0.0 {
+                next = tracked_field(q,name)
+                break
+            }
+        }
+        out.push("nextId",next)
+        out.push("speed",tv_num(1.0))
+        out.push("view",tv_bool(tracked_flag(q,"camera")))
+    }
+    out.finish()
+}
+
+pub fn page_lifecycle(q: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    match tracked_string(q,"mode") {
+        "launch" => return launch_parameters(q)
+        "window" => return window_request(q)
+        "bind" => return bound_cursor(q)
+        "cameras" => return selected_cameras(q)
+        "restored" => return restored_session(q)
+        "headset" => {
+            let panel = std.json.object()
+            panel.push("mode",tv_str("auto"))
+            panel.push("distance",tv_num(1.5))
+            panel.push("width",tv_num(1.5))
+            panel.push("curvatureRadius",tv_num(2.0))
+            panel.push("segments",tv_num(8.0))
+            panel.push("depth",tv_str("always"))
+            panel.push("twoSided",tv_bool(true))
+            panel.push("follow",tv_str("anchor"))
+            out.push("panel",panel.finish())
+            let comfort = std.json.object()
+            comfort.push("snapTurn",tv_bool(false))
+            comfort.push("snapAngleDeg",tv_num(30.0))
+            comfort.push("snapDeadzone",tv_num(0.65))
+            comfort.push("snapCooldownMs",tv_num(250.0))
+            out.push("comfort",comfort.finish())
+        }
+        "restore" => {
+            let operation = tracked_string(q,"operation")
+            let load = operation == "load"
+            out.push("release",tv_bool(!load || tracked_flag(q,"captured")))
+            out.push("camera",tv_bool(load))
+            out.push("replay",tv_bool(operation == "replay"))
+            out.push("interface",tv_bool(load && tracked_flag(q,"local")))
+        }
+        "transition" => {
+            let next = tracked_string(q,"next")
+            out.push("apply",tv_bool(tracked_string(q,"phase") != next))
+            out.push("release",tv_bool(next != "playing"))
+            out.push("remember",tv_bool(next == "paused"))
+        }
+        "recording" => {
+            let size = tracked_number(q,"size",-1.0)
+            return tv_bool(size >= 0.0 && size <= 134217728.0 && std.f64.floor(size) == size)
+        }
+        _ => return .Null
+    }
+    out.finish()
+}
+
+test "page launch requests preserve explicit seats seeds and restored views" {
+    let d = std.json.Value.parse("{\"mode\":\"launch\",\"request\":{\"seed\":\"session\"},\"restart\":true,\"seat\":2}") catch { _ => { assert false; return } }
+    assert tracked_flag(page_lifecycle(d),"draw")
+    let s = std.json.Value.parse("{\"mode\":\"launch\",\"session\":0,\"request\":{\"seed\":\"session\"},\"restart\":true,\"seat\":2}") catch { _ => { assert false; return } }
+    let next = page_lifecycle(s)
+    assert tracked_number(next,"seed") == 1.0 && tracked_number(next,"seat") == 2.0
+    let r = std.json.Value.parse("{\"mode\":\"restored\",\"id\":\"replay\",\"camera\":true,\"restored\":true,\"savedId\":2,\"workerId\":6}") catch { _ => { assert false; return } }
+    let view = page_lifecycle(r)
+    assert tracked_string(view,"phase") == "replay" && tracked_flag(view,"view") && tracked_number(view,"nextId") == 2.0
+}
+
+test "page launch uses a trusted click for an available window transition" {
+    let d = std.json.Value.parse("{\"mode\":\"window\",\"current\":\"windowed\",\"target\":\"fullscreen\",\"trusted\":true,\"focused\":true,\"choices\":[\"windowed\",\"fullscreen\"]}") catch { _ => { assert false; return } }
+    let intent = page_lifecycle(d)
+    assert tracked_string(intent,"target") == "fullscreen" && tracked_flag(intent,"consume")
+}
