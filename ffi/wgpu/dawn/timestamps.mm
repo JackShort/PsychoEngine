@@ -27,6 +27,57 @@ DRIVER(profile_state, U *frame) {
     return c.detailed ? 2 : 1;
 }
 
+// Reserve the first pair for the whole command stream, including copies
+// and work without a pass label. Sparse measurements use only pass pairs.
+static bool ensureClock(Context &c) {
+    if (!c.clock) {
+        QuerySetDescriptor q{};
+        q.count = 2 * (kPairs + 1);
+        q.type = QueryType::Timestamp;
+        c.clock = c.device.CreateQuerySet(&q);
+    }
+    return bool(c.clock);
+}
+
+// Standalone encoder timestamps are not part of standard WebGPU. Use
+// a single no-op group at either boundary, like the Rust frame marker.
+// A pass without any dispatch can be omitted entirely by a backend.
+static bool markBoundary(Job &j, bool first) {
+    auto &c = j.c;
+    if (!c.boundary) {
+        ShaderSourceWGSL source{};
+        source.code = "@compute @workgroup_size(1) fn mark() {}";
+        ShaderModuleDescriptor shader{};
+        shader.nextInChain = &source;
+        ComputePipelineDescriptor program{};
+        program.label = "GPU timing boundary";
+        program.compute.module = c.device.CreateShaderModule(&shader);
+        program.compute.entryPoint = "mark";
+        c.boundary = c.device.CreateComputePipeline(&program);
+        if (!c.boundary)
+            return false;
+    }
+    PassTimestampWrites writes{};
+    writes.querySet = c.clock;
+    if (first)
+        writes.beginningOfPassWriteIndex = 0;
+    else
+        writes.endOfPassWriteIndex = 1;
+    ComputePassDescriptor desc{};
+    desc.timestampWrites = &writes;
+    auto pass = j.encoder.BeginComputePass(&desc);
+    pass.SetPipeline(c.boundary);
+    pass.DispatchWorkgroups(1);
+    pass.End();
+    return true;
+}
+
+void Job::beginTimes() {
+    if ((c.info.features & 1) && c.signals->pendingTimes < kInFlight && ensureClock(c)) {
+        bounded = markBoundary(*this, true);
+    }
+}
+
 // Venom chooses which passes to sample. This binding only associates the
 // supplied tags with WebGPU timestamp writes and reads back their values.
 DRIVER(profile, U part, U flags, U group, U stage, U sample, const uint8_t *label, size_t len) {
@@ -48,16 +99,10 @@ DRIVER(profile, U part, U flags, U group, U stage, U sample, const uint8_t *labe
     }
     if (j.markers.size() >= kPairs)
         return 0;
-    if (!c.clock) {
-        QuerySetDescriptor q{};
-        q.count = 2 * kPairs;
-        q.type = QueryType::Timestamp;
-        c.clock = c.device.CreateQuerySet(&q);
-        if (!c.clock)
-            return j.fail("could not allocate timestamp queries");
-    }
+    if (!ensureClock(c))
+        return j.fail("could not allocate timestamp queries");
     j.stamp.querySet = c.clock;
-    j.stamp.beginningOfPassWriteIndex = 2 * j.markers.size();
+    j.stamp.beginningOfPassWriteIndex = 2 * (j.markers.size() + 1);
     U last = j.stamp.beginningOfPassWriteIndex + 1;
     if (flags & 8)
         j.endMarker = last;
@@ -78,13 +123,16 @@ Buffer Job::resolveTimes() {
         markers.clear();
         return nullptr;
     }
+    if (bounded)
+        bounded = markBoundary(*this, false);
+    const auto pairs = markers.size() + size_t(bounded);
     BufferDescriptor desc{};
     desc.usage = BufferUsage::QueryResolve | BufferUsage::CopySrc;
-    desc.size = markers.size() * 16;
+    desc.size = pairs * 16;
     auto result = c.device.CreateBuffer(&desc);
     desc.usage = BufferUsage::CopyDst | BufferUsage::MapRead;
     auto staging = c.device.CreateBuffer(&desc);
-    encoder.ResolveQuerySet(c.clock, 0, markers.size() * 2, result, 0);
+    encoder.ResolveQuerySet(c.clock, bounded ? 0 : 2, pairs * 2, result, 0);
     encoder.CopyBufferToBuffer(result, 0, staging, 0, desc.size);
     return staging;
 }
@@ -93,10 +141,10 @@ void Job::mapTimes(const Buffer &data) {
     auto signals = c.signals;
     auto samples = std::move(markers);
     markers.clear();
-    auto bytes = samples.size() * 16;
+    auto bytes = (samples.size() + size_t(bounded)) * 16;
     ++signals->pendingTimes;
     data.MapAsync(MapMode::Read, 0, bytes, CallbackMode::AllowProcessEvents,
-                  [data, signals, frameNo = c.nextFrame, samples = std::move(samples),
+                  [data, signals, frameNo = c.nextFrame, whole = bounded, samples = std::move(samples),
                    bytes](MapAsyncStatus status, StringView) {
                       --signals->pendingTimes;
                       if (status != MapAsyncStatus::Success)
@@ -110,10 +158,16 @@ void Job::mapTimes(const Buffer &data) {
                           if (out.size() > 1024 * 1024)
                               out.clear();
                           append(out, frameNo);
-                          // Pass writes delimit timed passes, not the entire encoder.
-                          append(out, U(0));
+                          const bool valid = whole && ticks[0] != 0 && ticks[1] > ticks[0];
+                          append(out, U(valid));
                           append(out, U(samples.size()));
-                          append(out, U(0));
+                          append(out, U(valid ? 16 : 0));
+                          if (valid) {
+                              append(out, ticks[0]);
+                              append(out, ticks[1]);
+                          }
+                          if (whole)
+                              ticks += 2;
                           for (size_t i = 0; i < samples.size(); i++) {
                               const auto &tag = samples[i];
                               auto start = ticks[2 * i], end = ticks[2 * i + 1];

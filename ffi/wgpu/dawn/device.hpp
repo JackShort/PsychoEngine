@@ -121,6 +121,7 @@ struct Context {
     std::unordered_map<U, Resource> table;
     std::unordered_map<Q, CommandBuffer> lists;
     QuerySet clock;
+    ComputePipeline boundary;
     U nextFrame = 0;
     bool detailed = false;
     Q nextList = 1;
@@ -171,6 +172,8 @@ struct Job {
     std::vector<Marker> markers;
     PassTimestampWrites stamp{};
     bool frame = false;
+    bool bounded = false;
+    void beginTimes();
     U endMarker = UINT32_MAX;
     Buffer resolveTimes();
     void mapTimes(const Buffer &staging);
@@ -194,8 +197,11 @@ struct Job {
         c.signals->clear();
     }
     CommandEncoder &commands() {
-        if (!encoder)
+        if (!encoder) {
             encoder = c.device.CreateCommandEncoder();
+            if (encoder && !recording && batch.empty() && c.detailed)
+                beginTimes();
+        }
         return encoder;
     }
     int fail(const char *s) { return c.fail(s); }

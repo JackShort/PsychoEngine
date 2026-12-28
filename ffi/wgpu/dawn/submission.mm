@@ -173,6 +173,7 @@ extern "C" int pe_wgpu_dawn_acquire(Q handle) {
 extern "C" int pe_wgpu_dawn_drop_timestamps(Q handle) {
     JOB;
     j.frame = false;
+    j.bounded = false;
     j.markers.clear();
     j.endMarker = UINT32_MAX;
     j.stamp = {};
@@ -184,6 +185,7 @@ int Job::submit(bool present, U *completed, U *displayed) {
     auto signals = c.signals;
     if (submitted && stamps)
         mapTimes(stamps);
+    bounded = false;
     for (auto &read : reads) {
         if (!pull(c, read))
             fail("map request failed");
