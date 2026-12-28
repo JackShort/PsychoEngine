@@ -27,6 +27,8 @@ from common import (  # noqa: E402
     SubsystemSpec,
     run_measured,
     run_standalone_suite,
+    safe_rmtree,
+    safe_tempdir,
     sha256_bytes,
     sha256_json,
 )
@@ -88,7 +90,7 @@ def _ensure_city_web_export(ctx: BenchContext, cfg: EngineConfig) -> Path:
     if web_dir.is_dir() and list(web_dir.glob("app-*")):
         return web_dir
     if cache_root.exists():
-        shutil.rmtree(cache_root)
+        safe_rmtree(cache_root)
     cache_root.mkdir(parents=True, exist_ok=True)
     # Reuse add_city() from tests/e2e/linked_turn.py
     sys.path.insert(0, str(ROOT / "tests/e2e"))
@@ -191,7 +193,7 @@ def _run_native_sample(ctx: BenchContext, cfg: EngineConfig, sample_idx: int) ->
     prop_grid = 8 if ctx.quick else 16
     resolution = [640, 360] if ctx.quick else [960, 540]
     captures = 2 if ctx.quick else 4
-    with tempfile.TemporaryDirectory(prefix=f"bench-render-{cfg.label}-") as tmp:
+    with safe_tempdir(prefix=f"bench-render-{cfg.label}-") as tmp:
         work = Path(tmp)
         client = EngineClient(cfg, work / "state")
         project = work / "project"

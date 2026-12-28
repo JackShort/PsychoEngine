@@ -27,6 +27,7 @@ from common import (  # noqa: E402
     SampleResult,
     SubsystemSpec,
     run_standalone_suite,
+    safe_tempdir,
 )
 
 
@@ -50,7 +51,7 @@ def _native_thread_scaling(ctx: BenchContext, cfg: EngineConfig) -> Dict[str, An
     max_rss = 0
 
     for n_threads in (1, threads_hi):
-        with tempfile.TemporaryDirectory(prefix=f"bench-mt-{cfg.label}-{n_threads}t-") as tmp:
+        with safe_tempdir(prefix=f"bench-mt-{cfg.label}-{n_threads}t-") as tmp:
             work = Path(tmp)
             client = EngineClient(
                 cfg,

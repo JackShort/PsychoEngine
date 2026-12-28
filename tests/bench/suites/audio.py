@@ -23,6 +23,7 @@ from common import (  # noqa: E402
     SampleResult,
     SubsystemSpec,
     run_standalone_suite,
+    safe_tempdir,
 )
 
 SPATIAL_FIXTURE = ROOT / "tests/fixtures/spatial-audio.json"
@@ -42,7 +43,7 @@ def _check_prereqs(ctx: BenchContext, cfg: EngineConfig) -> Tuple[bool, str]:
 def _native_audio_render(ctx: BenchContext, cfg: EngineConfig) -> Dict[str, Any]:
     """Benchmark native CLI procedural graph bake + offline 48 kHz stereo spatial mix."""
     samples = 48000 if ctx.quick else 144000
-    with tempfile.TemporaryDirectory(prefix=f"bench-audio-{cfg.label}-") as tmp:
+    with safe_tempdir(prefix=f"bench-audio-{cfg.label}-") as tmp:
         work = Path(tmp)
         client = EngineClient(cfg, work / "state")
         project = work / "project"

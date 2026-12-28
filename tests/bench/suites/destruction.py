@@ -20,6 +20,7 @@ from common import (  # noqa: E402
     SampleResult,
     SubsystemSpec,
     run_standalone_suite,
+    safe_tempdir,
     sha256_json,
 )
 
@@ -86,7 +87,7 @@ def _check_prereqs(ctx: BenchContext, cfg: EngineConfig) -> Tuple[bool, str]:
 
 def _run_sample(ctx: BenchContext, cfg: EngineConfig, sample_idx: int) -> SampleResult:
     collapse_ticks = 90 if ctx.quick else 240
-    with tempfile.TemporaryDirectory(prefix=f"bench-dest-{cfg.label}-") as tmp:
+    with safe_tempdir(prefix=f"bench-dest-{cfg.label}-") as tmp:
         work = Path(tmp)
         client = EngineClient(cfg, work / "state")
         project = work / "project"
