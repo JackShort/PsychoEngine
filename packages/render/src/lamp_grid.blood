@@ -177,6 +177,20 @@ priv const LAP_ENDLESS: f32 = 1.0e30f32
     Lap { away: away * away, hidden }
 }
 
+/// Each cell stores squared distance from the source along this axis. These
+/// distances fall towards the source and rise away from it, including across
+/// the unbounded edge cells. Test only the ends of the single covered run.
+/// Keep the addition order used by the shader at a tangent.
+@inline
+priv fn covered_columns(row: [Lap], from: u64, after: u64, other: f32, near: f32) -> [u64; 2] {
+    if other >= near { return [from, from] }
+    let start = from
+    let end = after
+    while start < end && other + row[start].away >= near { start += 1u64 }
+    while end > start && other + row[end - 1u64].away >= near { end -= 1u64 }
+    [start, end]
+}
+
 /// A lamp that reaches a cell.
 @derive(Copy)
 priv struct CellLamp {
@@ -489,13 +503,21 @@ priv fn LightClusters.build_level(mut c: LightClusters, level: u64, first: u64, 
             for z in back..front + 1u64 {
                 let along = Lap.new(z, side - 1u64, oz - half, cell, l.z, l.radius, finer_z)
                 let so_far = up.away + along.away
-                // Points that a finer level holds never read a cell inside it.
-                let covered = up.hidden && along.hidden
+                let run = covered_columns(across, from, to + 1u64, so_far, near)
                 let k = first + (sy * side + z) * side
-                for a in from..to + 1u64 {
-                    if so_far + across[a].away >= near || covered && across[a].hidden { continue }
-                    c.counts[k + a] += 1u32
-                    c.pairs.push(CellLamp { cell: (k + a).to_u32(), lamp: i.to_u16() })
+                let number = i.to_u16()
+                if up.hidden && along.hidden {
+                    // A finer level may hide a slice in the middle of this run.
+                    for a in run[0u64]..run[1u64] {
+                        if across[a].hidden { continue }
+                        c.counts[k + a] += 1u32
+                        c.pairs.push(CellLamp { cell: (k + a).to_u32(), lamp: number })
+                    }
+                } else {
+                    let start = k + run[0u64]
+                    let end = k + run[1u64]
+                    for cell in start..end { c.counts[cell] += 1u32 }
+                    for cell in start..end { c.pairs.push(CellLamp { cell: cell.to_u32(), lamp: number }) }
                 }
             }
         }
@@ -681,4 +703,29 @@ pub fn LightClusters.digest_blake3(c: LightClusters) -> str {
     let bytes = Vec.with_capacity<u8>(c.words.len() * 4u64)
     for w in c.words { push_word(mut bytes, w) }
     pe_codec.digest(bytes.view_of())
+}
+
+test "lamp columns agree with independent tests at tangencies, hidden rows and open grid edges" {
+    let dice = pe_math.Dice.new(67u32)
+    let row = [Lap { away: 0.0f32, hidden: false }; 64]
+    for side in [1u64, 2u64, 17u64, 64u64] {
+        for trial in 0u64..1024u64 {
+            let cell = dice.f(0.25f32, 5.0f32)
+            let half = side.to_f32() * cell * 0.5f32
+            let x = dice.f(-2.0f32 * half, 2.0f32 * half)
+            let radius = dice.f(0.0f32, half * 2.0f32)
+            let other = dice.f(0.0f32, radius * radius * 1.25f32)
+            let finer: Option<[f32; 2]> = if trial % 2u64 == 0u64 { .Some([0.0f32, half * 0.6f32]) } else { .None }
+            for i in 0u64..side { row[i] = Lap.new(i, side - 1u64, -half, cell, x, radius, finer) }
+            let near = if trial % 3u64 == 0u64 { other + row[trial % side].away } else { radius * radius }
+            let from = trial % side
+            let after = from + 1u64 + (trial / 5u64) % (side - from)
+            let span = covered_columns(row, from, after, other, near)
+            for i in from..after {
+                let found = i >= span[0u64] && i < span[1u64]
+                assert found == (other + row[i].away < near)
+                assert (found && !row[i].hidden) == (other + row[i].away < near && !row[i].hidden)
+            }
+        }
+    }
 }
