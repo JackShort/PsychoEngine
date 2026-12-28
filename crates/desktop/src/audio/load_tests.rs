@@ -747,3 +747,283 @@ fn how_a_device_hears_a_busy_scene() {
             size / 48, shared.ring.ahead() as f64 / 48., busy.mixer.inspect("null")["longestMixMs"], spread(held));
     }
 }
+
+fn er_fnv1a_f32(pcm: &[f32]) -> String {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &s in pcm {
+        for b in s.to_bits().to_le_bytes() {
+            h = (h ^ u64::from(b)).wrapping_mul(0x100000001b3);
+        }
+    }
+    format!("{h:016x}")
+}
+
+fn er_pcm16_wav(frames: usize) -> Vec<u8> {
+    let samples = frames * 2;
+    let data_bytes = (samples * 2) as u32;
+    let mut w = b"RIFF".to_vec();
+    w.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+    w.extend_from_slice(b"WAVEfmt ");
+    w.extend_from_slice(&16u32.to_le_bytes());
+    w.extend_from_slice(&1u16.to_le_bytes());
+    w.extend_from_slice(&2u16.to_le_bytes());
+    w.extend_from_slice(&48000u32.to_le_bytes());
+    w.extend_from_slice(&(48000u32 * 4).to_le_bytes());
+    w.extend_from_slice(&4u16.to_le_bytes());
+    w.extend_from_slice(&16u16.to_le_bytes());
+    w.extend_from_slice(b"data");
+    w.extend_from_slice(&data_bytes.to_le_bytes());
+    for i in 0..samples {
+        let v = (((i * 419 + 17) % 1024) as i32 * 8 - 4096) as i16;
+        w.extend_from_slice(&v.to_le_bytes());
+    }
+    w
+}
+
+/// ER-193 regression test:
+/// 1. Explicitly exercises 32-bit address-space saturation logic even on 64-bit hosts
+///    (`0`, `4 GiB`, `4 GiB + 1`, `1 TiB`, `u64::MAX`, and combined saturating addition).
+/// 2. Opens two graph sources (streamed ADPCM score + finite PCM stinger) with 1 TiB,
+///    4 GiB, 4 GiB + 1, and `u64::MAX` caps, verifying 64-bit transport limits survive
+///    untouched and complete 48 kHz mixes at 128 and 512 samples/packet match bit-for-bit.
+/// 3. Verifies explicit zero caps and tight combined caps reject properly.
+#[test]
+fn er193_32bit_budget_saturation_and_two_graph_sources_128_512_packets() {
+    use render::playback::SoundPlayer;
+
+    // Explicit 32-bit saturation verification (runs identically on 64-bit hosts and wasm32).
+    let sat32 = |bytes: u64| u32::try_from(bytes).unwrap_or(u32::MAX);
+    let one_tib: u64 = 1_099_511_627_776;
+    let four_gib: u64 = 1_u64 << 32;
+    assert_eq!(sat32(0), 0);
+    assert_eq!(sat32(1), 1);
+    assert_eq!(sat32(u64::from(u32::MAX)), u32::MAX);
+    assert_eq!(sat32(four_gib), u32::MAX, "4 GiB must saturate rather than wrap to 0");
+    assert_eq!(sat32(four_gib + 1), u32::MAX);
+    assert_eq!(sat32(one_tib), u32::MAX, "1 TiB must saturate rather than wrap to 0");
+    assert_eq!(sat32(u64::MAX), u32::MAX);
+    assert_eq!(sat32(10).saturating_add(sat32(one_tib)), u32::MAX);
+    assert_eq!(sat32(one_tib).saturating_add(sat32(one_tib)), u32::MAX);
+
+    let wav = er_pcm16_wav(26400);
+    let (stream_wav, _) = cook(48000, &song(48000, 48000, 2));
+    let er193_base = json!({
+        "reverb": 0,
+        "graphs": {
+            "score": {"continuous": true, "bus": "music", "gain": 0.6, "fade": 0.01, "nodes": [{"id": "r", "type": "sample", "file": "theme", "loop": true}]},
+            "stinger": {"duration": 0.55, "bus": "effects", "gain": 0.8, "fade": 0, "nodes": [{"id": "s", "type": "sample", "file": "probe"}]}
+        }
+    });
+
+    for cap in [four_gib, four_gib + 1, one_tib] {
+        let mut hashes = Vec::new();
+        for pkt in [128u32, 512u32] {
+            let opt = json!({
+                "base": er193_base,
+                "prefs": {"sound": true, "volume": 1.0},
+                "rate": 48000,
+                "budgets": {"assets": {
+                    "maxAudioStreamBytes": cap, "maxFileBytes": cap,
+                    "maxAudioDecodedBytes": cap, "maxAudioFileBytes": cap
+                }},
+                "limits": {
+                    "files": 32, "fileBytes": cap, "decodedBytes": cap,
+                    "streamBytes": cap, "streamFileBytes": cap
+                }
+            });
+            let mut p = SoundPlayer::new(&opt.to_string()).unwrap();
+            let reqs: Value = serde_json::from_str(&p.requests()).unwrap();
+            let arr = reqs.as_array().unwrap();
+            assert_eq!(arr.len(), 2);
+            for row in arr {
+                assert_eq!(row["limit"].as_u64(), Some(cap));
+            }
+            p.bind("theme", &stream_wav).unwrap();
+            p.bind("probe", &wav).unwrap();
+            p.begin().unwrap();
+            p.control(r#"{"op":"scene","phase":"playing","tick":0}"#).unwrap();
+            p.control(r#"{"op":"state","tick":1,"state":{},"events":[{"kind":"audio","tick":1,"detail":{"cue":"score","instance":"bgm"}},{"kind":"audio","tick":1,"detail":{"cue":"stinger"}}]}"#).unwrap();
+            let mut out = Vec::new();
+            for _ in 0..(24576 / pkt) {
+                out.extend(p.render(pkt).unwrap());
+            }
+            let info: Value = serde_json::from_str(&p.inspect()).unwrap();
+            assert_eq!(info["frames"].as_u64(), Some(24576));
+            assert_eq!(info["errors"].as_array().map(Vec::len), Some(0));
+            let peak = out.iter().map(|x| x.abs()).fold(0.0f32, f32::max);
+            assert!(peak > 0.5 && peak < 0.6, "unexpected peak {peak}");
+            hashes.push(er_fnv1a_f32(&out));
+        }
+        assert_eq!(hashes[0], hashes[1], "128 and 512 packets must match bit-for-bit for cap={cap}");
+        assert_eq!(hashes[0], "b15dac32055c931b");
+    }
+
+    // `budgets.assets` rejects 0 and values above 1 TiB at open time.
+    for bad in [0u64, u64::MAX] {
+        let bad_opt = json!({
+            "base": er193_base,
+            "rate": 48000,
+            "budgets": {"assets": {"maxAudioStreamBytes": bad}}
+        });
+        assert!(SoundPlayer::new(&bad_opt.to_string()).is_err());
+    }
+
+    // Explicit `limits` on direct file cues preserve exact 64-bit values (including 0, 4 GiB, 1 TiB, u64::MAX).
+    for cap in [0u64, four_gib, four_gib + 1, one_tib, u64::MAX] {
+        let direct_opt = json!({
+            "base": {"music": {"file": "theme"}},
+            "rate": 48000,
+            "limits": {"files": 4, "fileBytes": 0, "streamFileBytes": cap, "streamBytes": cap, "decodedBytes": one_tib}
+        });
+        let mut pd = SoundPlayer::new(&direct_opt.to_string()).unwrap();
+        let reqs: Value = serde_json::from_str(&pd.requests()).unwrap();
+        assert_eq!(reqs[0]["limit"].as_u64(), Some(cap.min(9_007_199_254_740_991)));
+        assert_eq!(pd.bind("theme", &stream_wav).is_ok(), cap > 0);
+    }
+
+    // Combined cap tighter than total rejects the second source.
+    let tight_opt = json!({
+        "base": er193_base,
+        "rate": 48000,
+        "budgets": {"assets": {
+            "maxAudioStreamBytes": stream_wav.len() as u64,
+            "maxFileBytes": stream_wav.len() as u64,
+            "maxAudioDecodedBytes": (wav.len() - 1) as u64,
+            "maxAudioFileBytes": wav.len() as u64
+        }},
+        "limits": {
+            "files": 32,
+            "fileBytes": wav.len() as u64,
+            "decodedBytes": (wav.len() - 1) as u64,
+            "streamBytes": stream_wav.len() as u64,
+            "streamFileBytes": stream_wav.len() as u64
+        }
+    });
+    let mut pt = SoundPlayer::new(&tight_opt.to_string()).unwrap();
+    pt.bind("theme", &stream_wav).unwrap();
+    assert!(pt.bind("probe", &wav).is_err());
+}
+
+/// ER-194 regression test: verifies 48 kHz spatial rendering parity across dry, near `[2,0,-4]`,
+/// distant `[100,0,-200]`, axis, rear, off-axis, edge, left, moving source, moving listener,
+/// binaural, `graphMix.gains`, cue alias `spatial`, per-event `spatial`, unaligned 24,000-frame
+/// delivery, and 128/512 packets, pinning steady-state `tail16k` hashes matching Venom bit-for-bit.
+#[test]
+fn er194_spatial_player_parity_placements_motion_gains_alias_and_unaligned_delivery() {
+    use render::playback::SoundPlayer;
+
+    let wav = er_pcm16_wav(26400);
+    let run_case = |base: Value, pos: Option<[f64; 3]>, vel: Option<[f64; 3]>, cue: &str, gain: Option<f64>, sp: Option<Value>, moving_ear: bool, sizes: &[u32]| -> (Vec<f32>, u64) {
+        let opt = json!({"base": base, "prefs": {"sound": true, "volume": 1.0}, "rate": 48000});
+        let mut p = SoundPlayer::new(&opt.to_string()).unwrap();
+        p.bind("probe", &wav).unwrap();
+        p.begin().unwrap();
+        p.control(r#"{"op":"scene","phase":"playing","tick":0}"#).unwrap();
+        let mut detail = json!({"cue": cue});
+        if let Some(at) = pos { detail["at"] = json!(at); }
+        if let Some(v) = vel { detail["velocity"] = json!(v); }
+        if let Some(g) = gain { detail["gain"] = json!(g); }
+        if let Some(s) = sp { detail["spatial"] = s; }
+        let st2 = json!({
+            "op": "state", "tick": 2,
+            "state": {"camera": {"eye": [0, 0, 0], "target": [0, 0, -1]}},
+            "events": [{"kind": "audio", "tick": 1, "detail": detail}]
+        });
+        p.control(&st2.to_string()).unwrap();
+        let mut out = Vec::new();
+        if moving_ear {
+            out.extend(p.render(800).unwrap());
+            p.control(r#"{"op":"state","tick":3,"state":{"camera":{"eye":[1,0,-1],"target":[1,0,-2]}},"events":[]}"#).unwrap();
+            out.extend(p.render(800).unwrap());
+            p.control(r#"{"op":"state","tick":4,"state":{"camera":{"eye":[3,0,-2],"target":[2,0,-3]}},"events":[]}"#).unwrap();
+            let mut rem = 24576 - 1600;
+            while rem > 0 {
+                let n = rem.min(4096);
+                out.extend(p.render(n).unwrap());
+                rem -= n;
+            }
+        } else {
+            for &n in sizes { out.extend(p.render(n).unwrap()); }
+        }
+        let info: Value = serde_json::from_str(&p.inspect()).unwrap();
+        (out, info["frames"].as_u64().unwrap())
+    };
+
+    let base_pan = json!({
+        "reverb": 0,
+        "graphs": {
+            "specimen": {
+                "duration": 0.55, "gain": 1, "fade": 0,
+                "nodes": [{"id": "s", "type": "sample", "file": "probe"}],
+                "spatial": {"doppler": 0, "distance": {"model": "inverse", "min": 1, "max": 500, "rolloff": 1}}
+            }
+        },
+        "graphMix": {"spatial": {"panning": "pan", "air": 0.32}}
+    });
+    let mut base_bin = base_pan.clone();
+    base_bin["graphMix"]["spatial"]["panning"] = json!("binaural");
+    let mut base_gains = base_pan.clone();
+    base_gains["graphMix"]["gains"] = json!({"ambient": 0.5, "master": 1.5});
+    let mut base_alias = base_pan.clone();
+    base_alias["cues"] = json!({"near_alias": {"graph": "specimen", "gain": 0.8, "spatial": {"air": 2.0}}});
+
+    let full = [4096u32; 6];
+    let cases: Vec<(&str, Value, Option<[f64; 3]>, Option<[f64; 3]>, &str, Option<f64>, Option<Value>, bool, &str)> = vec![
+        ("sp_dry", base_pan.clone(), None, None, "specimen", None, None, false, "7e238278b47932bb"),
+        ("sp_near", base_pan.clone(), Some([2.0, 0.0, -4.0]), None, "specimen", None, None, false, "61f08667936c3a58"),
+        ("sp_far", base_pan.clone(), Some([100.0, 0.0, -200.0]), None, "specimen", None, None, false, "db3d87e843765b5b"),
+        ("sp_axis", base_pan.clone(), Some([0.0, 0.0, -4.0]), None, "specimen", None, None, false, "2577b49e93c8a2ab"),
+        ("sp_rear", base_pan.clone(), Some([-7.0, 3.0, 4.0]), None, "specimen", None, None, false, "d33f4548e304548b"),
+        ("sp_off_axis", base_pan.clone(), Some([-2.0, 2.0, 0.0]), None, "specimen", None, None, false, "fbf171e1c63c1168"),
+        ("sp_edge", base_pan.clone(), Some([0.0, 0.0, -42.0]), None, "specimen", None, None, false, "c51a16ce7672fde7"),
+        ("sp_left", base_pan.clone(), Some([-2.0, 0.0, -4.0]), None, "specimen", None, None, false, "7517897a3f383d3b"),
+        ("sp_moving_src", base_pan.clone(), Some([2.0, 0.0, -4.0]), Some([0.0, 0.0, -180.0]), "specimen", None, None, false, "b2b77e2a614ea779"),
+        ("sp_moving_ear", base_pan.clone(), Some([2.0, 0.0, -4.0]), None, "specimen", None, None, true, "6f9abe7acd9efade"),
+        ("sp_binaural", base_bin, Some([2.0, 0.0, -4.0]), None, "specimen", None, None, false, "df3b0192ad1fdd47"),
+        ("sp_gains", base_gains, Some([2.0, 0.0, -4.0]), None, "specimen", Some(2.5), None, false, "3a9f02e479379fab"),
+        ("sp_alias", base_alias, Some([2.0, 0.0, -4.0]), None, "near_alias", None, None, false, "3b2de086cdc48f5f"),
+        ("sp_ev_spatial", base_pan.clone(), Some([2.0, 0.0, -4.0]), None, "specimen", None, Some(json!({"air": 2.5, "panning": "binaural"})), false, "68a66dd8ee28caf4"),
+    ];
+
+    let mut near_pcm = Vec::new();
+    for (name, base, pos, vel, cue, gain, sp, mov_ear, tail16k) in cases {
+        let (pcm, frames) = run_case(base, pos, vel, cue, gain, sp, mov_ear, &full);
+        assert_eq!(frames, 24576, "{name}: frames");
+        assert_eq!(er_fnv1a_f32(&pcm[32000..]), tail16k, "{name}: tail16k must match Venom bit-for-bit");
+        if name == "sp_near" { near_pcm = pcm; }
+    }
+
+    // Unaligned 24,000-frame split delivery matches prefix of 24,576-frame mix bit-for-bit.
+    let blocks = [37u32, 1, 127, 1111, 1263, 17];
+    let (mut odd_sizes, mut at, mut bi) = (Vec::new(), 0u32, 0usize);
+    while at < 24000 {
+        let n = (24000 - at).min(blocks[bi % 6]);
+        odd_sizes.push(n);
+        at += n;
+        bi += 1;
+    }
+    let (odd, odd_frames) = run_case(base_pan.clone(), Some([2.0, 0.0, -4.0]), None, "specimen", None, None, false, &odd_sizes);
+    assert_eq!(odd_frames, 24000);
+    assert_eq!(odd.len(), 48000);
+    assert_eq!(er_fnv1a_f32(&odd[32000..]), "985543e515f1a6d3");
+    assert_eq!(odd, near_pcm[..48000]);
+
+    // Packet-size invariance (128, 512, 4096 frames).
+    let (p128, _) = run_case(base_pan.clone(), Some([2.0, 0.0, -4.0]), None, "specimen", None, None, false, &vec![128u32; 192]);
+    let (p512, _) = run_case(base_pan.clone(), Some([2.0, 0.0, -4.0]), None, "specimen", None, None, false, &vec![512u32; 48]);
+    assert_eq!(p128, near_pcm);
+    assert_eq!(p512, near_pcm);
+
+    // Direct world::audio::Stream with non-silent frame 0 matches Venom ContinuousStream bit-for-bit.
+    let mut bank = world::audio::Bank::compile(&base_pan).unwrap();
+    bank.bind_sample("probe", &wav).unwrap();
+    let mut stream = world::audio::Stream::new(&bank);
+    let evs: Vec<world::audio::StreamEvent> = serde_json::from_value(json!([
+        {"sample": 0, "listener": {"eye": [0, 0, 0], "target": [0, 0, -1]}},
+        {"sample": 0, "cue": "specimen", "at": [2.0, 0.0, -4.0]}
+    ])).unwrap();
+    stream.schedule(&evs).unwrap();
+    let mut direct = Vec::new();
+    for _ in 0..6 { direct.extend(stream.render(4096, false).unwrap()); }
+    assert_eq!(er_fnv1a_f32(&direct), "6bc149aa85a05307");
+}

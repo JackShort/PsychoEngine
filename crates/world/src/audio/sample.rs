@@ -220,11 +220,11 @@ impl Bank {
             ));
         }
         let used = bound.values().filter(|(_, stream)| *stream == pcm.is_stream()).map(|(n, _)| *n as u64).sum::<u64>();
-        if used + size > total {
+        if used.saturating_add(size) > total {
             return Err(format!(
                 "{} sample files total {} bytes with {id}, limit {total} (raise game.budgets.assets.{})",
                 if pcm.is_stream() { "streamed" } else { "PCM" },
-                used + size,
+                used.saturating_add(size),
                 fields[1]
             ));
         }
@@ -724,6 +724,70 @@ mod tests {
             assert!(
                 Bank::compile(&json!({"graphs":{"r":{"continuous":true,"nodes":[node]}}})).is_err()
             );
+        }
+    }
+
+    #[test]
+    fn er193_large_64bit_and_explicit_zero_sample_budgets() {
+        let one_tib: u64 = 1_099_511_627_776; // 1 << 40 (wraps to 0 on 32-bit `as usize`)
+        let four_gib: u64 = 1_u64 << 32;
+        let wav_a = pcm(48000, 2, &[1024; 96]);
+        let wav_b = pcm(48000, 2, &[-1024; 96]);
+        let cfg = json!({
+            "graphs": {
+                "a": {"continuous": true, "nodes": [{"id": "s", "type": "sample", "file": "fa", "loop": true}]},
+                "b": {"duration": 0.01, "nodes": [{"id": "s", "type": "sample", "file": "fb"}]}
+            }
+        });
+
+        // Large 64-bit budgets (4 GiB, 4 GiB + 1, 1 TiB, u64::MAX) must all admit both graph sources.
+        for cap in [four_gib, four_gib + 1, one_tib, u64::MAX] {
+            let mut bank = Bank::compile(&cfg).unwrap();
+            let mut limits = crate::ResolvedAssetBudgets::default();
+            limits.max_audio_files = 4;
+            limits.max_file_bytes = cap;
+            limits.max_audio_stream_bytes = cap;
+            limits.max_audio_file_bytes = cap;
+            limits.max_audio_decoded_bytes = cap;
+            limits.max_audio_seconds = 60;
+            bank.limit_samples(limits).unwrap();
+            bank.bind_sample("fa", &wav_a).unwrap();
+            bank.bind_sample("fb", &wav_b).unwrap();
+            assert!(bank.inspect()["samples"]["ready"].as_bool().unwrap());
+        }
+
+        // Explicit zero file/decoded/seconds/count limits must strictly reject.
+        {
+            let mut bank = Bank::compile(&cfg).unwrap();
+            let mut limits = crate::ResolvedAssetBudgets::default();
+            limits.max_audio_files = 0;
+            assert!(bank.limit_samples(limits).is_err());
+        }
+        for zero_field in ["file", "decoded", "seconds"] {
+            let mut bank = Bank::compile(&cfg).unwrap();
+            let mut limits = crate::ResolvedAssetBudgets::default();
+            limits.max_audio_files = 4;
+            limits.max_audio_file_bytes = if zero_field == "file" { 0 } else { one_tib };
+            limits.max_audio_decoded_bytes = if zero_field == "decoded" { 0 } else { one_tib };
+            limits.max_audio_seconds = if zero_field == "seconds" { 0 } else { 60 };
+            bank.limit_samples(limits).unwrap();
+            assert!(
+                bank.bind_sample("fa", &wav_a).is_err(),
+                "explicit zero {zero_field} limit must reject sample"
+            );
+        }
+
+        // Combined cap across two sources rejects the second source when cumulative bytes exceed total.
+        {
+            let mut bank = Bank::compile(&cfg).unwrap();
+            let mut limits = crate::ResolvedAssetBudgets::default();
+            limits.max_audio_files = 4;
+            limits.max_audio_file_bytes = wav_a.len() as u64;
+            limits.max_audio_decoded_bytes = (wav_a.len() + wav_b.len() - 1) as u64;
+            limits.max_audio_seconds = 60;
+            bank.limit_samples(limits).unwrap();
+            bank.bind_sample("fa", &wav_a).unwrap();
+            assert!(bank.bind_sample("fb", &wav_b).is_err());
         }
     }
 }
