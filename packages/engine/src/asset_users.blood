@@ -1,0 +1,251 @@
+/// Index the actual consumers of each asset. Use the same ordered links for
+/// credits, distribution rights, the inspector, budgets and the sealed world.
+namespace engine
+
+pub struct AssetUses {
+    users: pe_codec.SortedMap<Vec<str>> = pe_codec.SortedMap.new<Vec<str>>()
+    previous_denied: Option<str> = .None
+}
+
+priv fn AssetUses.add(mut all: AssetUses, asset: str, who: str) {
+    if asset.is_empty() { return }
+    if all.users.index_of(asset) is .Some(n) {
+        all.users.with_val_mut_arg(n, who.clone(), |mut list: Vec<str>, move name: str| {
+            // Reusing the same layer on two parts of a visual counts once.
+            if list.is_empty() || list[list.len() - 1u64] != name { list.push(move name) }
+        })
+    } else {
+        let _ = all.users.insert(asset.clone(), [who.clone()])
+    }
+}
+
+priv fn AssetUses.visual(mut all: AssetUses, v: std.json.Value, who: str) {
+    for key in ["asset", "material"] {
+        if j_opt_str(v, key) is .Some(id) { all.add(id, who) }
+    }
+    if v.get_view("materials") is .Some(.Object { values, .. }) {
+        for value in values.slice(0u64, values.len()) { if value is .Str { value: id } { all.add(id, who) } }
+    }
+    if v.get_view("parts") is .Some(.List { items }) {
+        for part in items.slice(0u64, items.len()) { all.visual(part, who) }
+    }
+}
+
+priv fn AssetUses.light(mut all: AssetUses, light: std.json.Value, who: str) {
+    if light.get_view("profile") is .Some(profile) && j_opt_str(profile, "asset") is .Some(id) { all.add(id, who) }
+}
+
+fn stamped_prefabs(levels: std.json.Value) -> Vec<str> {
+    let named = pe_codec.SortedMap.new<bool>()
+    if value_below(levels, ["cells", "stream", "stamps"]) is .List { items } {
+        for stamp in items.slice(0u64, items.len()) {
+            if j_opt_str(stamp, "prefab") is .Some(name) { let _ = named.insert(name.clone(), true) }
+        }
+    }
+    named.keys_cloned()
+}
+
+priv fn AssetUses.scene(mut all: AssetUses, p: Project, levels: std.json.Value) {
+    for entity in p.scene.entities {
+        for key in ["Prop", "Gas"] {
+            if entity.components.get_view(key) is .Some(component) && j_opt_str(object_value(component), "asset") is .Some(id) {
+                all.add(id, entity.id)
+            }
+        }
+        if entity.components.get_view("Visual") is .Some(component) { all.visual(object_value(component), entity.id) }
+    }
+    for entity in p.scene.entities {
+        if entity.components.get_view("Light") is .Some(component) { all.light(object_value(component), "light:${entity.id}") }
+    }
+    let names = stamped_prefabs(levels)
+    if names.is_empty() { return }
+    let prefabs = empty_object()
+    for i in 0u64..p.scene.prefabs.len() {
+        set_member(mut prefabs, p.scene.prefabs.keys_view()[i], object_value(p.scene.prefabs.val(i)))
+    }
+    for name in names {
+        if prefabs.get_view(name) is .Some(c) && c.get_view("Light") is .Some(light) { all.light(light, "prefab:${name}/light") }
+    }
+    for name in names {
+        if parts_of(prefabs, name) is .Ok(expanded) {
+            for part in expanded.parts {
+                if part.components.get_view("Visual") is .Some(v) { all.visual(v, "prefab:${name}/visual") }
+            }
+        }
+    }
+}
+
+priv fn AssetUses.terrain(mut all: AssetUses, ground: std.json.Value, prefix: str) {
+    let .Some(s) = ground.get_view("surfaces") else { return }
+    for role in ["ground", "trail", "variation", "rock", "shore"] {
+        if s.get_view(role) is .Some(tile) && j_opt_str(tile, "material") is .Some(id) {
+            all.add(id, "${prefix}terrain.${role}")
+        }
+    }
+    if s.get_view("cover") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            if j_opt_str(items[i], "material") is .Some(id) { all.add(id, "${prefix}terrain.cover.${i}") }
+        }
+    }
+}
+
+priv fn AssetUses.collisions(mut all: AssetUses, p: Project) {
+    for i in 0u64..p.scene.recipes.len() {
+        let key = p.scene.recipes.keys_view()[i]
+        if !key.starts_with("geometry.output.") { continue }
+        let raw = object_value(p.scene.recipes.val(i))
+        if j_opt_str(raw, "kind") != .Some("collision") { continue }
+        let .List { items } = value_below(raw, ["info", "source", "assets"]) else { continue }
+        let kb: [u8] = key
+        let name = std.text.from_utf8_lossy(kb[16u64..kb.len()])
+        for item in items.slice(0u64, items.len()) {
+            let .Some(id) = j_opt_str(item, "id") else { continue }
+            all.add(id, "collision:${name}")
+            if p.assets.get_view(id) is .Some(a) && j_opt_str(item, "digest") == .Some(a.digest.clone()) { continue }
+            if all.previous_denied is .None && !j_opt_bool(item, "distribute", false) {
+                all.previous_denied = .Some("Collision ${key} uses a previous ${id} without permission to distribute")
+            }
+        }
+    }
+}
+
+priv fn AssetUses.audio_file(mut all: AssetUses, p: Project, v: std.json.Value, key: str) {
+    if j_opt_str(v, "file") is .Some(id) && p.assets.get_view(id) is .Some(a) && a.format == "wav" {
+        all.add(id, "audio:${key}")
+    }
+}
+
+priv fn AssetUses.recordings(mut all: AssetUses, p: Project) {
+    let .Ok(config) = svc_effective_audio(p) else { return }
+    let audio = match sound.linked_config(config) { .Ok(expanded) => move expanded, .Err(_) => move config }
+    for (path, entry) in sound.audio_budget_entries(audio) { all.audio_file(p, entry, path) }
+    if audio.get_view("graphs") is .Some(graphs) {
+        for name in member_names(graphs) {
+            let .Some(graph) = graphs.get_view(name) else { continue }
+            let .Some(.List { items }) = graph.get_view("nodes") else { continue }
+            for node in items.slice(0u64, items.len()) {
+                let kind = j_opt_str(node, "type") ?? ""
+                let id = j_opt_str(node, "id") ?? "?"
+                if kind == "sample" { all.audio_file(p, node, "graphs.${name}.${id}") }
+                if kind == "reverb" && node.get_view("ir") is .Some(ir) { all.audio_file(p, ir, "graphs.${name}.${id}") }
+            }
+        }
+    }
+    if value_below(audio, ["graphMix", "zones"]) is .List { items } {
+        for zone in items.slice(0u64, items.len()) {
+            let id = j_opt_str(zone, "id") ?? "?"
+            if zone.get_view("ir") is .Some(ir) { all.audio_file(p, ir, "graphMix.zones.${id}") }
+        }
+    }
+}
+
+
+priv fn AssetUses.material(mut all: AssetUses, lib: world.MaterialLibrary, ref_id: str, who: str) {
+    if ref_id.is_empty() { return }
+    all.add(ref_id, who)
+    for id in lib.surfaces_of(ref_id) { all.add(id, who) }
+}
+
+priv fn AssetUses.materials(mut all: AssetUses, p: Project) {
+    let issues = Vec.new<world.Issue>()
+    let lib = world.MaterialLibrary.from_texts(p.material_functions, p.materials, p.material_instances, mut issues)
+    for i in 0u64..lib.masters.len() {
+        let name = lib.masters.keys_view()[i]
+        for id in lib.masters.val(i).surfaces() { all.add(id, "material:${name}") }
+    }
+    for i in 0u64..lib.instances.len() {
+        let who = "materialInstance:${lib.instances.keys_view()[i]}"
+        let instance = lib.instances.val(i)
+        if instance.base_surface is .Some(id) { all.add(id, who) }
+        let .Some(master) = lib.masters.get_view(instance.parent) else { continue }
+        for k in 0u64..instance.params.len() {
+            let name = instance.params.keys_view()[k]
+            if master.params.get_view(name) is .Some(spec) && spec.kind == .Surface && instance.params.val(k) is .Text(id) {
+                all.add(id, who)
+            }
+        }
+    }
+    for i in 0u64..p.assets.len() {
+        let asset = p.assets.val(i)
+        if asset.format != "model" && !pe_plugin.model_exchange_format(asset.format) { continue }
+        let who = "model:${p.assets.keys_view()[i]}"
+        let settings = object_value(asset.settings_json)
+        if settings.get_view("report") is .Some(report) && report.get_view("materialRefs") is .Some(.Object { values, .. }) {
+            for r in values.slice(0u64, values.len()) { if r is .Str { value } { all.material(lib, value, who) } }
+        }
+        if settings.get_view("materials") is .Some(.Object { values, .. }) {
+            for slot in values.slice(0u64, values.len()) { if j_opt_str(slot, "material") is .Some(ref_id) { all.material(lib, ref_id, who) } }
+        }
+        if j_opt_str(settings, "material") is .Some(ref_id) { all.material(lib, ref_id, who) }
+    }
+}
+
+pub fn AssetUses.of(p: Project) -> AssetUses {
+    let all = AssetUses {}
+    let levels = object_value(p.game.levels_json)
+    all.scene(p, levels)
+    let game = object_value(p.record("game.json") ?? "{}")
+    if game.get_view("terrain") is .Some(ground) { all.terrain(ground, "") }
+    all.collisions(p)
+    let ui = object_value(p.ui_json)
+    for kind in ["fonts", "images"] {
+        if ui.get_view(kind) is .Some(.Object { values, .. }) {
+            for v in values.slice(0u64, values.len()) { if v is .Str { value } { all.add(value, "ui:${kind}") } }
+        }
+    }
+    for i in 0u64..p.assets.len() {
+        let id = p.assets.keys_view()[i]
+        let a = p.assets.val(i)
+        if a.format == "prototype" && j_opt_str(object_value(a.settings_json), "role") is .Some(role) {
+            all.add(id, "model:\"${role}\"")
+        }
+        if a.format == "surface" && surface_slot_number(object_value(a.settings_json)) is .Some(slot) {
+            all.add(id, "material:${slot}")
+        }
+    }
+    if levels.get_view("scenes") is .Some(scenes) {
+        for name in member_names(scenes) {
+            let .Some(scene) = scenes.get_view(name) else { continue }
+            if scene.get_view("terrain") is .Some(ground) { all.terrain(ground, "level:${name}:") }
+            if j_opt_str(value_below(scene, ["environment", "sky"]), "asset") is .Some(id) {
+                all.add(id, "level:${name}:sky")
+            }
+        }
+    }
+    for i in 0u64..p.assets.len() {
+        let id = p.assets.keys_view()[i]
+        let a = p.assets.val(i)
+        if a.format == "light" || a.format == "baked-light" {
+            if levels.get_view("scenes") is .Some(scenes) {
+                if j_opt_str(object_value(a.settings_json), "level") is .Some(name) && scenes.get_view(name) is .Some(_) {
+                    all.add(id, "level:${name}:baked light")
+                }
+            } else { all.add(id, "baked light") }
+        }
+    }
+    if p.game.sky_asset is .Some(sky) { all.add(sky, "environment.sky") }
+    let recordings = false
+    for i in 0u64..p.assets.len() {
+        let a = p.assets.val(i)
+        if a.format != "wav" { continue }
+        recordings = true
+        if j_opt_str(object_value(a.settings_json), "cue") is .Some(cue) {
+            all.add(p.assets.keys_view()[i], "audio:${cue}")
+        }
+    }
+    if recordings { all.recordings(p) }
+    all.materials(p)
+    move all
+}
+
+fn AssetUses.of_id(all: AssetUses, id: str) -> Vec<str> {
+    all.users.get_cloned(id) ?? Vec.new<str>()
+}
+
+pub fn AssetUses.count(all: AssetUses, id: str) -> u64 {
+    match all.users.get_view(id) { .Some(list) => list.len(), .None => 0u64 }
+}
+
+pub fn asset_users(p: Project, asset_id: str) -> Vec<str> {
+    AssetUses.of(p).of_id(asset_id)
+}

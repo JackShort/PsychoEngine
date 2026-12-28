@@ -28,61 +28,6 @@ pub fn is_supported_asset_format(fmt: str) -> bool {
         || fmt == "volume"
 }
 
-/// Finds all project references (entities, sky, UI, materials, material instances, audio cues,
-/// surface slots, recipes) that consume asset `asset_id` (`assets.rs::users`).
-pub fn asset_users(p: Project, asset_id: str) -> Vec<str> {
-    let out = Vec.new<str>()
-    let needle = "\"${asset_id}\""
-    for i in 0u64..p.scene.entities.len() {
-        let e = p.scene.entities[i]
-        let used = false
-        for ci in 0u64..e.components.len() {
-            if e.components.val_at_view(ci) is .Some(cjson) {
-                if cjson.contains(needle) {
-                    used = true
-                    break
-                }
-            }
-        }
-        if used { out.push(e.id.clone()) }
-    }
-    if p.game.sky_asset is .Some(sky) {
-        if sky == asset_id { out.push("environment.sky") }
-    }
-    if p.ui_json.contains(needle) {
-        out.push("ui:resource")
-    }
-    for i in 0u64..p.materials.len() {
-        if p.materials.key_at(i) is .Some(mid) && p.materials.val_at_view(i) is .Some(mjson) {
-            if mjson.contains(needle) { out.push("material:${mid}") }
-        }
-    }
-    for i in 0u64..p.material_instances.len() {
-        if p.material_instances.key_at(i) is .Some(iid) && p.material_instances.val_at_view(i) is .Some(ijson) {
-            if ijson.contains(needle) { out.push("materialInstance:${iid}") }
-        }
-    }
-    for i in 0u64..p.scene.recipes.len() {
-        if p.scene.recipes.key_at(i) is .Some(rk) && p.scene.recipes.val_at_view(i) is .Some(rjson) {
-            if rjson.contains(needle) { out.push("recipe:${rk}") }
-        }
-    }
-    if p.assets.get_view(asset_id) is .Some(asset) {
-        if asset.format == "wav" {
-            if parse_json_obj(asset.settings_json) is .Ok(sv) {
-                if j_opt_str(sv, "cue") is .Some(cue) {
-                    out.push("audio:${cue}")
-                }
-            }
-        } else if asset.format == "surface" {
-            if parse_json_obj(asset.settings_json) is .Ok(sv) {
-                if surface_slot_number(sv) is .Some(slot) { out.push("material:${slot}") }
-            }
-        }
-    }
-    out
-}
-
 // Slots identify packets on disk. Reject fractions, overflow and out-of-range
 // values before narrowing to the u32 field in a MAT1 header.
 fn surface_slot_number(settings: std.json.Value) -> Option<u64> {
@@ -189,9 +134,11 @@ pub fn check_distribution_rights(p: Project) -> Result<(), EngineFault> {
     if !issues.is_empty() {
         return .Err(EngineFault.new("validation_failed", issues[0u64]))
     }
+    let uses = AssetUses.of(p)
+    if uses.previous_denied is .Some(why) { return .Err(EngineFault.new("rights_denied", why)) }
     for i in 0u64..p.assets.len() {
         if p.assets.key_at(i) is .Some(k) && p.assets.val_at_view(i) is .Some(a) {
-            if !asset_users(p, k).is_empty() && !a.distribute {
+            if uses.count(k) > 0u64 && !a.distribute {
                 return .Err(EngineFault.new(
                     "rights_denied",
                     "asset '${k}' lacks permission to distribute with the exported game",
@@ -245,6 +192,7 @@ pub fn import_asset_bytes(
 /// Produces a JSON summary of asset storage usage (`assets.rs::source_usage`).
 pub fn source_usage_json(p: Project) -> str {
     let limit = pe_project.game_project_playable(p.files).project.budgets().assets.total_bytes
+    let uses = AssetUses.of(p)
     let rows = Vec.with_capacity<(u64, str)>(p.assets.len())
     let total = 0u64
     for i in 0u64..p.assets.len() {
@@ -273,7 +221,7 @@ pub fn source_usage_json(p: Project) -> str {
         j.push_str(id)
         j.push_raw(",\"format\":")
         j.push_str(a.format)
-        j.push_raw(",\"bytes\":${a.bytes},\"users\":${asset_users(p, id).len()}}")
+        j.push_raw(",\"bytes\":${a.bytes},\"users\":${uses.count(id)}}")
         omitted -= a.bytes
     }
     j.push_byte(93u8)

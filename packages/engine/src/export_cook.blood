@@ -572,9 +572,10 @@ pub fn project_asset_path_on_disk(project_dir: str, asset: AssetRecord) -> Resul
 /// or `assets/data/<digest>.<format>`, matching `origin/main:crates/engine/src/assets.rs::check_sources`.
 pub fn check_project_asset_sources(project_dir: str, p: Project) -> Result<(), EngineFault> needs { std.sys.Fs } {
     let gone = Vec.new<str>()
+    let consumers = AssetUses.of(p)
     for i in 0u64..p.assets.len() {
         if p.assets.key_at(i) is .Some(k) && p.assets.val_at_view(i) is .Some(asset) {
-            if asset_users(p, k).is_empty() { continue }
+            if consumers.count(k) == 0u64 { continue }
             if project_asset_path_on_disk(project_dir, asset)? is .None {
                 gone.push("${k} (${asset.source})")
             }
@@ -994,10 +995,11 @@ priv fn build_levels_catalog_json(
             jb.push_byte(125u8)
         }
         let audio_shared = Vec.new<str>()
+        let consumers = AssetUses.of(p)
         audio_shared.push("world.json")
         for ai in 0u64..p.assets.len() {
             if p.assets.key_at(ai) is .Some(aid) && p.assets.val_at_view(ai) is .Some(asset) {
-                if asset.format == "wav" && is_audio_asset_used(p, aid) {
+                if asset.format == "wav" && consumers.count(aid) != 0u64 {
                     audio_shared.push("audio/${aid.to_owned()}.wav")
                 }
             }
@@ -3292,17 +3294,6 @@ priv fn finalize_cooked_audio(
     })
 }
 
-/// Checks if a WAV asset is referenced anywhere in `play.audio` (cues, music, ambient, graphs)
-/// or via `asset_users`.
-priv fn is_audio_asset_used(p: Project, aid: str) -> bool {
-    if !asset_users(p, aid).is_empty() { return true }
-    let needle = "\"${aid}\""
-    let game = value_or_empty(p.files, "game.json")
-    let audio = value_below(game, ["play", "audio"])
-    let audio_str = std.json.encode<std.json.Value>(audio)
-    audio_str.contains(needle)
-}
-
 /// Checks whether `asset.settings_json` requests streaming (`{"stream": true}` or `{"stream": {...}}`).
 priv fn audio_asset_wants_stream(asset: AssetRecord) -> bool {
     if asset.settings_json.is_empty() { return false }
@@ -3335,10 +3326,10 @@ priv fn cook_audio_bytes_for_asset(move raw: Vec<u8>, asset: AssetRecord) -> Res
 /// Disk-backed audio asset cooking (`audio/<id>.wav` + `audioLimits`).
 pub fn cook_project_audio_disk(p: Project, project_dir: str) -> Result<CookedAudioResult, EngineFault> needs { std.sys.Fs } {
     let out = pe_codec.SortedMap.new<Vec<u8>>()
+    let consumers = AssetUses.of(p)
     for i in 0u64..p.assets.len() {
         if p.assets.key_at(i) is .Some(aid) && p.assets.val_at_view(i) is .Some(asset) {
-            if asset.format != "wav" { continue }
-            if !is_audio_asset_used(p, aid) { continue }
+            if asset.format != "wav" || consumers.count(aid) == 0u64 { continue }
             let raw = read_verified_project_asset(project_dir, aid, asset)?
             let cooked = cook_audio_bytes_for_asset(move raw, asset.clone_asset())?
             let _ = out.insert("audio/${aid.to_owned()}.wav", move cooked)
@@ -3350,10 +3341,10 @@ pub fn cook_project_audio_disk(p: Project, project_dir: str) -> Result<CookedAud
 /// Pure-in-memory audio asset cooking (zero `std.sys.Fs` cap).
 pub fn cook_project_audio_mem(p: Project, asset_blobs: pe_codec.SortedMap<Vec<u8>>) -> Result<CookedAudioResult, EngineFault> {
     let out = pe_codec.SortedMap.new<Vec<u8>>()
+    let consumers = AssetUses.of(p)
     for i in 0u64..p.assets.len() {
         if p.assets.key_at(i) is .Some(aid) && p.assets.val_at_view(i) is .Some(asset) {
-            if asset.format != "wav" { continue }
-            if !is_audio_asset_used(p, aid) { continue }
+            if asset.format != "wav" || consumers.count(aid) == 0u64 { continue }
             if lookup_mem_asset(asset_blobs, aid, asset) is .Some(raw) {
                 let cooked = cook_audio_bytes_for_asset(move raw, asset.clone_asset())?
                 let _ = out.insert("audio/${aid.to_owned()}.wav", move cooked)

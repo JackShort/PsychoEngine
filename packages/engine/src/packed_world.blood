@@ -1,0 +1,217 @@
+/// A sealed game keeps gameplay inputs and the bindings the renderer reads.
+/// Source paths, histories, editing recipes, bake provenance and import reports
+/// remain in the authoring project, from which the exporter takes its credits.
+namespace engine
+
+struct PackedFields {
+    scene: str
+    assets: pe_codec.SortedMap<str>
+    compiled_ui: bool
+}
+
+priv fn role_names(v: std.json.Value, mut names: pe_codec.SortedMap<bool>) {
+    if v is .Object { keys, values } {
+        for i in 0u64..keys.len() {
+            if keys[i].starts_with("role:") && keys[i].len() > 5u64 {
+                let k: [u8] = keys[i]
+                let _ = names.insert(std.text.from_utf8_lossy(k[5u64..k.len()]), true)
+            }
+            role_names(values[i], mut names)
+        }
+    } else if v is .List { items } {
+        for item in items.slice(0u64, items.len()) { role_names(item, mut names) }
+    } else if v is .Str { value } && value.starts_with("role:") && value.len() > 5u64 {
+        let k: [u8] = value
+        let _ = names.insert(std.text.from_utf8_lossy(k[5u64..k.len()]), true)
+    }
+}
+
+priv fn used_roles(p: Project) -> pe_codec.SortedMap<bool> {
+    let names = pe_codec.SortedMap.new<bool>()
+    let game = object_value(p.record("game.json") ?? "{}")
+    let sequences = value_below(game, ["play", "sequences"])
+    if sequences is .Object { values, .. } {
+        for sequence in values.slice(0u64, values.len()) {
+            if sequence.get_view("bindings") is .Some(.Object { values: bindings, .. }) {
+                for binding in bindings.slice(0u64, bindings.len()) {
+                    if binding.get_view("rig") is .Some(rig) && j_opt_str(rig, "role") is .Some(role) {
+                        let _ = names.insert(role.clone(), true)
+                    }
+                }
+            }
+            if sequence.get_view("shots") is .Some(.List { items }) {
+                for shot in items.slice(0u64, items.len()) {
+                    if shot.get_view("actors") is .Some(.Object { values: actors, .. }) {
+                        for actor in actors.slice(0u64, actors.len()) {
+                            if actor.get_view("pose") is .Some(pose) { role_names(pose, mut names) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    move names
+}
+
+priv fn pack_selected(mut out: std.json.Value, settings: std.json.Value, key: str) {
+    if settings.get_view(key) is .Some(v) { set_member(mut out, key, v.to_owned()) }
+}
+
+priv fn packed_settings(a: AssetRecord, roles: pe_codec.SortedMap<bool>) -> std.json.Value {
+    let settings = object_value(a.settings_json)
+    let kept = empty_object()
+    if a.format == "wav" {
+        for key in ["cue", "caption", "pcm", "stream"] { pack_selected(mut kept, settings, key) }
+    } else if a.format == "profile" {
+        pack_selected(mut kept, settings, "profile")
+    } else if a.format == "surface" {
+        // The Venom reader binds authored materials before scenery.json opens.
+        // The validated MAT1 slot and flags are the only fields it needs.
+        for key in ["slot", "flags"] { pack_selected(mut kept, settings, key) }
+    } else {
+        pack_selected(mut kept, settings, "motion")
+    }
+    pack_selected(mut kept, settings, world.POSE_BINDING_FIELD)
+    for key in ["liveCloth", "cloth", "liveGroom", "groomSim", "breakable"] {
+        let value = match settings.get_view(key) {
+            .Some(value) => value.to_owned()
+            .None => {
+                let .Some(recipe) = settings.get_view("recipe") else { continue }
+                let .Some(value) = recipe.get_view(key) else { continue }
+                value.to_owned()
+            }
+        }
+        if value is .Bool { .. } || value.is_object() { set_member(mut kept, key, move value) }
+    }
+    if !roles.is_empty() {
+        let all = value_below(settings, ["character", "skeleton", "roles"])
+        let named = empty_object()
+        for role in roles.keys_view() { pack_selected(mut named, all, role) }
+        if named.len() > 0u64 {
+            let skeleton = empty_object()
+            set_member(mut skeleton, "roles", move named)
+            let character = empty_object()
+            set_member(mut character, "skeleton", move skeleton)
+            set_member(mut kept, "character", move character)
+        }
+    }
+    move kept
+}
+
+/// Preserve the original entity span. In a detailed collision scene, parsing
+/// every number into a second DOM just to remove a recipe can exceed memory.
+priv fn packed_scene(p: Project, raw: str) -> str fails { std.json.Bad } {
+    if p.scene.prefabs.is_empty() && p.scene.instances.is_empty() && p.scene.recipes.is_empty() { return raw.clone() }
+    let names = stamped_prefabs(object_value(p.game.levels_json))
+    let cur = std.json.Cursor.new(raw)
+    let out = JsonOut.with_capacity(raw.len())
+    out.push_byte(123u8)
+    let first = true
+    while cur.next_field()? is .Some(field) {
+        let name = world.member_name(field)?
+        if name == "recipes" || name == "instances" || name == "prefabs" { continue }
+        if !first { out.push_byte(44u8) }
+        first = false
+        out.push_str(name)
+        out.push_byte(58u8)
+        out.push_raw(std.text.from_utf8_lossy(field.value.raw()?))
+    }
+    if !names.is_empty() {
+        let kept = pe_codec.SortedMap.new<str>()
+        for name in names {
+            if p.scene.prefabs.get_view(name) is .Some(template) { let _ = kept.insert(name.clone(), template.to_owned()) }
+        }
+        out.push_raw(",\"prefabs\":")
+        push_str_map_raw(mut out, kept)
+    }
+    out.push_byte(125u8)
+    out.into_str()
+}
+
+fn packed_fields(p: Project, compiled_ui: bool) -> Result<PackedFields, EngineFault> {
+    let scene = p.record(scene_path(p.game.scene)) ?? ""
+    let scene_text = packed_scene(p, scene) catch {
+        e => return .Err(EngineFault.new("bad_json", "cannot seal the scene: ${e.format()}"))
+    }
+    let uses = AssetUses.of(p)
+    let roles = used_roles(p)
+    let assets = pe_codec.SortedMap.new<str>()
+    for i in 0u64..p.assets.len() {
+        let id = p.assets.keys_view()[i]
+        let original = p.assets.val(i)
+        if original.format == "baked-light" || original.format == "light" || uses.count(id) == 0u64 { continue }
+        let a = original.clone_asset()
+        a.source = ""
+        a.settings_json = packed_settings(original, roles).encode()
+        let _ = assets.insert("assets/${id}.asset.json", a.to_json())
+    }
+    .Ok(PackedFields { scene: move scene_text, assets: move assets, compiled_ui })
+}
+
+
+priv fn packing_asset(id: str, format: str, settings: str) -> AssetRecord {
+    let digest = pe_codec.digest_str(id)
+    AssetRecord {
+        id: id.clone(), format: format.clone(), digest: digest.clone(), bytes: id.len()
+        source: canonical_asset_source(digest, format), author: "Fixture", license: "MIT"
+        distribute: true, settings_json: settings.clone()
+    }
+}
+
+test "packed world keeps runtime bindings and clears both copies of authoring metadata" {
+    let p = Project.blank("packed", "Packed")
+    let fire = packing_asset("fire", "surface", "{\"slot\":2015,\"flags\":32,\"film\":{\"source\":\"private-script\"},\"provenance\":{\"uid\":\"fluid.bake:fire\"}}")
+    let hidden = packing_asset("old", "model", "{\"report\":{\"notes\":\"not shipped\"}}")
+    assert p.put_record("assets/fire.asset.json", .Some(fire.to_json())) is .Ok(_)
+    assert p.put_record("assets/old.asset.json", .Some(hidden.to_json())) is .Ok(_)
+    let .Ok(text) = p.packed_json() else { assert false; return }
+    let .Ok(packed) = parse_json_obj(text) else { assert false; return }
+    for word in ["fluid.bake", "private-script", "not shipped", "assets/data/", "ui/game.css", "ui/game.jsx", "assets/old.asset.json"] {
+        assert !text.contains(word)
+    }
+    let top = value_below(packed, ["assets", "fire"])
+    let file = value_below(packed, ["files"])
+    assert same_json(top, object_value(j_opt_str(file, "assets/fire.asset.json") ?? ""))
+    assert j_opt_str(top, "source") == .Some("") && j_opt_str(top, "digest") == .Some(fire.digest.clone())
+    assert j_opt_str(top, "author") == .Some("Fixture") && j_opt_str(top, "license") == .Some("MIT")
+    assert j_opt_str(file, "scripts/game.venom") == p.record("scripts/game.venom")
+    let read = world.read_world(text)
+    assert read.issues.is_empty()
+    assert read.project.assets.get_view("fire") is .Some(asset) && asset.surface is .Some(tile) && tile.slot == 2015u32 && tile.flags == 32u32
+    assert read.project.program_identity() == world.read_world(p.played_json()).project.program_identity()
+    assert p.packed_json(false) is .Ok(uncompiled) && uncompiled.contains("ui/game.jsx")
+    assert p.played_json().contains("private-script") && p.assets.contains("old")
+}
+
+test "packed world retains live cloth, selected rig roles, motion and recording metadata" {
+    let roles = pe_codec.SortedMap.new<bool>()
+    let _ = roles.insert("hand", true)
+    let model = packing_asset("coat", "model", "{\"motion\":{\"walk\":1},\"liveGroom\":false,\"recipe\":{\"liveGroom\":true,\"liveCloth\":{\"on\":true},\"breakable\":true},\"character\":{\"skeleton\":{\"roles\":{\"hand\":3,\"ear\":1}}},\"poseBinding\":{\"meshId\":\"pin\"},\"origins\":[1]}")
+    let entry = packed_settings(model, roles)
+    assert same_json(entry, object_value("{\"motion\":{\"walk\":1},\"liveGroom\":false,\"liveCloth\":{\"on\":true},\"breakable\":true,\"character\":{\"skeleton\":{\"roles\":{\"hand\":3}}},\"poseBinding\":{\"meshId\":\"pin\"}}"))
+    let sound = packing_asset("hit", "wav", "{\"cue\":\"bang\",\"caption\":\"Hit\",\"pcm\":{\"rate\":16000},\"stream\":true,\"recipe\":{\"path\":\"local\"}}")
+    assert same_json(packed_settings(sound, roles), object_value("{\"cue\":\"bang\",\"caption\":\"Hit\",\"pcm\":{\"rate\":16000},\"stream\":true}"))
+}
+
+test "asset users match visual parts, template nodes and collision records without incidental strings" {
+    let p = Project.blank("links", "Links")
+    let entity = EntityDoc.new("hall", "Hall")
+    let _ = entity.components.insert("Visual", "{\"asset\":\"tile\",\"parts\":[{\"materials\":{\"stone\":\"tile\"}}]}")
+    let _ = entity.components.insert("Prop", "{\"asset\":\"tile\"}")
+    let _ = entity.components.insert("Gas", "{\"asset\":\"smoke\"}")
+    let _ = p.assets.insert("smoke", packing_asset("smoke", "volume", "{}"))
+    let _ = entity.components.insert("Light", "{\"profile\":{\"asset\":\"tile\"}}")
+    let _ = entity.components.insert("Custom", "{\"notes\":\"decoy\"}")
+    p.scene.entities.push(move entity)
+    p.game.levels_json = "{\"cells\":{\"stream\":{\"stamps\":[{\"prefab\":\"arch\"},{\"prefab\":\"arch\"}]}},\"scenes\":{\"yard\":{\"terrain\":{\"surfaces\":{\"rock\":{\"material\":\"tile\"}}}}}}"
+    let _ = p.scene.prefabs.insert("arch", "{\"Visual\":{\"material\":\"tile\"},\"Light\":{\"profile\":{\"asset\":\"tile\"}}}")
+    let _ = p.scene.prefabs.insert("unused", "{\"Visual\":{\"material\":\"tile\"}}")
+    let _ = p.scene.recipes.insert("geometry.output.fit", "{\"kind\":\"collision\",\"info\":{\"source\":{\"assets\":[{\"id\":\"tile\",\"digest\":\"older\",\"distribute\":false}]}}}")
+    let _ = p.assets.insert("tile", packing_asset("tile", "surface", "{\"slot\":17}"))
+    let _ = p.assets.insert("tower", packing_asset("tower", "model", "{\"materials\":{\"frame\":{\"material\":\"tile\"}},\"material\":\"tile\"}"))
+    let uses = AssetUses.of(p)
+    assert uses.of_id("tile") == ["hall", "light:hall", "prefab:arch/light", "prefab:arch/visual", "collision:fit", "material:17", "level:yard:terrain.rock", "model:tower"]
+    assert uses.of_id("decoy").is_empty()
+    assert uses.of_id("smoke") == ["hall"]
+    assert check_distribution_rights(p) is .Err(f) && f.message.contains("previous tile")
+}

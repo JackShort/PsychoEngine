@@ -352,7 +352,7 @@ pub fn Project.find_entity_index(p: Project, entity_id: str) -> Option<u64> {
 // Canonical JSON Serialization & Deserialization
 // ---------------------------------------------------------------------------
 
-priv fn push_str_map_raw(mut jb: JsonOut, m: pe_codec.SortedMap<str>) {
+fn push_str_map_raw(mut jb: JsonOut, m: pe_codec.SortedMap<str>) {
     jb.push_byte(123u8)
     for i in 0u64..m.len() {
         if i > 0u64 { jb.push_byte(44u8) }
@@ -453,7 +453,17 @@ pub fn Project.to_json(p: Project) -> str { texts_json(p.files, false) }
 /// `tools/live/host.mjs`, `tools/preview.mjs`, `player-desktop`, and `custom_player_web`) alongside
 /// `files` for the other played records. The primary scene is written exactly once. Large
 /// terrain collision meshes must fit in the player alongside their decoded simulation data.
-pub fn Project.played_json(p: Project) -> str {
+pub fn Project.played_json(p: Project) -> str { p.player_document(.None) }
+
+/// Runtime source games retain the scripts required by both native and web
+/// behavior loaders. When interface.pui is present, it supplies JSX and CSS.
+pub fn Project.packed_json(p: Project, compiled_ui: bool = true) -> Result<str, EngineFault> {
+    let packed = packed_fields(p, compiled_ui)?
+    .Ok(p.player_document(.Some(move packed)))
+}
+
+priv fn Project.player_document(p: Project, packed: Option<PackedFields>) -> str {
+    let include_source_ui = match packed { .Some(fields) => !fields.compiled_ui, .None => true }
     let jb = JsonOut.with_capacity(65536u64)
     jb.push_byte(123u8)
 
@@ -468,10 +478,10 @@ pub fn Project.played_json(p: Project) -> str {
     // 2. Top-level primary `scene`
     let primary_scene_path = scene_path(p.game.scene)
     jb.push_raw(",\"scene\":")
-    let primary_scene_raw = match p.record(primary_scene_path) {
+    let primary_scene_raw = if packed is .Some(fields) { fields.scene.clone() } else { match p.record(primary_scene_path) {
         .Some(t) => t.trim()
         .None => "{\"schema\":1,\"scene\":\"main\",\"entities\":[]}"
-    }
+    } }
     jb.push_raw(if primary_scene_raw.is_empty() { "{\"schema\":1,\"scene\":\"main\",\"entities\":[]}" } else { primary_scene_raw })
 
     // 3. Top-level `assets` map (`assets/<id>.asset.json` -> object)
@@ -481,13 +491,18 @@ pub fn Project.played_json(p: Project) -> str {
         let .Some(path) = p.files.files.key_at(i) else { continue }
         let .Some(file) = p.files.files.val_at_view(i) else { continue }
         if path.starts_with("assets/") && path.ends_with(".asset.json") {
+            if packed is .Some(fields) && !fields.assets.contains(path) { continue }
             let pb: [u8] = path
             let id = std.text.from_utf8_lossy(pb[7u64..(pb.len() - 11u64)])
             if as_count > 0u64 { jb.push_byte(44u8) }
             jb.push_str(id)
             jb.push_byte(58u8)
-            let raw = file.text.trim()
-            jb.push_raw(if raw.is_empty() { "{}" } else { raw })
+            if packed is .Some(fields) && fields.assets.get_view(path) is .Some(summary) {
+                jb.push_raw(summary)
+            } else {
+                let raw = file.text.trim()
+                jb.push_raw(if raw.is_empty() { "{}" } else { raw })
+            }
             as_count += 1u64
         }
     }
@@ -515,7 +530,7 @@ pub fn Project.played_json(p: Project) -> str {
     let jsx_opt = p.record("ui/game.jsx")
     let css_opt = p.record("ui/game.css")
     let pres_opt = p.record("ui/presentation.json")
-    if jsx_opt is .Some(_) || css_opt is .Some(_) || pres_opt is .Some(_) {
+    if include_source_ui && (jsx_opt is .Some(_) || css_opt is .Some(_) || pres_opt is .Some(_)) {
         jb.push_raw(",\"ui\":{")
         let ui_count: u64 = 0u64
         if jsx_opt is .Some(j) {
@@ -558,10 +573,17 @@ pub fn Project.played_json(p: Project) -> str {
         let .Some(path) = p.files.files.key_at(i) else { continue }
         let .Some(file) = p.files.files.val_at_view(i) else { continue }
         if path == "game.lock" || path == primary_scene_path || !is_played(path) { continue }
+        if packed is .Some(fields) {
+            if path.starts_with("assets/") && !fields.assets.contains(path) { continue }
+            if path.starts_with("scenes/") { continue }
+            if fields.compiled_ui && (path == "ui/game.jsx" || path == "ui/game.css") { continue }
+        }
         if count > 0u64 { jb.push_byte(44u8) }
         jb.push_str(path)
         jb.push_byte(58u8)
-        if path.ends_with(".scene.json") {
+        if packed is .Some(fields) && fields.assets.get_view(path) is .Some(summary) {
+            jb.push_str(summary)
+        } else if path.ends_with(".scene.json") {
             jb.push_str(p.record(path) ?? file.text.clone())
         } else {
             jb.push_str(file.text)
