@@ -4,7 +4,7 @@ Open work on the engine: requests from the games, follow-ups from finished work,
 
 - **Taking an item.** Write who has it in its first line. Delete it when the change is on `main`.
 - **Adding an item.** Say what happens, how to see it, where it is in the code, and how to check a fix.
-- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-185. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
+- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-186. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
 - **Paths.** `forest/…` is in the game project (Stillwater and Dreadnaught), not in this repository. Its `work/` folder holds generated evidence that may exist on one machine only, so each item says how to see the problem again.
 - **Size.** Small is about one file, medium is one subsystem with tests, large needs a design first.
 
@@ -18,6 +18,10 @@ Items marked *optional* have a workaround or an accepted limit.
 
 ## Rendering
 
+### ER-185 · Codex (Heralds of Destruction) · Fracture triangulation changes the simulation on a fresh import
+
+For Venom 0.2.0-venom feaaebedf and Rust 0.2.2 15d3a28f2, cook the same fractured buildings and run the first 600 ticks. Of 82 breakable tables, 55 differ. The original imported annex mesh and projected contours agree, but triangulation of three contours containing holes differs. Inspect the start vertex after joining a hole in the pe-math earcut path and the resulting part and link weights in destruction.breakable. In the full project this changed one floor landing and ten related observations. A diagnostic using the earlier tables restored all 915 checks, without identifying any script error. Reimport from original inputs, verify the complete set of hulls, replay the exported level and regression-test holes in isolation.
+
 ### ER-184 · Codex (Heralds of Destruction) · Surface projection ignores the source texture footprint
 
 On 0.2.0-venom through 1f7bb98c3 project detailed base and emissive maps onto the reduced levels of an armored vehicle. Compare an oblique high-frequency area with Rust 0.2.2. Venom plugins/modeler/src/bake_material.blood samples only the largest atlas level. Rust importers/model/prep interpolates a mip chain using the projection footprint. Primary maps matched byte for byte on five real vehicles. The contribution to remaining visual differences is under investigation. Add filtered source sampling and test both projection accuracy and appearance across level changes.
@@ -26,17 +30,9 @@ On 0.2.0-venom through 1f7bb98c3 project detailed base and emissive maps onto th
 
 With 0.2.0-venom through 1f7bb98c3, add a named actor with Driver.receive=false, no local handler and a Transform, then address it from the linked game's first simulation step. Both web and standalone Wasm reported unknown_actor mothership in a 24,265-entity scene. Removing only receive=false in a diagnostic copy allowed tick one. See packages/world/src/script_view.blood where ACTOR_SEEN gates direct lookup and component visibility. Rust crates/world/src/arcade/flight_tests.rs can command such a shell. Keep broadcast filtering and order while retaining direct lookup. Test movement, lifetime, actor components and the actual scene without changing the source flags.
 
-### ER-182 · Codex (Heralds of Destruction) · Authoring rejects supported surface coatings
-
-At 0.2.0-venom through 296f5c903, open a project with a translucent material master, a surface function and `onSurface:true`. The shared scene reader, renderer and operation schemas support it. The CLI reports "has no field 'onSurface'" for both the frost slush and the scorch layer before the first workshop session. Restore `packages/engine/src/material_rules.blood` field and resolved-material parity with Rust, validate master and instance restrictions, then open, import and validate the full project.
-
 ### ER-181 · Codex (Heralds of Destruction) · Invalid web foundation can silently replace models with triangles
 
 In the Venom player through 9b600c614, omit a part when loading a split foundation with multiple detailed models. `build_web_scene_pack` ignores a decode failure and can use placeholders for all visuals, or report a secondary missing volume error. Return the original failure, retain intentional empty scenes, and avoid duplicate scene buffers. Verify partial and complete reads, multiple stream pages, gas and web activation.
-
-### ER-180 · Codex (Heralds of Destruction) · Cannot supply attribution to the gas bake
-
-In 0.2.2 at b1298fd6d and 0.2.0-venom through 9b600c614 bake a project-owned gas clip with `fluid.bake` and inspect the saved asset and its provenance. Both engines supply fixed 'this project' and 'MIT' with no way to pass through an explicit author and license. This also affects flipbook output. See `plugins/fluid-studio/src/author/{bake,volume_bake}.rs` and `plugins/fluid-studio/src/{author,volume_bake}.blood`. Preserve existing inputs and honor author-supplied attribution through both workflows, validation and export. Check via real fresh bakes.
 
 ### ER-178 · Codex (Heralds of Destruction) · Browser runtime must share compiled policies with both native players
 
