@@ -18,7 +18,28 @@ fn WRoll.spin(mut dice: WRoll) -> pe_math.Quat {
     let w = dice.draw()*WR_TURN
     let a = std.f32.sqrt(1.0f32-u)
     let b = std.f32.sqrt(u)
-    pe_math.Quat.from_xyzw(a*std.f32.sin(v),a*std.f32.cos(v),b*std.f32.sin(w),b*std.f32.cos(w)).normalize()
+    // Keep the same final bit in each component before normalizing. Moving one
+    // corner can change both the collapse order and the size of a lower level.
+    let (sv,cv) = pe_math.libm_sin_cos_f32(v)
+    let (sw,cw) = pe_math.libm_sin_cos_f32(w)
+    pe_math.Quat.from_xyzw(a*sv,a*cv,b*sw,b*cw).normalize()
+}
+
+test "rubble slab rotations match the strict Rust geometry before projection" {
+    // Dice state immediately before slabs 49, 11 and 76 in three heaps.
+    // Host sinf and a double-precision sine rounded to f32 both miss cases.
+    for (seed,heap,turn,expected) in [
+        (619u32,0i32,1856u32,[0x3efdae29u32,0xbed096dfu32,0x3f426af0u32,0xbdde4572u32]),
+        (619u32,2i32,526u32,[0x3f42e3b7u32,0xbe1cd734u32,0xbece32a2u32,0xbef8173fu32]),
+        (7703u32,0i32,2801u32,[0x3e188dc5u32,0x3f208934u32,0xbf05e561u32,0x3f0ec38eu32]),
+    ] {
+        let roll = WRoll { seed,heap,turn }
+        let q = roll.spin()
+        assert q.x.to_bits() == expected[0]
+        assert q.y.to_bits() == expected[1]
+        assert q.z.to_bits() == expected[2]
+        assert q.w.to_bits() == expected[3]
+    }
 }
 
 @derive(Copy)
@@ -92,7 +113,8 @@ fn wr_soil(h: WHeap, bumps: [f32], dust: [f32;4], uv: [f32;2], ring: u64, side: 
         let r = (ring.to_f32() + (if ring < 6u64 { 0.45f32*bump } else { 0.0f32 })) / 6.0f32
         let a = (side%18u64).to_f32()/18.0f32*WR_TURN + bump*0.1f32
         let y = if ring == 6u64 { -0.06f32 } else { wr_profile(r)+bump*0.035f32 }
-        pe_math.Vec3.new(std.f32.cos(a)*r,y,std.f32.sin(a)*r).scale(h.radius)
+        let (sin,cos) = pe_math.libm_sin_cos_f32(a)
+        pe_math.Vec3.new(cos*r,y,sin*r).scale(h.radius)
     }
     let flat = wr_normalize(pe_math.Vec3.new(p.x,0.0f32,p.z),pe_math.Vec3.zero())
     WCorner {
@@ -116,7 +138,8 @@ fn wr_slabs(h: WHeap, mix: [WMix], mut dice: WRoll, mut out: Vec<WTriangle>) {
         let half = pe_math.Vec3.new(size,size*flat,size*dice.between(0.35f32,0.9f32)).scale(0.5f32)
         let r = std.f32.sqrt(dice.draw()) * (if large { 0.7f32 } else { 1.05f32 })
         let angle = dice.draw()*WR_TURN
-        let place = pe_math.Vec3.new(std.f32.cos(angle)*r,wr_profile(r)+dice.between(-0.02f32,0.05f32),std.f32.sin(angle)*r).scale(h.radius)
+        let (sin,cos) = pe_math.libm_sin_cos_f32(angle)
+        let place = pe_math.Vec3.new(cos*r,wr_profile(r)+dice.between(-0.02f32,0.05f32),sin*r).scale(h.radius)
         let turn = dice.spin()
         let shade = dice.between(0.7f32,1.1f32)
         let paint = [s.paint[0]*shade,s.paint[1]*shade,s.paint[2]*shade,s.paint[3]]
@@ -155,7 +178,8 @@ fn wr_heap(index: i32, seed: u32, at: pe_math.Vec3, radius: f32, mix: [WMix], fi
     let bumps = [0.0f32;108]
     for k in 0u64..108u64 { bumps[k] = dice.between(-1.0f32,1.0f32) }
     let long = dice.between(1.0f32,1.3f32)
-    let turn = pe_math.Quat.from_rotation_y(dice.draw()*WR_TURN)
+    let (s,c) = pe_math.libm_sin_cos_f32(dice.draw()*WR_TURN*0.5f32)
+    let turn = pe_math.Quat.from_xyzw(0.0f32,s,0.0f32,c)
     let h = WHeap { at,radius,cell: first+index.to_u32(),turn,long }
     let soil = |ring: u64,side: u64| -> WCorner { wr_soil(h,bumps,dust,common.uv,ring,side) }
     for side in 0u64..18u64 {
