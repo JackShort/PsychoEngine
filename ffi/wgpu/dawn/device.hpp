@@ -1,4 +1,16 @@
 #pragma once
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#define PE_WGPU_EXPORT
+#else
+#define PE_WGPU_EXPORT __attribute__((visibility("default")))
+#endif
+
 #include <webgpu/webgpu_cpp.h>
 #include <dawn/platform/DawnPlatform.h>
 #include <algorithm>
@@ -6,7 +18,9 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdint>
 #include <cstring>
+#include <filesystem>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -100,8 +114,9 @@ struct Handoff {
 };
 static_assert(sizeof(Handoff) == 48);
 inline Q nanos(std::chrono::steady_clock::time_point start) {
-    return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start)
-        .count();
+    return static_cast<Q>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start)
+            .count());
 }
 struct Context {
     Handoff handoff{};
@@ -109,7 +124,8 @@ struct Context {
     bool pending = false;
     std::recursive_mutex lock;
     std::shared_ptr<Signals> signals = std::make_shared<Signals>();
-    // The Dawn descriptor borrows the platform. Keep it through Instance and Device teardown.
+    // The Dawn descriptor borrows the platform (and its CachingInterface).
+    // Keep it alive through Instance and Device teardown.
     std::unique_ptr<dawn::platform::Platform> platform;
     Instance instance;
     Adapter adapter;
@@ -122,6 +138,8 @@ struct Context {
     Limits limits{};
     CardInfo info{};
     std::unordered_map<U, Resource> table;
+    std::mutex shaderCacheLock;
+    std::unordered_map<std::string, ShaderModule> shaderCache;
     std::unordered_map<Q, CommandBuffer> lists;
     QuerySet clock;
     ComputePipeline boundary;
@@ -133,6 +151,11 @@ struct Context {
     int configure(const SurfaceCfg &);
     int acquire();
     bool check(Q submission, U milliseconds);
+    WaitStatus waitFuture(Future f) const;
+    void clearShaderCache() {
+        Lock g(shaderCacheLock);
+        shaderCache.clear();
+    }
     template <typename T> T get(U id) {
         auto i = table.find(id);
         if (i != table.end())
@@ -222,6 +245,21 @@ struct Job {
         return 0;
     }
 };
+
+namespace platform {
+void withAutoreleasePool(void (*fn)(void *), void *ctx);
+std::vector<BackendType> preferredBackends(U mask, U software, std::string &error);
+Surface createSurface(const Instance &instance, U kind, Q handleA, Q handleB, std::string &error);
+std::vector<std::string> runtimeSearchPaths(const uint8_t *dxcPath, size_t dxcLen);
+bool prepareD3D12Compiler(U dx12Compiler, const uint8_t *dxcPath, size_t dxcLen);
+U cardKind(wgpu::AdapterType type, const Adapter &adapter);
+int queryCardMemory(const Context &c, CardMemory *out);
+int dx12RemovedReason(const Context &c, U *outHr);
+int dx12RemoveDevice(const Context &c);
+std::filesystem::path cacheDirectory();
+bool atomicRename(const std::filesystem::path &from, const std::filesystem::path &to);
+} // namespace platform
+
 std::shared_ptr<Context> find(Q id);
 extern thread_local std::unique_ptr<Job> current;
 extern thread_local Q ticket;
@@ -235,7 +273,7 @@ VertexFormat vertexFormat(U);
 CompareFunction compare(U);
 using namespace std::chrono_literals;
 } // namespace pe
-#define DRIVER(name, ...) extern "C" int pe_wgpu_dawn_##name(pe::Q handle, __VA_ARGS__)
+#define DRIVER(name, ...) extern "C" PE_WGPU_EXPORT int pe_wgpu_dawn_##name(pe::Q handle, __VA_ARGS__)
 #define JOB                                                                                                \
     auto *job = pe::active(handle);                                                                        \
     if (!job)                                                                                              \
