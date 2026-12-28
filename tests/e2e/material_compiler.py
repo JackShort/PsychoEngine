@@ -2,6 +2,7 @@
 import argparse
 import json
 import os
+import sys
 from pathlib import Path
 import subprocess
 import tempfile
@@ -19,7 +20,9 @@ def shader_cases():
     yield "plain", True, {"material": {}}
     yield "base", True, {"material": {"surface": "var o = oe_surface(p); return o;"}}
     for binding in ("let", "const", "var"):
-        yield binding, binding != "let", {"material": {"surface": binding + """ foot = vec2f(0.5, 1.0 - 0.267);
+        # The legacy non-Apple wgpu binding still rejects this let expression.
+        # Differential mode always compares to the supplied reference, even there.
+        yield binding, binding != "let" or sys.platform == "darwin", {"material": {"surface": binding + """ foot = vec2f(0.5, 1.0 - 0.267);
 let q = foot + (p.uv - foot) * 0.4;
 let alpha = foot.y - q.y;
 var o = oe_surface(p);
@@ -91,7 +94,7 @@ def main():
             if bool(result.get("valid")) != valid:
                 failures.append((name, valid, result))
                 continue
-            if name == "let":
+            if name == "let" and not valid:
                 for term in ("mine", "specialization", "vec2f(0.5, 1.0 - 0.267)", "const", "var"):
                     if term not in result["message"]:
                         failures.append((name, term, result))

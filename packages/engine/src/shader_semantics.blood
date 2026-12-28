@@ -1,0 +1,545 @@
+/// Lower the resolved WGSL syntax tree to the engine's shader audit representation.
+/// Both desktop shader frontends feed the same checks for costs, bounds, writes,
+/// binding isolation, call dependencies and the two material stages. No GPU
+/// adapter is opened for validation.
+namespace engine
+
+priv fn ir_invalid(reason: str) -> EngineFault {
+    EngineFault.with_detail("material_shader_error", "invalid shader compiler response: ${reason}", "{\"rule\":\"material.shader\"}")
+}
+
+priv fn ir_key(key: str, move v: std.json.Value) -> std.json.Value {
+    let row = empty_object()
+    add_member(mut row, key, move v)
+    move row
+}
+
+priv fn ir_num(key: str, n: u64) -> std.json.Value {
+    ir_key(key, std.json.Value.from_u64(n))
+}
+
+priv fn ir_field(v: std.json.Value, name: str) -> u64 {
+    if v.get_view(name) is .Some(x) { return x.as_u64() ?? 0xffff_ffffu64 }
+    0xffff_ffffu64
+}
+
+priv fn ir_width(width: u64) -> str {
+    if width == 2u64 { "Bi" } else if width == 3u64 { "Tri" } else if width == 4u64 { "Quad" } else { "" }
+}
+
+priv fn ir_scalar_kind(t: std.json.Value) -> str {
+    match j_opt_str(t,"kind") ?? "" {
+        "u32" => "Uint"
+        "i32" | "abstract-int" => "Sint"
+        "f16" | "f32" | "abstract-float" => "Float"
+        "bool" => "Bool"
+        _ => ""
+    }
+}
+
+priv fn tint_types(types: std.json.Value) -> Result<std.json.Value, EngineFault> {
+    let .List { items } = types else { return .Err(ir_invalid("missing type arena")) }
+    let out = Vec.with_capacity<std.json.Value>(items.len())
+    for i in 0u64..items.len() {
+        let t = items[i]
+        let kind = j_req_str(t,"kind")?
+        let name = j_req_str(t,"name")?
+        let inner = match kind {
+            "i32" | "u32" | "f16" | "f32" | "bool" | "abstract-int" | "abstract-float" =>
+                ir_key("Scalar",ir_key("kind",text_value(ir_scalar_kind(t))))
+            "vector" | "matrix" => {
+                let elem = ir_field(t,"element")
+                if elem >= items.len() { return .Err(ir_invalid("invalid vector element")) }
+                let data = ir_key("scalar",ir_key("kind",text_value(ir_scalar_kind(items[elem]))))
+                if kind == "vector" {
+                    add_member(mut data,"size",text_value(ir_width(ir_field(t,"width"))))
+                    ir_key("Vector",move data)
+                } else {
+                    add_member(mut data,"rows",text_value(ir_width(ir_field(t,"rows"))))
+                    ir_key("Matrix",move data)
+                }
+            }
+            "array" | "pointer" => {
+                let element = ir_field(t,"element")
+                if element >= items.len() { return .Err(ir_invalid("invalid element type")) }
+                let tag = if kind == "pointer" { "Pointer" }
+                    else if t.get_view("count") is .Some(_) { "Array" } else { "RuntimeArray" }
+                ir_key(tag,ir_num("base",element))
+            }
+            "struct" => {
+                let .Some(.List { items: fields }) = t.get_view("members") else { return .Err(ir_invalid("missing struct members")) }
+                let members = Vec.with_capacity<std.json.Value>(fields.len())
+                for k in 0u64..fields.len() { members.push(ir_num("ty",ir_field(fields[k],"type"))) }
+                ir_key("Struct",ir_key("members",list_value(move members)))
+            }
+            // Retain a disallowed type for the surface or screen policy to report.
+            _ => ir_key("Unsupported",text_value(name))
+        }
+        let row = ir_key("inner",move inner)
+        add_member(mut row,"name",text_value(name))
+        out.push(move row)
+    }
+    .Ok(list_value(move out))
+}
+
+@derive(Copy)
+priv struct TintBinding {
+    id: u64
+    expr: u64
+    writable: bool
+}
+
+/// IDs refer to declarations, so an inner block may shadow a parameter or
+/// local. Each function has a fresh arena. Arguments and immutable bindings
+/// reuse the expressions defining them.
+priv struct TintFunction {
+    symbols: Vec<TintBinding> = []
+    locals: Vec<std.json.Value> = []
+    expressions: Vec<std.json.Value> = []
+    writes: Vec<std.json.Value> = []
+}
+
+priv fn TintFunction.add(mut f: TintFunction, move expr: std.json.Value) -> u64 {
+    let index = f.expressions.len()
+    f.expressions.push(move expr)
+    index
+}
+
+priv fn TintFunction.bind(mut f: TintFunction, decl: std.json.Value, expr: u64, writable: bool) {
+    f.symbols.push(TintBinding { id: ir_field(decl,"id"), expr, writable })
+}
+
+priv fn TintFunction.resolve(f: TintFunction, id: u64) -> Option<TintBinding> {
+    let i = f.symbols.len()
+    while i > 0u64 {
+        i -= 1u64
+        if f.symbols[i].id == id { return .Some(f.symbols[i]) }
+    }
+    .None
+}
+
+priv fn tint_binary(op: str, left: u64, right: u64) -> std.json.Value {
+    let tag = match op {
+        "+" | "+=" | "++" => "Add"
+        "-" | "-=" | "--" => "Subtract"
+        "<" => "Less"
+        ">" => "Greater"
+        "<=" => "LessEqual"
+        ">=" => "GreaterEqual"
+        _ => op.clone()
+    }
+    let info = ir_key("op",text_value(tag))
+    add_member(mut info,"left",std.json.Value.from_u64(left))
+    add_member(mut info,"right",std.json.Value.from_u64(right))
+    ir_key("Binary",move info)
+}
+
+priv fn tint_emit(mut out: Vec<std.json.Value>, start: u64, end: u64) {
+    if start == end { return }
+    let info = ir_num("start",start)
+    add_member(mut info,"end",std.json.Value.from_u64(end))
+    out.push(ir_key("Emit",move info))
+}
+
+// WGSL broadcasts the scalar in these mixed arithmetic operations.
+// Vector-scalar multiplication is a single operation in the reference IR.
+priv fn tint_broadcast(op: str, types: std.json.Value, a: std.json.Value, b: std.json.Value) -> bool {
+    match op {
+        "+" | "-" | "/" | "%" | "+=" | "-=" | "/=" | "%=" => {
+            let .Some(left) = types.at_view(ir_field(a,"type")) else { return false }
+            let .Some(right) = types.at_view(ir_field(b,"type")) else { return false }
+            (j_opt_str(left,"kind") == .Some("vector")) != (j_opt_str(right,"kind") == .Some("vector"))
+        }
+        _ => false
+    }
+}
+
+priv fn tint_member(types: std.json.Value, base: std.json.Value, name: str) -> Result<u64, EngineFault> {
+    let .Some(t) = types.at_view(ir_field(base,"type")) else { return .Err(ir_invalid("unknown member base")) }
+    let .Some(.List { items }) = t.get_view("members") else { return .Err(ir_invalid("missing structure")) }
+    for i in 0u64..items.len() {
+        if (j_opt_str(items[i],"name") ?? "") == name { return .Ok(i) }
+    }
+    .Err(ir_invalid("unknown member ${name}"))
+}
+
+priv fn tint_builtin(name: str) -> str {
+    match name {
+        "dpdx" | "dpdy" | "fwidth" | "dpdxFine" | "dpdyFine" | "fwidthFine" |
+        "dpdxCoarse" | "dpdyCoarse" | "fwidthCoarse" => "Derivative"
+        "any" | "all" => "Relational"
+        "select" => "Select"
+        "bitcast" => "As"
+        "arrayLength" => "ArrayLength"
+        _ => {
+            if name.starts_with("texture") || name.starts_with("atomic") || name.starts_with("subgroup") ||
+                name.starts_with("quad") || name.starts_with("workgroup") || name.ends_with("Barrier") {
+                return "External"
+            }
+            "Math"
+        }
+    }
+}
+
+priv fn tint_literal(n: i64) -> std.json.Value {
+    ir_key("Literal",ir_key("AbstractInt",std.json.Value.from_i64(n)))
+}
+
+
+// An expression arena number always identifies a single computation. Emit
+// charges the enclosing block once. A call additionally charges its callee
+// through a statement in that same block. A read of a local is a Load, while
+// an assignment retains the address (including all member and index steps).
+priv fn TintFunction.expr(
+    mut f: TintFunction, e: std.json.Value, types: std.json.Value, calls: pe_codec.SortedMap<u64>,
+    mut out: Vec<std.json.Value>, address: bool, depth: u64,
+) -> Result<u64, EngineFault> {
+    if depth > 256u64 { return .Err(ir_invalid("expression nesting limit")) }
+    let kind = j_req_str(e,"kind")?
+    // Scalar results fold completely. The validator retains vector
+    // constructors as a Compose/Splat expression, even for constant inputs.
+    if !address && ir_field(e,"constant") == 1u64 && !(kind == "call" && j_opt_str(e,"target") == .Some("constructor")) {
+        if e.get_view("integer") is .Some(n) && n.as_i64() is .Some(i) {
+            return .Ok(f.add(tint_literal(i)))
+        }
+        return .Ok(f.add(text_value("Literal")))
+    }
+    let index = match kind {
+        "identifier" => {
+            let id = ir_field(e,"id")
+            if f.resolve(id) is .Some(binding) {
+                if address && !binding.writable { return .Err(ir_invalid("immutable store")) }
+                binding.expr
+            } else {
+                // Module bindings are checked by the enclosing policy.
+                f.add(ir_num("GlobalVariable",id))
+            }
+        }
+        "literal" => {
+            if e.get_view("integer") is .Some(n) && n.as_i64() is .Some(i) { f.add(tint_literal(i)) }
+            else { f.add(text_value("Literal")) }
+        }
+        "binary" => {
+            let .Some(a) = e.get_view("left") else { return .Err(ir_invalid("left operand")) }
+            let .Some(b) = e.get_view("right") else { return .Err(ir_invalid("right operand")) }
+            let left = f.expr(a,types,calls,mut out,false,depth+1u64)?
+            let right = f.expr(b,types,calls,mut out,false,depth+1u64)?
+            let op = j_req_str(e,"op")?
+            if tint_broadcast(op,types,a,b) { let _ = f.add(text_value("Splat")) }
+            f.add(tint_binary(op,left,right))
+        }
+        "unary" => {
+            let .Some(arg) = e.get_view("expr") else { return .Err(ir_invalid("unary operand")) }
+            let op = j_req_str(e,"op")?
+            let x = f.expr(arg,types,calls,mut out,op == "&",depth+1u64)?
+            let un = ir_num("expr",x)
+            add_member(mut un,"op",text_value(if op == "-" { "Negate" } else { op }))
+            f.add(ir_key("Unary",move un))
+        }
+        "index" | "member" | "swizzle" => {
+            let .Some(base) = e.get_view("base") else { return .Err(ir_invalid("missing base expression")) }
+            let b = f.expr(base,types,calls,mut out,address,depth+1u64)?
+            let access = ir_num("base",b)
+            let tag = "AccessIndex"
+            let which = 0u64
+            if kind == "index" {
+                let .Some(loc) = e.get_view("index") else { return .Err(ir_invalid("missing index")) }
+                if loc.get_view("integer") is .Some(n) && n.as_u64() is .Some(value) {
+                    which = value
+                } else {
+                    tag = "Access"
+                    which = f.expr(loc,types,calls,mut out,false,depth+1u64)?
+                }
+            } else if kind == "member" {
+                which = tint_member(types,base,j_req_str(e,"name")?)?
+            } else {
+                let field = j_req_str(e,"name")?
+                if field.len() != 1u64 { tag = "Swizzle" }
+                which = match field { "y" | "g" => 1u64, "z" | "b" => 2u64, "w" | "a" => 3u64, _ => 0u64 }
+            }
+            add_member(mut access,"index",std.json.Value.from_u64(which))
+            f.add(ir_key(tag,move access))
+        }
+        "call" => {
+            let name = j_req_str(e,"name")?
+            let target = j_req_str(e,"target")?
+            let .Some(.List { items: args }) = e.get_view("args") else { return .Err(ir_invalid("call arguments")) }
+            let first = 0u64
+            for i in 0u64..args.len() {
+                let h = f.expr(args[i],types,calls,mut out,false,depth+1u64)?
+                if i == 0u64 { first = h }
+            }
+            match target {
+                "user" => {
+                    let .Some(which) = calls.get_view(name) else { return .Err(ir_invalid("unknown function ${name}")) }
+                    out.push(ir_key("Call",ir_num("function",which)))
+                    f.add(text_value("CallResult"))
+                }
+                "conversion" => {
+                    let info = ir_num("expr",first)
+                    if types.at_view(ir_field(e,"type")) is .Some(t) {
+                        add_member(mut info,"target",ir_key("kind",text_value(ir_scalar_kind(t))))
+                    }
+                    f.add(ir_key("As",move info))
+                }
+                "constructor" => f.add(text_value(if args.len() == 0u64 { "ZeroValue" } else { "Compose" }))
+                "builtin" => f.add(text_value(tint_builtin(name)))
+                _ => return .Err(ir_invalid("unknown call target"))
+            }
+        }
+        _ => return .Err(ir_invalid("unexpected expression ${kind}"))
+    }
+    if !address && ir_field(e,"load") == 1u64 {
+        return .Ok(f.add(ir_key("Load",ir_num("pointer",index))))
+    }
+    .Ok(index)
+}
+
+priv fn TintFunction.store(
+    mut f: TintFunction, stmt: std.json.Value, mut out: Vec<std.json.Value>, pointer: u64, value: u64,
+) {
+    let row = ir_num("pointer",pointer)
+    add_member(mut row,"value",std.json.Value.from_u64(value))
+    out.push(ir_key("Store",move row))
+    let span = Vec.with_capacity<std.json.Value>(3u64)
+    span.push(std.json.Value.from_u64(pointer))
+    span.push(std.json.Value.from_u64(ir_field(stmt,"start")))
+    span.push(std.json.Value.from_u64(ir_field(stmt,"end")))
+    f.writes.push(list_value(move span))
+}
+
+priv fn TintFunction.variable(
+    mut f: TintFunction, stmt: std.json.Value, types: std.json.Value, calls: pe_codec.SortedMap<u64>,
+    mut out: Vec<std.json.Value>, depth: u64,
+) -> Result<(),EngineFault> {
+    let .Some(decl) = stmt.get_view("var") else { return .Err(ir_invalid("missing declaration")) }
+    let start = f.expressions.len()
+    let value: Option<u64> = .None
+    let folded = false
+    if decl.get_view("init") is .Some(init) {
+        value = .Some(f.expr(init,types,calls,mut out,false,0u64)?)
+        folded = ir_field(init,"constant") == 1u64 || j_opt_str(init,"kind") == .Some("literal")
+    }
+    tint_emit(mut out,start,f.expressions.len())
+    if j_req_str(decl,"kind")? == "var" {
+        let pointer = f.add(ir_num("LocalVariable",f.locals.len()))
+        let local = ir_num("ty",ir_field(decl,"type"))
+        if value is .Some(index) {
+            // A nested declaration is executed on each entry into its block.
+            if folded && depth == 0u64 { add_member(mut local,"init",std.json.Value.from_u64(index)) }
+            else { f.store(stmt,mut out,pointer,index) }
+        }
+        f.locals.push(move local)
+        f.bind(decl,pointer,true)
+    } else {
+        let .Some(index) = value else { return .Err(ir_invalid("binding with no initializer")) }
+        f.bind(decl,index,false)
+    }
+    .Ok(())
+}
+
+priv fn TintFunction.assign(
+    mut f: TintFunction, stmt: std.json.Value, types: std.json.Value, calls: pe_codec.SortedMap<u64>,
+    mut out: Vec<std.json.Value>,
+) -> Result<(),EngineFault> {
+    let start = f.expressions.len()
+    let .Some(lhs) = stmt.get_view("left") else { return .Err(ir_invalid("assignment without a target")) }
+    let op = j_req_str(stmt,"op")?
+    if j_opt_str(lhs,"kind") == .Some("phony") {
+        let .Some(rhs) = stmt.get_view("right") else { return .Err(ir_invalid("missing value")) }
+        let _ = f.expr(rhs,types,calls,mut out,false,0u64)?
+        tint_emit(mut out,start,f.expressions.len())
+        return .Ok(())
+    }
+    let ptr = f.expr(lhs,types,calls,mut out,true,0u64)?
+    let next = if stmt.get_view("right") is .Some(rhs) {
+        f.expr(rhs,types,calls,mut out,false,0u64)?
+    } else if op == "++" || op == "--" { f.add(tint_literal(1i64)) }
+    else { return .Err(ir_invalid("missing assignment value")) }
+    if op != "=" {
+        let read = f.add(ir_key("Load",ir_num("pointer",ptr)))
+        if stmt.get_view("right") is .Some(rhs) && tint_broadcast(op,types,lhs,rhs) {
+            next = f.add(text_value("Splat"))
+        }
+        next = f.add(tint_binary(op,read,next))
+    }
+    tint_emit(mut out,start,f.expressions.len())
+    f.store(stmt,mut out,ptr,next)
+    .Ok(())
+}
+
+
+// A loop guard is represented as the first conditional break, with the
+// authored continue clause separate. The common bounds checker can then
+// prove finite iteration counts and reject writes to the induction variable.
+priv fn tint_branch(cond: u64, move yes: Vec<std.json.Value>, move no: Vec<std.json.Value>) -> std.json.Value {
+    let branch = ir_num("condition",cond)
+    add_member(mut branch,"accept",list_value(move yes))
+    add_member(mut branch,"reject",list_value(move no))
+    ir_key("If",move branch)
+}
+
+priv fn TintFunction.block(
+    mut f: TintFunction, parent: std.json.Value, key: str, types: std.json.Value,
+    calls: pe_codec.SortedMap<u64>, mut out: Vec<std.json.Value>, depth: u64,
+) -> Result<(),EngineFault> {
+    let .Some(list) = parent.get_view(key) else { return .Ok(()) }
+    let .List { items } = list else { return .Err(ir_invalid("invalid statement list")) }
+    for i in 0u64..items.len() { f.statement(items[i],types,calls,mut out,depth)? }
+    .Ok(())
+}
+
+priv fn TintFunction.condition(
+    mut f: TintFunction, stmt: std.json.Value, types: std.json.Value, calls: pe_codec.SortedMap<u64>,
+    mut out: Vec<std.json.Value>,
+) -> Result<u64,EngineFault> {
+    let start = f.expressions.len()
+    let .Some(cond) = stmt.get_view("cond") else { return .Err(ir_invalid("missing condition")) }
+    let h = f.expr(cond,types,calls,mut out,false,0u64)?
+    tint_emit(mut out,start,f.expressions.len())
+    .Ok(h)
+}
+
+priv fn TintFunction.statement(
+    mut f: TintFunction, stmt: std.json.Value, types: std.json.Value, calls: pe_codec.SortedMap<u64>,
+    mut out: Vec<std.json.Value>, depth: u64,
+) -> Result<(),EngineFault> {
+    if depth > 64u64 { return .Err(ir_invalid("statement nesting limit")) }
+    let kind = j_req_str(stmt,"kind")?
+    match kind {
+        "decl" => f.variable(stmt,types,calls,mut out,depth)?
+        "assign" | "increment" => f.assign(stmt,types,calls,mut out)?
+        "call" | "return" => {
+            let start = f.expressions.len()
+            if stmt.get_view("expr") is .Some(e) {
+                let _ = f.expr(e,types,calls,mut out,false,0u64)?
+            }
+            tint_emit(mut out,start,f.expressions.len())
+            if kind == "return" { out.push(text_value("Return")) }
+        }
+        "if" => {
+            let h = f.condition(stmt,types,calls,mut out)?
+            let yes = Vec.new<std.json.Value>()
+            let no = Vec.new<std.json.Value>()
+            f.block(stmt,"body",types,calls,mut yes,depth+1u64)?
+            f.block(stmt,"else",types,calls,mut no,depth+1u64)?
+            out.push(tint_branch(h,move yes,move no))
+        }
+        "block" => {
+            let body = Vec.new<std.json.Value>()
+            f.block(stmt,"body",types,calls,mut body,depth+1u64)?
+            out.push(ir_key("Block",list_value(move body)))
+        }
+        "for" | "while" | "loop" => {
+            if stmt.get_view("init") is .Some(init) { f.statement(init,types,calls,mut out,depth)? }
+            let body = Vec.new<std.json.Value>()
+            if stmt.get_view("cond") is .Some(_) {
+                let h = f.condition(stmt,types,calls,mut body)?
+                let stop = Vec.with_capacity<std.json.Value>(1u64)
+                stop.push(text_value("Break"))
+                body.push(tint_branch(h,Vec.new<std.json.Value>(),move stop))
+            }
+            f.block(stmt,"body",types,calls,mut body,depth+1u64)?
+            let cont = Vec.new<std.json.Value>()
+            let turn = ir_key("body",list_value(move body))
+            if stmt.get_view("continuing") is .Some(.List { items }) {
+                for i in 0u64..items.len() {
+                    if j_opt_str(items[i],"kind") == .Some("break_if") {
+                        let h = f.condition(items[i],types,calls,mut cont)?
+                        add_member(mut turn,"break_if",std.json.Value.from_u64(h))
+                    } else { f.statement(items[i],types,calls,mut cont,depth+1u64)? }
+                }
+            }
+            add_member(mut turn,"continuing",list_value(move cont))
+            out.push(ir_key("Loop",move turn))
+        }
+        "switch" => {
+            let _ = f.condition(stmt,types,calls,mut out)?
+            let .Some(.List { items: arms }) = stmt.get_view("cases") else { return .Err(ir_invalid("missing cases")) }
+            let cases = Vec.with_capacity<std.json.Value>(arms.len())
+            for i in 0u64..arms.len() {
+                let body = Vec.new<std.json.Value>()
+                f.block(arms[i],"body",types,calls,mut body,depth+1u64)?
+                cases.push(ir_key("body",list_value(move body)))
+            }
+            out.push(ir_key("Switch",ir_key("cases",list_value(move cases))))
+        }
+        "break" => out.push(text_value("Break"))
+        "continue" => out.push(text_value("Continue"))
+        "discard" => out.push(text_value("Kill"))
+        "assert" => {}
+        _ => return .Err(ir_invalid("unsupported statement ${kind}"))
+    }
+    .Ok(())
+}
+
+priv fn tint_function(
+    row: std.json.Value, types: std.json.Value, calls: pe_codec.SortedMap<u64>,
+) -> Result<(std.json.Value,std.json.Value),EngineFault> {
+    let f = TintFunction {}
+    let .Some(.List { items: params }) = row.get_view("params") else { return .Err(ir_invalid("missing parameters")) }
+    let args = Vec.with_capacity<std.json.Value>(params.len())
+    for i in 0u64..params.len() {
+        let h = f.add(ir_num("FunctionArgument",i))
+        f.bind(params[i],h,false)
+        args.push(ir_num("ty",ir_field(params[i],"type")))
+    }
+    let body = Vec.new<std.json.Value>()
+    f.block(row,"body",types,calls,mut body,0u64)?
+    let result = ir_key("name",text_value(j_req_str(row,"name")?))
+    add_member(mut result,"arguments",list_value(move args))
+    add_member(mut result,"local_variables",list_value(move f.locals))
+    add_member(mut result,"expressions",list_value(move f.expressions))
+    add_member(mut result,"body",list_value(move body))
+    .Ok((move result,list_value(move f.writes)))
+}
+
+priv fn lower_tint(module: std.json.Value) -> Result<std.json.Value, EngineFault> {
+    let .Some(types) = module.get_view("types") else { return .Err(ir_invalid("no types")) }
+    let .Some(.List { items: functions }) = module.get_view("functions") else { return .Err(ir_invalid("no functions")) }
+    let calls = pe_codec.SortedMap.new<u64>()
+    let lowered = Vec.with_capacity<std.json.Value>(functions.len())
+    let spans = Vec.with_capacity<std.json.Value>(functions.len())
+    let entries = Vec.new<std.json.Value>()
+    for i in 0u64..functions.len() {
+        let row = functions[i]
+        let name = j_req_str(row,"name")?
+        let stage = j_req_str(row,"stage")?
+        if stage == "none" {
+            let (function, writes) = tint_function(row,types,calls)?
+            let _ = calls.insert(name.clone(),lowered.len())
+            lowered.push(move function)
+            spans.push(move writes)
+        } else {
+            let tag = match stage {
+                "vertex" => "Vertex"
+                "fragment" => "Fragment"
+                "compute" => "Compute"
+                _ => return .Err(ir_invalid("unknown entry point stage"))
+            }
+            let entry = ir_key("name",text_value(name))
+            add_member(mut entry,"stage",text_value(tag))
+            entries.push(move entry)
+        }
+    }
+    let arena = ir_key("types",tint_types(types)?)
+    add_member(mut arena,"entry_points",list_value(move entries))
+    add_member(mut arena,"functions",list_value(move lowered))
+    for key in ["global_variables","constants","overrides"] {
+        let .Some(list) = module.get_view(key) else { return .Err(ir_invalid("missing ${key}")) }
+        if !(list is .List { .. }) { return .Err(ir_invalid("invalid ${key}")) }
+        add_member(mut arena,key,list.to_owned())
+    }
+    let result = Vec.with_capacity<std.json.Value>(2u64)
+    result.push(move arena)
+    result.push(list_value(move spans))
+    .Ok(list_value(move result))
+}
+
+fn shader_audit_ir(text: str) -> Result<std.json.Value,EngineFault> {
+    let data = parse_json_any(text)?
+    if j_opt_str(data,"kind") == .Some("tint") { return lower_tint(data) }
+    // Some compilation targets provide the arena directly.
+    if data is .List { .. } { return .Ok(move data) }
+    .Err(ir_invalid("unknown shader schema"))
+}

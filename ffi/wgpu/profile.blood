@@ -1,0 +1,101 @@
+/// Classify the desktop renderer's GPU passes before entering the WebGPU
+/// binding. Only pairs of hardware timestamps are measured by the driver.
+namespace pe.ffi.wgpu
+
+priv struct PassCounts {
+    sun: bool = false
+    distant: bool = false
+    enabled: bool = false
+    detailed: bool = false
+    core: bool = false
+}
+
+/// Detailed mode measures every named pass. For normal pacing the engine
+/// samples its core passes and screen stages on every fifth frame.
+priv fn pass_counts(h: u64) -> PassCounts needs { WgpuRaw } {
+    let frame = 0u32
+    let mode = WgpuRaw.dawn_profile_state(h, mut frame)
+    PassCounts { enabled: mode > 0i32, detailed: mode == 2i32, core: (frame % 5u32) == 0u32 }
+}
+
+priv fn profile_pass(h: u64, bytes: [u8], mut counts: PassCounts) needs { WgpuRaw } {
+    if !counts.enabled || bytes.is_empty() { return }
+    let name = std.text.from_utf8_lossy(bytes)
+    let group = 0u32
+    let stage = 0u32
+    let flags = 0u32
+    let part = 0u32
+    if name == "sun cascade" {
+        part = if counts.sun { 2u32 } else { 1u32 }
+        counts.sun = true
+        flags = 1u32
+    } else if name == "outer sun cascade" {
+        part = 2u32
+        flags = 1u32
+    } else if name == "distant sun cascade 0" || name == "distant sun cascade 1" {
+        part = if name == "distant sun cascade 0" { 18u32 } else { 19u32 }
+    } else if name == "distant sun cascade" {
+        part = if counts.distant { 19u32 } else { 18u32 }
+        counts.distant = true
+    } else if name.starts_with("pe-screen/") {
+        let bits = name.split("/")
+        if bits.len() < 4u64 { return }
+        for digit in std.bytes.of_str(bits[1u64]) {
+            if digit < 48u8 || digit > 57u8 { return }
+            let amount = digit.to_u32() - 48u32
+            if group > (4294967295u32 - amount) / 10u32 { return }
+            group = group * 10u32 + amount
+        }
+        for digit in std.bytes.of_str(bits[2u64]) {
+            if digit < 48u8 || digit > 57u8 { return }
+            stage = stage * 10u32 + (digit.to_u32() - 48u32)
+            if stage >= 64u32 { return }
+        }
+        part = 11u32
+        flags = 4u32
+    } else {
+        // The low bit distinguishes core timers from the detailed view.
+        // A frame must include a forward pass or a presentation pass.
+        if name == "cull and refine" { part = 0u32; flags = 1u32 }
+        else if name == "multi-bounce DDGI" { part = 3u32; flags = 1u32 }
+        else if name == "sky and forward" { part = 4u32; flags = 3u32 }
+        else if name == "current conservative depth" || name == "depth pyramid" || name == "coarse depth pyramid" { part = 5u32; flags = 1u32 }
+        else if name == "contact, atmosphere, water and particles" { part = 6u32; flags = 1u32 }
+        else if name == "motion reprojection and upscale" || name == "spatial resolve" { part = 7u32; flags = 1u32 }
+        else if name == "bloom" || name == "bloom of the last picture" { part = 8u32; flags = 9u32 }
+        else if name == "bloom, joined" { part = 8u32; flags = 17u32 }
+        else if name == "luminance histogram" || name == "exposure adaptation" || name == "velocity tile max"
+            || name == "velocity neighbor max" || name == "reconstruction motion blur" || name == "dof prefilter"
+            || name == "dof near dilate" || name == "two-layer bokeh dof" { part = 8u32 }
+        else if name == "present" || name == "transfer" { part = 9u32; flags = 3u32 }
+        else if name == "pe_ui_overlay" || name == "ui_over_scene" { part = 10u32 }
+        else if name == "particle order" || name == "particle layer" || name == "particle outlines reset"
+            || name == "particles_sim" || name == "particles_draw" { part = 12u32 }
+        else if name == "volumetric inject" || name == "volumetric integrate" { part = 13u32 }
+        else if name == "depth prepass" || name == "depth of late pieces" { part = 14u32 }
+        else if name == "local shadow move" || name == "local shadow static depth" || name == "local shadow composition"
+            || name == "local shadow plugin layer" || name == "soft shadows" { part = 15u32 }
+        else if name == "contact shadow and ambient occlusion" { part = 16u32 }
+        else if name == "occlusion filter" { part = 17u32 }
+        else if name == "transparent over the finished opaque scene" || name == "clear transparent veil" || name == "refraction scene level" { part = 20u32 }
+        else if name == "skin diffusion" { part = 21u32 }
+        else if name == "virtual tile feedback" { part = 22u32 }
+        else if name == "detail sun cascade" { part = 23u32 }
+        else if name == "volumetric cloud shadows and sky dome" { part = 24u32 }
+        else if name == "volumetric clouds raymarch" { part = 25u32 }
+        else if name == "volumetric clouds resolve" { part = 26u32 }
+        else if name == "unpack levels" || name == "shift indices" { part = 27u32 }
+        else if name == "glossy reflections" || name == "glossy reflections over the opaque scene"
+            || name == "screen-space near-field GI" || name == "SSGI bilateral filter" { part = 28u32 }
+        else if name == "cut casters" { part = 29u32 }
+        else if name == "bloom, an eighth" || name == "bloom, small levels" { return }
+        // Detailed captures keep additional plugin pass names without
+        // inventing a category in the fixed, 30-column legacy report.
+        else if counts.detailed && bytes.len() <= 255u64 { part = 255u32 }
+        else { return }
+    }
+    let sample = counts.detailed || (counts.core && (flags & 5u32) != 0u32)
+    if !sample && (flags & 2u32) == 0u32 { return }
+    let _ = WgpuRaw.dawn_profile(h, part, flags, group, stage, if sample { 1u32 } else { 0u32 },
+        bytes[0u64..std.num.min<u64>(255u64, bytes.len())])
+}

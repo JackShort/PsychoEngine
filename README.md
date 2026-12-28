@@ -12,7 +12,7 @@ An agent-first **Venom and WebGPU** engine for **games, real-time simulation, an
 
 No visual editor, no cloud service, no arbitrary host code: agents get compile-time confined Venom scripts (`caps: []` + `@deterministic` + `--fuel`), transactional revisions, warm WebGPU previews, and one bit-exact deterministic 60 Hz 3D world with three outputs:
 
-- **Play it** — real-time WebGPU games exported as standalone static browser builds (100% pure-Venom `wasm32` with `0` host imports, interpolated up to 120 FPS; no backend or LLM required) or native `SDL3` + `wgpu` desktop apps.
+- **Play it** — real-time WebGPU games exported as standalone static browser builds (100% pure-Venom `wasm32` with `0` host imports, interpolated up to 120 FPS; no backend or LLM required) or native SDL3 desktop apps with WebGPU.
 - **Simulate it** — faster-than-real-time headless physics (`SimPool` spin-then-park solver), counterfactual forks (`run.fork`, `run.intervene`), and telemetry sweeps (`run.measure`).
 - **Film it** — 24 FPS multi-shot virtual production with lens/DoF/shutter control, shot lighting, actor direction, and linear OpenEXR + stereo WAV masters.
 
@@ -33,7 +33,7 @@ Use the `venom` branch for games written against `pe.Frame`. The Rust engine con
 ./pe doctor
 ```
 
-The build prepares native libraries from pinned inputs. On macOS, install the Xcode command line tools, SDL3, OpenSSL, Rust and LLVM with LLD. For the CLI alone, run `./scripts/build.sh --no-wasm`. A game with browser or desktop exports needs the corresponding player built from the same checkout.
+The build prepares native libraries from pinned inputs. On Apple Silicon, install the Xcode command line tools, SDL3, OpenSSL and LLVM with LLD. The CLI and native player use Dawn with Metal. The build verifies the pinned archive in `scripts/dawn_apple.py` and accepts an offline copy through `PSYCHOENGINE_DAWN_ARCHIVE`. For the CLI alone, run `./scripts/build.sh --no-wasm`. A game with browser or desktop exports needs the corresponding player built from the same checkout.
 
 ## Install
 
@@ -109,7 +109,7 @@ Set up Psycho Engine, an agent-first Venom and WebGPU engine for games, simulati
 
 ## Authoring, scripting, and rendering
 
-The compiled **Venom** host (`targets/pe` + `packages/engine`) validates project edits, tracks transactional revisions on private session branches, compiles confined `.venom` scripts via `pe-script`, and cooks assets. A freestanding **pure-Venom WebAssembly player** (`targets/player-web`, `0` host imports) and **native `SDL3` + `wgpu` desktop player** (`targets/player-desktop`) run identical bit-exact 60 Hz simulation (interpolated up to 120 FPS on screen), portable UI (`interface`), animation, spatial audio, and WebGPU rendering through `pe-gpu-abi`. The same core runs faster-than-real-time headless routes and experiments (`run.step`, `run.fork`, `run.intervene`, `run.measure`), warm agent previews, live development inspection, and standalone static browser exports. No visual editor, cloud service, or language model is needed to run an exported game or simulation.
+The compiled **Venom** host (`targets/pe` + `packages/engine`) validates project edits, tracks transactional revisions on private session branches, compiles confined `.venom` scripts via `pe-script`, and cooks assets. A freestanding **pure-Venom WebAssembly player** (`targets/player-web`, `0` host imports) and **native SDL3 desktop player** (`targets/player-desktop`) run identical bit-exact 60 Hz simulation (interpolated up to 120 FPS on screen), portable UI (`interface`), animation, spatial audio, and WebGPU rendering through `pe-gpu-abi`. The same core runs faster-than-real-time headless routes and experiments (`run.step`, `run.fork`, `run.intervene`, `run.measure`), warm agent previews, live development inspection, and standalone static browser exports. No visual editor, cloud service, or language model is needed to run an exported game or simulation.
 
 Every mutation checks its base revision and requires a fresh `requestKey` (reuse a key only for an identical retry). Private branches isolate concurrent writers; `branch.merge` promotes changes to `main` and `workspace.sync` writes checked files to disk.
 
@@ -224,12 +224,12 @@ For the separately built reference collection, use `../outputs/play213` as the d
 
 ## Build from source
 
-Requires the **Venom toolchain** named in `scripts/venom.pin`. Run `scripts/get-venom.sh` once to install it (override with `VENOM_BIN` / `BLOOD_STD_STORE`). Also needed are `wasm-ld` (LLD) for `wasm32-unknown-unknown` browser builds, and a C/C++ compiler with native `SDL3` / OpenSSL libraries for native targets. Rust 1.88 or newer builds the shared wgpu library for desktop rendering and CLI shader validation via `scripts/wgpu.sh`. Building the browser player alone needs no Rust. Local browser checks optionally use Node 24+, Playwright, and Python 3.9+ (none are needed by exported games). Film MP4 encoding on non-macOS hosts additionally uses FFmpeg.
+Requires the **Venom toolchain** named in `scripts/venom.pin`. Run `scripts/get-venom.sh` once to install it (override with `VENOM_BIN` / `BLOOD_STD_STORE`). Also needed are `wasm-ld` (LLD) for `wasm32-unknown-unknown` browser builds, and a C/C++ compiler with native `SDL3` / OpenSSL libraries for native targets. `scripts/wgpu.sh` builds the native WebGPU library for desktop rendering and CLI shader validation. Apple Silicon uses Dawn and Tint. Linux and Windows still require Rust 1.88 or newer to build wgpu. The browser and Apple Silicon players build without Rust. Local browser checks optionally use Node 24+, Playwright, and Python 3.9+ (none are needed by exported games). Film MP4 encoding on non-macOS hosts additionally uses FFmpeg.
 
 ```sh
 ./scripts/build.sh              # Build release Venom `pe` CLI + 0-import `player-web` Wasm player
 ./scripts/wasm.sh               # Build freestanding `player-web` wasm32-unknown-unknown (.wasm / .wasm.br)
-./scripts/native.sh             # Build native `player-desktop` (SDL3 + wgpu) & headless preview worker
+./scripts/native.sh             # Build native `player-desktop` (SDL3 + WebGPU) and headless preview worker
 ./pe doctor
 ./pe --version
 ```

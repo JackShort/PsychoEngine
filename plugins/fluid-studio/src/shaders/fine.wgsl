@@ -1,7 +1,7 @@
 // Gas with its skin: every point takes the gas that lies a little further out,
 // more of it in a crease than on a bump. Its edge is as sharp as `crisp` says.
-@group(0) @binding(11) var<storage,read> bent:array<vec4f>;
-@group(0) @binding(12) var<storage,read> bumps:array<f32>;
+@group(0) @binding(9) var<storage,read> bent:array<vec4f>;
+@group(0) @binding(10) var<storage,read> bumps:array<f32>;
 struct Bent{one:vec4f,two:vec4f,out:vec4f}
 fn bent_at(p:vec3f)->Bent{
  let q=p*.5-.5;let base=floor(q);let f=q-base;let c=vec3i(base);

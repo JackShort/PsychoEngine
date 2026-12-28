@@ -2,6 +2,56 @@
 /// and an old one after its size changed. Neither is a reason to end a game.
 namespace pe_player_desktop
 
+/// Keep two scene submissions in flight, matching the swapchain latency.
+/// A successful window presentation permits late acquisition on the next
+/// direct frame. After a missed presentation, acquire first and try again.
+@derive(Copy, Eq, Show)
+struct MetalFrames {
+    older: u64 = 0u64
+    latest: u64 = 0u64
+    prompt: bool = false
+}
+
+priv fn MetalFrames.due(mut f: MetalFrames, completed: u64) -> u64 {
+    if f.older <= completed { f.older = 0u64 }
+    if f.latest <= completed { f.latest = 0u64 }
+    f.older
+}
+
+priv fn MetalFrames.begin(mut f: MetalFrames, direct: bool) -> bool {
+    let defer_acquire = direct && f.prompt
+    f.prompt = false
+    defer_acquire
+}
+
+priv fn MetalFrames.close(mut f: MetalFrames, answer: i32, handoff: pe.ffi.wgpu.PeWgpuHandoff) {
+    let submission = if handoff.scene != 0u64 { handoff.scene } else { handoff.submitted }
+    if submission != 0u64 {
+        f.older = f.latest
+        f.latest = submission
+    }
+    f.prompt = answer == pe.ffi.wgpu.IMAGE_READY && handoff.present_ns != 0u64 && handoff.offscreen == 0u32
+}
+
+priv fn NativeGpuBackend.start_picture(mut b: NativeGpuBackend, direct: bool, scripted: bool) -> i32 needs { pe.ffi.wgpu.WgpuRaw } {
+    let late = direct
+    if std.os.target_os() == 1u8 {
+        let ids = pe.ffi.wgpu.PeWgpuSubmissions { sent: 0u64, done: 0u64 }
+        if pe.ffi.wgpu.WgpuRaw.context_submissions(b.wgpu_ctx, mut ids) != 0i32 { return pe.ffi.wgpu.IMAGE_GONE }
+        let due = b.windows.due(ids.done)
+        if due != 0u64 {
+            let wait = pe.ffi.wgpu.WgpuRaw.context_poll_timeout(b.wgpu_ctx, due, 1000u32)
+            if wait == 1i32 { return pe.ffi.wgpu.IMAGE_NOT_NOW }
+            if wait != 0i32 { return pe.ffi.wgpu.IMAGE_GONE }
+            let _ = b.windows.due(due)
+        }
+        late = b.windows.begin(direct)
+    }
+    pe.ffi.wgpu.WgpuRaw.context_begin_window(
+        b.wgpu_ctx, if late { 1u32 } else { 0u32 }, if scripted { 1u32 } else { 0u32 },
+    )
+}
+
 /// Whether a frame can be drawn into a window with `width` and `height` in real pixels. No means that
 /// this frame is left out. An error is one that only a new window or card helps against.
 pub fn NativeGpuBackend.window_image(mut b: NativeGpuBackend, width: u32, height: u32) -> Result<bool, str> needs { pe.ffi.wgpu.WgpuRaw } {
@@ -19,9 +69,7 @@ priv fn NativeGpuBackend.acquire_window(mut b: NativeGpuBackend, width: u32, hei
     if (width != b.width || height != b.height) && !b.configure_swapchain(width, height) { return .Err(b.window_lost()) }
     for turn in 0u32..2u32 {
         let answer = match desktop {
-            .Some((direct, scripted)) => pe.ffi.wgpu.WgpuRaw.context_begin_window(
-                b.wgpu_ctx, if direct { 1u32 } else { 0u32 }, if scripted { 1u32 } else { 0u32 },
-            )
+            .Some((direct, scripted)) => b.start_picture(direct, scripted)
             .None => pe.ffi.wgpu.WgpuRaw.context_window_image(b.wgpu_ctx)
         }
         if answer == pe.ffi.wgpu.IMAGE_READY { return .Ok(true) }
@@ -36,6 +84,7 @@ priv fn NativeGpuBackend.acquire_window(mut b: NativeGpuBackend, width: u32, hei
 pub fn NativeGpuBackend.end_window(mut b: NativeGpuBackend, mut clock: FrameClock) -> Result<bool, str> needs { pe.ffi.wgpu.WgpuRaw } {
     let handoff = pe.ffi.wgpu.PeWgpuHandoff {}
     let answer = pe.ffi.wgpu.WgpuRaw.context_handoff(b.wgpu_ctx, mut handoff)
+    if std.os.target_os() == 1u8 { b.windows.close(answer, handoff) }
     clock.handoff(handoff)
     if answer == pe.ffi.wgpu.IMAGE_READY { return .Ok(true) }
     if answer == pe.ffi.wgpu.IMAGE_NOT_NOW { return .Ok(false) }
@@ -47,4 +96,19 @@ pub fn NativeGpuBackend.end_window(mut b: NativeGpuBackend, mut clock: FrameCloc
 priv fn NativeGpuBackend.window_lost(b: NativeGpuBackend) -> str needs { pe.ffi.wgpu.WgpuRaw } {
     let what = if b.is_device_lost() { "the graphics card was lost" } else { "the graphics card cannot draw into the window any more" }
     "${what}: ${last_words(b.wgpu_ctx)}"
+}
+
+test "Metal queues two scenes and acquires early after a miss" {
+    let f = MetalFrames {}
+    assert f.due(0u64) == 0u64 && !f.begin(true)
+    f.close(pe.ffi.wgpu.IMAGE_READY, pe.ffi.wgpu.PeWgpuHandoff { submitted: 5u64, present_ns: 1u64 })
+    assert f.due(2u64) == 0u64 && f.begin(true)
+    f.close(pe.ffi.wgpu.IMAGE_READY, pe.ffi.wgpu.PeWgpuHandoff { scene: 8u64, submitted: 10u64, present_ns: 1u64 })
+    assert f.due(3u64) == 5u64
+    assert f.due(5u64) == 0u64 && f.begin(true)
+    f.close(pe.ffi.wgpu.IMAGE_NOT_NOW, pe.ffi.wgpu.PeWgpuHandoff { scene: 12u64 })
+    assert f.due(7u64) == 8u64
+    assert f.due(8u64) == 0u64 && !f.begin(true)
+    f.close(pe.ffi.wgpu.IMAGE_READY, pe.ffi.wgpu.PeWgpuHandoff { submitted: 13u64, present_ns: 1u64 })
+    assert f.due(13u64) == 0u64 && !f.begin(false)
 }

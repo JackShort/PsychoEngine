@@ -1,16 +1,26 @@
 struct Lamp{at:vec4f,power:vec4f}
-@group(0) @binding(4) var<storage,read> motion:array<vec2u>;
+// First row gives the offsets of lamps, colliders, fields and motion.
+@group(0) @binding(4) var<storage,read> draw_items:array<vec4u>;
+fn float_row(i:u32)->vec4f{return bitcast<vec4f>(draw_items[i]);}
+fn lamp_at(i:u32)->Lamp{
+ let row=draw_items[0].x+2u*i;
+ return Lamp(float_row(row),float_row(row+1u));
+}
+fn collider_at(i:u32)->Thing{
+ let row=draw_items[0].y+9u*i;
+ return Thing(float_row(row),float_row(row+1u),float_row(row+2u),
+              float_row(row+3u),float_row(row+4u),float_row(row+5u),
+              float_row(row+6u),float_row(row+7u),float_row(row+8u));
+}
 @group(0) @binding(5) var<storage,read> shade:array<f32>;
 @group(0) @binding(6) var<storage,read> around:array<vec4f>;
 @group(0) @binding(7) var<storage,read> body:array<vec4f>;
-@group(0) @binding(8) var<storage,read> lamps:array<Lamp>;
-@group(0) @binding(9) var<storage,read> things:array<Thing>;
-@group(0) @binding(10) var<storage,read_write> image:array<vec4f>;
+@group(0) @binding(8) var<storage,read_write> image:array<vec4f>;
 
 fn turned(q:vec4f,v:vec3f)->vec3f{return v+2.*cross(q.xyz,cross(q.xyz,v)+q.w*v);}
 fn nearest(p:vec3f)->vec2f{
  var out=vec2f(1e30,0.);
- for(var k=0;k<view.size.w;k++){let d=away(things[k],p);if d<out.x{out=vec2f(d,f32(k));}}
+ for(var k=0;k<view.size.w;k++){let d=away(collider_at(u32(k)),p);if d<out.x{out=vec2f(d,f32(k));}}
  return out;
 }
 // Distance to a collider along a ray, in metres.
@@ -45,7 +55,7 @@ fn surface(p:vec3f,n:vec3f,color:vec3f,jitter:f32)->vec3f{
  }
  light+=3.14159*mix(.3*view.horizon.rgb,.5*(view.zenith.rgb+view.horizon.rgb),.5+.5*n.y);
  for(var k=0;k<i32(view.lines.w);k++){
-  let l=lamps[k];let d=l.at.xyz-p;let r=dot(d,d)+l.at.w*l.at.w;
+  let l=lamp_at(u32(k));let d=l.at.xyz-p;let r=dot(d,d)+l.at.w*l.at.w;
   // Fire has a size, so it also reaches around an edge. A ball that stands half
   // behind one still gives 2/(3 pi) of its radius over its distance.
   light+=l.power.rgb*(max(dot(n,d),0.)+.2122*l.at.w)/(r*sqrt(r));
@@ -108,7 +118,9 @@ fn ramp(x:f32)->vec3f{
 fn motion_near(p:vec3f)->vec4f{
  let c=vec3i(floor(p));let b=brick_at(c>>vec3u(3u));
  if b==0u{return vec4f(0.);}
- let m=motion[(b-1u)*512u+inside(c&vec3i(7))];return vec4f(unpack2x16float(m.x),unpack2x16float(m.y));
+ let i=(b-1u)*512u+inside(c&vec3i(7));
+ let row=draw_items[draw_items[0].w+i/2u];
+ let m=select(row.xy,row.zw,(i&1u)!=0u);return vec4f(unpack2x16float(m.x),unpack2x16float(m.y));
 }
 fn reading(channel:u32,p:vec3f)->f32{
  switch channel{

@@ -1,0 +1,233 @@
+#pragma once
+#include <webgpu/webgpu_cpp.h>
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstring>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <utility>
+#include <variant>
+#include <vector>
+
+// All machine addresses stay in the WebGPU binding. Venom holds opaque ticket IDs.
+namespace pe {
+using namespace wgpu;
+using U = uint32_t;
+using Q = uint64_t;
+using Bytes = std::vector<uint8_t>;
+using Lock = std::lock_guard<std::mutex>;
+inline StringView text(const uint8_t *p, size_t len) {
+    return {reinterpret_cast<char const *>(p ? p : reinterpret_cast<uint8_t const *>("")), len};
+}
+inline std::string string(StringView v) {
+    return v.data ? std::string(std::string_view(v)) : std::string();
+}
+struct CardMemory {
+    Q total, budget, used;
+    U kind, source, hasTotal, hasBudget, hasUsed, pad;
+};
+struct Capabilities {
+    Q maxBuffer, maxStorage, maxUniform;
+    U texture, storage, sampled, workgroups, tlas, layers;
+};
+struct CardInfo {
+    U backend, kind, vendor, device, features, nameLength;
+    char name[96];
+};
+struct SurfaceCfg {
+    U width, height, format, usage, present, alpha, space, latency;
+};
+struct SurfaceHdr {
+    U present, extended, coarse;
+    float potential, current, peak, white, headroom;
+};
+struct RowCopy {
+    U row, tight, rows, count;
+};
+struct Response {
+    bool ok;
+    Bytes data;
+};
+struct Signals {
+    std::mutex lock;
+    std::atomic<bool> lost{false};
+    std::atomic<U> pendingTimes{0}, validation{0}, interrupted{0};
+    std::atomic<Q> sent{0}, done{0};
+    std::unordered_map<U, Response> answers;
+    std::string error;
+    void clear() {
+        Lock g(lock);
+        error.clear();
+        validation = 0;
+    }
+    void fail(std::string msg) {
+        Lock g(lock);
+        if (error.empty())
+            error = std::move(msg);
+        ++validation;
+    }
+    void finish(Q submission) {
+        Q v = done.load();
+        while (v < submission && !done.compare_exchange_weak(v, submission)) {
+        }
+    }
+};
+// Dawn retains the descriptor dependencies inside Create*PipelineAsync.
+// A callback writes only its ticket, never a device table or a Venom address.
+struct PipelineTicket {
+    U id;
+    Future future;
+    RenderPipeline render;
+    ComputePipeline compute;
+    std::string error;
+    bool complete = false;
+    explicit PipelineTicket(U id) : id(id) {}
+};
+using Ticket = std::shared_ptr<PipelineTicket>;
+using Resource =
+    std::variant<std::monostate, Buffer, Texture, TextureView, Sampler, ShaderModule, BindGroupLayout,
+                 PipelineLayout, BindGroup, RenderPipeline, ComputePipeline, QuerySet, Ticket>;
+struct Handoff {
+    Q lateAcquire = 0, submit = 0, present = 0, scene = 0, submitted = 0;
+    U offscreen = 0, late = 0;
+};
+static_assert(sizeof(Handoff) == 48);
+inline Q nanos(std::chrono::steady_clock::time_point start) {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start)
+        .count();
+}
+struct Context {
+    Handoff handoff{};
+    int windowStatus = 0;
+    bool pending = false;
+    std::recursive_mutex lock;
+    std::shared_ptr<Signals> signals = std::make_shared<Signals>();
+    Instance instance;
+    Adapter adapter;
+    Device device;
+    Queue queue;
+    Surface surface;
+    TextureFormat format = TextureFormat::BGRA8Unorm;
+    Texture image;
+    TextureView window;
+    Limits limits{};
+    CardInfo info{};
+    std::unordered_map<U, Resource> table;
+    std::unordered_map<Q, CommandBuffer> lists;
+    QuerySet clock;
+    U nextFrame = 0;
+    bool detailed = false;
+    Q nextList = 1;
+    bool configured = false, deferPresent = false, capture = false;
+    U width = 0, height = 0;
+    int configure(const SurfaceCfg &);
+    int acquire();
+    bool check(Q submission, U milliseconds);
+    template <typename T> T get(U id) {
+        auto i = table.find(id);
+        if (i != table.end())
+            if (auto *p = std::get_if<T>(&i->second))
+                return *p;
+        signals->fail("WebGPU resource " + std::to_string(id) + " is absent or has the wrong type");
+        return nullptr;
+    }
+    bool valid(U id) const { return table.find(id) != table.end(); }
+    int fail(std::string message) {
+        signals->fail(std::move(message));
+        return 1;
+    }
+};
+struct PipelineBuilder {
+    std::string label, vertexName, fragmentName;
+    std::vector<std::pair<std::string, double>> constants[2];
+    std::vector<std::vector<VertexAttribute>> attributes;
+    std::vector<VertexBufferLayout> vertexBuffers;
+    std::vector<ColorTargetState> targets;
+    std::vector<BlendState> blends;
+    std::vector<bool> useBlend;
+    DepthStencilState depth;
+    bool useDepth = false;
+};
+struct Read {
+    U request;
+    Buffer src;
+    Q offset, size;
+    bool later;
+};
+struct Job {
+    std::shared_ptr<Context> context;
+    std::unique_lock<std::recursive_mutex> lock;
+    Context &c;
+    struct Marker {
+        U part, flags, group, stage;
+        std::string label;
+    };
+    std::vector<Marker> markers;
+    PassTimestampWrites stamp{};
+    bool frame = false;
+    U endMarker = UINT32_MAX;
+    Buffer resolveTimes();
+    void mapTimes(const Buffer &staging);
+    bool recording;
+    CommandEncoder encoder;
+    RenderPassEncoder render;
+    ComputePassEncoder compute;
+    PipelineBuilder pipeline;
+    std::vector<Ticket> pending;
+    U renderReady = 0, computeReady = 0;
+    void waitFor(const Ticket &item);
+    void waitAll();
+    std::vector<BindGroupLayoutEntry> layout;
+    std::vector<BindGroupEntry> group;
+    std::vector<RenderPassColorAttachment> colors;
+    RenderPassDepthStencilAttachment depth;
+    std::vector<Read> reads;
+    std::vector<CommandBuffer> batch;
+    Job(std::shared_ptr<Context> owner, bool record)
+        : context(std::move(owner)), lock(context->lock), c(*context), recording(record) {
+        c.signals->clear();
+    }
+    CommandEncoder &commands() {
+        if (!encoder)
+            encoder = c.device.CreateCommandEncoder();
+        return encoder;
+    }
+    int fail(const char *s) { return c.fail(s); }
+    int end();
+    void finish();
+    Q send();
+    int submit(bool present, U *completed, U *displayed);
+    TextureView target(U id);
+    template <typename T> int store(U id, T object) {
+        if (!object)
+            return fail("WebGPU creation failed");
+        c.table.insert_or_assign(id, std::move(object));
+        return 0;
+    }
+};
+std::shared_ptr<Context> find(Q id);
+extern thread_local std::unique_ptr<Job> current;
+extern thread_local Q ticket;
+inline Job *active(Q id) {
+    return ticket == id ? current.get() : nullptr;
+}
+TextureFormat format(U, TextureFormat);
+TextureAspect aspect(U);
+TextureViewDimension dimension(U);
+VertexFormat vertexFormat(U);
+CompareFunction compare(U);
+using namespace std::chrono_literals;
+} // namespace pe
+#define DRIVER(name, ...) extern "C" int pe_wgpu_dawn_##name(pe::Q handle, __VA_ARGS__)
+#define JOB                                                                                                \
+    auto *job = pe::active(handle);                                                                        \
+    if (!job)                                                                                              \
+        return -1;                                                                                         \
+    auto &j = *job;                                                                                        \
+    [[maybe_unused]] auto &c = j.c

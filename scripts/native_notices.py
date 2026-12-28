@@ -73,8 +73,10 @@ def render(book, root=ROOT, runtime=()):
 
     ffi_libs = [lib for lib in data["ffiLibraries"] if lib.get("activeForTarget", True)]
     ffi_ids = {lib["id"] for lib in ffi_libs}
+    graphics = "dawn" if plat == "macos" else "wgpu"
+    require(ffi_ids & {"wgpu", "dawn"} == {graphics}, "wrong WebGPU driver inventory for " + target)
     require(
-        {"sdl3", "wgpu", "openssl", "libbrotli", "meshoptimizer", "ufbx", "miniaudio"} <= ffi_ids,
+        {"sdl3", graphics, "openssl", "libbrotli", "meshoptimizer", "ufbx", "miniaudio"} <= ffi_ids,
         "incomplete native C-FFI library inventory",
     )
 
@@ -92,7 +94,8 @@ def render(book, root=ROOT, runtime=()):
         "",
         "This notice covers the native PsychoEngine executables (pe CLI / MCP host and",
         "player-desktop) built from the Venom workspace (workspace.blood).",
-        "Its one Rust library is wgpu, with the crates listed below.",
+        ("WebGPU uses Dawn and Tint on Apple Silicon." if graphics == "dawn"
+         else "WebGPU uses wgpu, with the crates listed below."),
         f"  Target: {target} ({data['targetLabel']}, {data['targetFormat']})",
         f"  Workspace digest (SHA-256): {data['workspaceSha256']}",
         f"  player-desktop: {desk_t['totalPackages']} packages ({desk_t['corePackages']} core, "
@@ -152,7 +155,7 @@ def render(book, root=ROOT, runtime=()):
         "",
         "Curated Native C-FFI Libraries (ffi/*)",
         "======================================",
-        "Isolated behind allow_ffi: true boundaries under ffi/{sdl3,wgpu,crash,codecs,net-tls}.",
+        "Isolated behind allow_ffi: true boundaries under ffi/*.",
         "Optional author-only codecs and optional TLS/QUIC backends are included for full attribution.",
         "",
     ]

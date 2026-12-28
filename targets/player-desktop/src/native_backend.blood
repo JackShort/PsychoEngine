@@ -182,6 +182,7 @@ fn read_le_f32(bytes: [u8], at: u64) -> f32 {
 
 /// Native GPU execution context wrapping real `pe.ffi.wgpu`, with what the driver says about the card's memory.
 pub struct NativeGpuBackend {
+    windows: MetalFrames = MetalFrames {}
     display: SurfaceOutput = SurfaceOutput {}
     display_age: u32 = 0u32
     present_modes: u32 = 0u32
@@ -409,19 +410,81 @@ pub fn NativeGpuBackend.measure_gpu(b: NativeGpuBackend, on: bool) -> bool needs
     pe.ffi.wgpu.WgpuRaw.context_measure_gpu(b.wgpu_ctx, if on { 1u32 } else { 0u32 }) != 0u32
 }
 
+/// Dawn resolves WebGPU timestamps to nanoseconds. The driver returns opaque
+/// pass tags with the ticks. Use the same overlap accounting as the desktop
+/// frame-time report and the same ten core slots as the other backends.
+priv fn metal_tick(bytes: [u8], at: u64) -> u64 {
+    read_le_u32(bytes, at).to_u64() | (read_le_u32(bytes, at + 4u64).to_u64() << 32u64)
+}
+
+fn metal_timings(bytes: [u8]) -> Vec<DecodedGpuFrame> {
+    let out = Vec.new<DecodedGpuFrame>()
+    let at = 0u64
+    let previous = 0u64
+    while at + 16u64 <= bytes.len() {
+        let frame = read_le_u32(bytes, at)
+        let whole = read_le_u32(bytes, at + 4u64) != 0u32
+        let count = read_le_u32(bytes, at + 8u64).to_u64()
+        at += 16u64
+        if count > 144u64 || count * 28u64 > bytes.len() - at { break }
+        let names = Vec.with_capacity<str>(count)
+        let passes = Vec.with_capacity<GpuPassSpan>(count)
+        let core_ms: [f32; 10] = [0.0f32; 10]
+        let end = 0u64
+        for _ in 0u64..count {
+            if bytes.len() - at < 28u64 { return out }
+            let part = read_le_u32(bytes, at).to_u64()
+            let core = (read_le_u32(bytes, at + 4u64) & 1u32) != 0u32
+            let from_tick = metal_tick(bytes, at + 8u64)
+            let to_tick = metal_tick(bytes, at + 16u64)
+            let length = read_le_u32(bytes, at + 24u64).to_u64()
+            at += 28u64
+            if length > 255u64 || length > bytes.len() - at { return out }
+            let label = std.text.from_utf8_lossy(bytes[at..at + length])
+            at += length
+            if from_tick == 0u64 || to_tick <= from_tick || to_tick - from_tick > 10000000000u64 { continue }
+            if part >= GPU_PART_COUNT && part != 255u64 { continue }
+            passes.push(GpuPassSpan { from_tick, to_tick, part, label_index: names.len() })
+            names.push(gpu_label_name(label, part.to_u32()))
+            if core && part < 10u64 {
+                core_ms[part] += (to_tick - from_tick).to_f32() * 1.0e-6f32
+            }
+            if to_tick > end { end = to_tick }
+        }
+        let first = end
+        for sample in passes {
+            if sample.to_tick <= end && sample.from_tick < first { first = sample.from_tick }
+        }
+        if first >= end || end - first > 10000000000u64 || end <= previous { continue }
+        if previous > first && previous < end { first = previous }
+        if end > previous { previous = end }
+        let row = split_named_parts(frame, first, end, passes.view_of(), 1.0e-6f32, names)
+        row.start_ms = first.to_f64() * 1.0e-6f64
+        row.whole = whole
+        let core_sum = 0.0f64
+        for ms in core_ms { core_sum += ms.to_f64() }
+        row.core_sum = .Some(core_sum)
+        out.push(DecodedGpuFrame { frame, total_ms: row.span_ms, core_ms, parts_row: move row })
+    }
+    out
+}
+
 /// Drains completed hardware GPU pass-timing rows from `pe-wgpu` without stalling.
 pub fn NativeGpuBackend.drain_gpu_timings(b: NativeGpuBackend) -> Vec<DecodedGpuFrame> needs { pe.ffi.wgpu.WgpuRaw } {
     let out = Vec.new<DecodedGpuFrame>()
     if !b.has_wgpu_native || b.wgpu_ctx == 0u64 { return out }
     let empty: [u8; 0] = []
-    let need = pe.ffi.wgpu.WgpuRaw.take_readback(b.wgpu_ctx, REQ_GPU_TIMELINE, mut empty)
+    let metal = std.os.target_os() == 1u8
+    let request = if metal { REQ_GPU_TIMINGS } else { REQ_GPU_TIMELINE }
+    let need = pe.ffi.wgpu.WgpuRaw.take_readback(b.wgpu_ctx, request, mut empty)
     if need <= 0i64 { return out }
     let nbytes = need.to_u64()
-    if nbytes < GPU_TIMELINE_HEADER_BYTES { return out }
+    if !metal && nbytes < GPU_TIMELINE_HEADER_BYTES { return out }
     let buf = Vec.filled<u8>(nbytes, 0u8)
-    let got = pe.ffi.wgpu.WgpuRaw.take_readback(b.wgpu_ctx, REQ_GPU_TIMELINE, mut buf.items.slice_mut(0u64, nbytes))
+    let got = pe.ffi.wgpu.WgpuRaw.take_readback(b.wgpu_ctx, request, mut buf.items.slice_mut(0u64, nbytes))
     if got <= 0i64 { return out }
     let avail = std.num.min<u64>(got.to_u64(), nbytes)
+    if metal { return metal_timings(buf.items.slice(0u64, avail)) }
     decode_gpu_timeline(buf.items.slice(0u64, avail))
 }
 
@@ -525,6 +588,7 @@ pub fn NativeGpuBackend.configure_swapchain(
     }
     let ok = pe.ffi.wgpu.WgpuRaw.context_configure_surface(b.wgpu_ctx, scfg) == 0i32
     if ok {
+        b.windows = MetalFrames {}
         b.width = width
         b.height = height
     }
@@ -640,7 +704,7 @@ pub fn NativeGpuBackend.render_surface_frame(
         return .Err("failed to encode windowed surface frame")
     }
     let rep = pe.ffi.wgpu.PeWgpuExecReport.zero()
-    let st = pe.ffi.wgpu.WgpuRaw.execute_stream(
+    let st = pe.ffi.wgpu.execute_stream(
         b.wgpu_ctx,
         dev.stream.cmds.view_of(),
         dev.stream.payload.view_of(),
@@ -670,7 +734,7 @@ pub fn NativeGpuBackend.compile_wgsl_shader(
 }
 
 /// Validates and ACTUALLY SUBMITS one encoded `pe_gpu_abi.CommandStream` frame directly to
-/// `ffi/wgpu` (`WgpuRaw.execute_stream`), returning real hardware GPU execution telemetry and
+/// `ffi/wgpu` (`execute_stream`), returning real hardware GPU execution telemetry and
 /// queue submission counters. Refuses honestly if no GPU device is active or validation fails.
 pub fn NativeGpuBackend.dispatch_frame(
     mut b: NativeGpuBackend,
@@ -712,7 +776,7 @@ pub fn NativeGpuBackend.dispatch_frame(
 
     // Execute the real command stream on hardware wgpu (matching card.blood::send_stream)
     let exec_rep = pe.ffi.wgpu.PeWgpuExecReport.zero()
-    let status = pe.ffi.wgpu.WgpuRaw.execute_stream(
+    let status = pe.ffi.wgpu.execute_stream(
         b.wgpu_ctx,
         cmds,
         stream.payload.view_of(),
@@ -781,7 +845,7 @@ priv fn fnv1a_u32(bytes: [u8]) -> u32 {
 }
 
 /// Compiles real `pe_render` linked WGSL shaders + real GPU compute + 3D coastal island/ocean
-/// scene render pass on hardware `wgpu` (`dispatch_frame` -> `WgpuRaw.execute_stream`), reads back
+/// scene render pass on hardware `wgpu` (`dispatch_frame` -> `execute_stream`), reads back
 /// real GPU-rendered `width x height` RGBA8 pixels via 256-byte row-aligned `MapRead`, verifies
 /// non-black lit color variance across sky / 3D geometry / ocean water, and computes its BLAKE3 digest!
 pub fn NativeGpuBackend.render_metal_3d_scene(
@@ -1125,7 +1189,7 @@ pub fn analyze_rgba8_report(
 }
 
 /// Produces a REAL 256-byte row-aligned headless GPU readback digest (`pe-render` + `pe-codec`
-/// BLAKE3), verifying `WgpuRaw.plan_row_copy` lockstep and reading real hardware GPU RGBA8 pixels
+/// BLAKE3), verifying `plan_row_copy` lockstep and reading real hardware GPU RGBA8 pixels
 /// (zero synthesized stand-in pixels!).
 pub fn NativeGpuBackend.capture_readback_digest(
     mut b: NativeGpuBackend,
@@ -1141,7 +1205,7 @@ pub fn NativeGpuBackend.capture_readback_digest(
         stripe_count: 0u32
     }
     let max_buf: u64 = 268435456u64
-    if pe.ffi.wgpu.WgpuRaw.plan_row_copy(b.width, b.height, 4u32, max_buf, mut c_plan) != 0i32 {
+    if pe.ffi.wgpu.plan_row_copy(b.width, b.height, 4u32, max_buf, mut c_plan) != 0i32 {
         return .None
     }
     let plan = pe_render.plan_readback(b.width, b.height, 4u32, max_buf)?
@@ -1167,12 +1231,20 @@ pub fn NativeGpuBackend.capture_readback_digest(
 
 pub fn NativeGpuBackend.defer_present(b: NativeGpuBackend, defer: bool) needs { pe.ffi.wgpu.WgpuRaw } {
     if b.wgpu_ctx == 0u64 { return }
+    if std.os.target_os() == 1u8 {
+        pe.ffi.wgpu.WgpuRaw.dawn_defer_present(b.wgpu_ctx, if defer { 1u32 } else { 0u32 })
+        return
+    }
     let tag = if defer { "__pe_present:defer" } else { "__pe_present:now" }
     let _ = pe.ffi.wgpu.WgpuRaw.compile_wgsl(b.wgpu_ctx, tag, "")
 }
 
 pub fn NativeGpuBackend.arm_window_capture(b: NativeGpuBackend) needs { pe.ffi.wgpu.WgpuRaw } {
     if b.wgpu_ctx == 0u64 { return }
+    if std.os.target_os() == 1u8 {
+        pe.ffi.wgpu.WgpuRaw.dawn_capture(b.wgpu_ctx)
+        return
+    }
     let _ = pe.ffi.wgpu.WgpuRaw.compile_wgsl(b.wgpu_ctx, "__pe_capture:arm", "")
 }
 
