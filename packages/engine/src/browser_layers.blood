@@ -144,3 +144,74 @@ pub fn browser_layers_warning_json(
     jb.push_raw("]}")
     .Some(jb.into_str())
 }
+
+/// Only the final scenery indexes know which material slots export assigned.
+/// Inspect their actual slots, including holes, before opening source models.
+priv fn record_layers(mut scenes: Vec<SceneLayerCount>, scene: str, bytes: [u8]) -> Result<(), EngineFault> {
+    let catalogue = art.Catalogue.read(bytes) catch {
+        why => return .Err(EngineFault.new("invalid_request", "cannot inspect the materials in ${scene}: ${why}"))
+    }
+    let slots = Vec.with_capacity<u32>(catalogue.scene.materials.len())
+    for m in catalogue.scene.materials { slots.push(m.slot) }
+    let layers = browser_layers_needed(slots.view_of())
+    if layers > BROWSER_MATERIAL_LAYERS { scenes.push(SceneLayerCount { scene: scene.clone(), layers }) }
+    .Ok(())
+}
+
+fn cooked_layers_warning(
+    root: str, p: Project, files: pe_codec.SortedMap<Vec<u8>>, reader: Option<pe_plugin.ModelReader>,
+) -> Result<Option<str>, EngineFault> needs { std.sys.Fs } {
+    let scenes = Vec.new<SceneLayerCount>()
+    for i in 0u64..files.len() {
+        let .Some(file) = files.key_at(i) else { continue }
+        let .Some(scene) = browser_layers_scene_name(file) else { continue }
+        record_layers(mut scenes, scene, files.val(i).view_of())?
+    }
+    if scenes.is_empty() { return .Ok(.None) }
+    let usage = plan_texture_usage(root, p, reader)?
+    .Ok(browser_layers_warning_json(false, scenes.view_of(), usage.holders.view_of()))
+}
+
+/// A sealed build can outlive its source files. Read its logical scenery,
+/// including compressed members, without consulting the current project.
+pub fn sealed_layers_warning(dir: str) -> Result<Option<str>, EngineFault> needs { std.sys.Fs, pe.ffi.codecs.CodecsRaw } {
+    let manifest = std.sys.Fs.read_text("${dir}/manifest.json") catch {
+        _ => return .Err(EngineFault.new("verify_failed", "cannot read manifest.json"))
+    }
+    let body = parse_json_obj(manifest)?
+    if j_opt_str(body, "target") == .Some("native") {
+        return .Err(EngineFault.new("invalid_request", "build targets native (game.budgets.target = \"native\"); use export.native or set game.budgets.target to \"web\""))
+    }
+    let .Some(.Object { keys, values }) = body.get_view("files") else {
+        return .Err(EngineFault.new("verify_failed", "missing files in manifest.json"))
+    }
+    let scenes = Vec.new<SceneLayerCount>()
+    for i in 0u64..keys.len() {
+        let .Some(scene) = browser_layers_scene_name(keys[i]) else { continue }
+        let path = sanitize_rel_path(j_req_str(values[i], "path")?)?
+        let bytes = read_logical_export_file(dir, path, .Some(values[i].clone()))?
+        record_layers(mut scenes, scene, bytes.view_of())?
+    }
+    .Ok(browser_layers_warning_json(false, scenes.view_of(), Vec.new<LayerHolder>().view_of()))
+}
+
+
+test "build plan and sealed reports count gaps in real scenery indexes" {
+    let scenes = Vec.new<SceneLayerCount>()
+    for slot in [255u32, 299u32, 400u32, 256u32] {
+        let index = art.Catalogue.new()
+        index.scene.materials.push(art.MaterialLayer.default_slot(0u32, "floor", 0u32))
+        index.scene.materials.push(art.MaterialLayer.default_slot(slot, "wall", 0u32))
+        let name = if slot == 256u32 { "initial" } else { "levels/${slot}" }
+        assert record_layers(mut scenes, name, index.write().view_of()) is .Ok(_)
+    }
+    assert scenes.len() == 3u64
+    let empty = Vec.new<LayerHolder>()
+    assert browser_layers_warning_json(true, scenes.view_of(), empty.view_of()) is .None
+    let .Some(message) = browser_layers_warning_json(false, scenes.view_of(), empty.view_of()) else { assert false; return }
+    assert parse_json_obj(message) is .Ok(_)
+    assert message.contains("The scene levels/400 needs 401 material layers")
+    assert message.contains("2 more scenes exceed the baseline")
+    assert message.contains("\"count\":3")
+    assert !message.contains("levels/255") && !message.contains("come from")
+}

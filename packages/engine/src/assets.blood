@@ -244,32 +244,44 @@ pub fn import_asset_bytes(
 
 /// Produces a JSON summary of asset storage usage (`assets.rs::source_usage`).
 pub fn source_usage_json(p: Project) -> str {
-    let total: u64 = 0u64
-    let jb = JsonOut.with_capacity(512u64)
-    jb.push_raw("{\"assets\":")
-    jb.push_u64(p.assets.len())
-    jb.push_raw(",\"limit\":")
-    jb.push_u64(MAX_ASSET_TOTAL_BYTES)
-    jb.push_raw(",\"entries\":[")
+    let limit = pe_project.game_project_playable(p.files).project.budgets().assets.total_bytes
+    let rows = Vec.with_capacity<(u64, str)>(p.assets.len())
+    let total = 0u64
     for i in 0u64..p.assets.len() {
-        if i > 0u64 { jb.push_byte(44u8) }
-        if p.assets.key_at(i) is .Some(k) && p.assets.val_at_view(i) is .Some(a) {
-            total += a.bytes
-            jb.push_raw("{\"asset\":")
-            jb.push_str(k)
-            jb.push_raw(",\"format\":")
-            jb.push_str(a.format)
-            jb.push_raw(",\"bytes\":")
-            jb.push_u64(a.bytes)
-            jb.push_raw(",\"users\":")
-            jb.push_u64(asset_users(p, k).len())
-            jb.push_byte(125u8)
+        if p.assets.key_at(i) is .Some(id) {
+            let bytes = p.assets.val(i).bytes
+            total += bytes
+            rows.push((bytes, id.to_owned()))
         }
     }
-    jb.push_raw("],\"bytes\":")
-    jb.push_u64(total)
-    jb.push_byte(125u8)
-    jb.into_str()
+    rows.sort_by(|a: (u64, str), b: (u64, str)| -> Ordering {
+        if a.0 != b.0 { b.0.cmp(a.0) } else { a.1.cmp(b.1) }
+    })
+    let j = JsonOut.with_capacity(512u64)
+    j.push_raw("{\"assets\":${rows.len()},\"bytes\":${total},\"limit\":")
+    if limit < world.UNLIMITED_BYTES { j.push_u64(limit) } else { j.push_raw("null") }
+    j.push_raw(",\"over\":")
+    j.push_u64(if total > limit { total - limit } else { 0u64 })
+    j.push_raw(",\"largest\":[")
+    let omitted = total
+    for i in 0u64..rows.len() {
+        if i == 32u64 { break }
+        if i > 0u64 { j.push_byte(44u8) }
+        let id = rows[i].1
+        let .Some(a) = p.assets.get_view(id) else { continue }
+        j.push_raw("{\"asset\":")
+        j.push_str(id)
+        j.push_raw(",\"format\":")
+        j.push_str(a.format)
+        j.push_raw(",\"bytes\":${a.bytes},\"users\":${asset_users(p, id).len()}}")
+        omitted -= a.bytes
+    }
+    j.push_byte(93u8)
+    if rows.len() > 32u64 {
+        j.push_raw(",\"omitted\":{\"count\":${rows.len() - 32u64},\"bytes\":${omitted}}")
+    }
+    j.push_byte(125u8)
+    j.into_str()
 }
 
 test "surface asset validation keeps high slots and rejects aliases and malformed slots" {

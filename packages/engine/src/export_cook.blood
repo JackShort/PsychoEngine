@@ -2643,6 +2643,15 @@ priv fn stream_count_entity_visuals(
 
 /// Collects every distinct visual part that streamed cells can draw and the upper bound on live
 /// copies per geometry key (`origin/main:crates/world/src/levels/stream/looks.rs::Looks::new`).
+/// The same shared shell and all stamped cell visuals contribute texture layers
+/// to a streamed project's single pool, including cells outside the first view.
+fn streamed_texture_assets(p: Project, map: LevelMap, project: world.Project) -> Result<Vec<str>, EngineFault> {
+    let sw = parse_stream_export_world(p, map, project)?
+    let shell = stream_build_shell(map, project)?
+    let looks = stream_build_looks(sw)
+    .Ok(art.scene_assets_with_visuals(shell, looks.visuals.view_of()))
+}
+
 priv fn stream_build_looks(sw: StreamExportWorld) -> art.StreamCellLooks {
     let limit = stream_live_cell_limit(sw)
     let seen = pe_codec.SortedMap.new<world.VisualSpec>()
@@ -3654,18 +3663,11 @@ pub fn load_web_frontend(
     load_web_frontend_from(engine_home, "${engine_home}/target/client", false, p, has_audio_graphs, has_continuous_or_spatial)
 }
 
-/// Loads the browser player from `client_dir` (default `target/client` or opt-in threaded
-/// `target/client-threaded` / `PE_WEB_CLIENT` when `threaded` is true, ER-113) and `web/` runtime
-/// modules, filters portable vs arcade shell files, strips unused audio modules, injects `keep.mjs`,
-/// and verifies `THIRD-PARTY-NOTICES.txt` + zero authoring markers.
-pub fn load_web_frontend_from(
-    engine_home: str,
-    client_dir: str,
-    threaded: bool,
-    p: Project,
-    has_audio_graphs: bool,
-    has_continuous_or_spatial: bool,
-) -> Result<LoadedWebFrontend, EngineFault> needs { std.sys.Fs } {
+/// Read the unfiltered client once before selecting the current game's frontend.
+/// Build plans fingerprint this full set including both HTML templates.
+fn web_client_sources(
+    engine_home: str, client_dir: str, threaded: bool,
+) -> Result<pe_codec.SortedMap<Vec<u8>>, EngineFault> needs { std.sys.Fs } {
     let web_dir = "${engine_home}/web"
     let wasm_path = "${client_dir}/player_bg.wasm"
     let js_path = "${client_dir}/player.js"
@@ -3687,8 +3689,6 @@ pub fn load_web_frontend_from(
         verify_threaded_web_client(client_dir, player_js.view_of(), wasm.view_of())?
     }
 
-    let wasm_len = wasm.len()
-    let js_len = player_js.len()
     let raw_files = pe_codec.SortedMap.new<Vec<u8>>()
     let _ = raw_files.insert("player_bg.wasm", move wasm)
     let _ = raw_files.insert("player.js", move player_js)
@@ -3713,6 +3713,25 @@ pub fn load_web_frontend_from(
         let _ = raw_files.insert("keep.mjs", std.bytes.of_str(KEEP_MJS_SOURCE))
     }
 
+    .Ok(move raw_files)
+}
+
+/// Loads the browser player from `client_dir` (default `target/client` or opt-in threaded
+/// `target/client-threaded` / `PE_WEB_CLIENT` when `threaded` is true, ER-113) and `web/` runtime
+/// modules, filters portable vs arcade shell files, strips unused audio modules, injects `keep.mjs`,
+/// and verifies `THIRD-PARTY-NOTICES.txt` + zero authoring markers.
+pub fn load_web_frontend_from(
+    engine_home: str,
+    client_dir: str,
+    threaded: bool,
+    p: Project,
+    has_audio_graphs: bool,
+    has_continuous_or_spatial: bool,
+) -> Result<LoadedWebFrontend, EngineFault> needs { std.sys.Fs } {
+    let web_dir = "${engine_home}/web"
+    let raw_files = web_client_sources(engine_home, client_dir, threaded)?
+    let wasm_len = match raw_files.get_view("player_bg.wasm") { .Some(bytes) => bytes.len(), .None => 0u64 }
+    let js_len = match raw_files.get_view("player.js") { .Some(bytes) => bytes.len(), .None => 0u64 }
     let tmpl_name = pack_template_name(p)
     let tmpl_text = std.sys.Fs.read_text("${web_dir}/${tmpl_name}") catch {
         _ => return .Err(EngineFault.new("missing_frontend", "missing HTML template '${web_dir}/${tmpl_name}'"))

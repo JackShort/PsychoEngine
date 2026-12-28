@@ -1,0 +1,345 @@
+/// Inventory the same MAT1 streams held by the scene cooker. A source is
+/// decoded once per report. Each level has its own pool of distinct layers.
+namespace engine
+
+struct TextureUsage {
+    report: str
+    holders: Vec<LayerHolder>
+    needs: u64
+}
+
+priv struct TextureScope {
+    level: str
+    assets: Vec<str>
+}
+
+priv struct TextureMapCost {
+    digest: str
+    arrays: u64
+    tiles: u64
+}
+
+priv struct TextureSource {
+    slot: Option<u64>
+    maps: Vec<TextureMapCost>
+}
+
+priv struct ModelLayerCount {
+    asset: str
+    layers: u64
+    only: u64
+}
+
+priv struct SharedTexture {
+    layer: str
+    first_model: u64
+    copies: u64
+    models: Vec<str>
+}
+
+priv struct ScopeLayerCount {
+    level: str
+    stored: u64
+    unique: u64
+    needs: u64
+    report: str
+    holders: Vec<LayerHolder>
+}
+
+priv fn texture_scopes(p: Project) -> Result<Vec<TextureScope>, EngineFault> {
+    let scopes = Vec.new<TextureScope>()
+    let .Some(map) = levels_of(p)? else {
+        let project = pe_project.game_project_playable(p.files).project
+        scopes.push(TextureScope { level: "", assets: art.scene_assets(project) })
+        return .Ok(move scopes)
+    }
+    if is_streamed_levels(map.config) {
+        let project = pe_project.game_project_playable(p.files).project
+        scopes.push(TextureScope { level: map.initial.clone(), assets: streamed_texture_assets(p, map, project)? })
+    } else if map.config.get_view("scenes") is .Some(scenes) {
+        for name in member_names(scenes) {
+            let active = scope_project_for_level(p, .Some(name.clone()))?
+            let project = pe_project.game_project_playable(active.files).project
+            scopes.push(TextureScope { level: name.clone(), assets: art.scene_assets(project) })
+        }
+    }
+    if scopes.is_empty() { return .Err(EngineFault.new("invalid_request", "no level to report")) }
+    .Ok(move scopes)
+}
+
+priv fn texture_source_asset(a: AssetRecord) -> bool {
+    a.format == "surface" || a.format == "model" || pe_plugin.model_exchange_format(a.format)
+}
+
+/// The base pair is resident independent of detail. For virtual textures the
+/// reported cost assumes every page is wanted at once.
+priv fn texture_map_cost(raw: [u8]) -> TextureMapCost fails { art.ArtError } {
+    let stack = art.parse_material_stream(raw)?
+    let pages = art.stream_virtual_pages(raw)?
+    let tiled = art.check_virtual_pages(pages.view_of(), stack[0u64].flags)?
+    let arrays = match art.check_detail_stack(stack.view_of())? {
+        .Some(edge) => art.detail_paired_bc7_bytes(edge)
+        .None => 0u64
+    }
+    let tiles = match tiled {
+        .Some(edge) => 2u64 * art.vt_total_tiles(edge).to_u64() * art.vt_tile_bytes(.Bc7)
+        .None => 0u64
+    }
+    TextureMapCost { digest: pe_codec.digest(raw), arrays, tiles }
+}
+
+priv fn texture_source(a: AssetRecord, raw: [u8]) -> Result<TextureSource, EngineFault> {
+    let maps = Vec.new<TextureMapCost>()
+    if a.format == "surface" {
+        let slot = j_opt_u64(object_value(a.settings_json), "slot", 255u64)?
+        let cost = texture_map_cost(raw) catch {
+            e => return .Err(EngineFault.new("invalid_request", "surface '${a.id}': ${e}"))
+        }
+        maps.push(move cost)
+        return .Ok(TextureSource { slot: .Some(slot), maps: move maps })
+    }
+    let file = art.ModelFile.read(raw) catch {
+        e => return .Err(EngineFault.new("invalid_request", "Visual asset \"${a.id}\" could not be prepared: ${e}"))
+    }
+    for i in 0u64..file.maps.len() {
+        let cost = texture_map_cost(file.maps[i].view_of()) catch {
+            e => return .Err(EngineFault.new("invalid_request", "Visual asset \"${a.id}\" map ${i}: ${e}"))
+        }
+        maps.push(move cost)
+    }
+    .Ok(TextureSource { slot: .None, maps: move maps })
+}
+
+fn plan_texture_usage(
+    root: str, p: Project, reader: Option<pe_plugin.ModelReader>,
+) -> Result<TextureUsage, EngineFault> needs { std.sys.Fs } {
+    let scopes = texture_scopes(p)?
+    let cache = pe_codec.SortedMap.new<TextureSource>()
+    for i in 0u64..scopes.len() {
+        for id in scopes[i].assets {
+            if cache.contains(id) { continue }
+            let .Some(asset) = p.assets.get_view(id) else { continue }
+            if !texture_source_asset(asset) { continue }
+            let bytes = renderer_asset_bytes(root, id, asset, reader)?
+            let _ = cache.insert(id.clone(), texture_source(asset, bytes.view_of())?)
+        }
+    }
+    .Ok(texture_usage_report(p, scopes.view_of(), cache))
+}
+
+fn plan_memory_textures(p: Project) -> Result<TextureUsage, EngineFault> {
+    let scopes = texture_scopes(p)?
+    for i in 0u64..scopes.len() {
+        for id in scopes[i].assets {
+            if p.assets.get_view(id) is .Some(a) && texture_source_asset(a) {
+                return .Err(EngineFault.new("needs_service", "the texture report needs the project folder to read '${id}'"))
+            }
+        }
+    }
+    .Ok(texture_usage_report(p, scopes.view_of(), pe_codec.SortedMap.new<TextureSource>()))
+}
+
+
+priv fn texture_scope_count(scope: TextureScope, cache: pe_codec.SortedMap<TextureSource>, pool: u64) -> ScopeLayerCount {
+    let models = Vec.new<ModelLayerCount>()
+    let layers = Vec.new<SharedTexture>()
+    let indices = pe_codec.SortedMap.new<u64>()
+    let surfaces = Vec.new<str>()
+    let stored = 0u64
+    let highest = 0u64
+    let arrays = 0u64
+    let tiles = 0u64
+    for name in scope.assets {
+        let .Some(asset) = cache.get_view(name) else { continue }
+        if asset.slot is .Some(slot) {
+            if slot + 1u64 > highest { highest = slot + 1u64 }
+            surfaces.push(name.clone())
+            stored += 1u64
+            arrays += asset.maps[0u64].arrays
+            tiles += asset.maps[0u64].tiles
+            continue
+        }
+        if asset.maps.is_empty() { continue }
+        for i in 0u64..asset.maps.len() {
+            stored += 1u64
+            let cost = asset.maps[i]
+            if indices.get_cloned(cost.digest) is .Some(at) {
+                layers[at].copies += 1u64
+                // The sorted traversal visits a model's maps consecutively.
+                let n = layers[at].models.len()
+                if layers[at].models[n - 1u64] != name { layers[at].models.push(name.clone()) }
+            } else {
+                let _ = indices.insert(cost.digest.clone(), layers.len())
+                layers.push(SharedTexture {
+                    layer: "${name}/${i}", first_model: models.len(), copies: 1u64, models: [name.clone()]
+                })
+                arrays += cost.arrays
+                tiles += cost.tiles
+            }
+        }
+        models.push(ModelLayerCount { asset: name.clone(), layers: asset.maps.len(), only: 0u64 })
+    }
+    // Model maps take the first available gap. Thus the GPU array size is the
+    // larger of the last reserved slot + 1 and the unique count, even on overflow.
+    let unique = surfaces.len() + layers.len()
+    let needs = if highest > unique { highest } else { unique }
+    for i in 0u64..layers.len() {
+        if layers[i].models.len() == 1u64 { models[layers[i].first_model].only += 1u64 }
+    }
+    models.sort_by(|a: ModelLayerCount, b: ModelLayerCount| -> Ordering {
+        if a.only != b.only { b.only.cmp(a.only) }
+        else if a.layers != b.layers { b.layers.cmp(a.layers) }
+        else { a.asset.cmp(b.asset) }
+    })
+    layers.retain(|l: SharedTexture| -> bool { l.copies > 1u64 })
+    layers.sort_by(|a: SharedTexture, b: SharedTexture| -> Ordering {
+        if a.copies != b.copies { b.copies.cmp(a.copies) } else { a.layer.cmp(b.layer) }
+    })
+
+    let holders = Vec.new<LayerHolder>()
+    let j = JsonOut.with_capacity(800u64)
+    j.push_raw("{\"memory\":{\"detailArrayBytes\":${arrays},\"virtualTileBytes\":${tiles},\"texturePoolBytes\":${pool},\"fits\":")
+    j.push_bool(arrays + tiles <= pool)
+    j.push_raw("},\"limit\":${art.MAX_LAYERS},\"stored\":${stored},\"unique\":${unique},\"free\":")
+    j.push_u64(if unique < art.MAX_LAYERS { art.MAX_LAYERS - unique } else { 0u64 })
+    j.push_raw(",\"over\":")
+    j.push_u64(if unique > art.MAX_LAYERS { unique - art.MAX_LAYERS } else { 0u64 })
+    j.push_raw(",\"surfaces\":{\"layers\":${surfaces.len()},\"assets\":[")
+    let summary = "surfaces such as "
+    for i in 0u64..surfaces.len() {
+        if i == 32u64 { break }
+        if i != 0u64 { j.push_byte(44u8) }
+        j.push_str(surfaces[i])
+        if i < 3u64 {
+            if i > 0u64 { summary = "${summary}, " }
+            summary = "${summary}${surfaces[i]}"
+        }
+    }
+    if !surfaces.is_empty() {
+        if surfaces.len() > 3u64 { summary = "${summary}, …" }
+        holders.push(LayerHolder { name: move summary, layers: surfaces.len() })
+    }
+    j.push_raw("]},\"models\":[")
+    let omitted = 0u64
+    for i in 0u64..models.len() {
+        let row = models[i]
+        if i >= 32u64 { omitted += row.layers; continue }
+        if i > 0u64 { j.push_byte(44u8) }
+        j.push_raw("{\"asset\":")
+        j.push_str(row.asset)
+        j.push_raw(",\"layers\":${row.layers},\"onlyHere\":${row.only}}")
+        holders.push(LayerHolder { name: row.asset.clone(), layers: row.layers })
+    }
+    j.push_raw("],\"shared\":[")
+    for i in 0u64..layers.len() {
+        if i == 32u64 { break }
+        let row = layers[i]
+        if i > 0u64 { j.push_byte(44u8) }
+        j.push_raw("{\"layer\":")
+        j.push_str(row.layer)
+        j.push_raw(",\"copies\":${row.copies},\"modelCount\":${row.models.len()},\"models\":[")
+        for k in 0u64..row.models.len() {
+            if k == 8u64 { break }
+            if k > 0u64 { j.push_byte(44u8) }
+            j.push_str(row.models[k])
+        }
+        j.push_raw("]}")
+    }
+    j.push_byte(93u8)
+    if models.len() > 32u64 { j.push_raw(",\"omittedModels\":{\"count\":${models.len() - 32u64},\"layers\":${omitted}}") }
+    if layers.len() > 32u64 { j.push_raw(",\"omittedShared\":${layers.len() - 32u64}") }
+    // Closed by texture_usage_report, which appends cross-level fields.
+    ScopeLayerCount { level: scope.level.clone(), stored, unique, needs, report: j.into_str(), holders: move holders }
+}
+
+priv fn texture_usage_report(p: Project, scopes: [TextureScope], cache: pe_codec.SortedMap<TextureSource>) -> TextureUsage {
+    let pool = pe_project.game_project_playable(p.files).project.budgets().rendering.texture_pool_mib.to_u64() * 1048576u64
+    let levels = Vec.new<ScopeLayerCount>()
+    let needs = 0u64
+    for i in 0u64..scopes.len() {
+        let row = texture_scope_count(scopes[i], cache, pool)
+        if row.needs > needs { needs = row.needs }
+        levels.push(move row)
+    }
+    levels.sort_by(|a: ScopeLayerCount, b: ScopeLayerCount| -> Ordering {
+        if a.unique != b.unique { b.unique.cmp(a.unique) }
+        else if a.stored != b.stored { b.stored.cmp(a.stored) }
+        else { a.level.cmp(b.level) }
+    })
+    let fullest = levels[0u64]
+    let j = JsonOut.with_capacity(fullest.report.len() + 240u64)
+    j.push_raw(fullest.report)
+    j.push_raw(",\"browser\":{\"limit\":${art.BROWSER_LAYERS},\"needs\":${needs}}")
+    if !fullest.level.is_empty() {
+        j.push_raw(",\"level\":")
+        j.push_str(fullest.level)
+        j.push_raw(",\"levelCount\":${levels.len()},\"levels\":[")
+        for i in 0u64..levels.len() {
+            if i == 32u64 { break }
+            let row = levels[i]
+            if i > 0u64 { j.push_byte(44u8) }
+            j.push_raw("{\"level\":")
+            j.push_str(row.level)
+            j.push_raw(",\"stored\":${row.stored},\"unique\":${row.unique}}")
+        }
+        j.push_byte(93u8)
+    }
+    j.push_byte(125u8)
+    let holders = Vec.new<LayerHolder>()
+    for h in fullest.holders { holders.push(LayerHolder { name: h.name.clone(), layers: h.layers }) }
+    TextureUsage { report: j.into_str(), holders: move holders, needs }
+}
+
+
+test "build plan pools repeated maps and charges each distinct detail stack only once" {
+    let p = Project.blank("uses", "Usage")
+    let cache = pe_codec.SortedMap.new<TextureSource>()
+    let _ = cache.insert("a", TextureSource { slot: .None, maps: [
+        TextureMapCost { digest: "red", arrays: 10u64, tiles: 0u64 },
+        TextureMapCost { digest: "red", arrays: 10u64, tiles: 0u64 },
+        TextureMapCost { digest: "brown", arrays: 15u64, tiles: 200u64 },
+    ] })
+    let _ = cache.insert("b", TextureSource { slot: .None, maps: [
+        TextureMapCost { digest: "brown", arrays: 15u64, tiles: 200u64 },
+    ] })
+    let _ = cache.insert("wall", TextureSource { slot: .Some(2015u64), maps: [
+        TextureMapCost { digest: "red", arrays: 10u64, tiles: 0u64 },
+    ] })
+    let scopes = [
+        TextureScope { level: "sparse", assets: ["a", "wall"] },
+        TextureScope { level: "full", assets: ["a", "b", "wall"] },
+    ]
+    let result = texture_usage_report(p, scopes, cache)
+    assert parse_json_obj(result.report) is .Ok(_)
+    assert result.needs == 2016u64
+    assert result.report.contains("\"stored\":5,\"unique\":3")
+    assert result.report.contains("\"detailArrayBytes\":35,\"virtualTileBytes\":200")
+    assert result.report.contains("\"level\":\"full\",\"levelCount\":2")
+    assert result.report.contains("\"asset\":\"a\",\"layers\":3,\"onlyHere\":1")
+    assert result.report.contains("\"asset\":\"b\",\"layers\":1,\"onlyHere\":0")
+    assert result.report.contains("\"layer\":\"a/0\",\"copies\":2,\"modelCount\":1,\"models\":[\"a\"]")
+    assert result.report.contains("\"layer\":\"a/2\",\"copies\":2,\"modelCount\":2,\"models\":[\"a\",\"b\"]")
+    assert format_top_layer_holders(result.holders.view_of()) == "a (3), b (1), surfaces such as wall (1)"
+}
+
+test "build plan reports overfull arrays and caps contributor rows without losing their counts" {
+    let p = Project.blank("over", "Overflow")
+    let scope = TextureScope { level: "", assets: [] }
+    let cache = pe_codec.SortedMap.new<TextureSource>()
+    for i in 0u64..33u64 {
+        let name = "model${i}"
+        scope.assets.push(name.clone())
+        let maps = Vec.new<TextureMapCost>()
+        for j in 0u64..62u64 {
+            maps.push(TextureMapCost { digest: "${i}/${j}", arrays: 1000000u64, tiles: 0u64 })
+        }
+        let _ = cache.insert(move name, TextureSource { slot: .None, maps: move maps })
+    }
+    let scopes = [move scope]
+    let result = texture_usage_report(p, scopes, cache)
+    assert parse_json_obj(result.report) is .Ok(_)
+    assert result.needs == 2046u64
+    assert result.report.contains("\"unique\":2046,\"free\":0,\"over\":30")
+    assert result.report.contains("\"fits\":false")
+    assert result.report.contains("\"omittedModels\":{\"count\":1,\"layers\":62}")
+}

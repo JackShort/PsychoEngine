@@ -1,0 +1,136 @@
+/// The admission report fingerprints everything the packer will read. Large
+/// binary inspections are opt-in and never modify a revision or queue a build.
+namespace engine
+
+fn build_plan_disk(
+    root: str, p: Project, revision: str, usage: bool, reader: Option<pe_plugin.ModelReader>,
+) -> Result<str, EngineFault> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let home = discover_engine_home(.None)
+    let files = web_client_sources(home, web_client_dir(home)?, web_threads_enabled())?
+    for name in ["arcade.html", "platform.html"] {
+        let bytes = std.sys.Fs.read("${home}/web/${name}") catch {
+            _ => return .Err(EngineFault.new("missing_frontend", "missing HTML template '${home}/web/${name}'"))
+        }
+        let _ = files.insert(name.clone(), move bytes)
+    }
+    if !files.contains(NOTICES_FILENAME) {
+        return .Err(EngineFault.new("missing_frontend", "missing web/${NOTICES_FILENAME}"))
+    }
+    p.validate()?
+    let scripts = cook_project_scripts_disk(p, "")?
+    let textures: Option<TextureUsage> = if usage { .Some(plan_texture_usage(root, p, reader)?) } else { .None }
+    .Ok(build_plan_report(p, revision, scripts.module_digest, files, textures))
+}
+
+fn build_plan_memory(p: Project, revision: str, usage: bool) -> Result<str, EngineFault> {
+    p.validate()?
+    let scripts = cook_project_scripts(p)?
+    let textures: Option<TextureUsage> = if usage { .Some(plan_memory_textures(p)?) } else { .None }
+    .Ok(build_plan_report(p, revision, scripts.module_digest, pe_codec.SortedMap.new<Vec<u8>>(), textures))
+}
+
+priv fn build_plan_report(
+    p: Project, revision: str, module_id: str, client: pe_codec.SortedMap<Vec<u8>>, textures: Option<TextureUsage>,
+) -> str {
+    let b = pe_project.game_project_playable(p.files).project.budgets()
+    let settings = JsonOut.with_capacity(3200u64)
+    // Canonical map order, including client paths and source IDs.
+    settings.push_raw("{\"api\":${world.ENGINE_API},\"client\":{")
+    for i in 0u64..client.len() {
+        let .Some(name) = client.key_at(i) else { continue }
+        if i > 0u64 { settings.push_byte(44u8) }
+        settings.push_str(name)
+        settings.push_byte(58u8)
+        settings.push_str(pe_codec.digest(client.val(i).view_of()))
+    }
+    settings.push_raw("},\"engine\":")
+    settings.push_str(ENGINE_VERSION)
+    settings.push_raw(",\"module\":")
+    settings.push_str(module_id)
+    settings.push_raw(",\"sources\":{")
+    let total = 0u64
+    let largest = 0u64
+    for i in 0u64..p.assets.len() {
+        let .Some(id) = p.assets.key_at(i) else { continue }
+        let asset = p.assets.val(i)
+        total += asset.bytes
+        if asset.bytes > largest { largest = asset.bytes }
+        if i > 0u64 { settings.push_byte(44u8) }
+        settings.push_str(id)
+        settings.push_byte(58u8)
+        settings.push_str(asset.digest)
+    }
+    settings.push_raw("},\"target\":")
+    settings.push_str(if b.target == .Native { "native" } else { "webgpu" })
+    settings.push_raw(",\"tree\":")
+    settings.push_str(p.fingerprint())
+    settings.push_raw(",\"wire\":")
+    settings.push_str(WIRE_FORMAT)
+    settings.push_byte(125u8)
+    let inputs = settings.into_str()
+    let warnings = plan_portability(p, b, total, largest)
+    let j = JsonOut.with_capacity(inputs.len() + 2048u64)
+    j.push_raw("{\"revision\":")
+    j.push_str(revision)
+    j.push_raw(",\"inputs\":")
+    j.push_raw(inputs)
+    j.push_raw(",\"fingerprint\":")
+    j.push_str(pe_codec.digest_str(inputs))
+    j.push_raw(",\"sourceBytes\":${total},\"entities\":${p.scene.entities.len()}")
+    if check_distribution_rights(p) is .Err(why) {
+        j.push_raw(",\"deliverable\":false,\"rightsError\":")
+        j.push_str(why.message)
+    } else {
+        j.push_raw(",\"deliverable\":true,\"rightsError\":null")
+    }
+    j.push_raw(",\"target\":")
+    j.push_str(b.target.as_str())
+    j.push_raw(",\"budgets\":")
+    j.push_raw(build_budget_json(b))
+    j.push_raw(",\"limits\":")
+    j.push_raw(build_limits_json(b))
+    if textures is .Some(usage) {
+        if b.target != .Native && browser_layers_plan_sentence(usage.needs, usage.holders.view_of()) is .Some(why) {
+            warnings.push(move why)
+        }
+        j.push_raw(",\"usage\":{\"source\":")
+        j.push_raw(source_usage_json(p))
+        j.push_raw(",\"textures\":")
+        j.push_raw(usage.report)
+        j.push_byte(125u8)
+    }
+    j.push_raw(",\"webPortabilityWarnings\":")
+    j.push_str_list(warnings.view_of())
+    j.push_byte(125u8)
+    j.into_str()
+}
+
+
+test "build plan produces complete limits without a browser player in a memory host" {
+    let p = Project.blank("budget", "Budget")
+    let .Ok(report) = build_plan_memory(p, "r123", true) else { assert false; return }
+    assert parse_json_obj(report) is .Ok(_)
+    assert report.contains("\"standardStartup\":8000000,\"compactStartup\":6000000")
+    assert report.contains("\"sourceBytes\":0")
+    assert report.contains("\"deliverable\":true,\"rightsError\":null")
+    assert report.contains("\"browser\":{\"limit\":256,\"needs\":0}")
+    assert report.contains("\"webPortabilityWarnings\":[]")
+    let .Ok(minimal) = build_plan_memory(p, "r123", false) else { assert false; return }
+    assert !minimal.contains("\"usage\":")
+    assert j_opt_str(object_value(report), "fingerprint") == j_opt_str(object_value(minimal), "fingerprint")
+}
+
+test "build plan distinguishes unbounded defaults, explicit native budgets and content warnings" {
+    let p = Project.blank("guidance", "Guidance")
+    let b = world.ResolvedBudgets.default()
+    assert plan_portability(p, b, 0u64, 0u64).is_empty()
+    b.target = .Native
+    b.simulation.sdk_slots = world.MAX_SDK_SLOTS + 1u64
+    b.rendering = world.RenderTier.Ultra.defaults()
+    let warnings = plan_portability(p, b, world.DEFAULT_ASSET_TOTAL_BYTES + 1u64, world.DEFAULT_ASSET_MAX_FILE_BYTES + 1u64)
+    assert warnings[0u64] == "game.budgets.target is \"native\" (excluded from export.web)"
+    assert warnings[1u64].starts_with("simulation.sdkSlots (")
+    assert warnings[2u64] == "rendering.tier (\"ultra\") targets desktop hardware above Standard web tier"
+    assert warnings[warnings.len() - 2u64].starts_with("largest asset is ")
+    assert warnings[warnings.len() - 1u64].starts_with("total source assets are ")
+}

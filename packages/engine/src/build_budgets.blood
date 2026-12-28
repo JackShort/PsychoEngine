@@ -1,0 +1,117 @@
+/// Resolved budgets, effective limits and portability guidance for build.plan.
+namespace engine
+
+fn build_budget_json(b: world.ResolvedBudgets) -> str {
+    let j = JsonOut.with_capacity(1024u64)
+    j.push_raw("{\"target\":")
+    j.push_str(b.target.as_str())
+    j.push_raw(",\"simulation\":{")
+    j.push_raw("\"sdkSlots\":${b.simulation.sdk_slots}")
+    j.push_raw(",\"receivingActors\":${b.simulation.receiving_actors}")
+    j.push_raw(",\"actorChanges\":${b.simulation.actor_changes}")
+    j.push_byte(125u8)
+    j.push_raw(",\"world\":{")
+    j.push_raw("\"entities\":${b.world.entities}")
+    j.push_raw(",\"bodies\":${b.world.bodies}")
+    j.push_raw(",\"pairs\":")
+    if b.world.pairs is .Some(pairs) { j.push_u64(pairs) } else { j.push_raw("null") }
+    j.push_byte(125u8)
+    j.push_raw(",\"geometry\":{")
+    j.push_raw("\"vertices\":${b.geometry.vertices}")
+    j.push_raw(",\"indices\":${b.geometry.indices}")
+    j.push_byte(125u8)
+    j.push_raw(",\"particles\":{")
+    j.push_raw("\"emitters\":${b.particles.emitters}")
+    j.push_raw(",\"slots\":${b.particles.slots}")
+    j.push_raw(",\"perEmitter\":${b.particles.per_emitter}")
+    j.push_byte(125u8)
+    j.push_raw(",\"assets\":{")
+    j.push_raw("\"maxFileBytes\":${b.assets.max_file_bytes}")
+    j.push_raw(",\"totalBytes\":${b.assets.total_bytes}")
+    j.push_raw(",\"maxAssets\":${b.assets.max_assets}")
+    j.push_raw(",\"maxAudioFiles\":${b.assets.max_audio_files}")
+    j.push_raw(",\"maxAudioDecodedBytes\":${b.assets.max_audio_decoded_bytes}")
+    j.push_raw(",\"maxAudioFileBytes\":${b.assets.max_audio_file_bytes}")
+    j.push_raw(",\"maxAudioStreamBytes\":${b.assets.max_audio_stream_bytes}")
+    j.push_raw(",\"maxAudioSeconds\":${b.assets.max_audio_seconds}")
+    j.push_byte(125u8)
+    j.push_raw(",\"rendering\":{")
+    j.push_raw("\"tier\":")
+    j.push_str(b.rendering.tier.as_str())
+    j.push_raw(",\"sunShadow\":${b.rendering.sun_shadow}")
+    j.push_raw(",\"localShadowAtlas\":${b.rendering.local_shadow_atlas}")
+    j.push_raw(",\"virtualCacheMiB\":${b.rendering.virtual_cache_mib}")
+    j.push_raw(",\"geometryPoolMiB\":${b.rendering.geometry_pool_mib}")
+    j.push_raw(",\"texturePoolMiB\":${b.rendering.texture_pool_mib}")
+    j.push_raw(",\"shadowPoolMiB\":${b.rendering.shadow_pool_mib}")
+    j.push_raw(",\"cutIndices\":${b.rendering.cut_indices}")
+    j.push_raw(",\"gpuBudgetMiB\":${b.rendering.gpu_budget_mib}")
+    j.push_byte(125u8)
+    j.push_byte(125u8)
+    j.into_str()
+}
+
+fn build_limits_json(b: world.ResolvedBudgets) -> str {
+    let unrestricted = b.target != .Web
+    let limits = art.RefinementLimits.for_native(unrestricted)
+    let parts = if unrestricted { art.VISUAL_NATIVE_MAX_PARTS } else { art.VISUAL_MAX_PARTS }
+    let vertices = if b.geometry.vertices > 500000u64 { b.geometry.vertices - 500000u64 } else { 0u64 }
+    let j = JsonOut.with_capacity(288u64)
+    j.push_raw("{\"standardStartup\":8000000,\"compactStartup\":6000000")
+    j.push_raw(",\"detailPages\":${limits.detail_pages},\"placedNodes\":${limits.placed_nodes}")
+    j.push_raw(",\"placedGroups\":${limits.placed_groups},\"cutIndices\":${limits.cut_indices}")
+    j.push_raw(",\"morphDeltas\":${art.visual_max_morph_deltas(unrestricted)},\"animationKeys\":${art.visual_max_keys(unrestricted)}")
+    j.push_raw(",\"parts\":${parts},\"sceneryVertices\":${vertices},\"sceneryIndices\":${b.geometry.indices}}")
+    j.into_str()
+}
+
+priv fn web_budget_warning(mut out: Vec<str>, name: str, n: u64, guidance: u64, unlimited: u64) {
+    if n < unlimited && n > guidance { out.push("${name} (${n}) exceeds baseline web guidance (${guidance})") }
+}
+
+priv fn tier_warning(mut out: Vec<str>, name: str, n: u32, guidance: u32) {
+    if n > guidance { out.push("rendering.${name} (${n}) exceeds Standard web tier (${guidance})") }
+}
+
+fn plan_portability(p: Project, b: world.ResolvedBudgets, total: u64, largest: u64) -> Vec<str> {
+    let out = Vec.new<str>()
+    if b.target == .Native { out.push("game.budgets.target is \"native\" (excluded from export.web)") }
+    web_budget_warning(mut out, "simulation.sdkSlots", b.simulation.sdk_slots, world.MAX_SDK_SLOTS, world.UNLIMITED_COUNT)
+    web_budget_warning(mut out, "simulation.receivingActors", b.simulation.receiving_actors, world.MAX_RECEIVING_ACTORS, world.UNLIMITED_COUNT)
+    web_budget_warning(mut out, "simulation.actorChanges", b.simulation.actor_changes, world.MAX_ACTOR_CHANGES, world.UNLIMITED_COUNT)
+    web_budget_warning(mut out, "world.entities", b.world.entities, world.DEFAULT_WORLD_ENTITIES, world.UNLIMITED_COUNT)
+    web_budget_warning(mut out, "world.bodies", b.world.bodies, world.DEFAULT_WORLD_BODIES, world.UNLIMITED_COUNT)
+    web_budget_warning(mut out, "geometry.vertices", b.geometry.vertices, world.MAX_GEOMETRY_VERTICES, world.UNLIMITED_COUNT)
+    web_budget_warning(mut out, "geometry.indices", b.geometry.indices, world.MAX_GEOMETRY_INDICES, world.UNLIMITED_COUNT)
+    web_budget_warning(mut out, "particles.emitters", b.particles.emitters, world.MAX_PARTICLE_EMITTERS, world.UNLIMITED_COUNT)
+    web_budget_warning(mut out, "particles.slots", b.particles.slots.to_u64(), world.MAX_PARTICLE_SLOTS.to_u64(), world.UNLIMITED_U32.to_u64())
+    web_budget_warning(mut out, "assets.maxFileBytes", b.assets.max_file_bytes, world.DEFAULT_ASSET_MAX_FILE_BYTES, world.UNLIMITED_BYTES)
+    web_budget_warning(mut out, "assets.totalBytes", b.assets.total_bytes, world.DEFAULT_ASSET_TOTAL_BYTES, world.UNLIMITED_BYTES)
+    web_budget_warning(mut out, "assets.maxAssets", b.assets.max_assets, world.DEFAULT_ASSET_MAX_COUNT, world.UNLIMITED_COUNT)
+    web_budget_warning(mut out, "assets.maxAudioDecodedBytes", b.assets.max_audio_decoded_bytes, world.DEFAULT_AUDIO_MAX_DECODED_BYTES, world.UNLIMITED_BYTES)
+    let r = b.rendering
+    let standard = world.RenderTier.Standard.defaults()
+    if r.tier == .High || r.tier == .Ultra {
+        out.push("rendering.tier (\"${r.tier.as_str()}\") targets desktop hardware above Standard web tier")
+    }
+    tier_warning(mut out, "sunShadow", r.sun_shadow, standard.sun_shadow)
+    tier_warning(mut out, "localShadowAtlas", r.local_shadow_atlas, standard.local_shadow_atlas)
+    tier_warning(mut out, "virtualCacheMiB", r.virtual_cache_mib, standard.virtual_cache_mib)
+    tier_warning(mut out, "geometryPoolMiB", r.geometry_pool_mib, standard.geometry_pool_mib)
+    tier_warning(mut out, "texturePoolMiB", r.texture_pool_mib, standard.texture_pool_mib)
+    tier_warning(mut out, "shadowPoolMiB", r.shadow_pool_mib, standard.shadow_pool_mib)
+    tier_warning(mut out, "gpuBudgetMiB", r.gpu_budget_mib, standard.gpu_budget_mib)
+    if p.scene.entities.len() > world.DEFAULT_WORLD_ENTITIES {
+        out.push("scene has ${p.scene.entities.len()} entities (baseline web guidance is ${world.DEFAULT_WORLD_ENTITIES})")
+    }
+    if p.assets.len() > world.DEFAULT_ASSET_MAX_COUNT {
+        out.push("project has ${p.assets.len()} assets (baseline web guidance is ${world.DEFAULT_ASSET_MAX_COUNT})")
+    }
+    if largest > world.DEFAULT_ASSET_MAX_FILE_BYTES {
+        out.push("largest asset is ${largest} bytes (baseline web guidance is ${world.DEFAULT_ASSET_MAX_FILE_BYTES})")
+    }
+    if total > world.DEFAULT_ASSET_TOTAL_BYTES {
+        out.push("total source assets are ${total} bytes (baseline web guidance is ${world.DEFAULT_ASSET_TOTAL_BYTES})")
+    }
+    move out
+}
