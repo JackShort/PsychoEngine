@@ -1,0 +1,124 @@
+/// Checked game tracks use the same binary sampler for scalar, vector, and
+/// quaternion curves. The time coordinate is the absolute sequence frame.
+/// Additive rotations compose on the right. A four-channel parameter always
+/// uses ordinary vector interpolation.
+namespace world
+
+pub struct SequenceLayer {
+    weight: f64
+    track: CutsceneTrack
+}
+
+pub struct SequenceCurve {
+    track: CutsceneTrack
+    layers: Vec<SequenceLayer> = []
+}
+
+priv fn curve_mode(value: std.json.Value) -> Result<CutsceneInterp,str> {
+    let .Str { value: s } = value else { return .Err("invalid interpolation") }
+    match s {
+        "linear" => .Ok(.Linear)
+        "hold" | "step" => .Ok(.Hold)
+        "cubic" => .Ok(.Cubic)
+        _ => .Err("invalid interpolation ${s}")
+    }
+}
+
+priv fn curve_number(value: std.json.Value, dim: u8, rotation: bool) -> Result<[f64;4],str> {
+    let out = [0.0f64;4]
+    if dim == 1u8 {
+        let .Some(n) = value.as_f64() else { return .Err("expected 1 numeric component") }
+        out[0u64] = n
+    } else {
+        let .List { items } = value else { return .Err("expected ${dim} numeric components") }
+        if items.len() != dim.to_u64() { return .Err("expected ${dim} numeric components") }
+        for i in 0u64..items.len() {
+            let .Some(n) = items[i].as_f64() else { return .Err("expected ${dim} numeric components") }
+            out[i] = n
+        }
+    }
+    let norm = 0.0f64
+    for i in 0u64..dim.to_u64() {
+        let n = out[i]
+        if !(n >= -1e6 && n <= 1e6) { return .Err("value outside numeric budget") }
+        if rotation { norm += n*n }
+    }
+    if rotation && (norm <= 0.998001 || norm >= 1.002001) { return .Err("expected a unit quaternion") }
+    .Ok(out)
+}
+
+priv fn curve_keys(raw: std.json.Value, start: f64, end: f64, dim: u8, rotation: bool) -> Result<CutsceneTrack,str> {
+    let .Some(.List { items }) = raw.get_view("keys") else { return .Err("expected keys") }
+    if items.len() == 0u64 || items.len() > 262144u64 { return .Err("expected 1–262144 keys") }
+    let mode = if raw.get_view("interpolation") is .Some(m) { curve_mode(m)? } else { CutsceneInterp.Linear }
+    let keys = Vec.with_capacity<CutsceneKey>(items.len())
+    for i in 0u64..items.len() {
+        let row = items[i]
+        let .Some(at) = row.get_view("frame") else { return .Err("expected a key frame") }
+        let .Some(index) = at.as_u64() else { return .Err("expected a key frame") }
+        let frame = index.to_f64()
+        if frame < start || frame > end { return .Err("key at frame ${index} lies outside shot") }
+        if i > 0u64 && keys[i-1u64].frame >= frame {
+            return .Err("keys must be strictly ordered at frame ${index}")
+        }
+        let .Some(v) = row.get_view("value") else { return .Err("expected a key value") }
+        let value = curve_number(v,dim,rotation)?
+        let interp: Option<CutsceneInterp> = .None
+        if row.get_view("interpolation") is .Some(m) && !(m is .Null) { interp = .Some(curve_mode(m)?) }
+        let input = [0.0f64;4]
+        let output = [0.0f64;4]
+        if row.get_view("inTangent") is .Some(a) && !(a is .Null) {
+            if rotation { return .Err("rotation uses shortest-arc interpolation without tangents") }
+            input = curve_number(a,dim,false)?
+        }
+        if row.get_view("outTangent") is .Some(b) && !(b is .Null) {
+            if rotation { return .Err("rotation uses shortest-arc interpolation without tangents") }
+            output = curve_number(b,dim,false)?
+        }
+        keys.push(CutsceneKey { frame,value,interp,in_tangent:input,out_tangent:output })
+    }
+    let constant = keys[0u64].value
+    .Ok(CutsceneTrack { dim,constant,default_interp:mode,keys:move keys })
+}
+
+fn SequenceCurve.read(raw: std.json.Value, start: f64, end: f64, dim: u8, rotation: bool = false) -> Result<SequenceCurve,str> {
+    if !raw.is_object() {
+        let constant = curve_number(raw,dim,rotation)?
+        return .Ok(SequenceCurve { track: CutsceneTrack { dim,constant,default_interp:.Linear,keys:[] } })
+    }
+    let track = curve_keys(raw,start,end,dim,rotation)?
+    let layers = Vec.new<SequenceLayer>()
+    if raw.get_view("additive") is .Some(value) {
+        let .List { items } = value else { return .Err("additive must be an array") }
+        if items.len() > 64u64 { return .Err("at most 64 additive layers") }
+        for i in 0u64..items.len() {
+            let layer = items[i]
+            let .Some(w) = layer.get_view("weight") else { return .Err("missing layer weight") }
+            let weight = w.as_f64() ?? -1.0f64
+            if !(weight >= 0.0 && weight <= 1.0) { return .Err("layer weight must be 0–1") }
+            layers.push(SequenceLayer { weight,track:curve_keys(layer,start,end,dim,rotation)? })
+        }
+    }
+    .Ok(SequenceCurve { track:move track,layers:move layers })
+}
+
+@deterministic
+fn sequence_quat(v: [f64;4]) -> pe_math.DQuat {
+    pe_math.DQuat { x:v[0u64],y:v[1u64],z:v[2u64],w:v[3u64] }.normalize()
+}
+
+@deterministic
+fn SequenceCurve.value(curve: SequenceCurve, at: f64, rotation: bool = false) -> [f64;4] {
+    let v = curve.track.sample(at,rotation)
+    for layer in curve.layers.view_of() {
+        let add = layer.track.sample(at,rotation)
+        if rotation {
+            let part = cutscene_dquat_slerp(pe_math.DQuat.identity(),sequence_quat(add),layer.weight)
+            let q = sequence_quat(v).mul_quat(part).normalize()
+            v = [q.x,q.y,q.z,q.w]
+        } else {
+            for j in 0u64..4u64 { v[j] += add[j] * layer.weight }
+        }
+    }
+    v
+}

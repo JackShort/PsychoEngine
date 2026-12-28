@@ -159,3 +159,66 @@ test "runtime parameters validate in the reader and combine host and sequence tr
     assert frame.triggers_json == r#"[{"name":"door","source":"host","tick":1,"count":1},{"name":"door","source":"sequence","tick":1,"count":2,"detail":"scene"}]"#
     assert a.params.history.get_view("door") is .Some(h) && h.last.source == .Sequence && h.count == 2u32
 }
+
+priv const SEQUENCE_PARAM_TEST: str = r#"{"intro":{"version":1,"fps":[60,1],"shots":[
+  {"id":"wide","range":[0,30],"camera":"camera",
+   "params":{"glow":{"keys":[{"frame":0,"value":0},{"frame":29,"value":0.25}]},"heat":0.75}},
+  {"id":"close","range":[26,60],"dissolve":4,"tracks":{"eye":[2,2,2],"target":[0,1,0],"fov":30},
+   "params":{"glow":{"interpolation":"cubic","keys":[{"frame":26,"value":0.5},{"frame":60,"value":1}]}}}
+]}}"#
+priv const SEQUENCE_PARAM_CONTROLS: str = r#"{"heat":{"type":"number","default":0,"min":0,"max":1},
+  "glow":{"type":"number","default":0,"min":0,"max":1}}"#
+
+test "cutscene owns only tracked parameters and leaves all outgoing shot values on skip" {
+    let doc = declared_params(SEQUENCE_PARAM_CONTROLS,"{}",SEQUENCE_PARAM_TEST)
+    for skipped in [false,true] {
+        let .Ok(a) = Arcade.from_project(doc.project) else { assert false; return }
+        assert a.runtime.sequences.command(r#"{"play":"intro","skip":true}"#,1u32) is .Ok(_)
+        let events = Vec.new<SimEvent>()
+        let receipts = Vec.new<Receipt>()
+        for tick in 2u32..63u32 {
+            if skipped && tick == 21u32 { assert a.runtime.sequences.command(r#"{"skip":true}"#,20u32) is .Ok(_) }
+            assert a.step_pre_scripts_compiled(tick,0u8,[],mut events,mut receipts) is .Ok(_)
+            if tick == 12u32 {
+                let msg = r#"{"glow":0.9,"heat":0.1}"#
+                assert a.script_param_changes(msg,tick) is .Ok(_)
+                assert a.params.get("glow") == .Some(.Number {v: 0.25f32*10.0f32/29.0f32})
+                assert a.params.get("heat") == .Some(.Number {v: 0.75f32})
+            }
+            if tick == 32u32 && !skipped {
+                assert a.script_param_changes(r#"{"glow":0.9,"heat":0.1}"#,tick) is .Ok(_)
+                assert a.params.get("heat") == .Some(.Number {v:0.1f32})
+                assert a.params.writes.get_view("glow") is .Some(g) && g.source == .Sequence
+            }
+            if a.runtime.sequences.playing_id is .None {
+                assert tick == (if skipped {21u32} else {62u32})
+                assert a.params.get("glow") == .Some(.Number {v:1.0f32})
+                if skipped { assert a.params.get("heat") == .Some(.Number {v:0.75f32}) }
+                assert a.script_param_changes(r#"{"glow":0.9}"#,tick) is .Ok(_)
+                assert a.params.get("glow") == .Some(.Number {v:0.9f32})
+                break
+            }
+        }
+        assert a.runtime.sequences.playing_id is .None
+    }
+}
+
+test "cutscene curves check writers, limits, dimensions and additive vector interpolation" {
+    for raw in [
+        SEQUENCE_PARAM_TEST.replace(r#""heat":0.75"#,r#""heat":[1,1]"#),
+        SEQUENCE_PARAM_TEST.replace(r#""heat":0.75"#,r#""none":0.75"#),
+        SEQUENCE_PARAM_TEST.replace(r#""heat":0.75"#,r#""heat":2"#),
+        SEQUENCE_PARAM_TEST.replace(r#""frame":29"#,r#""frame":31"#),
+        SEQUENCE_PARAM_TEST.replace(r#""frame":29"#,r#""frame":0"#)
+    ] {
+        let doc = declared_params(SEQUENCE_PARAM_CONTROLS,"{}",raw)
+        assert Arcade.from_project(doc.project) is .Err(_)
+    }
+    let bad = declared_params(SEQUENCE_PARAM_CONTROLS.replace(r#""heat":{"#,r#""heat":{"writers":["host"],"#),"{}",SEQUENCE_PARAM_TEST)
+    assert Arcade.from_project(bad.project) is .Err(why) && why.contains("sequence writer")
+    let .Ok(raw) = json_parse(r#"{"keys":[{"frame":0,"value":[1,2,3,4]},{"frame":2,"value":[3,4,5,6]}],
+        "additive":[{"weight":0.25,"keys":[{"frame":0,"value":[2,2,2,2]}]}]}"#) else { assert false; return }
+    let .Ok(curve) = SequenceCurve.read(raw,0.0,2.0,4u8) else { assert false; return }
+    assert curve.value(1.0) == [2.5f64,3.5f64,4.5f64,5.5f64]
+    assert SequenceCurve.read(raw,0.0,2.0,4u8,true) is .Err(_)
+}

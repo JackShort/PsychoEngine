@@ -1,0 +1,103 @@
+/// Shot writes are part of the staged tick. Sample every shot crossed by
+/// the interval, including the outgoing shot's last frame. A later shot
+/// only replaces the channels it authors.
+namespace world
+
+fn sequence_parameters(shot: std.json.Value, start: f64, end: f64) -> Result<pe_codec.SortedMap<SequenceCurve>,str> {
+    let tracks = pe_codec.SortedMap.new<SequenceCurve>()
+    let .Some(row) = shot.get_view("params") else { return .Ok(move tracks) }
+    let .Object { keys,values } = row else { return .Err("shot params must be an object") }
+    if keys.len() > GPU_PARAM_SLOTS { return .Err("at most 64 declared runtime parameters") }
+    for i in 0u64..keys.len() {
+        let raw = values[i]
+        let dim = if raw is .List { items:b } { b.len() } else { 1u64 }
+        if raw.get_view("keys") is .Some(.List { items }) && items.len() > 0u64 &&
+            items[0u64].get_view("value") is .Some(.List { items: a }) { dim = a.len() }
+        if dim == 0u64 || dim > 4u64 { return .Err("invalid parameter track ${keys[i]}") }
+        let track = match SequenceCurve.read(raw,start,end,dim.to_u8()) {
+            .Ok(t) => move t
+            .Err(why) => return .Err("param ${keys[i]}: ${why}")
+        }
+        let _ = tracks.insert(keys[i].clone(),move track)
+    }
+    .Ok(move tracks)
+}
+
+/// Convert through f32 before applying the typed bounds, as the game
+/// applies a sampled GPU vector. Avoid encoding and reparsing JSON here.
+fn ParamSpec.sampled(spec: ParamSpec, name: str, v: [f64;4]) -> Result<ParamValue,str> {
+    if spec.kind == .Bool { return .Ok(.Bool { v: v[0u64] >= 0.5f64 }) }
+    let color = spec.kind == .Color
+    let lo = spec.min ?? if color { 0.0f32 } else { -1e7f32 }
+    let hi = spec.max ?? if color { 64.0f32 } else { 1e7f32 }
+    let a = [0.0f32;4]
+    for j in 0u64..spec.kind.dim().to_u64() {
+        a[j] = parameter_component(name,v[j].to_f32().to_f64(),lo,hi)?
+    }
+    match spec.kind {
+        .Bool => .Ok(.Bool { v: a[0u64] >= 0.5f32 })
+        .Number => .Ok(.Number { v:a[0u64] })
+        .Vec2 => .Ok(.Vec2 { v:[a[0u64],a[1u64]] })
+        .Vec3 | .Color => .Ok(.Vec3 { v:[a[0u64],a[1u64],a[2u64]] })
+        .Vec4 => .Ok(.Vec4 { v:a })
+    }
+}
+
+fn SequenceShotSpec.check_parameters(shot: SequenceShotSpec, store: ParamStore) -> Result<(),str> {
+    let tracks = shot.param_tracks
+    if tracks.is_empty() { return .Ok(()) }
+    let at = Vec.new<f64>()
+    for j in 0u64..33u64 {
+        at.push(shot.from_frame+(shot.to_frame-shot.from_frame)*j.to_f64()/32.0f64)
+    }
+    for i in 0u64..tracks.len() {
+        let name = tracks.keys_view()[i]
+        let .Some(spec) = store.specs.get_view(name) else { return .Err("unknown runtime parameter ${name}") }
+        if !spec.allows(.Sequence) { return .Err("sequence writer not allowed for parameter ${name}") }
+        let curve = tracks.val(i)
+        if curve.track.dim != spec.kind.dim() { return .Err("shot ${shot.id} param ${name}: expected ${spec.kind.dim()} numeric components") }
+        let count = std.num.min<u64>(4096u64,curve.track.keys.len())
+        for k in 0u64..count { at.push(curve.track.keys[k].frame) }
+    }
+    for i in 0u64..tracks.len() {
+        let name = tracks.keys_view()[i]
+        let .Some(spec) = store.specs.get_view(name) else { continue }
+        let curve = tracks.val(i)
+        for frame in at.view_of() {
+            if spec.sampled(name,curve.value(frame)) is .Err(why) {
+                return .Err("shot ${shot.id}, frame ${frame}: ${why}")
+            }
+            if curve.track.keys.is_empty() { break }
+        }
+    }
+    .Ok(())
+}
+
+fn SequenceSpec.write_parameters(sequence: SequenceSpec, after: f64, to: f64, ends: bool,
+    tick: u32, mut store: ParamStore) {
+    if !sequence.has_params { return }
+    let .Some(first) = sequence.shot_at(after) else { return }
+    let .Some(last) = sequence.shot_at(to) else { return }
+    for j in first..(last+1u64) {
+        let sh = sequence.shots[j]
+        let frame = if j < last || ends { sh.to_frame } else { pe_math.f64_max(sh.from_frame,pe_math.f64_min(to,sh.to_frame)) }
+        for i in 0u64..sh.param_tracks.len() {
+            let name = sh.param_tracks.keys_view()[i]
+            let .Some(spec) = store.specs.get_view(name) else { continue }
+            let curve = sh.param_tracks.val(i)
+            if spec.sampled(name,curve.value(frame)) is .Ok(value) {
+                let _ = store.values.insert(name.clone(),value)
+                let _ = store.writes.insert(name.clone(),ParamWrite { tick,source:.Sequence })
+            }
+        }
+    }
+}
+
+fn Arcade.script_param_changes(mut a: Arcade, text: str, tick: u32) -> Result<(),str> {
+    let rt = a.runtime.sequences
+    if rt.playing_id is .Some(id) && rt.sequences.get_view(id) is .Some(seq) && seq.has_params &&
+        seq.shot_at(seq.frame(rt.elapsed_ticks,rt.rate)) is .Some(j) {
+        return a.params.script_params(text,tick,seq.shots[j].param_tracks.keys_view())
+    }
+    a.params.script_params(text,tick)
+}

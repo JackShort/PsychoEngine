@@ -465,7 +465,7 @@ priv fn parse_cutscene_track(v: std.json.Value) -> Option<CutsceneTrack> {
 }
 
 @deterministic
-priv fn cutscene_dquat_slerp(a0: pe_math.DQuat, b0: pe_math.DQuat, t: f64) -> pe_math.DQuat {
+fn cutscene_dquat_slerp(a0: pe_math.DQuat, b0: pe_math.DQuat, t: f64) -> pe_math.DQuat {
     let a = a0.normalize()
     let b = b0.normalize()
     let dot = a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w
@@ -496,7 +496,7 @@ priv fn cutscene_dquat_slerp(a0: pe_math.DQuat, b0: pe_math.DQuat, t: f64) -> pe
 }
 
 @deterministic
-priv fn CutsceneTrack.sample(tr: CutsceneTrack, frame: f64, is_rotation: bool) -> [f64; 4] {
+fn CutsceneTrack.sample(tr: CutsceneTrack, frame: f64, is_rotation: bool) -> [f64; 4] {
     if tr.keys.is_empty() { return tr.constant }
     let n = tr.keys.len()
     let lo = 0u64
@@ -874,6 +874,7 @@ pub struct SequenceShotSpec {
     pub lights: Vec<SequenceLightCue>
     pub staged: Vec<(str, StagedPose)>
     pub actor_poses: Vec<SeqActorPoseSpec>
+    pub param_tracks: pe_codec.SortedMap<SequenceCurve>
 }
 
 pub struct SequenceSpec {
@@ -889,6 +890,7 @@ pub struct SequenceSpec {
     pub subtitles: Vec<pe_codec.Subtitle> = []
     pub markers: Vec<SequenceMarker> = []
     pub triggers: Vec<SequenceTrigger> = []
+    pub has_params: bool = false
 }
 
 fn SequenceSpec.frame(spec: SequenceSpec, elapsed: u32, speed: f64) -> f64 {
@@ -973,6 +975,7 @@ priv fn clone_shot_spec(s: SequenceShotSpec) -> SequenceShotSpec {
         follow_offset: s.follow_offset
         look_at: match s.look_at { .Some(x) => .Some(x.clone()), .None => .None }
         look_offset: s.look_offset
+        param_tracks: s.param_tracks.clone_map()
         steady: s.steady, lights: move lights, staged: move staged, actor_poses: move actor_poses
     }
 }
@@ -990,7 +993,7 @@ pub fn CutsceneRuntime.clone_cutscene(c: CutsceneRuntime, lend: bool = false) ->
                 id: sp.id.clone(), fps_num: sp.fps_num, fps_den: sp.fps_den
                 duration_ticks: sp.duration_ticks, end_frame: sp.end_frame
                 skippable: sp.skippable, skip_control: sp.skip_control.clone()
-                shots: move shots, events: move evs, subtitles: sp.subtitles.clone(), markers: sp.markers.clone(), triggers: sp.triggers.clone()
+                shots: move shots, events: move evs, subtitles: sp.subtitles.clone(), markers: sp.markers.clone(), triggers: sp.triggers.clone(), has_params: sp.has_params
             })
         }
     }
@@ -1168,6 +1171,7 @@ fn CutsceneRuntime.load(json_text: str) -> Result<CutsceneRuntime, str> {
         let skippable = if sv.get_view("skippable") is .Some(.Bool { value }) { value } else { false }
         let skip_control = if sv.get_view("skipControl") is .Some(sc) { sc.as_str() ?? "skip" } else { "skip" }
         let shots = Vec.new<SequenceShotSpec>()
+        let has_params = false
         let max_shot_to: u32 = 0u32
         let max_shot_frame: f64 = 0.0f64
         if sv.get_view("shots") is .Some(.List { items }) {
@@ -1240,7 +1244,10 @@ fn CutsceneRuntime.load(json_text: str) -> Result<CutsceneRuntime, str> {
                     }
                 }
                 let overlap = if sh.get_view("dissolve") is .Some(d) { d.as_f64() ?? 0.0f64 } else { 0.0f64 }
+                let param_tracks = sequence_parameters(sh,from_f,to_f)?
+                if !param_tracks.is_empty() { has_params = true }
                 shots.push(SequenceShotSpec {
+                    param_tracks: move param_tracks
                     id: move sid, from_tick: from_t, to_tick: to_t
                     from_frame: from_f, to_frame: to_f, cut_frame: from_f + overlap * 0.5f64
                     eye, target, fov, roll, up
@@ -1277,7 +1284,7 @@ fn CutsceneRuntime.load(json_text: str) -> Result<CutsceneRuntime, str> {
         let _ = rt.sequences.insert(keys[i].clone(), SequenceSpec {
             id: keys[i].clone(), fps_num, fps_den, duration_ticks: dur, end_frame
             skippable, skip_control: move skip_control
-            shots: move shots, events: move evs, subtitles: move subtitles, markers: move markers, triggers: move triggers
+            shots: move shots, events: move evs, subtitles: move subtitles, markers: move markers, triggers: move triggers, has_params
         })
     }
     .Ok(move rt)
@@ -1416,6 +1423,9 @@ fn CutsceneRuntime.advance_noted(
         sequence_note(mut rt.tick_events,mut events,tick,seq_id,"skip",pe_math.f64_min(frame,to))
     }
     let after = if dt_ticks == 0u32 { -1.0f64 } else { spec_v.frame(dt_ticks-1u32,rt.rate) }
+    if commit && !rt.paused && spec_v.has_params {
+        spec_v.write_parameters(after,to,ends,tick,mut params)
+    }
     if commit && !spec_v.triggers.is_empty() && !rt.paused {
         spec_v.fire_between(tick,after,frame,to,skip_now,mut params,mut events)?
     }
