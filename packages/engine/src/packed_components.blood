@@ -1,0 +1,96 @@
+/// Rust serializes the parsed Driver and Body records into world.json.
+/// Fill in their defaults at export, preserving authored values and leaving
+/// the source document unchanged. Copy large shapes straight from the input.
+namespace engine
+
+struct ControlDefaults {
+    driver: pe_codec.SortedMap<str>
+    body: pe_codec.SortedMap<str>
+}
+
+priv fn default_fields(text: str) -> pe_codec.SortedMap<str> fails { std.json.Bad } {
+    let out = pe_codec.SortedMap.new<str>()
+    let it = std.json.Cursor.new(text)
+    while it.next_field()? is .Some(field) {
+        let _ = out.insert(world.member_name(field)?,std.text.from_utf8_lossy(field.value.raw()?))
+    }
+    move out
+}
+
+priv fn pack_field(mut out: JsonOut, key: str, mut first: bool) {
+    if !first { out.push_byte(44u8) }
+    first = false
+    out.push_str(key)
+    out.push_byte(58u8)
+}
+
+priv fn pack_with_defaults(mut out: JsonOut, value: std.json.Cursor, defaults: pe_codec.SortedMap<str>) fails { std.json.Bad } {
+    let c = value
+    let first = true
+    let present = 0u64
+    out.push_byte(123u8)
+    while c.next_field()? is .Some(field) {
+        let key = world.member_name(field)?
+        if defaults.index_of(key) is .Some(i) { present = present | (1u64 << i) }
+        pack_field(mut out,key,mut first)
+        out.push_validated(field.value.raw()?)
+    }
+    for i in 0u64..defaults.len() {
+        if (present & (1u64 << i)) != 0u64 { continue }
+        pack_field(mut out,defaults.keys_view()[i],mut first)
+        out.push_raw(defaults.val(i))
+    }
+    out.push_byte(125u8)
+}
+
+priv fn pack_controls(mut out: JsonOut, value: std.json.Cursor, defaults: ControlDefaults) fails { std.json.Bad } {
+    let c = value
+    let first = true
+    out.push_byte(123u8)
+    while c.next_field()? is .Some(field) {
+        let key = world.member_name(field)?
+        pack_field(mut out,key,mut first)
+        if key == "Driver" && field.value.kind()? is .Object {
+            pack_with_defaults(mut out,field.value,defaults.driver)?
+        } else if key == "Body" && field.value.kind()? is .Object {
+            pack_with_defaults(mut out,field.value,defaults.body)?
+        } else {
+            out.push_validated(field.value.raw()?)
+        }
+    }
+    out.push_byte(125u8)
+}
+
+fn EntityDoc.has_player_defaults(e: EntityDoc) -> bool {
+    e.components.contains("Driver") || e.components.contains("Body")
+}
+
+fn packed_entities(mut out: JsonOut, value: std.json.Cursor, scene: SceneDoc) fails { std.json.Bad } {
+    let defaults = ControlDefaults {
+        driver:default_fields(r#"{"data":null,"hidden":false,"receive":null}"#)?
+        body:default_fields(world.Body.default_json())?
+    }
+    let rows = value
+    let index = 0u64
+    out.push_byte(91u8)
+    while rows.next_elem()? is .Some(item) {
+        if index > 0u64 { out.push_byte(44u8) }
+        if index < scene.entities.len() && !scene.entities[index].has_player_defaults() {
+            out.push_validated(item.raw()?)
+        } else {
+            let entity = item
+            let first = true
+            out.push_byte(123u8)
+            while entity.next_field()? is .Some(field) {
+                let key = world.member_name(field)?
+                pack_field(mut out,key,mut first)
+                if key == "components" && field.value.kind()? is .Object {
+                    pack_controls(mut out,field.value,defaults)?
+                } else { out.push_validated(field.value.raw()?) }
+            }
+            out.push_byte(125u8)
+        }
+        index += 1u64
+    }
+    out.push_byte(93u8)
+}

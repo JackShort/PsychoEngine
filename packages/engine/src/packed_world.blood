@@ -101,7 +101,11 @@ priv fn packed_settings(a: AssetRecord, roles: pe_codec.SortedMap<bool>) -> std.
 /// Preserve the original entity span. In a detailed collision scene, parsing
 /// every number into a second DOM just to remove a recipe can exceed memory.
 priv fn packed_scene(p: Project, raw: str) -> str fails { std.json.Bad } {
-    if p.scene.prefabs.is_empty() && p.scene.instances.is_empty() && p.scene.recipes.is_empty() { return raw.clone() }
+    let controls = false
+    for row in p.scene.entities.view_of() {
+        if row.has_player_defaults() { controls = true; break }
+    }
+    if !controls && p.scene.prefabs.is_empty() && p.scene.instances.is_empty() && p.scene.recipes.is_empty() { return raw.clone() }
     let names = stamped_prefabs(object_value(p.game.levels_json))
     let cur = std.json.Cursor.new(raw)
     let out = JsonOut.with_capacity(raw.len())
@@ -114,7 +118,9 @@ priv fn packed_scene(p: Project, raw: str) -> str fails { std.json.Bad } {
         first = false
         out.push_str(name)
         out.push_byte(58u8)
-        out.push_raw(std.text.from_utf8_lossy(field.value.raw()?))
+        if controls && name == "entities" && field.value.kind()? is .Array {
+            packed_entities(mut out,field.value,p.scene)?
+        } else { out.push_validated(field.value.raw()?) }
     }
     if !names.is_empty() {
         let kept = pe_codec.SortedMap.new<str>()
@@ -214,4 +220,34 @@ test "asset users match visual parts, template nodes and collision records witho
     assert uses.of_id("decoy").is_empty()
     assert uses.of_id("smoke") == ["hall"]
     assert check_distribution_rights(p) is .Err(f) && f.message.contains("previous tile")
+}
+
+test "packed world spells out default body and driver fields without changing authored data" {
+    let p = Project.blank("roster","Roster")
+    let scene = r#"{"schema":1,"scene":"main","entities":[
+        {"id":"house","name":"House","tags":[],"components":{"Transform":{"translation":[1,1,2]}}},
+        {"id":"unit","name":"Unit","tags":[],"components":{"Transform":{"translation":[1,0,0]},
+          "Driver":{"data":{"custom":1}},"Body":{"mask":0,"gravityScale":0,"velocity":[1,0,0],"shape":{"type":"sphere","radius":0.1}}}},
+        {"id":"pool","name":"Pool","tags":[],"components":{"Driver":{"hidden":true,"receive":false,"pool":"creatures"}}}
+    ]}"#
+    assert p.put_record("scenes/main.scene.json",.Some(scene.clone())) is .Ok(_)
+    let original = p.record("scenes/main.scene.json") ?? ""
+    let .Ok(doc) = p.packed_json() else { assert false; return }
+    let .Ok(json) = parse_json_obj(doc) else { assert false; return }
+    let .List { items } = value_below(json,["scene","entities"]) else { assert false; return }
+    assert items.len() == 3u64
+    let tree = value_below(items[0u64],["components"])
+    assert tree.get_view("Driver") is .None && tree.get_view("Body") is .None
+    let agent = value_below(items[1u64],["components","Driver"])
+    assert same_json(agent,object_value(r#"{"data":{"custom":1},"hidden":false,"receive":null}"#))
+    let body = value_below(items[1u64],["components","Body"])
+    assert body.get_view("mass") is .Some(m) && m.as_f64() == .Some(1.0f64)
+    assert body.get_view("canSleep") is .Some(.Bool {value:true})
+    assert body.get_view("mask") is .Some(mask) && mask.as_u64() == .Some(0u64)
+    assert body.get_view("gravityScale") is .Some(scale) && scale.as_f64() == .Some(0.0f64)
+    assert body.get_view("velocity") is .Some(vel) && vel.encode() == "[1,0,0]"
+    assert value_below(body,["shape","radius"]).as_f64() == .Some(0.1f64)
+    let pool = value_below(items[2u64],["components","Driver"])
+    assert same_json(pool,object_value(r#"{"data":null,"hidden":true,"receive":false,"pool":"creatures"}"#))
+    assert p.record("scenes/main.scene.json") == .Some(original)
 }
