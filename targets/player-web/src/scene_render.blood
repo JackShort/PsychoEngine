@@ -1694,7 +1694,6 @@ pub fn WebScenePainter.draw_frame(
     let display = [sp.surface_width, sp.surface_height]
     let shading_root: Option<std.json.Value> = .None
     let shading_ov = pe_render.ShadingOverrides {}
-    let shading_indirect: Option<bool> = .None
     let live_cfg = WebLiveViewConfig.inactive()
     let held_poses = Vec.new<WebHeldPose>()
     sp.last_shading_json = "{}"
@@ -1873,9 +1872,6 @@ pub fn WebScenePainter.draw_frame(
                 sp.last_shading_json = std.json.Value.encode(sv)
                 shading_root = .Some(sv.to_owned())
                 shading_ov = pe_render.ShadingOverrides.from_json(sv)?
-                if sv.get_view("indirect") is .Some(iv) {
-                    if iv.as_bool() is .Some(b) { shading_indirect = .Some(b) }
-                }
             }
             if root.get_view("liveView") is .Some(lv) {
                 live_cfg = parse_live_view_config(lv.to_owned())
@@ -1928,7 +1924,10 @@ pub fn WebScenePainter.draw_frame(
     }
     let base_eye = pe_math.Vec3.from_array(base_lens.eye)
     let base_target = pe_math.Vec3.from_array(base_lens.target)
-    let base_sec = game.run.state.tick.to_f32() / 60.0f32
+    // Renderer.draw has its own clock. A caller may advance the game while
+    // holding the weather, shadows and effects still. The live frame clock
+    // supplies seconds explicitly, including interpolated presentation time.
+    let camera_seconds = sec_ovr ?? 0.0f32
 
     // 1b. Update streamed cell `ModelWants` and `FarField` ground/stand-ins before `ModelPages` & `Painter`.
     sp.prepare_streamed_cells(game, eye_ovr ?? base_eye, alpha)?
@@ -1996,10 +1995,7 @@ pub fn WebScenePainter.draw_frame(
         rsl[0u64].picture.distant_caster_lod = shading_ov.distant_caster_lod
         rsl[0u64].picture.extended_light_grid = shading_ov.extended_light_grid
         rsl[0u64].picture.light_clusters = shading_ov.light_clusters
-        rsl[0u64].picture.bounce = match shading_indirect {
-            .Some(b) => if b { 0u32 } else { 3u32 }
-            .None => gi_ovr ?? 0u32
-        }
+        rsl[0u64].picture.bounce = gi_ovr ?? 0u32
         sp.custom_weather_active = has_weather_ovr
         sp.last_cluster_error_scale = if offline { 1.0f32 } else { cluster_error_scale }
         rsl[0u64].painter.diag_set_audit(audit_ovr)
@@ -2015,7 +2011,7 @@ pub fn WebScenePainter.draw_frame(
         rsl[0u64].picture.lens.film = film_camera
         if film_path is .Some(path) && rsl[0u64].simulates() {
             if film_advance {
-                rsl[0u64].picture.lens.seconds = sec_ovr ?? base_sec
+                rsl[0u64].picture.lens.seconds = camera_seconds
                 rsl[0u64].picture.now.weather.x = weather.wind
                 rsl[0u64].advance_film(mut sp.keeper,game.run.state.play,path,film_keep)?
                 return .Ok(sp.keeper.dev.finish_frame())
@@ -2048,7 +2044,6 @@ pub fn WebScenePainter.draw_frame(
         && (match target_ovr { .Some(v) => v.distance(base_target) <= 1.0e-4f32, .None => true })
         && (match fov_ovr { .Some(v) => std.f32.abs(v - base_lens.fov) <= 1.0e-4f32, .None => true })
         && (match roll_ovr { .Some(v) => std.f32.abs(v - base_lens.roll) <= 1.0e-4f32, .None => true })
-        && (match sec_ovr { .Some(v) => std.f32.abs(v - base_sec) <= 1.0e-3f32, .None => true })
     )
 
     if offline || primary.active() || focus != 0.0f32 || (probe_override is .Some(_) && probe_override != base_lens.probe_target) { cam_matches_game = false }
@@ -2059,7 +2054,7 @@ pub fn WebScenePainter.draw_frame(
         let rsl = sp.running.view_of_mut()
         if can_use_stage_settle {
             rsl[0u64].ticks = game.run.state.tick
-            sp.effects.camera(mut rsl[0u64], mut sp.keeper, game.run.state.play, alpha, true)?
+            sp.effects.camera(mut rsl[0u64], mut sp.keeper, game.run.state.play, alpha, true, camera_seconds)?
             sp.running_fresh = true
         } else {
             let is_cut = cut_ovr || fresh_scene
@@ -2069,7 +2064,7 @@ pub fn WebScenePainter.draw_frame(
                 target_ovr ?? base_target,
                 fov_ovr ?? base_lens.fov,
                 roll_ovr ?? base_lens.roll,
-                sec_ovr ?? base_sec,
+                camera_seconds,
                 alpha, is_cut, clear_gi_ovr, want_jitter, true, [], display,
             )?
             sp.running_fresh = true
@@ -2098,7 +2093,7 @@ pub fn WebScenePainter.draw_frame(
     if can_use_stage_draw {
         let rsl = sp.running.view_of_mut()
         rsl[0u64].ticks = game.run.state.tick
-        sp.effects.camera(mut rsl[0u64], mut sp.keeper, game.run.state.play, alpha, false)?
+        sp.effects.camera(mut rsl[0u64], mut sp.keeper, game.run.state.play, alpha, false, camera_seconds)?
         if !rsl[0u64].painter.scene.is_empty() && !rsl[0u64].painter.scene[0u64].living.is_empty() {
             rsl[0u64].painter.diag_apply_animation_morphs(game.run.state.play.poses, cut_ovr)
         }
@@ -2111,7 +2106,7 @@ pub fn WebScenePainter.draw_frame(
             target_ovr ?? base_target,
             fov_ovr ?? base_lens.fov,
             roll_ovr ?? base_lens.roll,
-            sec_ovr ?? base_sec,
+            camera_seconds,
             alpha, is_cut, clear_gi_ovr, want_jitter, false, views.cameras.view_of(), display,
         )?
     }
@@ -3431,7 +3426,7 @@ pub fn WebScenePainter.report_json(mut sp: WebScenePainter, ui: WebUiSession, bo
     let shadow_enabled = shading_flag_bool(ov_opt, "shadows", true)
     let post_enabled = shading_flag_bool(ov_opt, "postProcess", true)
     let refl_enabled = !sp.compact && shading_flag_bool(ov_opt, "reflections", true)
-    let indirect_enabled = !sp.compact && rsl[0u64].picture.bounce < 3u32 && shading_flag_bool(ov_opt, "indirect", true)
+    let indirect_enabled = !sp.compact && rsl[0u64].picture.bounce != 3u32
     let clouds_enabled = !sp.compact && shading_flag_bool(ov_opt, "clouds", true)
     let fog_enabled = shading_flag_bool(ov_opt, "volumetricFog", true)
     let local_taps = q.local_taps()
@@ -3519,7 +3514,7 @@ pub fn WebScenePainter.report_json(mut sp: WebScenePainter, ui: WebUiSession, bo
     jw.end_object()
     jw.end_object()
 
-    jw.field_u64("scalableTargetBytes", drawn_sz[0u64].to_u64() * drawn_sz[1u64].to_u64() * 16u64)
+    jw.field_u64("scalableTargetBytes", rsl[0u64].painter.scalable_target_bytes())
 
     rsl[0u64].painter.write_probe_report(mut jw, sp.last_tick_seen, rsl[0u64].has_baked_light())
     rsl[0u64].painter.write_lamp_report(summary, mut jw)
@@ -3627,12 +3622,13 @@ pub fn WebScenePainter.report_json(mut sp: WebScenePainter, ui: WebUiSession, bo
     jw.key("distantCasterLod"); jw.begin_object(); jw.field_bool("enabled", distant_caster_lod); jw.field_str("appliesTo", "opaque conventional geometry on distant sun layers during play"); jw.end_object()
     jw.field_raw("lightClusters", light_clusters_json) catch { _ => jw.field_null("lightClusters") }
     jw.key("foliageBends"); jw.begin_object(); jw.field_u64("active", 0u64); jw.field_u64("limit", 64u64); jw.end_object()
+    let (gi_enabled, separated, gi_half, gi_bytes) = rsl[0u64].painter.screen_space_gi()
     jw.key("screenSpaceGi")
     jw.begin_object()
-    jw.field_bool("enabled", !sp.compact)
-    jw.field_bool("separatedSpecularSsr", !sp.compact)
-    jw.key("halfResolution"); jw.begin_array(); jw.u64(std.num.max<u64>(1u64, iw_u64 / 2u64)); jw.u64(std.num.max<u64>(1u64, ih_u64 / 2u64)); jw.end_array()
-    jw.field_u64("bytes", 0u64)
+    jw.field_bool("enabled", gi_enabled)
+    jw.field_bool("separatedSpecularSsr", separated)
+    jw.key("halfResolution"); jw.begin_array(); jw.u64(gi_half[0u64].to_u64()); jw.u64(gi_half[1u64].to_u64()); jw.end_array()
+    jw.field_u64("bytes", gi_bytes)
     jw.end_object()
 
     jw.key("upscaling")

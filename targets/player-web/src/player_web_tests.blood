@@ -2900,3 +2900,29 @@ test "web_scene_painter_matches_large_page_profiles_and_enforces_adapter_bounds"
     let (big, _) = make_web_pool_limits(.Standard, g.project, "{\"maxTextureArrayLayers\":2048}")
     assert pe_render.TextureRoom.of(big, .Standard).layers.to_u64() == art.MAX_LAYERS
 }
+
+test "browser camera time stays explicit and GI reports follow the live targets" {
+    let .Ok(g) = WebGameSession.open(FIRST_GAME_WORLD_JSON, []) else { assert false; return }
+    let .Ok((sp, _)) = WebScenePainter.open(
+        g, "", [], [], [], 160u32, 90u32, 160u32, 90u32, false, 0u32, 134_217_728u64, true, "{}",
+    ) else { assert false; return }
+    let ui = WebUiSession.new(160u32, 90u32)
+    assert g.advance(1u32) == .Ok(1u32)
+    assert sp.draw_frame(g, mut ui, 1.0f32, "{}") is .Ok(_)
+    assert sp.running.view_of()[0u64].picture.lens.seconds == 0.0f32
+    let first = sp.report_json(ui, false)
+    assert first.contains("\"screenSpaceGi\":{\"enabled\":true,\"separatedSpecularSsr\":true,\"halfResolution\":[80,45],\"bytes\":172800}")
+    let scalable = sp.running.view_of()[0u64].painter.scalable_target_bytes()
+    assert scalable > 160u64 * 90u64 * 16u64 && first.contains("\"scalableTargetBytes\":${scalable}")
+    // A camera time less than a millisecond from the simulation still wins.
+    assert sp.draw_frame(g, mut ui, 0.25f32, "{\"seconds\":0.017,\"debug\":1}") is .Ok(_)
+    assert sp.running.view_of()[0u64].picture.lens.seconds == 0.017f32
+    assert sp.report_json(ui, false).contains("\"screenSpaceGi\":{\"enabled\":false,\"separatedSpecularSsr\":true,\"halfResolution\":[80,45],\"bytes\":172800}")
+    assert sp.resize(128u32, 72u32, 128u32, 72u32, 1.0f32) is .Ok(_)
+    assert sp.draw_frame(g, mut ui, 1.0f32, "{\"eye\":[3,2,1],\"seconds\":1.25,\"gi\":3}") is .Ok(_)
+    assert sp.running.view_of()[0u64].picture.lens.seconds == 1.25f32
+    assert sp.report_json(ui, false).contains("\"screenSpaceGi\":{\"enabled\":false,\"separatedSpecularSsr\":true,\"halfResolution\":[64,36],\"bytes\":110592}")
+    assert sp.draw_frame(g, mut ui, 1.0f32, "{\"eye\":[3,2,1]}") is .Ok(_)
+    assert sp.running.view_of()[0u64].picture.lens.seconds == 0.0f32
+    assert sp.report_json(ui, false).contains("\"screenSpaceGi\":{\"enabled\":true,\"separatedSpecularSsr\":true,\"halfResolution\":[64,36],\"bytes\":110592}")
+}
