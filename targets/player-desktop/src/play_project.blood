@@ -1494,7 +1494,7 @@ pub struct PlaySession {
     pub phase: sound.SoundPhase
     pub mode: str
     pub paused: bool
-    pub carry: u64
+    pub carry: i64
     pub fault: str
     pub told: str
     pub next_input_id: u64
@@ -1629,7 +1629,7 @@ pub fn PlaySession.open(
         phase: .Menu
         mode: "playing"
         paused: false
-        carry: 0u64
+        carry: 0i64
         fault: ""
         told: ""
         next_input_id: 1u64
@@ -1956,6 +1956,50 @@ priv fn PlaySession.offer_tick(
     }
 }
 
+/// Mutable game operations see every tick whose controls have been accepted.
+/// Subtract even an early completion from the clock so the next pictures wait
+/// for its presentation time. Retire the old simulation before applying edits.
+fn PlaySession.settle_ticks(
+    mut s: PlaySession, worker: DesktopTickWorker, mut speaker: SoundOutput,
+) needs { pe.ffi.sdl3.Sdl3Raw } {
+    if !s.ticks.active { return }
+    if s.run.take() is .Some(run) {
+        while !s.ticks.pending.is_empty() && s.fault.is_empty() {
+            match s.ticks.take(worker, mut run, true) {
+                .Err(why) => { s.fault = why.clone(); break }
+                .Ok(false) => break
+                .Ok(true) => {}
+            }
+            if !s.compiled.is_empty() {
+                s.compiled[0u64].last_save = desktop_guest_save(run.state.play)
+                s.compiled[0u64].refresh_before_step = true
+            }
+            s.carry -= PLAY_SECOND_NS.to_i64()
+            s.hear_committed(run, mut speaker)
+        }
+        s.run = .Some(move run)
+    }
+    s.ticks.forget()
+    worker.cancel()
+}
+
+fn PlaySession.hear_committed(
+    mut s: PlaySession,
+    run: world.Run<world.VenomScriptModule, pe_stock.DesktopPluginSet>,
+    mut speaker: SoundOutput,
+) needs { pe.ffi.sdl3.Sdl3Raw } {
+    s.played_any = true
+    let news = s.log.news(run.events.view_of())
+    let scene_audio = heard_from_arcade(run.state.play)
+    scene_audio.listener_cut = run.state.play.listener_jumps(run.state.tick)
+    if s.listener_lens() is .Some(viewpoint) && (s.view_camera is .Some(_) || (run.state.play.camera.arm is .Some(_) && !run.state.play.camera.cut)) {
+        scene_audio.ear = .Some(listener_ear(viewpoint,sound_origin(run.state.play)))
+        if s.view_camera is .Some(_) { scene_audio.listener_cut = viewpoint.cut }
+    }
+    speaker.set_named(listener_cursors(run.state.play))
+    speaker.tick_world(run.state.tick, scene_audio, news.view_of(), run.state.play)
+}
+
 fn PlaySession.step_with_worker(
     mut s: PlaySession,
     passed_ns: u64,
@@ -1968,12 +2012,17 @@ fn PlaySession.step_with_worker(
     if !s.ticks.active && worker is .Some(pipe) { pipe.cancel() }
     devices.advance_rumble(passed_ns.to_f64() / 1_000_000.0f64)
     let moving = s.is_playing() && s.speed > 0.0f64
+    // The state shown by pause, save and record includes every input
+    // already accepted, even when a frame ended between two ticks.
+    if !moving && s.ticks.active && worker is .Some(pipe) {
+        s.settle_ticks(pipe, mut speaker)
+    }
     let duration = std.num.min<u64>(passed_ns, PLAY_MOST_PASSED_NS)
     let elapsed = if moving {
         let raw = duration * PLAY_TICKS_PER_SEC
         if s.speed == 1.0f64 { raw } else { std.f64.round(raw.to_f64() * s.speed).to_u64() }
     } else { 0u64 }
-    s.carry += elapsed
+    s.carry += elapsed.to_i64()
     s.ticks.here = 0u32
     s.ticks.beside = 0u32
     let first_tick: Option<u32> = .None
@@ -1992,7 +2041,7 @@ fn PlaySession.step_with_worker(
     let levels = run.state.play.runtime.levels is .Some(_)
     let room = s.ticks.most(duration.to_f64() * 0.000001f64)
     let most = if levels { std.f64.clamp(30.0f64 * s.speed, 30.0f64, 240.0f64).to_u32() } else { room }
-    let due = if moving { (s.carry / PLAY_SECOND_NS).to_u32() } else { 0u32 }
+    let due = if moving && s.carry > 0i64 { (s.carry / PLAY_SECOND_NS.to_i64()).to_u32() } else { 0u32 }
     let last = if s.mode == "replay" { std.num.min(run.state.limit, s.replay_until) } else { run.state.limit }
     let began = std.perf.now_ns()
     while played < due && s.fault.is_empty() && run.state.result is .None && run.state.tick < last {
@@ -2034,25 +2083,16 @@ fn PlaySession.step_with_worker(
                 s.ticks.measure(std.perf.now_ns() - start)
             }
         }
-        if run.state.tick > before { s.carry -= PLAY_SECOND_NS }
+        if run.state.tick > before { s.carry -= PLAY_SECOND_NS.to_i64() }
         if run.state.tick <= before { break }
         played += 1u32
-        s.played_any = true
-        let news = s.log.news(run.events.view_of())
-        let scene_audio = heard_from_arcade(run.state.play)
-        scene_audio.listener_cut = run.state.play.listener_jumps(run.state.tick)
-        if s.listener_lens() is .Some(viewpoint) && (s.view_camera is .Some(_) || (run.state.play.camera.arm is .Some(_) && !run.state.play.camera.cut)) {
-            scene_audio.ear = .Some(listener_ear(viewpoint,sound_origin(run.state.play)))
-            if s.view_camera is .Some(_) { scene_audio.listener_cut = viewpoint.cut }
-        }
-        speaker.set_named(listener_cursors(run.state.play))
-        speaker.tick_world(run.state.tick, scene_audio, news.view_of(), run.state.play)
+        s.hear_committed(run, mut speaker)
     }
     if moving {
         s.ticks.waited_ms = (std.perf.now_ns() - began).to_f64() * 0.000001f64
-        if !levels { s.carry = std.num.min(s.carry, elapsed + 3u64 * PLAY_SECOND_NS) }
+        if !levels { s.carry = std.num.min(s.carry, (elapsed + 3u64 * PLAY_SECOND_NS).to_i64()) }
         if !levels && worker is .Some(pipe) && s.fault.is_empty() && run.state.result is .None {
-            let wanted = wanted_ticks(s.carry, elapsed, room).to_u64()
+            let wanted = wanted_ticks(std.num.max(0i64, s.carry + elapsed.to_i64()).to_u64(), 0u64, room).to_u64()
             while s.ticks.pending.len() < wanted {
                 if !s.ticks.guests.is_empty() && !s.ticks.pending.is_empty() { break }
                 let begun = s.ticks.begun(run.state.tick)
@@ -2083,7 +2123,7 @@ fn PlaySession.step_with_worker(
     if s.mode=="replay" && run.state.tick>=s.replay_until {
         s.mode="paused"
         s.paused=true
-        s.carry=0u64
+        s.carry=0i64
     }
     s.run = .Some(move run)
     let correction:Option<world.LookPreview> = if locked && devices.focused && s.mode=="playing" && s.is_playing() && !s.ui.is_menu_open() {
@@ -3351,7 +3391,7 @@ needs {
     }
     if session.ui.script_rt.active {
         session.mode = "menu"
-        session.carry = 0u64
+        session.carry = 0i64
     }
     if session.stops.len() > 0u64 {
         std.sys.Stdio.eprintln("player-desktop: '${name}' cannot be played yet:\n${std.text.join(session.stops, "\n")}")
@@ -3496,7 +3536,10 @@ needs {
         mut placement, mut mode_keeper, mut instance_hold, mut script_opt, editor, tick_worker,
     )
 
-    if move tick_worker is .Some(worker) { DesktopTickWorker.close(move worker) }
+    if move tick_worker is .Some(worker) {
+        if !session.ops.is_empty() { session.settle_ticks(worker, mut speaker) }
+        DesktopTickWorker.close(move worker)
+    }
 
     // Clean or failure shutdown: flush stored ops, persist placement, dump WAV if requested, close session.
     let now_end = std.perf.now_ns()
@@ -3638,7 +3681,7 @@ needs {
             sev.push("kind", interface.j_str("sleep"))
             sev.push("owner", interface.j_str("platform"))
             session.device_trace.push(sev.finish())
-            session.carry = 0u64
+            session.carry = 0i64
             devices.stop_rumble()
             devices.let_go()
             if session.mode == "playing" || session.mode == "replay" {
@@ -3786,6 +3829,9 @@ needs {
         }
 
         // 6. Flush queued platform ops (Start/Save/Load/Menu) before ticking & UI evaluation.
+        if !session.ops.is_empty() && tick_worker is .Some(worker) {
+            session.settle_ticks(worker, mut speaker)
+        }
         flush_desktop_ops(mut session, project, mut devices, mut speaker, now, false)
         {
             let a_view_op: Option<view world.Arcade> = match session.run { .Some(r) => .Some(r.state.play), .None => .None }
@@ -3839,7 +3885,7 @@ needs {
                         devices.menu.clear()
                         session.mode = "paused"
                         session.paused = true
-                        session.carry = 0u64
+                        session.carry = 0i64
                         devices.let_go()
                         devices.stop_rumble()
                     }
@@ -3876,7 +3922,7 @@ needs {
                     devices.menu.clear()
                     session.mode = "paused"
                     session.paused = true
-                    session.carry = 0u64
+                    session.carry = 0i64
                     devices.let_go()
                     devices.stop_rumble()
                 }
@@ -3980,7 +4026,7 @@ needs {
 
         // 10. Opt-in `--live-stdin` editor poll between frames.
         if editor is .Some(ed) && ed.receive_live_request() is .Some(req) {
-            session.ticks.forget()
+            if tick_worker is .Some(worker) { session.settle_ticks(worker, mut speaker) }
             shown.measure_transfer(mut session)
             let reply = handle_live_stdin_request(req,mut session,times)
             if shown.reload_live(mut session,project,mut backend,picture_size(window.seen),cli.profile,scripted) is .Err(why) {
@@ -4168,7 +4214,7 @@ needs {
                 shown.scene.presented_views.view_of(),
                 shown.scene.presentation_sim(),
                 gfx_extra,
-                mut devices, mut speaker, mut hold, mut screen, watched_script, times, pictures, step_now,
+                mut devices, mut speaker, mut hold, mut screen, watched_script, times, pictures, step_now, tick_worker,
             )
             script_opt = .Some(move sc)
             match step_res {

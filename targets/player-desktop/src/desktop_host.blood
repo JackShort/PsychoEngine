@@ -337,7 +337,7 @@ pub fn dispatch_desktop_command(
             devices.menu.clear()
             session.mode = "paused"
             session.paused = true
-            session.carry = 0u64
+            session.carry = 0i64
             devices.let_go()
             devices.stop_rumble()
         }
@@ -345,7 +345,7 @@ pub fn dispatch_desktop_command(
         if session.mode == "paused" {
             session.mode = if session.tick()<session.replay_until { "replay" } else { "playing" }
             session.paused = false
-            session.carry = 0u64
+            session.carry = 0i64
         }
     } else if name == "windowMode" {
         let wanted = interface.j_get_str(data, "mode") ?? ""
@@ -521,7 +521,7 @@ pub fn flush_desktop_ops(
                 session.mode = if menu { "menu" } else { "playing" }
                 session.speed = 1.0f64
                 session.paused = false
-                session.carry = 0u64
+                session.carry = 0i64
                 session.fault = ""
                 session.told = ""
                 session.next_input_id = 1u64
@@ -1220,6 +1220,7 @@ pub fn step_desktop_script(
     times: FrameTimesTracker,
     pictures: u32,
     now_ns: u64,
+    tick_worker: Option<DesktopTickWorker>,
 ) -> Result<bool, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsafe, pe.ffi.sdl3.Sdl3Raw, pe.ffi.crash.CrashRaw } {
     // Release any tapped keys from the previous frame.
     let to_release = std.mem.replace(mut script.release_keys, Vec.new<str>())
@@ -1391,7 +1392,7 @@ pub fn step_desktop_script(
                 devices.menu.clear()
                 session.mode = "paused"
                 session.paused = true
-                session.carry = 0u64
+                session.carry = 0i64
                 devices.let_go()
                 devices.stop_rumble()
             }
@@ -1424,7 +1425,7 @@ pub fn step_desktop_script(
             sev.push("kind", interface.j_str("sleep"))
             sev.push("owner", interface.j_str("platform"))
             session.device_trace.push(sev.finish())
-            session.carry = 0u64
+            session.carry = 0i64
             devices.stop_rumble()
             devices.let_go()
             if session.mode == "playing" || session.mode == "replay" {
@@ -1437,22 +1438,29 @@ pub fn step_desktop_script(
             closing.request(now_ns, true)
         }
         if interface.j_get_str(step, "swap") is .Some(swap_rel) {
+            if tick_worker is .Some(worker) { session.settle_ticks(worker, mut speaker) }
             let swap_path = script.resolve_path(swap_rel)
             if session.apply_script_swap_with(swap_path,step) is .Err(why) {
                 return .Err(why)
             }
         }
         if step.get_view("rollback") is .Some(.Bool { value: true }) {
+            if tick_worker is .Some(worker) { session.settle_ticks(worker, mut speaker) }
             if session.apply_script_rollback() is .Err(why) {
                 return .Err(why)
             }
         }
         if step.get_view("redo") is .Some(.Bool { value: true }) {
+            if tick_worker is .Some(worker) { session.settle_ticks(worker, mut speaker) }
             if session.apply_script_redo() is .Err(why) {
                 return .Err(why)
             }
         }
 
+        // A script may pause and inspect the run in one instruction.
+        if !session.is_playing() && session.ticks.active && tick_worker is .Some(worker) {
+            session.settle_ticks(worker, mut speaker)
+        }
         // 6. Inspect / Record / Capture / Exit / Kill
         if interface.j_get_str(step, "inspect") is .Some(rel) {
             let path = script.resolve_path(rel)

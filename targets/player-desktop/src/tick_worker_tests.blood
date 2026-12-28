@@ -151,3 +151,33 @@ test "desktop tick stalls slow an overloaded game without accumulating picture d
         assert spent <= rest + 0.1f64 && std.f64.abs(rate - 60.0f64) < 1.5f64
     }
 }
+
+test "desktop tick edits see accepted controls and do not run an early tick twice" {
+    provide { std.sys.SystemFs, std.sys.Threads.Live, pe_script.GameDlRaw, std.Unsafe, pe.ffi.sdl3.Sdl3Raw } {
+        let root = "tests/fixtures/first-game"
+        let data = fresh_saves("tick-edits")
+        defer { let _ = try std.sys.Fs.remove_tree(data) }
+        let read = read_folder(root)
+        let devices = DeviceInput.new(controls_of(read.project), true)
+        let s = PlaySession.open(root, read, data, "edit", 0u64)
+        let speaker = silent_speaker()
+        defer { SoundOutput.close(move speaker) }
+        let worker = DesktopTickWorker.start()
+        if worker is .Some(pipe) {
+            assert s.step_with_worker(8_000_000u64, mut devices, false, mut speaker, 8_000_000u64, .Some(pipe)) == 0u32
+            assert s.ticks.begun(0u32) == 1u32
+            assert s.pause(mut devices)
+            assert s.step_with_worker(0u64, mut devices, false, mut speaker, 8_000_000u64, .Some(pipe)) == 0u32
+            s.resume_play()
+            s.settle_ticks(pipe, mut speaker)
+            assert s.tick() == 1u32 && s.carry == -520000000i64
+            assert s.ticks.pending.is_empty() && !s.ticks.active
+            assert s.step_with_worker(8_000_000u64, mut devices, false, mut speaker, 16_000_000u64, .Some(pipe)) == 0u32
+            assert s.step_with_worker(16_666_667u64, mut devices, false, mut speaker, 32_666_667u64, .Some(pipe)) == 0u32
+            assert s.step_with_worker(1_000_000u64, mut devices, false, mut speaker, 33_666_667u64, .Some(pipe)) == 1u32
+            assert s.tick() == 2u32 && s.fault.is_empty()
+        } else { assert false }
+        if move worker is .Some(pipe) { DesktopTickWorker.close(move pipe) }
+        s.close_compiled_bridge()
+    }
+}
