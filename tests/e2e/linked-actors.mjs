@@ -30,15 +30,24 @@ const inspect = (player, tick) => {
   return s
 }
 inspect(game, 0)
-// The speculative worker has no copy of the linked program. Publishing an
-// ordinary module tick here would advance the clock without running the game.
-assert.equal(worker.pe_tick_begin(game._handle), 0n)
-assert.equal(worker.pe_tick_record(game._handle, 1), 0n)
-assert.equal(worker.pe_tick_commands(game._handle, 1), -1n)
+// A discarded row must leave every actor, binding and private field alone.
+const job=worker.pe_tick_begin(game._handle)
+const packet=worker.pe_tick_record(game._handle,1)
+assert.ok(job && packet && worker.pe_tick_calculate(job,packet))
+worker.pe_tick_drop(packet)
+worker.pe_tick_close(job)
 inspect(game, 0)
 const steps = [], checkpoints = [game.digest()]
 for (let tick = 1; tick <= 6; tick++) {
-  game.advance(1)
+  // Alternate accepted checkpoints and ordinary owner ticks so that the
+  // following script can observe each change in either direction.
+  if(tick%2){
+    const job=worker.pe_tick_begin(game._handle)
+    const row=worker.pe_tick_record(game._handle,tick)
+    assert.ok(job && row && worker.pe_tick_calculate(job,row))
+    assert.equal(worker.pe_tick_publish(game._handle,row),1)
+    worker.pe_tick_close(job)
+  }else game.advance(1)
   steps.push(inspect(game, tick))
   checkpoints.push(game.digest())
 }
