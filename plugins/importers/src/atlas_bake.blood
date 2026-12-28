@@ -1,0 +1,286 @@
+/// Bake the fitted rest pose into a two-times supersampled atlas. Pad each
+/// region before spreading into unused pixels so distant mips avoid seams.
+namespace pe_importers
+
+const ATLAS_SIDE: u64 = 1024u64
+const ATLAS_PIXELS: u64 = 1048576u64
+
+struct AtlasImage {
+    color: Vec<u8>
+    response: Vec<u8>
+    alpha: bool = false
+}
+
+fn AtlasImage.new(enabled: bool) -> AtlasImage {
+    let n = if enabled { ATLAS_PIXELS * 4u64 } else { 0u64 }
+    AtlasImage { color: Vec.filled<u8>(n, 0u8), response: Vec.filled<u8>(n, 0u8) }
+}
+
+fn AtlasImage.set(mut image: AtlasImage, i: u64, color: [u8; 4], response: [u8; 4]) {
+    image.alpha = image.alpha || color[3u64] != 255u8
+    for k in 0u64..4u64 {
+        image.color[i * 4u64 + k] = color[k]
+        image.response[i * 4u64 + k] = response[k]
+    }
+}
+
+fn AtlasImage.spread(mut image: AtlasImage, i: u64, j: u64) {
+    for k in 0u64..4u64 {
+        image.color[j * 4u64 + k] = image.color[i * 4u64 + k]
+        image.response[j * 4u64 + k] = image.response[i * 4u64 + k]
+    }
+}
+
+fn AtlasImage.encode(mut image: AtlasImage) -> Vec<u8> fails { pe_plugin.PluginError } {
+    let flags = if image.alpha { art.MAT_FLAG_MODEL | art.MAT_FLAG_ALPHA } else { art.MAT_FLAG_MODEL }
+    let levels: Vec<Vec<u8>> = []
+    let n = ATLAS_SIDE
+    while n > art.EDGES[0u64].to_u64() {
+        art.downsample_rgba(mut image.color, n, true)
+        art.downsample_rgba(mut image.response, n, false)
+        n /= 2u64
+        for edge in art.EDGES {
+            if edge != n.to_u32() { continue }
+            let data = art.encode_mat1_from_rgba(0u32, edge, flags, image.color.view_of(), image.response.view_of()) catch {
+                e => fail pe_plugin.refused("invalid_data", "cannot encode atlas layer: ${e}", "{}")
+            }
+            levels.push(move data)
+        }
+    }
+    let bytes: Vec<u8> = []
+    for rev in 0u64..levels.len() {
+        for byte in levels[levels.len() - rev - 1u64] { bytes.push(byte) }
+    }
+    move bytes
+}
+
+@derive(Copy)
+struct AtlasRotation {
+    x: pe_math.Vec2
+    y: pe_math.Vec2
+}
+
+fn AtlasRotation.rotate(m: AtlasRotation, v: pe_math.Vec2) -> pe_math.Vec2 {
+    m.x.scale(v.x).add(m.y.scale(v.y))
+}
+
+priv fn atlas_frame(
+    x: pe_math.Vec3, y: pe_math.Vec3, n: pe_math.Vec3, uv: [pe_math.Vec2; 3],
+) -> Option<pe_math.Mat3> {
+    let s = uv[1u64].sub(uv[0u64])
+    let t = uv[2u64].sub(uv[0u64])
+    let det = s.x * t.y - t.x * s.y
+    if std.f32.abs(det) < 1e-20f32 || n == pe_math.Vec3.zero() { return .None }
+    let u = x.scale(t.y).sub(y.scale(s.y)).div(pe_math.Vec3.splat(det))
+    let v = y.scale(s.x).sub(x.scale(t.x)).div(pe_math.Vec3.splat(det))
+    let tangent = u.sub(n.scale(u.dot(n))).normalize_or_zero()
+    let up = n.cross(tangent).scale(-atlas_sign(n.cross(tangent).dot(v)))
+    if tangent == pe_math.Vec3.zero() || !up.is_finite() { return .None }
+    let m = pe_math.Mat3.from_cols(tangent, up, n)
+    if std.f32.abs(m.determinant()) < 1e-8f32 { .None } else { .Some(m) }
+}
+
+/// The renderer's frame follows +U and upward in the image (-V). Rebase
+/// tangent-space XY to preserve normal perturbations after chart rotation.
+fn atlas_reorient(
+    points: [pe_math.Vec3; 3], from: [pe_math.Vec2; 3], to: [pe_math.Vec2; 3],
+) -> Option<AtlasRotation> {
+    let x = points[1u64].sub(points[0u64])
+    let y = points[2u64].sub(points[0u64])
+    let n = x.cross(y).normalize_or_zero()
+    let .Some(old) = atlas_frame(x, y, n, from) else { return .None }
+    let .Some(next) = atlas_frame(x, y, n, to) else { return .None }
+    let change = next.inverse().mul_mat3(old)
+    .Some(AtlasRotation { x: change.x_axis.truncate(), y: change.y_axis.truncate() })
+}
+
+@inline
+priv fn atlas_byte(f: f32) -> u8 {
+    pe_math.f32_clamp(std.f32.round(255.0f32 * f), 0.0f32, 255.0f32).to_u8()
+}
+
+struct AtlasBaker {
+    base: AtlasImage
+    emissive: AtlasImage
+    glow: bool
+    maps: Vec<art.MaterialTile>
+    filled: Vec<bool>
+    active: Vec<u64>
+    tiny: u64 = 0u64
+    coverage: u64 = 0u64
+    fallback: u64 = 0u64
+    budget: u64 = 256_000_000u64
+}
+
+fn AtlasBaker.new(mf: art.ModelFile, enabled: bool) -> AtlasBaker fails { pe_plugin.PluginError } {
+    let glow = false
+    let maps: Vec<art.MaterialTile> = []
+    if enabled {
+        maps = measure_maps(mf, ATLAS_EDGE.to_u32())?
+        for piece in mf.model.pieces {
+            if piece.material.emissive_map is .Some(_) { glow = true }
+            for layer in [piece.material.texture, piece.material.emissive_map] {
+                if layer is .Some(id) && id.to_u64() >= maps.len() {
+                    fail pe_plugin.refused("invalid_request", "missing model texture layer", "{}")
+                }
+            }
+        }
+    }
+    AtlasBaker {
+        base: AtlasImage.new(enabled), emissive: AtlasImage.new(glow), glow, maps: move maps,
+        filled: Vec.filled<bool>(if enabled { ATLAS_PIXELS } else { 0u64 }, false), active: [],
+    }
+}
+
+fn AtlasBaker.sample(mut b: AtlasBaker, i: u64, finish: art.Finish, uv: pe_math.Vec2, rotation: Option<AtlasRotation>) {
+    let filter = MapFilter.new(ATLAS_EDGE, uv.x, uv.y)
+    let color = [255u8; 4]
+    let response = [128u8, 128u8, 255u8, 255u8]
+    if finish.texture is .Some(index) {
+        color = filter.texel(b.maps[index.to_u64()].color.view_of())
+        response = filter.texel(b.maps[index.to_u64()].response.view_of())
+    }
+    for k in 0u64..3u64 { color[k] = atlas_byte((color[k].to_f32() / 255.0f32) * std.f32.sqrt(finish.color[k])) }
+    response[2u64] = atlas_byte((response[2u64].to_f32() / 255.0f32) * finish.roughness)
+    response[3u64] = atlas_byte((response[3u64].to_f32() / 255.0f32) * finish.metallic)
+    if rotation is .Some(change) {
+        let old = pe_math.Vec2.new(response[0u64].to_f32(), response[1u64].to_f32())
+            .sub(pe_math.Vec2.splat(128.0f32)).div(pe_math.Vec2.splat(127.0f32)).max(pe_math.Vec2.splat(-1.0f32))
+        let delta = change.rotate(old)
+        let r = art.vec3_normalize_or(delta.extend(std.f32.sqrt(pe_math.f32_max(1.0f32 - old.length_squared(), 0.035f32))), pe_math.Vec3.unit_z())
+        response[0u64] = std.f32.round(r.x * 127.0f32 + 128.0f32).to_u8()
+        response[1u64] = std.f32.round(r.y * 127.0f32 + 128.0f32).to_u8()
+    } else {
+        response[0u64] = 128u8
+        response[1u64] = 128u8
+    }
+    b.base.set(i, color, response)
+    if b.glow {
+        let emissive = [255u8; 4]
+        if finish.emissive_map is .Some(slot) { emissive = filter.texel(b.maps[slot.to_u64()].color.view_of()) }
+        emissive[3u64] = 255u8
+        b.emissive.set(i, emissive, [128u8, 128u8, 255u8, 0u8])
+    }
+    b.active.push(i)
+    b.filled[i] = true
+}
+
+fn AtlasBaker.face(
+    mut baker: AtlasBaker, finish: art.Finish, points: [pe_math.Vec3; 3],
+    from: [pe_math.Vec2; 3], to: [pe_math.Vec2; 3],
+) fails { pe_plugin.PluginError } {
+    let a = to[0u64].scale(2.0f32)
+    let b = to[1u64].scale(2.0f32)
+    let c = to[2u64].scale(2.0f32)
+    let lo = a.min(b).min(c).sub(pe_math.Vec2.splat(0.5f32)).max(pe_math.Vec2.zero())
+    let hi = a.max(b).max(c).add(pe_math.Vec2.splat(0.5f32)).min(pe_math.Vec2.splat(1024.0f32))
+    let min_x = std.f32.ceil(lo.x).to_u64()
+    let min_y = std.f32.ceil(lo.y).to_u64()
+    let max_x = std.f32.floor(hi.x).to_u64()
+    let max_y = std.f32.floor(hi.y).to_u64()
+    if max_x > min_x && max_y > min_y {
+        let cost = (max_x - min_x) * (max_y - min_y)
+        if cost > baker.budget {
+            fail pe_plugin.refused("invalid_request", "UV bake work exceeds capacity. Reduce thin triangles with a topology repair or lower triangle budget", "{}")
+        }
+        baker.budget -= cost
+    }
+    let ab = b.sub(a)
+    let ac = c.sub(a)
+    let det = ab.x * ac.y - ab.y * ac.x
+    if std.f32.abs(det) < 1e-10f32 { return }
+    let rotation = atlas_reorient(points, from, to)
+    if rotation is .None && finish.texture is .Some(_) { baker.fallback += 1u64 }
+    for y in min_y..max_y {
+        for x in min_x..max_x {
+            let i = y * ATLAS_SIDE + x
+            if baker.filled[i] { continue }
+            let p = pe_math.Vec2.new(x.to_f32() + 0.5f32, y.to_f32() + 0.5f32).sub(a)
+            let u = (p.x * ac.y - p.y * ac.x) / det
+            let v = (ab.x * p.y - ab.y * p.x) / det
+            if u < -1e-6f32 || v < -1e-6f32 || u + v > 1.000001f32 { continue }
+            let uv = from[0u64].scale(1.0f32 - u - v).add(from[1u64].scale(u)).add(from[2u64].scale(v))
+            baker.sample(i, finish, uv, rotation)
+        }
+    }
+}
+
+fn AtlasBaker.dilate(mut b: AtlasBaker, x0: u64, y0: u64, x1: u64, y1: u64) {
+    let at = 0u64
+    while at < b.active.len() {
+        let i = b.active[at]
+        at += 1u64
+        let x = i % ATLAS_SIDE
+        let y = i / ATLAS_SIDE
+        for j in [
+            if x > x0 { i - 1u64 } else { i },
+            if x + 1u64 < x1 { i + 1u64 } else { i },
+            if y > y0 { i - ATLAS_SIDE } else { i },
+            if y + 1u64 < y1 { i + ATLAS_SIDE } else { i },
+        ] {
+            if b.filled[j] { continue }
+            b.filled[j] = true
+            b.base.spread(i, j)
+            if b.glow { b.emissive.spread(i, j) }
+            b.active.push(j)
+        }
+    }
+    b.active.clear()
+}
+
+fn AtlasBaker.close(mut b: AtlasBaker, rect: AtlasRect, finish: art.Finish, centroid: pe_math.Vec2, uv: pe_math.Vec2) {
+    b.coverage += b.active.len()
+    if b.active.is_empty() {
+        let q = centroid.scale(2.0f32)
+        b.sample(std.f32.floor(q.y).to_u64() * ATLAS_SIDE + std.f32.floor(q.x).to_u64(), finish, uv,
+            .Some(AtlasRotation { x: pe_math.Vec2.unit_x(), y: pe_math.Vec2.unit_y() }))
+        b.tiny += 1u64
+    }
+    b.dilate(rect.x * 2u64, rect.y * 2u64, (rect.x + rect.width) * 2u64, (rect.y + rect.height) * 2u64)
+}
+
+priv fn atlas_material(mut f: art.Finish) {
+    for k in 0u64..3u64 {
+        f.average[k] *= f.color[k]
+        f.color[k] = 1.0f32
+    }
+    f.texture = .Some(0u32)
+    if f.emissive_map is .Some(_) { f.emissive_map = .Some(1u32) }
+    f.relief_map = .None
+    f.height = 0.0f32
+    f.layer_map = .None
+    f.layer_edge = [0.0f32; 2]
+    f.stretched_map = .None
+    f.compressed_map = .None
+    f.roughness = 1.0f32
+    f.metallic = 1.0f32
+    f.repeat = 1.0f32
+}
+
+fn AtlasBaker.finish(mut b: AtlasBaker, mut mf: art.ModelFile) -> std.json.Value fails { pe_plugin.PluginError } {
+    for i in 0u64..ATLAS_PIXELS {
+        if !b.filled[i] { continue }
+        let x = i % ATLAS_SIDE
+        let y = i / ATLAS_SIDE
+        if (x > 0u64 && !b.filled[i - 1u64]) || (x + 1u64 < ATLAS_SIDE && !b.filled[i + 1u64]) ||
+           (y > 0u64 && !b.filled[i - ATLAS_SIDE]) || (y + 1u64 < ATLAS_SIDE && !b.filled[i + ATLAS_SIDE]) {
+            b.active.push(i)
+        }
+    }
+    b.dilate(0u64, 0u64, ATLAS_SIDE, ATLAS_SIDE)
+    let layers = mf.maps.len()
+    let base = b.base.encode()?
+    mf.maps = [move base]
+    if b.glow { mf.maps.push(b.emissive.encode()?) }
+    for i in 0u64..mf.model.pieces.len() { atlas_material(mut mf.model.pieces[i].material) }
+    let row = std.json.object()
+    row.push("inputLayers", j_u64(layers))
+    row.push("outputLayers", j_u64(mf.maps.len()))
+    row.push("samplesPerPixel", j_u64(4u64))
+    row.push("coveredSamples", j_u64(b.coverage))
+    row.push("subpixelCharts", j_u64(b.tiny))
+    row.push("degenerateTangentFaces", j_u64(b.fallback))
+    row.push("maps", j_list([j_str("color"), j_str("coverage"), j_str("normal"), j_str("roughness"), j_str("metallic")]))
+    row.push("emissiveMap", j_bool(b.glow))
+    row.finish()
+}

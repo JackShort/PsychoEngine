@@ -3471,6 +3471,10 @@ fn prepare_source_model(
     // 3. Procedural rigging (bakes `mf.model.correction` into vertices & clears `inherited`)
     let rigging_report: Option<std.json.Value> = match settings.get_view("rig") {
         .Some(rv) if !rv.is_null() => {
+            if rv.get_view("weightCopies") is .Some(_) &&
+                (settings.get_view("topology") is .Some(_) || settings.get_view("uv") is .Some(_)) {
+                fail pe_plugin.refused("invalid_request", "rig.weightCopies requires authored mesh topology and UVs. Omit settings.topology and settings.uv", "{}")
+            }
             let rr = mo_apply_rig(mut mf, rv)?
             inherited = std.json.Value.Null
             .Some(rr)
@@ -3534,9 +3538,15 @@ fn prepare_source_model(
         topology = .Some(topology_rebuild(mut edited, mf, request.to_owned())?)
         source_pieces = edited.pieces
     }
+    let atlas: Option<std.json.Value> = .None
+    if settings.get_view("uv") is .Some(request) {
+        if edited.rows.is_empty() { edited = SourceGeometry.capture(mf)? }
+        atlas = .Some(atlas_generate(mut edited, mut mf, request.to_owned(), plan)?)
+        source_pieces = edited.pieces
+    }
     let original_triangles = edited.original_triangles
     let original_vertices = edited.original_vertices
-    let (input_triangles, source_vertices, welded, coarse_error) = rebuild_levels(mut mf, settings, plan, [], move edited.rows, move edited.grown) catch {
+    let (input_triangles, source_vertices, welded, coarse_error) = rebuild_levels(mut mf, settings, plan, [], move edited.rows, move edited.grown, move edited.atlas_coarse) catch {
         e => fail pe_plugin.refused("invalid_request", e.message(), "{}")
     }
     level_warnings(mut warnings, mf, plan)
@@ -3555,13 +3565,19 @@ fn prepare_source_model(
     let prep = std.json.object()
     prep.push("sourceTriangles", j_u64(if original_triangles > 0u64 { original_triangles } else { input_triangles }))
     prep.push("sourceVertices", j_u64(if original_vertices > 0u64 { original_vertices } else { source_vertices }))
-    if topology is .Some(t) { prep.push("topology", t) }
     if rigging_report is .Some(rr) {
         report = imp_json_obj_set(report, "rigging", rr.clone())
         prep.push("rigging", rr)
     }
     if !authored.is_empty() { prep.push("authored", j_list(move authored)) }
     if retarget_report is .Some(rt) { prep.push("retarget", rt) }
+    if topology is .Some(t) { prep.push("topology", t) }
+    if move atlas is .Some(uv) {
+        // The captured reference images already contain the input colours.
+        // A rebaked atlas changes both the layer count and each texture.
+        if mo_json_bool(uv, "baked", false) { baseline.maps = measure_maps(verified)? }
+        prep.push("uv", atlas_report(move uv, verified)?)
+    }
     prep.push("variants", level_variants(variant_metrics(baseline, verified, true, false),
         variant_metrics(baseline, verified, false, false)))
     report = imp_json_obj_set(report, "preparation", prep.finish())

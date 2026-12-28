@@ -1,0 +1,168 @@
+namespace pe_importers
+
+priv fn atlas_fixture(
+    geometry: str, settings: str,
+) -> (art.ModelFile, str, std.json.Value) fails { pe_plugin.PluginError } {
+    let ctx = pe_plugin.AuthorCtx.new(pe_plugin.GrantSet.all(), "test")
+    let addresses: Vec<bool> = []
+    let (model, _) = inline_model(ctx, imp_json_parse(geometry), mut addresses)?
+    let inherited = std.json.Value.Null
+    let (_, digest, report, _) = prepare_model_file(mut model, imp_json_parse(settings), mut inherited, .None)?
+    (move model, move digest, input_field(report, "preparation"))
+}
+
+test "UV atlas rotates and mirrors the image frame" {
+    let points = [pe_math.Vec3.zero(), pe_math.Vec3.unit_x(), pe_math.Vec3.unit_y()]
+    let x = pe_math.Vec2.unit_x()
+    let y = pe_math.Vec2.unit_y()
+    let o = pe_math.Vec2.zero()
+    let from = [o, x, y.neg()]
+    let .Some(turn) = atlas_reorient(points, from, [o, y, x]) else { assert false; return }
+    assert turn.rotate(x) == y.neg() && turn.rotate(y) == x
+    let .Some(mirror) = atlas_reorient(points, from, [o, x.neg(), y.neg()]) else { assert false; return }
+    assert mirror.rotate(x) == x.neg() && mirror.rotate(y) == y
+    assert atlas_reorient(points, [o, o, o], from) is .None
+}
+
+test "UV atlas on a box fits the padded layout exactly and rejects unsupported options" {
+    let (_, digest, prep) = atlas_fixture(r#"{"kind":"box"}"#, r#"{"uv":{"mode":"box","padding":5}}"#)?
+    let uv = input_field(prep, "uv")
+    let fine = input_field(uv, "fine")
+    assert mo_json_u64(uv, "charts", 0u64) == 6u64
+    assert mo_json_u64(fine, "seams", 0u64) == 12u64
+    assert mo_json_u64(fine, "overlapPairs", 1u64) == 0u64
+    assert mo_json_f32(fine, "safePaddingPixels", 0.0f32) >= 5.0f32
+    assert mo_json_f32(uv, "texelsPerMetre", 0.0f32) == 158.99993896484375f32
+    assert digest == "add5cae6855ed2cb56f5c97c548d90e26d507d5ad2bdbd81c725809ed286904f"
+    for invalid in [
+        r#"{"padding":17}"#, r#"{"mode":"other"}"#, r#"{"resolution":256}"#, r#"{"maxAngle":86}"#,
+        r#"{"texelsPerMetre":0}"#, r#"{"texelsPerMeter":2,"texelsPerMetre":2}"#, r#"{"other":true}"#,
+    ] {
+        assert (try AtlasOptions.read(imp_json_parse(invalid))).is_err()
+    }
+}
+
+test "UV atlas packs a curved mesh and its coarse islands without overlaps" {
+    let (_, digest, prep) = atlas_fixture(r#"{"kind":"torus","segments":48,"tube":0.15}"#,
+        r#"{"uv":{"padding":2,"maxAngle":77},"triangles":1800,"coarseTriangles":420}"#)?
+    let uv = input_field(prep, "uv")
+    assert mo_json_u64(uv, "charts", 0u64) == 9u64
+    assert mo_json_u64(uv, "additionalCoarseCharts", 0u64) == 9u64
+    for key in ["fine", "coarse"] {
+        let row = input_field(uv, key)
+        assert mo_json_u64(row, "overlapPairs", 1u64) == 0u64
+        assert mo_json_u64(row, "degenerateUv", 1u64) == 0u64
+        assert mo_json_f32(row, "safePaddingPixels", 0.0f32) >= 1.9f32
+    }
+    assert digest == "9b6bf794b28b3bff7f7c0b3350d0e873f67bb14becbfc0251849a3d08147a254"
+}
+
+test "UV atlas preserves skin and baked PBR at every texture level" {
+    let geometry = r##"{"parts":[{"kind":"box","translation":[-0.55,0,0],"color":"#d09552","roughness":0.2,"metallic":0.9},{"kind":"box","translation":[0.55,0,0],"color":"#205090","roughness":0.7,"metallic":0.1}]}"##
+    let settings = r#"{"rig":{"type":"chain","segments":3},"uv":{"mode":"atlas","padding":4,"bake":true},"triangles":120,"coarseTriangles":22}"#
+    let (model, digest, prep) = atlas_fixture(geometry, settings)?
+    let uv = input_field(prep, "uv")
+    let bake = input_field(uv, "baking")
+    assert model.maps.len() == 1u64
+    assert mo_json_u64(bake, "subpixelCharts", 1u64) == 0u64
+    assert mo_json_u64(bake, "coveredSamples", 0u64) == 778244u64
+    assert mo_json_u64(uv, "charts", 0u64) == 12u64
+    assert mo_json_f32(uv, "coverage", 0.0f32) > 0.5f32
+    let fine = input_field(input_field(prep, "variants"), "fine")
+    let bind = input_field(fine, "bind")
+    assert mo_json_f32(bind, "silhouetteError", 1.0f32) < 0.001f32
+    assert mo_json_f32(bind, "materialContinuity", 0.0f32) > 0.975f32
+    assert mo_json_f32(input_field(fine, "deformation"), "silhouetteError", 1.0f32) < 0.001f32
+    let detail = model.model.detail is .Some(_)
+    let stream = if detail { model.detail } else { model.stream }
+    for edge in art.EDGES {
+        let maps = measure_maps(model, edge)?
+        for p in 0u64..model.model.pieces.len() {
+            let (first, count) = mo_piece_range(model.model, detail, p)
+            for f in 0u64..(count / 3u64) {
+                let uv = pe_math.Vec2.zero()
+                for k in 0u64..3u64 {
+                    let id = stream.indices[first + f * 3u64 + k].to_u64()
+                    let q = pe_math.Vec2.from_array(stream.vertices[id].uv)
+                    assert pe_math.f32_min(q.x, q.y) >= 4.0f32 / 512.0f32
+                    assert pe_math.f32_max(q.x, q.y) <= 1.0f32 - 4.0f32 / 512.0f32
+                    uv = uv.add(q)
+                }
+                let filter = MapFilter.new(edge.to_u64(), uv.x / 3.0f32, uv.y / 3.0f32)
+                let color = filter.texel(maps[0u64].color.view_of())
+                let response = filter.texel(maps[0u64].response.view_of())
+                let metal = if p == 0u64 { 230.0f32 } else { 26.0f32 }
+                assert color[3u64] == 255u8 && std.f32.abs(response[3u64].to_f32() - metal) <= 2.0f32
+                if p == 0u64 { assert color[0u64] > color[2u64] && response[2u64] < 65u8 }
+                else { assert color[2u64] > color[0u64] && response[2u64] > 155u8 }
+            }
+        }
+    }
+    assert digest == "5f4b5f7d22c4b86bcd70b8faabf8c2c3f1337c247ef695ffe7db90625f9cfce8"
+}
+
+test "UV atlas remaps every sparse morph on the coarse and fine skinned streams" {
+    let glb = build_crown_morph_glb()
+    let out = import_model_asset("crown.glb", glb.view_of(),
+        r#"{"visual":true,"uv":"atlas","triangles":1800,"coarseTriangles":420}"#)?
+    let decoded = art.ModelFile.read(out.vmd1_bytes.view_of())?
+    assert decoded.model.rig.clip("bloom") is .Some(_)
+    assert decoded.model.detail is .Some(_)
+    let report = imp_json_parse(out.report_json)
+    let layout = input_field(input_field(report, "preparation"), "uv")
+    assert mo_json_u64(layout, "seamVertices", 0u64) > 0u64
+    assert mo_json_u64(layout, "additionalCoarseCharts", 0u64) > 0u64
+    for detail in [true, false] {
+        let stream = if detail { decoded.detail } else { decoded.stream }
+        let spans = if detail { decoded.model.pieces[0u64].detail_morph } else { decoded.model.pieces[0u64].morph }
+        let .Some(span) = spans else { assert false; return }
+        assert span.scales.len() == 5u64
+        let seen = std.Map.new<str, u64>()
+        let checked = 0u64
+        for i in 0u64..stream.vertices.len() {
+            let key = uv_position_key(pe_math.Vec3.from_array(stream.vertices[i].pos))
+            if seen.lookup(key) is .Some(old) {
+                if stream.vertices[i].uv == stream.vertices[old].uv { continue }
+                for target in 0u64..5u64 {
+                    let left = mo_span_delta(span, stream, target, i.to_u32())
+                    let right = mo_span_delta(span, stream, target, old.to_u32())
+                    assert left.displacement(span.scales[target]) == right.displacement(span.scales[target])
+                    assert left.direction() == right.direction()
+                }
+                checked += 1u64
+            } else { seen.insert(move key, i) }
+        }
+        assert checked > 0u64
+    }
+}
+
+test "UV atlas rebakes mapped emissive cutouts and removes source relief" {
+    let glb = mmt_make_panels_glb(128u32)
+    let out = import_model_asset("panels.glb", glb.view_of(),
+        r#"{"visual":true,"uv":{"mode":"atlas","padding":3}}"#)?
+    let decoded = art.ModelFile.read(out.vmd1_bytes.view_of())?
+    let report = imp_json_parse(out.report_json)
+    let layout = input_field(input_field(report, "preparation"), "uv")
+    let baking = input_field(layout, "baking")
+    assert mo_json_bool(layout, "baked", false)
+    assert mo_json_u64(baking, "inputLayers", 0u64) == 4u64
+    assert mo_json_u64(baking, "outputLayers", 0u64) == 2u64
+    assert mo_json_bool(baking, "emissiveMap", false)
+    assert decoded.maps.len() == 2u64
+    assert decoded.model.pieces[0u64].material.relief_map is .None
+    assert decoded.model.pieces[0u64].material.height == 0.0f32
+    assert decoded.model.pieces[1u64].material.emissive_map == .Some(1u32)
+    for edge in art.EDGES {
+        let maps = measure_maps(decoded, edge)?
+        assert maps[0u64].flags & art.MAT_FLAG_ALPHA != 0u32
+        assert maps[1u64].flags & art.MAT_FLAG_ALPHA == 0u32
+        let leaf = false
+        let opaque = false
+        for i in 0u64..(edge.to_u64() * edge.to_u64()) {
+            let alpha = maps[0u64].color[i * 4u64 + 3u64]
+            if alpha == 220u8 { leaf = true }
+            if alpha == 255u8 { opaque = true }
+        }
+        assert leaf && opaque
+    }
+}

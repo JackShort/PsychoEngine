@@ -1,0 +1,159 @@
+/// Padded skyline packing. The tie order is part of mesh identity, down to
+/// the trial density, region origin and quarter turn chosen for each chart.
+namespace pe_importers
+
+const ATLAS_EDGE: u64 = 512u64
+
+struct AtlasOptions {
+    mode: str = "atlas"
+    padding: u64 = 2u64
+    max_angle: f32 = 66.0f32
+    bake: Option<bool> = .None
+    resolution: u64 = ATLAS_EDGE
+    texels_per_metre: f32 = 1e8f32
+}
+
+fn AtlasOptions.read(request: std.json.Value) -> AtlasOptions fails { pe_plugin.PluginError } {
+    let opts = AtlasOptions {}
+    if request.as_str() is .Some(s) {
+        opts.mode = s.clone()
+    } else {
+        prepare_fields(request, ["mode", "padding", "maxAngle", "bake", "resolution", "texelsPerMetre", "texelsPerMeter"], "uv")?
+        opts.mode = mo_json_opt_str(request, "mode")? ?? "atlas"
+        opts.padding = prepare_count(request, "padding", 2u64)?
+        opts.max_angle = prepare_scalar(request, "maxAngle", 66.0f32)?
+        opts.resolution = prepare_count(request, "resolution", ATLAS_EDGE)?
+        if request.get_view("bake") is .Some(b) && !b.is_null() { opts.bake = .Some(prepare_flag(request, "bake", false)?) }
+        if request.get_view("texelsPerMetre") is .Some(_) && request.get_view("texelsPerMeter") is .Some(_) {
+            fail pe_plugin.refused("invalid_request", "duplicate field texelsPerMetre", "{}")
+        }
+        for k in ["texelsPerMeter", "texelsPerMetre"] {
+            if request.get_view(k) is .Some(x) && !x.is_null() { opts.texels_per_metre = prepare_scalar(request, k, 1e8f32)? }
+        }
+    }
+    if (opts.mode != "atlas" && opts.mode != "box") || opts.padding > 16u64 || opts.resolution != ATLAS_EDGE ||
+        opts.max_angle < 1.0f32 || opts.max_angle > 85.0f32 ||
+        opts.texels_per_metre < 0.001f32 || opts.texels_per_metre > 1e8f32 {
+        fail pe_plugin.refused("invalid_request", "uv expects atlas or box, resolution 512, padding 0..16, maxAngle 1..85 and optional positive texelsPerMetre", "{}")
+    }
+    move opts
+}
+
+@derive(Copy)
+struct AtlasRect {
+    x: u64 = 0u64
+    y: u64 = 0u64
+    width: u64 = 0u64
+    height: u64 = 0u64
+    rotate: bool = false
+}
+
+struct AtlasLayout {
+    regions: Vec<AtlasRect>
+    scale: f32
+    pad: f32
+}
+
+fn AtlasLayout.texels(
+    layout: AtlasLayout, i: u64, chart: AtlasChart, points: [pe_math.Vec3; 3],
+) -> [pe_math.Vec2; 3] {
+    let r = layout.regions[i]
+    let origin = pe_math.Vec2.new(r.x.to_f32(), r.y.to_f32())
+    let edges = pe_math.Vec2.new(r.width.to_f32(), r.height.to_f32())
+    if chart.rescue {
+        let center = origin.add(edges.scale(0.5f32))
+        return [center.add(pe_math.Vec2.new(-0.45f32, -0.45f32)),
+            center.add(pe_math.Vec2.new(0.45f32, -0.45f32)), center.add(pe_math.Vec2.new(0.0f32, 0.45f32))]
+    }
+    let size = if r.rotate { pe_math.Vec2.new(chart.size.y, chart.size.x) } else { chart.size }
+    let pad = edges.sub(size.scale(layout.scale)).scale(0.5f32).max(pe_math.Vec2.splat(layout.pad))
+    let result = [pe_math.Vec2.zero(); 3]
+    for k in 0u64..3u64 {
+        let d = chart.local(points[k])
+        let uv = if r.rotate { pe_math.Vec2.new(chart.size.y - d.y, d.x) } else { d }
+        result[k] = origin.add(uv.scale(layout.scale)).add(pad)
+    }
+    result
+}
+
+priv fn atlas_attempt(
+    charts: [AtlasChart], order: [(f32, f64, u64)], scale: f32, padding: u64,
+) -> Option<Vec<AtlasRect>> {
+    let skyline = [0u64; 512]
+    let rects = Vec.filled<AtlasRect>(charts.len(), AtlasRect {})
+    let border = padding * 2u64 + 1u64
+    for (_, _, i) in order {
+        let size = charts[i].size.scale(scale)
+        let w = pe_math.f32_max(1.0f32, std.f32.ceil(size.x)).to_u64() + border
+        let h = pe_math.f32_max(1.0f32, std.f32.ceil(size.y)).to_u64() + border
+        if w > ATLAS_EDGE || h > ATLAS_EDGE { return .None }
+        let best = AtlasRect {}
+        let top_limit = ATLAS_UNSET
+        let waste_limit = ATLAS_UNSET
+        for (width, height, rotate) in [(w, h, false), (h, w, true)] {
+            if rotate && w == h { continue }
+            for x in 0u64..(ATLAS_EDGE - width + 1u64) {
+                if x != 0u64 && skyline[x - 1u64] == skyline[x] { continue }
+                if skyline[x] + height > ATLAS_EDGE || skyline[x] + height > top_limit { continue }
+                let y = 0u64
+                let sum = 0u64
+                for j in x..(x + width) {
+                    if skyline[j] > y { y = skyline[j] }
+                    sum += skyline[j]
+                }
+                let top = y + height
+                if top > ATLAS_EDGE || top > top_limit { continue }
+                let waste = y * width - sum
+                if top < top_limit || waste < waste_limit ||
+                    (waste == waste_limit && (y < best.y || (y == best.y && x < best.x))) {
+                    best = AtlasRect { x, y, width, height, rotate }
+                    top_limit = top
+                    waste_limit = waste
+                }
+            }
+        }
+        if top_limit == ATLAS_UNSET { return .None }
+        for x in best.x..(best.x + best.width) { skyline[x] = top_limit }
+        rects[i] = best
+    }
+    .Some(move rects)
+}
+
+fn AtlasLayout.new(charts: [AtlasChart], opts: AtlasOptions) -> AtlasLayout fails { pe_plugin.PluginError } {
+    let order = Vec.with_capacity<(f32, f64, u64)>(charts.len())
+    let area = 0.0f64
+    for i in 0u64..charts.len() {
+        let c = charts[i]
+        order.push((pe_math.f32_max(c.size.x, c.size.y), c.projected, i))
+        area += c.size.x.to_f64() * c.size.y.to_f64()
+    }
+    if order.is_empty() { fail pe_plugin.refused("invalid_request", "no triangles to unwrap", "{}") }
+    order.sort_by(|a, b| {
+        if a.0 > b.0 { .Less } else if a.0 < b.0 { .Greater }
+        else if a.1 > b.1 { .Less } else if a.1 < b.1 { .Greater }
+        else { a.2.cmp(b.2) }
+    })
+    let upper = opts.texels_per_metre
+    if area > 0.0f64 { upper = pe_math.f32_min(upper, std.f64.sqrt(262144.0f64 / area).to_f32()) }
+    if order[0u64].0 > 0.0f32 { upper = pe_math.f32_min(upper, 512.0f32 / order[0u64].0) }
+    let lower = 0.0f32
+    let best: Vec<AtlasRect> = []
+    for trial in 0u64..20u64 {
+        let scale = if trial == 0u64 { upper } else { (lower + upper) * 0.5f32 }
+        if atlas_attempt(charts, order.view_of(), scale, opts.padding) is .Some(regions) {
+            best = move regions
+            lower = scale
+            if trial == 0u64 { break }
+        } else { upper = scale }
+    }
+    if best.is_empty() {
+        let side = 2u64 * opts.padding + 2u64
+        let details = std.json.object()
+        details.push("charts", j_u64(charts.len()))
+        details.push("padding", j_u64(opts.padding))
+        details.push("resolution", j_u64(ATLAS_EDGE))
+        details.push("minPixelsPerChart", j_u64(side * side))
+        fail pe_plugin.refused("atlas_full", "Fewer triangles, lower padding or fewer disconnected parts can fit more chart area in one atlas", std.json.encode(details.finish()))
+    }
+    AtlasLayout { regions: move best, scale: lower, pad: opts.padding.to_f32() + 0.5f32 }
+}

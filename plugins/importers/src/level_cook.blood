@@ -4,6 +4,7 @@ namespace pe_importers
 
 priv struct PreparedCookPiece {
     targets: Vec<MorphTargetData>
+    coarse_targets: Vec<MorphTargetData>
     tress: Option<art.Tress>
     fine: ReducedMesh
     coarse: ReducedMesh
@@ -23,10 +24,19 @@ priv struct LevelCook {
     welded: u64 = 0u64
     coarse_error: f32 = 0.0f32
     use_detail: bool = false
+    atlas: bool = false
 }
 
 fn LevelCook.new(merge_static: bool, input_triangles: u64) -> LevelCook {
     LevelCook { merge_static, input_triangles, prepared_pieces: [], batches: Map.new<str, u64>() }
+}
+
+/// An atlas already owns the final vertex and triangle order. Its lower
+/// level has its own seams and, for animated geometry, independent deltas.
+priv fn atlas_mesh(move vertices: Vec<art.ModelVertex>, move indices: Vec<u32>, morphs: bool) -> ReducedMesh {
+    let source: Vec<u64> = []
+    if morphs { for i in 0u64..vertices.len() { source.push(i) } }
+    ReducedMesh { vertices: move vertices, indices: move indices, source: move source, error: 0.0f32 }
 }
 
 priv fn push_level_piece(
@@ -34,15 +44,30 @@ priv fn push_level_piece(
     move fine_idx: Vec<u32>, move raw_targets: Vec<MorphTargetData>, node_opt: Option<u64>,
     skin_opt: Option<u64>, move fin: art.Finish, move slot_name: Option<str>,
     move grown_opt: Option<GrownStrandsResult>, tress: Option<art.Tress>, override: Option<u64>,
+    move atlas_low: Option<RawPrimitive> = .None,
 ) fails { ImportError } {
     let targets = raw_targets.view_of()
     let coarse_limit = if levels.coarse < levels.fine { levels.coarse } else { levels.fine }
     let count = fine_idx.len() / 3u64
     let budget = import_piece_budget(levels.fine, count, cook.input_triangles)
-    let fine = import_reduce(fine_verts.view_of(), fine_idx.view_of(), targets, [],
-        skin_opt is .Some(_), fin, levels, budget, false)?
-    let coarse = import_reduce(fine.vertices.view_of(), fine.indices.view_of(), targets, fine.source.view_of(),
-        skin_opt is .Some(_), fin, levels, override ?? import_piece_budget(coarse_limit, count, cook.input_triangles), true)?
+    let coarse_targets: Vec<MorphTargetData> = []
+    let fine = if cook.atlas {
+        atlas_mesh(move fine_verts, move fine_idx, !targets.is_empty())
+    } else {
+        import_reduce(fine_verts.view_of(), fine_idx.view_of(), targets, [],
+            skin_opt is .Some(_), fin, levels, budget, false)?
+    }
+    let coarse = if cook.atlas {
+        if move atlas_low is .Some(low) {
+            coarse_targets = move low.targets
+            atlas_mesh(move low.vertices, move low.indices, !coarse_targets.is_empty())
+        } else {
+            atlas_mesh(fine.vertices.clone(), fine.indices.clone(), !targets.is_empty())
+        }
+    } else {
+        import_reduce(fine.vertices.view_of(), fine.indices.view_of(), targets, fine.source.view_of(),
+            skin_opt is .Some(_), fin, levels, override ?? import_piece_budget(coarse_limit, count, cook.input_triangles), true)?
+    }
     cook.coarse_error = pe_math.f32_max(cook.coarse_error, coarse.error)
     cook.use_detail = cook.use_detail || fine.indices.len() != coarse.indices.len() || grown_opt is .Some(_)
     if cook.merge_static && tress is .None && !fin.blend && fin.color[3u64] >= 1.0f32 {
@@ -59,7 +84,7 @@ priv fn push_level_piece(
         cook.batches.insert(material, cook.prepared_pieces.len())
     }
     cook.prepared_pieces.push(PreparedCookPiece {
-        targets: move raw_targets, fine: move fine, coarse: move coarse, tress,
+        targets: move raw_targets, coarse_targets: move coarse_targets, fine: move fine, coarse: move coarse, tress,
         node_opt, skin_opt, material: move fin, material_name: move slot_name,
         grown: move grown_opt,
     })
@@ -71,13 +96,13 @@ priv fn finish_levels(
     move cook: LevelCook, levels: ImportLevels, move base_stream: art.VisualStream,
     move rig: world.Rig, move maps: Vec<Vec<u8>>, pixels: f32,
 ) -> (art.ModelFile, u64, f32) fails { ImportError } {
-    let merge_static = cook.merge_static
+    let merge_static = cook.merge_static && !cook.atlas
     let use_detail = cook.use_detail
     let welded = cook.welded
     let error = cook.coarse_error
     let prepared_pieces = move cook.prepared_pieces
     let fine_stream = art.VisualStream.new()
-    if merge_static { rig = world.Rig.none() }
+    if cook.merge_static { rig = world.Rig.none() }
     if !use_detail && !levels.between.is_empty() {
         fail .InvalidData { reason: "levels has nothing to go between: this model has no more than coarseTriangles" }
     }
@@ -99,7 +124,8 @@ priv fn finish_levels(
         }
         let (plo, phi) = mo_piece_bounds(pp.fine.vertices.view_of(), pp.fine.indices.view_of())
         let targets = pp.targets.view_of()
-        let (first, count, morph) = append_reduced(mut base_stream, pp.coarse, targets)
+        let coarse_targets = if pp.coarse_targets.is_empty() { targets } else { pp.coarse_targets.view_of() }
+        let (first, count, morph) = append_reduced(mut base_stream, pp.coarse, coarse_targets)
         let detail_morph: Option<art.MorphSpan> = .None
         if use_detail {
             let (at, size, span) = append_reduced(mut fine_stream, pp.fine, targets)
@@ -244,11 +270,14 @@ fn raw_primitive(mf: art.ModelFile, index: u64, mut lookup: Vec<u32>, finest: bo
 fn rebuild_levels(
     mut mf: art.ModelFile, settings: std.json.Value, plan: ImportLevels, allocation: [u64],
     move edits: Vec<RawPrimitive>, move groom: Vec<Option<GrownStrandsResult>>,
+    move atlas_coarse: Vec<Option<RawPrimitive>>,
 ) -> (u64, u64, u64, f32) fails { ImportError } {
     let detail = mf.model.detail is .Some(_)
     let source_count = if detail { mf.detail.vertices.len() } else { mf.stream.vertices.len() }
     let lookup = Vec.filled<u32>(if edits.is_empty() { source_count } else { 0u64 }, 0xffff_ffffu32)
-    if !plan.between.is_empty() && !mf.model.rig.morphs.is_empty() {
+    let atlas = !atlas_coarse.is_empty()
+    if atlas && atlas_coarse.len() != mf.model.pieces.len() { fail .InvalidData { reason: "incomplete UV levels" } }
+    if !plan.between.is_empty() && (atlas || !mf.model.rig.morphs.is_empty()) {
         fail .InvalidData { reason: "levels needs a model without blend shapes and baked UVs" }
     }
     let merge_static = mo_json_bool(settings, "mergeStatic", true) && allocation.is_empty()
@@ -264,6 +293,7 @@ fn rebuild_levels(
     }
     let vertices = 0u64
     let cook = LevelCook.new(merge_static, triangles)
+    cook.atlas = atlas
     if !allocation.is_empty() && allocation.len() != mf.model.pieces.len() {
         fail .InvalidData { reason: "coarseAllocation needs one target for each material section" }
     }
@@ -273,6 +303,15 @@ fn rebuild_levels(
             std.mem.replace(mut edits[i], RawPrimitive { vertices: [], indices: [], targets: [] })
         }
         if raw.indices.is_empty() { continue }
+        let low: Option<RawPrimitive> = .None
+        if atlas && atlas_coarse[i].take() is .Some(row) {
+            let _ = art.tangent_generate(mut row.vertices, row.indices.view_of())
+            if merge_static && piece.node is .Some(n) {
+                if n >= transforms.len() { fail .InvalidData { reason: "model piece references a missing node" } }
+                bake_piece_transform(mut row.vertices, mut row.indices, transforms[n])?
+            }
+            low = .Some(move row)
+        }
         // Topology repairs and UV projection can invalidate a source tangent.
         // Regenerate only missing values before any weld or simplification.
         let _ = art.tangent_generate(mut raw.vertices, raw.indices.view_of())
@@ -284,7 +323,7 @@ fn rebuild_levels(
                 bake_piece_transform(mut raw.vertices, mut raw.indices, transforms[n])?
                 node = .None
             }
-            if piece.tress is .None {
+            if !atlas && piece.tress is .None {
                 cook.welded += weld_model_vertices(mut raw.vertices, mut raw.indices)
             }
         }
@@ -298,7 +337,7 @@ fn rebuild_levels(
         let limit: Option<u64> = if allocation.is_empty() { .None } else { .Some(allocation[i]) }
         let grown: Option<GrownStrandsResult> = if i < groom.len() { groom[i].take() } else { .None }
         push_level_piece(mut cook, plan, move raw.vertices, move raw.indices, move raw.targets, node, piece.skin,
-            move material, piece.material_name.clone(), move grown, piece.tress, limit)?
+            move material, piece.material_name.clone(), move grown, piece.tress, limit, move low)?
     }
 
     let base = art.VisualStream.new()

@@ -1,0 +1,290 @@
+/// Build charts in fitted rest space. A flood fill is permitted to cross
+/// material-internal seams if the facing and projected coverage agree.
+namespace pe_importers
+
+const ATLAS_UNSET: u64 = 0xffff_ffff_ffff_ffffu64
+
+@derive(Copy)
+struct AtlasPlane {
+    origin: pe_math.Vec3
+    u: pe_math.Vec3
+    v: pe_math.Vec3
+}
+
+@inline
+fn atlas_sign(x: f32) -> f32 {
+    if std.f32.to_bits(x) & 0x8000_0000u32 == 0u32 { 1.0f32 } else { -1.0f32 }
+}
+
+fn AtlasPlane.new(origin: pe_math.Vec3, normal: pe_math.Vec3, box_mode: bool) -> AtlasPlane {
+    let n = normal
+    if box_mode {
+        let m = n.abs()
+        n = if m.x >= m.y && m.x >= m.z { pe_math.Vec3.unit_x().scale(atlas_sign(n.x)) }
+            else if m.y >= m.z { pe_math.Vec3.unit_y().scale(atlas_sign(n.y)) }
+            else { pe_math.Vec3.unit_z().scale(atlas_sign(n.z)) }
+    }
+    // Duff et al., Building an Orthonormal Basis, Revisited. Preserve the
+    // sign of zero for the same chart orientation on axial faces.
+    let sign = atlas_sign(n.z)
+    let a = -1.0f32 / (sign + n.z)
+    let u = pe_math.Vec3.new(n.x * n.y * a, sign + n.y * n.y * a, -n.y)
+    AtlasPlane { origin, u, v: n.cross(u) }
+}
+
+@inline
+fn AtlasPlane.project(plane: AtlasPlane, p: pe_math.Vec3) -> pe_math.Vec2 {
+    let q = p.sub(plane.origin)
+    pe_math.Vec2.new(q.dot(plane.u), q.dot(plane.v))
+}
+
+fn AtlasPlane.rotate(plane: AtlasPlane, d: pe_math.Vec2) -> AtlasPlane {
+    AtlasPlane {
+        origin: plane.origin
+        u: plane.u.scale(d.x).add(plane.v.scale(d.y))
+        v: plane.v.scale(d.x).sub(plane.u.scale(d.y))
+    }
+}
+
+struct AtlasChart {
+    part: u64
+    faces: Vec<u64>
+    plane: AtlasPlane
+    lo: pe_math.Vec2 = pe_math.Vec2.zero()
+    size: pe_math.Vec2 = pe_math.Vec2.zero()
+    area: f64 = 0.0f64
+    projected: f64 = 0.0f64
+    density: f32 = 1.0f32
+    rescue: bool
+}
+
+@inline
+fn AtlasChart.local(chart: AtlasChart, q: pe_math.Vec3) -> pe_math.Vec2 {
+    chart.plane.project(q).sub(chart.lo).scale(chart.density)
+}
+
+@derive(Copy)
+struct AtlasFace {
+    corners: [u32; 3]
+    neighbors: [u64; 3] = [ATLAS_UNSET; 3]
+    normal: pe_math.Vec3
+    area: f32
+    rescue: bool = false
+}
+
+struct AtlasPart {
+    points: Vec<pe_math.Vec3>
+    faces: Vec<AtlasFace>
+}
+
+fn AtlasPart.triangle(part: AtlasPart, f: u64) -> [pe_math.Vec3; 3] {
+    let ids = part.faces[f].corners
+    [part.points[ids[0u64].to_u64()], part.points[ids[1u64].to_u64()], part.points[ids[2u64].to_u64()]]
+}
+
+priv fn atlas_try_axis(
+    points: [pe_math.Vec2], axis: pe_math.Vec2, mut best: f32, mut direction: pe_math.Vec2,
+) {
+    if axis.length_squared() < 0.9f32 { return }
+    let lo = pe_math.Vec2.splat(std.f32.from_bits(0x7f7f_ffffu32))
+    let hi = lo.neg()
+    for p in points {
+        let q = pe_math.Vec2.new(p.dot(axis), axis.x * p.y - axis.y * p.x)
+        lo = lo.min(q)
+        hi = hi.max(q)
+    }
+    let size = hi.sub(lo)
+    let area = size.x * size.y
+    if area < best * (1.0f32 - 1e-5f32) {
+        best = area
+        direction = axis
+    }
+}
+
+fn AtlasChart.align(mut chart: AtlasChart, part: AtlasPart) {
+    let points = Vec.with_capacity<pe_math.Vec2>(chart.faces.len() * 3u64)
+    for face in chart.faces {
+        for q in part.triangle(face) { points.push(chart.plane.project(q)) }
+    }
+    let best = std.f32.from_bits(0x7f80_0000u32)
+    let direction = pe_math.Vec2.unit_x()
+    atlas_try_axis(points.view_of(), pe_math.Vec2.unit_x(), mut best, mut direction)
+    if points.len() <= 24u64 {
+        for i in 0u64..points.len() {
+            let j = if i % 3u64 == 2u64 { i - 2u64 } else { i + 1u64 }
+            atlas_try_axis(points.view_of(), points[j].sub(points[i]).normalize_or_zero(), mut best, mut direction)
+        }
+    } else {
+        for i in 1u64..18u64 {
+            let a = i.to_f32() * 1.5707963267948966f32 / 18.0f32
+            atlas_try_axis(points.view_of(), pe_math.Vec2.new(std.f32.cos(a), std.f32.sin(a)), mut best, mut direction)
+        }
+    }
+    chart.plane = chart.plane.rotate(direction)
+    let lo = pe_math.Vec2.splat(std.f32.from_bits(0x7f7f_ffffu32))
+    let hi = lo.neg()
+    for face in chart.faces {
+        for q in part.triangle(face) {
+            let uv = chart.plane.project(q)
+            lo = lo.min(uv)
+            hi = hi.max(uv)
+        }
+    }
+    chart.lo = lo
+    chart.size = hi.sub(lo)
+}
+
+@derive(Copy)
+struct AtlasEdge {
+    face: u64
+    side: u64
+    forward: bool
+    other: u64 = ATLAS_UNSET
+    other_side: u64 = 0u64
+    manifold: bool = false
+}
+
+fn AtlasPart.new(move points: Vec<pe_math.Vec3>, indices: [u32]) -> AtlasPart fails { pe_plugin.PluginError } {
+    let vertices = std.Map.new<str, u32>()
+    let corners = Vec.with_capacity<u32>(points.len())
+    let count = 0u32
+    for p in points {
+        let key = uv_position_key(p)
+        if vertices.lookup(key) is .Some(id) { corners.push(id) }
+        else {
+            corners.push(count)
+            vertices.insert(move key, count)
+            count += 1u32
+        }
+    }
+    let ids = std.Map.new<u64, u64>()
+    let edges: Vec<AtlasEdge> = []
+    let faces = Vec.with_capacity<AtlasFace>(indices.len() / 3u64)
+    for i in 0u64..(indices.len() / 3u64) {
+        let tri = topo_face(indices, i, 0u64)
+        let a = points[tri[0u64].to_u64()]
+        let n = points[tri[1u64].to_u64()].sub(a).cross(points[tri[2u64].to_u64()].sub(a))
+        let area = n.length() * 0.5f32
+        if !(area.is_finite() && area > 1e-16f32) {
+            fail pe_plugin.refused("invalid_request", "degenerate face in bind pose. Run topology repair or increase fitted dimensions", "{}")
+        }
+        faces.push(AtlasFace { corners: tri, normal: n.normalize(), area })
+        for k in 0u64..3u64 {
+            let start = corners[tri[k].to_u64()]
+            let end = corners[tri[(k + 1u64) % 3u64].to_u64()]
+            let key = topo_edge(start, end)
+            if ids.lookup(key) is .Some(row) {
+                if edges[row].other == ATLAS_UNSET {
+                    edges[row].other = i
+                    edges[row].other_side = k
+                    edges[row].manifold = edges[row].forward != (start < end)
+                } else { edges[row].manifold = false }
+            } else {
+                ids.insert(key, edges.len())
+                edges.push(AtlasEdge { face: i, side: k, forward: start < end })
+            }
+        }
+    }
+    for e in edges {
+        if !e.manifold { continue }
+        faces[e.face].neighbors[e.side] = e.other
+        faces[e.other].neighbors[e.other_side] = e.face
+    }
+    AtlasPart { points: move points, faces: move faces }
+}
+
+fn AtlasPart.collect(
+    part: AtlasPart, index: u64, opts: AtlasOptions, mut charts: Vec<AtlasChart>,
+) fails { pe_plugin.PluginError } {
+    if part.faces.is_empty() { return }
+    let ranking = Vec.with_capacity<(f32, u64)>(part.faces.len())
+    let sum = 0.0f64
+    for i in 0u64..part.faces.len() {
+        ranking.push((part.faces[i].area, i))
+        sum += part.faces[i].area.to_f64()
+    }
+    ranking.sort_by(|a, b| if a.0 > b.0 { .Less } else if a.0 < b.0 { .Greater } else { a.1.cmp(b.1) })
+    let step = std.f64.sqrt(sum / part.faces.len().to_f64()).to_f32()
+    let owner = Vec.filled<u64>(part.faces.len(), ATLAS_UNSET)
+    let tried = owner.clone()
+    let slope = std.f32.cos(opts.max_angle * 0.017453292519943295f32)
+    let box_mode = opts.mode == "box"
+    for (_, start) in ranking {
+        if owner[start] != ATLAS_UNSET { continue }
+        let id = charts.len()
+        if id >= 32_768u64 {
+            fail pe_plugin.refused("invalid_request", "too many disconnected charts. Repair topology or simplify before UV unwrapping", "{}")
+        }
+        let seed = part.faces[start]
+        let plane = AtlasPlane.new(part.points[seed.corners[0u64].to_u64()], seed.normal, box_mode)
+        let normal = plane.u.cross(plane.v)
+        let chart = AtlasChart { part: index, faces: [], plane, rescue: seed.rescue }
+        if !seed.rescue {
+            let queue: Vec<u64> = [start]
+            tried[start] = id
+            let obstacles = AtlasGrid.new(step)
+            let at = 0u64
+            while at < queue.len() {
+                let i = queue[at]
+                at += 1u64
+                let face = part.faces[i]
+                if face.rescue { continue }
+                if i != start {
+                    if normal.dot(face.normal) < slope || seed.normal.dot(face.normal) < slope { continue }
+                    if box_mode {
+                        let other = AtlasPlane.new(pe_math.Vec3.zero(), face.normal, true)
+                        if normal.dot(other.u.cross(other.v)) < 0.95f32 { continue }
+                    }
+                }
+                let points = part.triangle(i)
+                let tri = [plane.project(points[0u64]), plane.project(points[1u64]), plane.project(points[2u64])]
+                let x = tri[1u64].sub(tri[0u64])
+                let y = tri[2u64].sub(tri[0u64])
+                let area = (x.x * y.y - x.y * y.x) * 0.5f32
+                if area <= 0.0f32 || !obstacles.accept(tri) { continue }
+                owner[i] = id
+                chart.faces.push(i)
+                chart.area += face.area.to_f64()
+                chart.projected += area.to_f64()
+                for j in face.neighbors {
+                    if j != ATLAS_UNSET && owner[j] == ATLAS_UNSET && tried[j] != id {
+                        tried[j] = id
+                        queue.push(j)
+                    }
+                }
+            }
+        }
+        if chart.faces.is_empty() {
+            chart.rescue = true
+            chart.faces.push(start)
+            chart.area = seed.area.to_f64()
+            owner[start] = id
+        } else { chart.align(part) }
+        charts.push(move chart)
+    }
+}
+
+/// Test again after rounding to the packed f32 texel coordinates. Reserve
+/// a single texel for any subpixel triangle whose orientation is unstable.
+fn atlas_unstable(mut parts: Vec<AtlasPart>, charts: [AtlasChart], layout: AtlasLayout) -> u64 {
+    let marked = 0u64
+    for i in 0u64..charts.len() {
+        let c = charts[i]
+        if c.rescue { continue }
+        let step = std.f64.sqrt(c.projected / c.faces.len().to_f64()).to_f32() * layout.scale * c.density
+        let occupied = AtlasGrid.new(step)
+        for face in c.faces {
+            let tri = layout.texels(i, c, parts[c.part].triangle(face))
+            let a = tri[0u64].as_dvec2()
+            let b = tri[1u64].as_dvec2()
+            let d = tri[2u64].as_dvec2()
+            let area = uv_orientation(tri)
+            let length = pe_math.f64_max(b.sub(a).length(), pe_math.f64_max(d.sub(a).length(), d.sub(b).length()))
+            if area <= length * 0.00012f64 || !occupied.accept(tri) {
+                parts[c.part].faces[face].rescue = true
+                marked += 1u64
+            }
+        }
+    }
+    marked
+}

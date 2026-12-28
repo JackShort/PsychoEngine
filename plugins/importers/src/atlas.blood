@@ -1,0 +1,257 @@
+/// Simplify the two geometry levels before splitting any UV seams. Reduced
+/// islands get less texture area. An unchanged coarse piece shares the same
+/// point and UV data as its fine version.
+namespace pe_importers
+
+priv fn atlas_targets(targets: [MorphTargetData], origins: [u64]) -> Vec<MorphTargetData> {
+    let result = Vec.with_capacity<MorphTargetData>(targets.len())
+    for t in targets {
+        let deltas = Vec.with_capacity<MorphDeltaRaw>(origins.len())
+        for index in origins { deltas.push(t.deltas[index]) }
+        result.push(MorphTargetData { name: t.name.clone(), rest_weight: t.rest_weight, deltas: move deltas })
+    }
+    move result
+}
+
+priv fn atlas_reduce(
+    raw: RawPrimitive, piece: art.Piece, plan: ImportLevels, budget: u64, coarse: bool,
+) -> RawPrimitive fails { pe_plugin.PluginError } {
+    let mesh = import_reduce(raw.vertices.view_of(), raw.indices.view_of(), raw.targets.view_of(), [],
+        piece.skin is .Some(_), piece.material, plan, budget, coarse) catch {
+        e => fail pe_plugin.refused("invalid_request", e.message(), "{}")
+    }
+    RawPrimitive {
+        vertices: move mesh.vertices, indices: move mesh.indices,
+        targets: atlas_targets(raw.targets.view_of(), mesh.source.view_of()),
+    }
+}
+
+priv fn atlas_clean(mut raw: RawPrimitive, points: [pe_math.Vec3]) -> u64 {
+    let count = raw.indices.len() / 3u64
+    let kept = 0u64
+    for i in 0u64..count {
+        let tri = topo_face(raw.indices.view_of(), i, 0u64)
+        let a = points[tri[0u64].to_u64()]
+        let b = points[tri[1u64].to_u64()]
+        let c = points[tri[2u64].to_u64()]
+        let longest = pe_math.f32_max(a.distance_squared(b), pe_math.f32_max(a.distance_squared(c), b.distance_squared(c)))
+        let area = b.sub(a).cross(c.sub(a)).length_squared()
+        let threshold = pe_math.f32_max(longest * 2e-6f32, 2e-16f32)
+        if area <= threshold * threshold { continue }
+        if kept != i {
+            for k in 0u64..3u64 { raw.indices[kept * 3u64 + k] = tri[k] }
+        }
+        kept += 1u64
+    }
+    raw.indices.truncate(kept * 3u64)
+    count - kept
+}
+
+struct AtlasSource {
+    parts: Vec<AtlasPart>
+    owners: Vec<u64>
+    removed: u64
+    scale: f32
+    fine: u64
+}
+
+fn AtlasSource.build(
+    mut source: SourceGeometry, mf: art.ModelFile, levels: ImportLevels,
+) -> AtlasSource fails { pe_plugin.PluginError } {
+    let pose = source_pose(mf)
+    let plan = ImportLevels { fine: levels.fine, coarse: levels.coarse, threshold: levels.threshold,
+        lock_borders: false, max_error: .None, between: [] }
+    let parts: Vec<AtlasPart> = []
+    let owners: Vec<u64> = []
+    let removed = 0u64
+    let first = source.rows.len()
+    for i in 0u64..first {
+        let piece = mf.model.pieces[i]
+        let count = source.rows[i].indices.len() / 3u64
+        let points: Vec<pe_math.Vec3> = []
+        if count > 0u64 {
+            let budget = import_piece_budget(plan.fine, count, source.triangles)
+            let p = atlas_reduce(source.rows[i], piece, plan, budget, false)?
+            points = topo_metric(p, mf, piece, pose)
+            removed += atlas_clean(mut p, points.view_of())
+            source.rows[i] = move p
+        }
+        parts.push(AtlasPart.new(move points, source.rows[i].indices.view_of())?)
+        owners.push(i)
+    }
+    source.recount()?
+    let scale = pe_math.f32_clamp(std.f32.sqrt(plan.coarse.to_f32() / source.triangles.to_f32()), 0.2f32, 0.5f32)
+    for i in 0u64..first {
+        let count = source.rows[i].indices.len() / 3u64
+        let budget = import_piece_budget(plan.coarse, count, source.triangles)
+        if budget >= count { continue }
+        let piece = mf.model.pieces[i]
+        let low = atlas_reduce(source.rows[i], piece, plan, budget, true)?
+        let points = topo_metric(low, mf, piece, pose)
+        let _ = atlas_clean(mut low, points.view_of())
+        if low.indices.is_empty() || low.indices.len() >= count * 3u64 { continue }
+        parts.push(AtlasPart.new(move points, low.indices.view_of())?)
+        source.rows.push(move low)
+        owners.push(i)
+    }
+    AtlasSource { parts: move parts, owners: move owners, removed, scale, fine: first }
+}
+
+fn AtlasSource.pack(mut work: AtlasSource, opts: AtlasOptions) -> (Vec<AtlasChart>, u64, AtlasLayout) fails { pe_plugin.PluginError } {
+    for _ in 0u64..6u64 {
+        let charts: Vec<AtlasChart> = []
+        let fine = 0u64
+        for i in 0u64..work.parts.len() {
+            work.parts[i].collect(i, opts, mut charts)?
+            if i < work.fine { fine = charts.len() }
+        }
+        for i in fine..charts.len() {
+            charts[i].density = work.scale
+            charts[i].size = charts[i].size.scale(work.scale)
+        }
+        let layout = AtlasLayout.new(charts.view_of(), opts)?
+        if atlas_unstable(mut work.parts, charts.view_of(), layout) == 0u64 {
+            return (move charts, fine, move layout)
+        }
+    }
+    fail pe_plugin.refused("invalid_request", "very thin triangles require a topology repair or lower triangle budget", "{}")
+}
+
+struct AtlasOutput {
+    vertices: Vec<art.ModelVertex>
+    indices: Vec<u32>
+    origins: Vec<u64>
+}
+
+fn AtlasOutput.append(
+    mut out: AtlasOutput, raw: RawPrimitive, mut lookup: std.Map<u32, u32>, id: u32, target: pe_math.Vec2,
+) -> u32 {
+    if lookup.lookup(id) is .Some(found) { return found }
+    let index = out.vertices.len().to_u32()
+    let v = raw.vertices[id.to_u64()]
+    v.uv = target.scale(1.0f32 / 512.0f32).to_array()
+    v.tangent = [0i8; 4]
+    out.vertices.push(v)
+    if !raw.targets.is_empty() { out.origins.push(id.to_u64()) }
+    lookup.insert(id, index)
+    index
+}
+
+priv fn atlas_centroid(tri: [pe_math.Vec2; 3]) -> pe_math.Vec2 {
+    tri[0u64].add(tri[1u64]).add(tri[2u64]).div(pe_math.Vec2.splat(3.0f32))
+}
+
+priv fn atlas_rewrite(
+    mut output: AtlasOutput, raw: RawPrimitive, part: AtlasPart, chart: AtlasChart, index: u64,
+    layout: AtlasLayout, material: art.Finish, bake: bool, mut baker: AtlasBaker,
+) fails { pe_plugin.PluginError } {
+    let lookup = std.Map.new<u32, u32>()
+    let fallback = pe_math.Vec2.zero()
+    let sample = pe_math.Vec2.zero()
+    for n in 0u64..chart.faces.len() {
+        let face = chart.faces[n]
+        let points = part.triangle(face)
+        let target = layout.texels(index, chart, points)
+        let uv = [pe_math.Vec2.zero(); 3]
+        for k in 0u64..3u64 {
+            let at = face * 3u64 + k
+            let id = raw.indices[at]
+            let v = output.append(raw, mut lookup, id, target[k])
+            output.indices[at] = v
+            if bake { uv[k] = pe_math.Vec2.from_array(raw.vertices[id.to_u64()].uv).scale(material.repeat) }
+        }
+        if bake {
+            baker.face(material, points, uv, target)?
+            if n == 0u64 { fallback = atlas_centroid(target); sample = atlas_centroid(uv) }
+        }
+    }
+    if bake { baker.close(layout.regions[index], material, fallback, sample) }
+}
+
+fn atlas_generate(
+    mut source: SourceGeometry, mut mf: art.ModelFile, request: std.json.Value, levels: ImportLevels,
+) -> std.json.Value fails { pe_plugin.PluginError } {
+    let opts = AtlasOptions.read(request)?
+    let work = AtlasSource.build(mut source, mf, levels)?
+    let (charts, fine, layout) = work.pack(opts)?
+    let bake = opts.bake ?? !mf.maps.is_empty()
+    let baker = AtlasBaker.new(mf, bake)?
+    let outputs = Vec.with_capacity<AtlasOutput>(source.rows.len())
+    for raw in source.rows {
+        outputs.push(AtlasOutput { vertices: [], indices: Vec.filled<u32>(raw.indices.len(), 0xffff_ffffu32), origins: [] })
+    }
+    let area = 0.0f64
+    let projected = 0.0f64
+    let padded = 0u64
+    let isolated = 0u64
+    let total = 0u64
+    for i in 0u64..charts.len() {
+        let chart = charts[i]
+        let p = chart.part
+        let original = outputs[p].vertices.len()
+        atlas_rewrite(mut outputs[p], source.rows[p], work.parts[p], chart, i, layout,
+            mf.model.pieces[work.owners[p]].material, bake, mut baker)?
+        total += outputs[p].vertices.len() - original
+        if total > 200_000_000u64 { fail pe_plugin.refused("invalid_request", "too many seam vertices", "{}") }
+        if chart.rescue { isolated += 1u64 }
+        if i < fine {
+            area += chart.area
+            projected += chart.projected
+        }
+        padded += layout.regions[i].width * layout.regions[i].height
+    }
+    let duplicates = 0u64
+    let samples = 0u64
+    let index = 0u64
+    for out in move outputs {
+        for id in out.indices {
+            if id == 0xffff_ffffu32 { fail pe_plugin.refused("invalid_request", "incomplete chart assignment", "{}") }
+        }
+        let before = source.rows[index].vertices.len()
+        if out.vertices.len() > before { duplicates += out.vertices.len() - before }
+        samples += out.origins.len() * source.rows[index].targets.len()
+        if samples > art.NATIVE_MAX_MORPH_DELTAS {
+            fail pe_plugin.refused("invalid_request", "UV seams exceed cooked blend shape budget", "{}")
+        }
+        let targets = atlas_targets(source.rows[index].targets.view_of(), out.origins.view_of())
+        source.rows[index] = RawPrimitive { vertices: move out.vertices, indices: move out.indices, targets: move targets }
+        if index < work.fine {
+            mf.model.pieces[index].material.repeat = 1.0f32
+            source.atlas_coarse.push(.None)
+        }
+        index += 1u64
+    }
+    let baking = if bake { baker.finish(mut mf)? } else { std.json.Value.Null }
+    for i in work.fine..source.rows.len() {
+        let low = std.mem.replace(mut source.rows[i], RawPrimitive { vertices: [], indices: [], targets: [] })
+        source.atlas_coarse[work.owners[i]] = .Some(move low)
+    }
+    source.rows.truncate(work.fine)
+    source.recount()?
+    let density = layout.scale.to_f64()
+    let row = std.json.object()
+    row.push("mode", j_str(opts.mode))
+    row.push("resolution", j_u64(ATLAS_EDGE))
+    row.push("charts", j_u64(fine))
+    row.push("padding", j_u64(opts.padding))
+    row.push("isolatedSubpixelFaces", j_u64(isolated))
+    row.push("additionalCoarseCharts", j_u64(charts.len() - fine))
+    row.push("coarseDensityScale", report_f32(work.scale))
+    row.push("removedDegenerate", j_u64(work.removed))
+    row.push("seamVertices", j_u64(duplicates))
+    row.push("areaSquareMetres", measure_number(area))
+    row.push("coverage", measure_number(projected * density * density / 262144.0f64))
+    row.push("packedFraction", measure_number(padded.to_f64() / 262144.0f64))
+    row.push("texelsPerMetre", measure_number(density))
+    row.push("effectiveTexelsPerMetre", measure_number(density * std.f64.sqrt(projected / area)))
+    row.push("baked", j_bool(bake))
+    row.push("baking", baking)
+    row.finish()
+}
+
+fn atlas_report(move report: std.json.Value, mf: art.ModelFile) -> std.json.Value fails { pe_plugin.PluginError } {
+    let analysis = UvAnalysis.read(mf, true)?
+    let coarse = if mf.model.detail is .Some(_) { UvAnalysis.read(mf, false)?.summary } else { analysis.summary.clone() }
+    let fine = imp_json_obj_set(report, "fine", analysis.summary)
+    imp_json_obj_set(fine, "coarse", coarse)
+}
