@@ -375,3 +375,45 @@ test "compiled_program_module_full_lifecycle_plugins_rollback_snapshot_seek_fork
     run_plain.close_compiled()
     replay.close_compiled()
 }
+
+test "compiled script row hints follow partial scenes, reordered bodies and changed poses" {
+    let project = make_int_project()
+    let r = match Run.start_compiled_with<pe.BuiltIn<IntGame>, CounterTestPlugins>(
+        project, "", make_int_game(), CounterTestPlugins { total: 0i64 }, 42u32,
+    ) {
+        .Ok(v) => move v
+        .Err(issues) => { std.test.assert_eq("start", all_reasons(issues), ""); return }
+    }
+    let rows = ScriptPlaces {}
+    let fresh = ScriptSeen.of(r.module.run.plan)
+    let kept = ScriptSeen.of(r.module.run.plan)
+    assert r.state.play.physics.entries.len() > 1u64
+    for tick in 1u32..11u32 {
+        r.state.play.poses.begin_tick()
+        if tick == 2u32 {
+            // An extra pose with no script row shifts all the following names.
+            r.state.play.poses.set("absent", ActorPose.new(Presentation.default()))
+        }
+        if tick == 3u32 {
+            let .Some(hero) = r.state.play.poses.ref_of("hero") else { assert false; return }
+            assert r.state.play.poses.edit(hero, { mut pose: ActorPose => pose.opacity = 0.25f32 })
+            r.state.play.physics.entries[0u64].pose.velocity = [1.0f32, 2.0f32, 3.0f32]
+            r.state.play.physics.entries.swap(0u64, 1u64)
+        }
+        if tick == 5u32 {
+            // Same pose count as before, different set of names.
+            r.state.play.poses.remove("absent")
+            r.state.play.poses.set("unbound", ActorPose.new(Presentation.default()))
+        }
+        if tick == 7u32 { r.state.play.poses.remove("unbound") }
+        r.state.play.poses.finish_tick()
+        r.state.play.read_script_frame(mut r.module.run, tick, 0u8, mut kept, tick != 9u32, mut rows)
+        r.state.play.fill_script_seen_full(mut r.module.run, tick, 0u8, mut fresh)
+        assert fresh.poses == kept.poses
+        assert fresh.looks == kept.looks
+        assert fresh.bodies == kept.bodies
+        assert fresh.parts == kept.parts
+        assert fresh.stirs == kept.stirs
+    }
+    r.close_compiled()
+}
