@@ -9,7 +9,11 @@ import {pathToFileURL} from 'node:url'
 const base=process.argv[2]||'target/client'
 const {config,mix,digest,stream,area6}=JSON.parse(readFileSync(new URL('../fixtures/spatial-audio.json',import.meta.url)))
 const {SoundBank,initSync}=await import(pathToFileURL(join(process.cwd(),base,'player.js')))
-initSync({module:readFileSync(join(base,'player_bg.wasm'))})
+// Audio is always produced by the compiled bank. Unavailable instances
+// must not report a successful silent render or a fictional sample budget.
+assert.throws(()=>new SoundBank(JSON.stringify(config)),/not initialized/)
+const module=new WebAssembly.Module(readFileSync(join(base,'player_bg.wasm')))
+initSync({module})
 const fnv1a=chunks=>{
   let h=0xcbf29ce484222325n
   for(const pcm of chunks){
@@ -87,3 +91,21 @@ try{
   assert.equal(out.area6Stream,area6.stream.fnv,'area6.stream')
   console.log(JSON.stringify({spatialWasm:'matches native',...out}))
 }finally{a6.free()}
+a6.free()
+for(const operation of [
+  ()=>a6.inspect(),()=>a6.clip('flac_rev'),()=>a6.clipInfo('flac_rev'),()=>a6.impulse(),
+  ()=>a6.mix('{}'),()=>a6.stream('[]',128),()=>a6.streamBuses('[]',128),()=>a6.streamInspect(),
+  ()=>a6.bindClip('stale',new Float32Array(2)),()=>a6.bindSample('stale',new Uint8Array(2)),
+  ()=>a6.limitSamples('{}'),()=>a6.resetStream(),()=>a6.report()
+])assert.throws(operation,/freed/)
+// A new instance can issue the same integer handle. A stale host object
+// must neither read the new bank nor close it.
+const stale=new SoundBank(JSON.stringify(config))
+initSync({module})
+const current=new SoundBank(JSON.stringify(config))
+try{
+  assert.throws(()=>stale.inspect(),/previous Wasm instance/)
+  stale.free()
+  assert.equal(JSON.parse(current.inspect()).rate,48000)
+  assert.equal(current.stream('[]',37).length,74)
+}finally{current.free()}

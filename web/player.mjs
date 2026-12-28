@@ -6123,15 +6123,13 @@ export class InputRules {
 export class SoundBank {
   constructor(configJson = '{}') {
     const text = typeof configJson === 'string' ? configJson : JSON.stringify(configJson ?? {})
-    this._config = safeJsonParse(text, {}) || {}
-    this._samples = new Map()
-    this._clips = new Map()
-    this._limits = { bytes: 64 * 1024 * 1024, fileBytes: 16 * 1024 * 1024, streamBytes: 64 * 1024 * 1024, streamFileBytes: 16 * 1024 * 1024 }
-    this._spatial = Boolean(this._config.graphMix?.spatial)
-    this._framesRendered = 0
-    this._handle = 0n
-    const e = activeWasm?.exports
-    if (e && typeof e.pe_sound_open_checked === 'function') {
+    const e = requireWasm().exports
+    if (typeof e.pe_sound_stream_buses !== 'function' || typeof e.pe_sound_close !== 'function') {
+      throw new Error('This player build does not include the sound graph runtime')
+    }
+    this._exports = e
+    this._spatial = Boolean(safeJsonParse(text, null)?.graphMix?.spatial)
+    if (typeof e.pe_sound_open_checked === 'function') {
       const errSlot = allocBytes(e, 1024, 16)
       try {
         this._handle = withU8(e, text, (ptr, len) =>
@@ -6147,193 +6145,112 @@ export class SoundBank {
       } finally {
         freeBytes(e, errSlot.ptr, errSlot.cap)
       }
-    } else if (e && typeof e.pe_sound_open === 'function') {
+    } else if (typeof e.pe_sound_open === 'function') {
       this._handle = withU8(e, text, (ptr, len) => guardWasmCall(() => e.pe_sound_open(ptr, len)))
       if (!this._handle) throw new Error('Invalid sound bank configuration')
+    } else {
+      throw new Error('This player build does not include the sound graph runtime')
     }
   }
 
   _wasm() {
-    if (!this._handle) return null
-    const e = activeWasm?.exports
-    return e && typeof e.pe_sound_stream_buses === 'function' ? e : null
+    if (!this._handle) throw new Error('SoundBank has been freed')
+    if (this._exports !== requireWasm().exports) throw new Error('SoundBank belongs to a previous Wasm instance')
+    return this._exports
   }
 
   limitSamples(budgetsJson) {
     const text = typeof budgetsJson === 'string' ? budgetsJson : JSON.stringify(budgetsJson ?? {})
-    const b = safeJsonParse(text, null)
-    if (b && typeof b === 'object') this._limits = { ...this._limits, ...b }
     const e = this._wasm()
-    if (e && typeof e.pe_sound_limit_samples === 'function') {
-      const rc = withU8(e, text, (ptr, len) => Number(guardWasmCall(() => e.pe_sound_limit_samples(this._handle, ptr, len))))
-      if (rc < 0) throw new Error(readSessionError(e, 'pe_sound_last_error', this._handle, 'Invalid audio sample budgets'))
-    }
+    const rc = withU8(e, text, (ptr, len) => Number(guardWasmCall(() => e.pe_sound_limit_samples(this._handle, ptr, len))))
+    if (rc < 0) throw new Error(readSessionError(e, 'pe_sound_last_error', this._handle, 'Invalid audio sample budgets'))
   }
 
   bindSample(id, bytes) {
     const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes ?? 0)
     const e = this._wasm()
-    if (e) {
-      const rc = withU8(e, String(id), (iPtr, iLen) =>
-        withU8(e, u8, (wPtr, wLen) => Number(guardWasmCall(() => e.pe_sound_bind_sample(this._handle, iPtr, iLen, wPtr, wLen))))
-      )
-      if (rc < 0) throw new Error(readSessionError(e, 'pe_sound_last_error', this._handle, `Failed to bind sample ${id}`))
-    }
-    this._samples.set(String(id), u8)
+    const rc = withU8(e, String(id), (iPtr, iLen) =>
+      withU8(e, u8, (wPtr, wLen) => Number(guardWasmCall(() => e.pe_sound_bind_sample(this._handle, iPtr, iLen, wPtr, wLen))))
+    )
+    if (rc < 0) throw new Error(readSessionError(e, 'pe_sound_last_error', this._handle, `Failed to bind sample ${id}`))
   }
 
   bindClip(id, pcm) {
     const f32 = pcm instanceof Float32Array ? pcm : new Float32Array(pcm ?? 0)
     const e = this._wasm()
-    if (e) {
-      const slot = allocBytes(e, Math.max(4, f32.byteLength), 16)
-      try {
-        if (f32.length > 0) new Float32Array(e.memory.buffer, slot.ptr, f32.length).set(f32)
-        const rc = withU8(e, String(id), (iPtr, iLen) =>
-          Number(guardWasmCall(() => e.pe_sound_bind_clip(this._handle, iPtr, iLen, slot.ptr, f32.length)))
-        )
-        if (rc < 0) throw new Error(readSessionError(e, 'pe_sound_last_error', this._handle, `Failed to bind clip ${id}`))
-      } finally {
-        freeBytes(e, slot.ptr, slot.cap)
-      }
+    const slot = allocBytes(e, Math.max(4, f32.byteLength), 16)
+    try {
+      if (f32.length > 0) new Float32Array(e.memory.buffer, slot.ptr, f32.length).set(f32)
+      const rc = withU8(e, String(id), (iPtr, iLen) =>
+        Number(guardWasmCall(() => e.pe_sound_bind_clip(this._handle, iPtr, iLen, slot.ptr, f32.length)))
+      )
+      if (rc < 0) throw new Error(readSessionError(e, 'pe_sound_last_error', this._handle, `Failed to bind clip ${id}`))
+    } finally {
+      freeBytes(e, slot.ptr, slot.cap)
     }
-    this._clips.set(String(id), f32)
   }
 
   inspect() {
     const e = this._wasm()
-    if (e) return callOutString(e, 'pe_sound_inspect', 'pe_sound_read_out', null, this._handle, [], 4096, false)
-    const graphsObj = this._config.graphs ?? {}
-    const graphs = Object.entries(graphsObj).map(([id, def]) => ({
-      id,
-      continuous: Boolean(def?.continuous),
-      frames: Number(def?.frames) || (def?.duration ? Math.round(def.duration * 48000) : 800),
-    }))
-    return JSON.stringify({
-      rate: 48000,
-      samplesPerTick: 800,
-      bytes: [...this._samples.values()].reduce((n, b) => n + b.byteLength, 0),
-      graphs,
-      bindings: this._config.bindings ?? {},
-      loops: this._config.loops ?? [],
-      graphMix: {
-        spatial: this._spatial,
-        voices: this._config.graphMix?.voices ?? 32,
-        duck: this._config.graphMix?.duck ?? 0.5,
-        gains: {
-          master: 1, music: 1, ambient: 1, effects: 1, dialogue: 1, ui: 1,
-          ...(this._config.graphMix?.gains ?? {}),
-        },
-        zones: this._config.graphMix?.zones ?? [],
-      },
-      limits: this._limits,
-      impulseBytes: 0,
-      samples: this._samples.size ? { ready: true, bytes: [...this._samples.values()].reduce((n, b) => n + b.byteLength, 0), files: Object.fromEntries([...this._samples.keys()].map((k) => [k, { ready: true }])), limits: this._limits } : null,
-    })
+    return callOutString(e, 'pe_sound_inspect', 'pe_sound_read_out', null, this._handle, [], 4096, false)
   }
 
   clip(id) {
     const e = this._wasm()
-    if (e) {
-      return withU8(e, String(id), (ptr, len) =>
-        callOutF32(e, 'pe_sound_clip', 'pe_sound_read_pcm', this._handle, [ptr, len], 9600, 'pe_sound_last_error', true)
-      )
-    }
-    const existing = this._clips.get(String(id))
-    if (existing) return existing.slice()
-    const frames = Number(this._config.graphs?.[id]?.frames) || 800
-    return new Float32Array(frames * 2)
+    return withU8(e, String(id), (ptr, len) =>
+      callOutF32(e, 'pe_sound_clip', 'pe_sound_read_pcm', this._handle, [ptr, len], 9600, 'pe_sound_last_error', true)
+    )
   }
 
   clipInfo(id) {
     const e = this._wasm()
-    if (e) {
-      return withU8(e, String(id), (ptr, len) =>
-        callOutString(e, 'pe_sound_clip_info', 'pe_sound_read_out', 'pe_sound_last_error', this._handle, [ptr, len], 512, true)
-      )
-    }
-    const pcm = this._clips.get(String(id))
-    const frames = pcm ? (pcm.length >>> 1) : (Number(this._config.graphs?.[id]?.frames) || 800)
-    return JSON.stringify({ id: String(id), frames, rate: 48000, channels: 2, levels: { peak: 0, rms: 0, clipped: 0 } })
+    return withU8(e, String(id), (ptr, len) =>
+      callOutString(e, 'pe_sound_clip_info', 'pe_sound_read_out', 'pe_sound_last_error', this._handle, [ptr, len], 512, true)
+    )
   }
 
   impulse() {
     const e = this._wasm()
-    if (e && typeof e.pe_sound_impulse === 'function') {
-      return callOutF32(e, 'pe_sound_impulse', 'pe_sound_read_pcm', this._handle, [], 384000)
-    }
-    return new Float32Array(0)
+    return callOutF32(e, 'pe_sound_impulse', 'pe_sound_read_pcm', this._handle, [], 384000)
   }
 
   resetStream() {
-    this._framesRendered = 0
     const e = this._wasm()
-    if (e) guardWasmCall(() => e.pe_sound_reset_stream(this._handle))
+    guardWasmCall(() => e.pe_sound_reset_stream(this._handle))
   }
 
   streamBuses(eventsJson = '[]', frames = 128) {
     const n = Math.max(0, frames | 0)
     const lanes = this._spatial ? 10 : 5
     const e = this._wasm()
-    if (e) {
-      const text = typeof eventsJson === 'string' ? eventsJson : JSON.stringify(eventsJson ?? [])
-      const out = withU8(e, text, (ptr, len) =>
-        callOutF32(e, 'pe_sound_stream_buses', 'pe_sound_read_pcm', this._handle, [ptr, len, n >>> 0], Math.max(64, n * lanes * 2), 'pe_sound_last_error', true)
-      )
-      this._framesRendered += n
-      return out
-    }
-    this._framesRendered += n
-    return new Float32Array(n * lanes * 2)
+    const text = typeof eventsJson === 'string' ? eventsJson : JSON.stringify(eventsJson ?? [])
+    return withU8(e, text, (ptr, len) =>
+      callOutF32(e, 'pe_sound_stream_buses', 'pe_sound_read_pcm', this._handle, [ptr, len, n >>> 0], Math.max(64, n * lanes * 2), 'pe_sound_last_error', true)
+    )
   }
 
   stream(eventsJson = '[]', frames = 128) {
     const n = Math.max(0, frames | 0)
     const e = this._wasm()
-    if (e && typeof e.pe_sound_stream === 'function') {
-      const text = typeof eventsJson === 'string' ? eventsJson : JSON.stringify(eventsJson ?? [])
-      const out = withU8(e, text, (ptr, len) =>
-        callOutF32(e, 'pe_sound_stream', 'pe_sound_read_pcm', this._handle, [ptr, len, n >>> 0], Math.max(64, n * 2), 'pe_sound_last_error', true)
-      )
-      this._framesRendered += n
-      return out
-    }
-    this._framesRendered += n
-    return new Float32Array(n * 2)
+    const text = typeof eventsJson === 'string' ? eventsJson : JSON.stringify(eventsJson ?? [])
+    return withU8(e, text, (ptr, len) =>
+      callOutF32(e, 'pe_sound_stream', 'pe_sound_read_pcm', this._handle, [ptr, len, n >>> 0], Math.max(64, n * 2), 'pe_sound_last_error', true)
+    )
   }
 
   streamInspect() {
     const e = this._wasm()
-    if (e) return callOutString(e, 'pe_sound_stream_inspect', 'pe_sound_read_out', null, this._handle, [], 2048, false)
-    return JSON.stringify({
-      rate: 48000,
-      sample: this._framesRendered,
-      starts: 0,
-      stops: 0,
-      edits: 0,
-      pending: 0,
-      maxActive: 0,
-      active: [],
-      stolen: 0,
-      dropped: 0,
-      lastDrop: null,
-      parameters: {},
-      peak: 0,
-      clipped: 0,
-    })
+    return callOutString(e, 'pe_sound_stream_inspect', 'pe_sound_read_out', null, this._handle, [], 2048, false)
   }
 
   mix(schedule) {
     const e = this._wasm()
-    if (e && typeof e.pe_sound_mix === 'function') {
-      const text = typeof schedule === 'string' ? schedule : JSON.stringify(schedule ?? {})
-      const req = safeJsonParse(text, {}) || {}
-      const expected = Math.max(64, ((req.samples | 0) || 48000) * 2)
-      return withU8(e, text, (ptr, len) =>
-        callOutF32(e, 'pe_sound_mix', 'pe_sound_read_pcm', this._handle, [ptr, len], expected, 'pe_sound_last_error', true)
-      )
-    }
-    return new Float32Array(0)
+    const text = typeof schedule === 'string' ? schedule : JSON.stringify(schedule ?? {})
+    const req = safeJsonParse(text, {}) || {}
+    const expected = Math.max(64, ((req.samples | 0) || 48000) * 2)
+    return withU8(e, text, (ptr, len) =>
+      callOutF32(e, 'pe_sound_mix', 'pe_sound_read_pcm', this._handle, [ptr, len], expected, 'pe_sound_last_error', true)
+    )
   }
 
   mixReport() {
@@ -6342,21 +6259,16 @@ export class SoundBank {
 
   report() {
     const e = this._wasm()
-    if (e && typeof e.pe_sound_report === 'function') {
-      return callOutString(e, 'pe_sound_report', 'pe_sound_read_out', 'pe_sound_last_error', this._handle, [], 4096, true)
-    }
-    throw new Error('no completed mix')
+    return callOutString(e, 'pe_sound_report', 'pe_sound_read_out', 'pe_sound_last_error', this._handle, [], 4096, true)
   }
 
   free() {
-    this._samples.clear()
-    this._clips.clear()
     if (!this._handle) return
-    const e = activeWasm?.exports
-    if (e && typeof e.pe_sound_close === 'function') {
-      guardWasmCall(() => e.pe_sound_close(this._handle))
-    }
+    const e = this._exports
+    const handle = this._handle
     this._handle = 0n
+    this._exports = null
+    if (e === activeWasm?.exports && !poisoned) guardWasmCall(() => e.pe_sound_close(handle))
   }
 }
 
