@@ -11,6 +11,7 @@ namespace pe_player_web
 
 pub struct WebUiSession {
     pub attached_game: u64 = 0u64
+    plane: Option<interface.PlaneBatch> = .None
     program: pe_menu.UiScriptRuntime = pe_menu.UiScriptRuntime.none()
     mounted: bool = false
     pub rig: Option<pe_render.StereoRig> = .None
@@ -297,7 +298,10 @@ priv fn WebUiSession.prepare_atlas(mut u: WebUiSession) -> Result<(),str> {
         .Some(a) => move a
         .None => interface.Atlas.from_package(surf.package) catch { e => return .Err(e.message()) }
     }
-    let result = try atlas.prepare(surf)
+    let result = try {
+        atlas.prepare(surf)?
+        if surf.package.config.plane is .Some(_) && u.plane is .Some(p) { atlas.composite_plane(p)? }
+    }
     let dropped = atlas.dropped
     u.atlas = .Some(move atlas)
     if result is .Err(e) { return .Err(e.message()) }
@@ -639,6 +643,23 @@ priv fn WebUiSession.render_program(
 /// Processes a frame update (`pieces` / `roots`, `viewport`, `events`, `commands`, `windows`,
 /// `state`, `local`, `inputResults`, `errors`, `time`, `opening`, `css`) and updates
 /// `last_feedback` with real semantics, commands, focus, digest, and quad count.
+priv fn WebUiSession.sample_plane(
+    mut u: WebUiSession, mut surf: interface.Surface, alpha: f32,
+) -> Result<(),str> {
+    u.plane = .None
+    if surf.package.config.plane is .None || u.attached_game==0u64 { return .Ok(()) }
+    let .Some(gb)=std.hot.try_box_take<std.Box<WebGameSession>>(u.attached_game) else { return .Err("the plane has no active game") }
+    defer { std.hot.box_put<std.Box<WebGameSession>>(u.attached_game,move gb) }
+    let g=gb.view_of()
+    let display=surf.resolve_viewport(u.viewport) catch { e => return .Err(e.message()) }
+    let batch=pe_render.sample_plane(surf.package,g[0u64].project,g[0u64].run.state,alpha,display)?
+    if batch is .Some(plan) {
+        pe_render.project_interface(mut surf,plan.clip,false)?
+        u.plane=.Some(move plan)
+    }
+    .Ok(())
+}
+
 pub fn WebUiSession.frame(mut u: WebUiSession, data_json: str) -> Result<str, str> {
     let parsed = std.json.Value.parse(data_json) catch { _ => {
         u.last_err = "invalid interface frame JSON"
@@ -682,6 +703,11 @@ pub fn WebUiSession.frame(mut u: WebUiSession, data_json: str) -> Result<str, st
     }
     if parsed.get_view("local") is .Some(loc) {
         surf.local = loc.to_owned()
+    }
+    if u.sample_plane(mut surf,j_f64_or(parsed,"alpha",1.0).to_f32()) is .Err(why) {
+        u.surface=.Some(move surf)
+        u.last_err=why.clone()
+        return .Err(why)
     }
     let run_program = j_bool_or(parsed,"program",false)
     let validating = j_bool_or(parsed,"validating",false)
@@ -978,6 +1004,7 @@ fn WebUiSession.spatial(u: WebUiSession) -> bool {
 }
 
 fn WebUiSession.project(mut u: WebUiSession, vp: [f32; 16]) -> Result<(), str> {
+    if u.plane is .Some(_) { return .Ok(()) }
     let desired = u.panel()
     let .Some(surf) = u.surface.take() else { return .Ok(()) }
     defer { u.surface = .Some(move surf) }

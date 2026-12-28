@@ -119,6 +119,7 @@ pub struct WebPlayerSession {
     pub sim: Option<std.Box<StockSimWorld>>
     pub rhost: Option<std.Box<StockRenderHost>>
     pub scene_painter: Option<std.Box<WebScenePainter>>
+    pub plane: Option<std.Box<WebPlane>> = .None
     pub ui: std.Box<WebUiSession>
     pub attached_game: u64
     pub tick: u32
@@ -562,6 +563,9 @@ pub fn pe_gpu_cmd_stream_blake3(handle: u64, mut out_hex: [u8]) -> u32 {
     let .Some(sb) = std.hot.try_box_take<std.Box<WebPlayerSession>>(handle) else { return 0u32 }
     defer { std.hot.box_put<std.Box<WebPlayerSession>>(handle, move sb) }
     let sv = sb.view_of()
+    if sv[0u64].plane is .Some(spb) {
+        return write_str_out(digest_cmd_stream_words(spb.view_of()[0u64].keeper.dev.stream.cmds.view_of()), mut out_hex)
+    }
     if sv[0u64].scene_painter is .Some(spb) {
         return write_str_out(digest_cmd_stream_words(spb.view_of()[0u64].keeper.dev.stream.cmds.view_of()), mut out_hex)
     }
@@ -681,6 +685,49 @@ pub fn pe_gpu_open_for_game(width: u32, height: u32, game_handle: u64) -> u64 {
     }
     std.hot.box_put<std.Box<WebPlayerSession>>(h, move sb)
     h
+}
+
+@export("pe_gpu_open_plane")
+pub fn pe_gpu_open_plane(width: u32, height: u32, compact: u32) -> u64 {
+    let handle=open_session_impl(width,height,false)
+    let .Some(sb)=std.hot.try_box_take<std.Box<WebPlayerSession>>(handle) else { return 0u64 }
+    defer { std.hot.box_put<std.Box<WebPlayerSession>>(handle,move sb) }
+    let sl=sb.view_of_mut()
+    sl[0u64].plane=.Some(std.Box.new(WebPlane {
+        keeper:pe_render.Keeper.new(width,height,268435456u64)
+        paint:pe_render.PlanarRenderer.new(width,height,compact!=0u32)
+    }))
+    handle
+}
+
+priv fn execute_plane(
+    mut s: WebPlayerSession, advance: bool, present: bool, show: bool, copy: bool, mut header: [u32],
+) -> u32 {
+    let .Some(pb)=s.plane.take() else { return 0u32 }
+    defer { s.plane=.Some(move pb) }
+    let pl=pb.view_of_mut()
+    let ui=s.ui.view_of_mut()
+    let result=pl[0u64].execute(mut ui[0u64],s.device.width,s.device.height,s.tick,advance,present,show,copy)
+    match result {
+        .Ok(fh)=>if fh.write_words(mut header) { 1u32 } else { 0u32 }
+        .Err(e)=>{
+            ui[0u64].last_err=e.clone()
+            s.last_scene_err=e
+            0u32
+        }
+    }
+}
+
+@export("pe_gpu_draw_plane")
+pub fn pe_gpu_draw_plane(handle: u64, game: u64, present: u32, mut header: [u32]) -> u32 {
+    if header.len()<pe_gpu_abi.HEADER_WORDS { return 0u32 }
+    let .Some(sb)=std.hot.try_box_take<std.Box<WebPlayerSession>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<WebPlayerSession>>(handle,move sb) }
+    let sl=sb.view_of_mut()
+    let .Some(gb)=std.hot.try_box_take<std.Box<WebGameSession>>(game) else { return 0u32 }
+    sl[0u64].tick=gb.view_of()[0u64].run.state.tick
+    std.hot.box_put<std.Box<WebGameSession>>(game,move gb)
+    execute_plane(mut sl[0u64],true,present!=0u32,true,false,mut header)
 }
 
 @export("pe_gpu_attach_game")
@@ -841,6 +888,10 @@ pub fn pe_gpu_matrix(handle: u64, mut out: [f32]) -> u32 {
     let .Some(sb) = std.hot.try_box_take<std.Box<WebPlayerSession>>(handle) else { return 0u32 }
     defer { std.hot.box_put<std.Box<WebPlayerSession>>(handle, move sb) }
     let sv = sb.view_of()
+    if sv[0u64].plane is .Some(_) && sv[0u64].ui.view_of()[0u64].plane is .Some(batch) {
+        for i in 0u64..16u64 { out[i]=batch.clip[i] }
+        return 16u32
+    }
     if sv[0u64].scene_painter is .Some(spb) {
         let (_fnum, _dsz, clip, _inv, _exp) = spb.view_of()[0u64].running.view_of()[0u64].painter.diag_frame_meta()
         for i in 0u64..16u64 { out[i] = clip[i] }
@@ -856,6 +907,14 @@ pub fn pe_gpu_read_cmds(handle: u64, mut out: [u32]) -> u32 {
     let .Some(sb) = std.hot.try_box_take<std.Box<WebPlayerSession>>(handle) else { return 0u32 }
     defer { std.hot.box_put<std.Box<WebPlayerSession>>(handle, move sb) }
     let sv = sb.view_of()
+    if sv[0u64].plane is .Some(spb) {
+        let spv = spb.view_of()
+        let n = spv[0u64].keeper.dev.stream.cmds.len()
+        if out.len() >= n && n > 0u64 {
+            let _ = std.slice.copy_from<u32>(mut out[0u64..n], spv[0u64].keeper.dev.stream.cmds.view_of())
+        }
+        return n.to_u32()
+    }
     if sv[0u64].scene_painter is .Some(spb) {
         let spv = spb.view_of()
         let n = spv[0u64].keeper.dev.stream.cmds.len()
@@ -876,6 +935,14 @@ pub fn pe_gpu_read_payload(handle: u64, mut out: [u8]) -> u32 {
     let .Some(sb) = std.hot.try_box_take<std.Box<WebPlayerSession>>(handle) else { return 0u32 }
     defer { std.hot.box_put<std.Box<WebPlayerSession>>(handle, move sb) }
     let sv = sb.view_of()
+    if sv[0u64].plane is .Some(spb) {
+        let spv = spb.view_of()
+        let n = spv[0u64].keeper.dev.stream.payload.len()
+        if out.len() >= n && n > 0u64 {
+            let _ = std.slice.copy_bytes(mut out[0u64..n], spv[0u64].keeper.dev.stream.payload.view_of())
+        }
+        return n.to_u32()
+    }
     if sv[0u64].scene_painter is .Some(spb) {
         let spv = spb.view_of()
         let n = spv[0u64].keeper.dev.stream.payload.len()
@@ -968,6 +1035,11 @@ pub fn pe_gpu_report(handle: u64, bounded: u32, mut out: [u8]) -> u32 {
     let .Some(sb) = std.hot.try_box_take<std.Box<WebPlayerSession>>(handle) else { return 0u32 }
     defer { std.hot.box_put<std.Box<WebPlayerSession>>(handle, move sb) }
     let sl = sb.view_of_mut()
+    if sl[0u64].plane is .Some(pb) {
+        let text=pb.view_of()[0u64].report(sl[0u64].ui.view_of()[0u64])
+        sl[0u64].last_scene_out=text.clone()
+        return write_str_out(text,mut out)
+    }
     if std.mem.take(mut sl[0u64].scene_painter) is .Some(spb) {
         let txt = {
             let spl = spb.view_of_mut()
@@ -1977,6 +2049,9 @@ pub fn pe_gpu_read_graph_json(handle: u64, mut out: [u8]) -> u32 {
     let .Some(sb) = std.hot.try_box_take<std.Box<WebPlayerSession>>(handle) else { return 0u32 }
     defer { std.hot.box_put<std.Box<WebPlayerSession>>(handle, move sb) }
     let sv = sb.view_of()
+    if sv[0u64].plane is .Some(pb) {
+        return write_str_out(pb.view_of()[0u64].paint.frame_graph_json(),mut out)
+    }
     if sv[0u64].scene_painter is .Some(spb) {
         let spv = spb.view_of()
         let sp: view WebScenePainter = spv[0u64]
@@ -2177,6 +2252,9 @@ pub fn pe_gpu_ui_layer(handle: u64, show: u32, readback: u32, mut header: [u32])
     let .Some(sb) = std.hot.try_box_take<std.Box<WebPlayerSession>>(handle) else { return 0u32 }
     defer { std.hot.box_put<std.Box<WebPlayerSession>>(handle, move sb) }
     let sl = sb.view_of_mut()
+    if sl[0u64].plane is .Some(_) {
+        return execute_plane(mut sl[0u64],false,false,show!=0u32,readback!=0u32,mut header)
+    }
     if std.mem.take(mut sl[0u64].scene_painter) is .Some(spb) {
         let res = {
             let spl = spb.view_of_mut()
@@ -2203,6 +2281,9 @@ pub fn pe_gpu_ui_layer_tex_id(handle: u64) -> u32 {
     let .Some(sb) = std.hot.try_box_take<std.Box<WebPlayerSession>>(handle) else { return 0u32 }
     defer { std.hot.box_put<std.Box<WebPlayerSession>>(handle, move sb) }
     let session = sb.view_of()
+    if session[0u64].plane is .Some(pb) {
+        return match pb.view_of()[0u64].picture { .Some(pic)=>pic.id, .None=>0u32 }
+    }
     if session[0u64].scene_painter is .Some(spb) {
         return match spb.view_of()[0u64].ui_layer_tex {
             .Some(t) => t.id
@@ -2218,6 +2299,14 @@ pub fn pe_gpu_ui_layer_info(handle: u64, mut out: [u32]) -> u32 {
     let .Some(sb) = std.hot.try_box_take<std.Box<WebPlayerSession>>(handle) else { return 0u32 }
     defer { std.hot.box_put<std.Box<WebPlayerSession>>(handle, move sb) }
     let session = sb.view_of()
+    if session[0u64].plane is .Some(pb) {
+        let pl=pb.view_of()
+        out[0u64]=pl[0u64].paint.width
+        out[1u64]=pl[0u64].paint.height
+        out[2u64]=match pl[0u64].copy { .Some(row)=>row.aligned_bpr, .None=>0u32 }
+        out[3u64]=if pl[0u64].drawn { 1u32 } else { 0u32 }
+        return 4u32
+    }
     if session[0u64].scene_painter is .Some(spb) {
         let spv = spb.view_of()
         let pitch = match spv[0u64].ui_layer_plan { .Some(p) => p.aligned_bpr, .None => 0u32 }

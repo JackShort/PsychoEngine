@@ -398,6 +398,11 @@ pub fn dispatch_desktop_command(
         if interface.j_get_str(data, "text") is .Some(t) {
             let _ = write_clipboard(t)
         }
+    } else if session.ui.surface.package.config.plane is .Some(_) &&
+          (name=="graphics" || name=="vsync" || name=="shadowCache" ||
+           name=="outputResolution" || name=="antiAliasing") {
+        session.ui.notice = if name=="graphics" { "Spatial graphics settings unavailable" }
+            else { "Spatial video settings unavailable" }
     } else if name=="output" || name=="vsync" || name=="shadowCache" {
         let field = if name=="shadowCache" { "mib" } else { "mode" }
         let value = match data.get_view(field) { .Some(v) => v.to_owned(), .None => std.json.Value.Null }
@@ -1076,12 +1081,25 @@ pub fn build_inspect_json(
 
     let gfx = std.json.object()
     gfx.push("device", dev_gpu.finish())
-    gfx.push("output", session.settings.video.surface.report())
-    gfx.push("renderer", interface.j_str("spatial"))
+    let planar=session.ui.surface.package.config.plane is .Some(_)
+    if planar {
+        let output=std.json.object()
+        output.push("mode",interface.j_str("sdr"))
+        output.push("reason",interface.j_str("the planar renderer presents SDR"))
+        gfx.push("output",output.finish())
+        if session.ui.plane is .Some(batch) { gfx.push("plane",batch.report()) }
+    } else {
+        gfx.push("output", session.settings.video.surface.report())
+    }
+    let layer=session.ui.atlas.report()
+    gfx.push("interface",interface.j_set(layer,"pass",interface.j_str(if planar { "sprites and interface" } else { "interface" })))
+    gfx.push("renderer", interface.j_str(if planar { "planar" } else { "spatial" }))
     gfx.push("memory", interface.j_u64(if report.total_bytes > 0u64 { report.total_bytes } else { keeper.total() }))
     gfx.push("frame", interface.j_u64(pictures.to_u64()))
     gfx.push("tick", interface.j_u64(session.tick().to_u64()))
-    gfx.push("cpu", interface.j_list([interface.j_f32(gfx_extra.cpu_ms[0u64]), interface.j_f32(gfx_extra.cpu_ms[1u64]), interface.j_f32(gfx_extra.cpu_ms[2u64])]))
+    gfx.push("cpu", if planar { std.json.Value.Null } else {
+        interface.j_list([interface.j_f32(gfx_extra.cpu_ms[0u64]), interface.j_f32(gfx_extra.cpu_ms[1u64]), interface.j_f32(gfx_extra.cpu_ms[2u64])])
+    })
     gfx.push("level", interface.j_str(level_id))
     gfx.push("internal", interface.j_list([interface.j_u64(gfx_extra.internal[0u64].to_u64()), interface.j_u64(gfx_extra.internal[1u64].to_u64())]))
     gfx.push("geometry", geo_obj.finish())

@@ -467,6 +467,7 @@ pub fn PlayerSettings.apply_to(s: PlayerSettings, mut devices: DeviceInput, mut 
 /// Live `packages/interface` overlay driving the game HUD, interactive pause menu, settings screen,
 /// editable save-slot text field (`TextEntry` + `clipboard`), and accessibility tree semantics.
 pub struct PlayerUi {
+    pub plane: Option<interface.PlaneBatch> = .None
     viewport_preferences: std.json.Value = .Null
     pub surface: interface.Surface
     pub atlas: interface.Atlas
@@ -635,15 +636,9 @@ fn PlayerUi.rollback_scripted(mut ui: PlayerUi, why: str) -> Result<bool,str> {
 }
 
 /// Evaluates the packaged `interface.pui` `view(u)` in logical points and returns commands emitted by `view(u)`.
-pub fn PlayerUi.update_scripted(
-    mut ui: PlayerUi,
-    move game_model: std.json.Value,
-    settings: PlayerSettings,
-    logical_w: u32,
-    logical_h: u32,
-    pixel_ratio: f32,
-    time_ms: f32,
-) -> Result<Vec<std.json.Value>, str> {
+priv fn PlayerUi.scripted_viewport(
+    ui: PlayerUi, settings: PlayerSettings, logical_w: u32, logical_h: u32, pixel_ratio: f32,
+) -> interface.Viewport {
     let vp = interface.Viewport.default()
     vp.size = [std.num.max<u32>(logical_w, 64u32).to_f32(), std.num.max<u32>(logical_h, 48u32).to_f32()]
     vp.scale = 1.0f32
@@ -653,6 +648,39 @@ pub fn PlayerUi.update_scripted(
     vp.screen_reader = true
     desktop_viewport_settings(mut vp,ui.viewport_preferences)
 
+    vp
+}
+
+// Projection, picking and draw order must use one interpolated simulation
+// sample. The display never advances the run to produce a sprite frame.
+priv fn PlaySession.prepare_plane(
+    mut s: PlaySession, width: u32, height: u32, density: f32,
+) -> Result<(),str> {
+    s.ui.plane=.None
+    if s.ui.surface.package.config.plane is .None { return .Ok(()) }
+    let alpha=s.alpha()
+    let vp=s.ui.scripted_viewport(s.settings,width,height,density)
+    let display=s.ui.surface.resolve_viewport(vp) catch { e => return .Err(e.message()) }
+    let .Some(r)=s.run else { return .Err("a plane requires a running game") }
+    let .Some(project)=r.template() else { return .Err("missing plane project") }
+    let batch=pe_render.sample_plane(s.ui.surface.package,project,r.state,alpha,display)?
+    if batch is .Some(plan) {
+        pe_render.project_interface(mut s.ui.surface,plan.clip,false)?
+        s.ui.plane=.Some(move plan)
+    }
+    .Ok(())
+}
+
+pub fn PlayerUi.update_scripted(
+    mut ui: PlayerUi,
+    move game_model: std.json.Value,
+    settings: PlayerSettings,
+    logical_w: u32,
+    logical_h: u32,
+    pixel_ratio: f32,
+    time_ms: f32,
+) -> Result<Vec<std.json.Value>, str> {
+    let vp=ui.scripted_viewport(settings,logical_w,logical_h,pixel_ratio)
     let view_cmds = match ui.draw_scripted(game_model,vp,time_ms) {
         .Ok(cmds) => move cmds
         .Err(why) => {
@@ -678,6 +706,7 @@ priv fn PlayerUi.draw_scripted(
     ui.script_rt.frame = ui.surface.script_context(ui.surface.package,display,time_ms)
     let cmds = ui.script_rt.draw_frame(mut ui.surface,model,vp,display,time_ms)?
     ui.atlas.prepare(ui.surface) catch { e => return .Err(e.message()) }
+    if ui.plane is .Some(sample) { ui.atlas.composite_plane(sample) catch { e => return .Err(e.message()) } }
     if ui.atlas.dropped>0u64 && ui.surface.can_rollback() {
         return .Err("replacement exceeds the UI atlas or draw budget")
     }
@@ -2420,10 +2449,11 @@ priv fn LiveWindowCopy.record(c: LiveWindowCopy, mut k: pe_render.Keeper) -> gpu
     k.submit(e)?
 }
 
-priv fn live_window_copy_of(mut k: pe_render.Keeper, scene: ShownScene) -> Result<LiveWindowCopy, str> {
+priv fn live_window_copy_of(mut k: pe_render.Keeper, scene: ShownScene) -> Result<Option<LiveWindowCopy>, str> {
+    if scene.planar { return .Ok(.None) }
     let seen = scene.seen()
     let made = LiveWindowCopy.new(mut k.dev, seen) catch { e => return .Err("the pass into the window could not be prepared: ${e}") }
-    .Ok(made)
+    .Ok(.Some(move made))
 }
 
 priv linear struct LiveStageFiles {
@@ -2644,7 +2674,7 @@ priv linear struct LiveWindowPicture {
     keeper: pe_render.Keeper
     scene: ShownScene
     stage_files: Option<LiveStageFiles>
-    copy: LiveWindowCopy
+    copy: Option<LiveWindowCopy>
     size: SizeWatch
     shown_level: str
 }
@@ -2882,7 +2912,7 @@ priv fn open_window_graphics(
     move choices: BackendChoices, surf: pe.ffi.sdl3.PeSdlSurfaceHandles,
     ray_switch: pe_render.RaySwitch, root: str, project: world.Project,
     a: Option<view world.Arcade>, size: [u32; 2], profile: Option<str>,
-    pretend_mib: Option<u32>, scripted: bool,
+    pretend_mib: Option<u32>, scripted: bool, planar: bool,
 ) -> Result<OpenedBackend, str> needs {
     std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, pe.ffi.wgpu.WgpuRaw,
     pe.ffi.wgpu.MetalVramObjc, objc.ObjcArc,
@@ -2904,7 +2934,7 @@ priv fn open_window_graphics(
             choices.refused(attempt, why)
             continue
         }
-        let pair = match move LiveWindowPicture.open_project(root, project, mut b, a, size, profile, pretend_mib, scripted) {
+        let pair = match move LiveWindowPicture.open_project(root, project, mut b, a, size, profile, pretend_mib, scripted, planar) {
             .Ok(value) => move value
             .Err(why) => {
                 b.close()
@@ -2992,6 +3022,7 @@ priv fn LiveWindowPicture.reload_live(
 ) -> Result<(),str> needs { std.sys.Fs, pe.ffi.wgpu.WgpuRaw } {
     if !session.scene_reload_needed { return .Ok(()) }
     let staged = session.live_scene.take()
+    if session.ui.surface.package.config.plane is .Some(_) { staged=.None }
     let active: Option<view world.Arcade> = match session.run {
         .Some(r) => .Some(r.state.play), .None => .None
     }
@@ -3010,7 +3041,7 @@ priv fn LiveWindowPicture.reload_live(
                 }
                 .None => project.clone_project()
             }
-            LiveWindowPicture.open_project(session.root,proj,mut backend,active,size,profile,pretend,scripted)?
+            LiveWindowPicture.open_project(session.root,proj,mut backend,active,size,profile,pretend,scripted,session.ui.surface.package.config.plane is .Some(_))?
         }
     }
     let OpenedWindowPicture { picture: next_pic, lacks: _ } = move rebuilt
@@ -3032,8 +3063,23 @@ priv fn LiveWindowPicture.open_project(
     profile: Option<str>,
     pretend_mib: Option<u32>,
     scripted: bool,
+    planar: bool,
 ) -> Result<OpenedWindowPicture, str> needs { std.sys.Fs, pe.ffi.wgpu.WgpuRaw } {
     let active_level = desktop_active_level_id(project, a_opt)
+    if planar {
+        let rp=resolve_desktop_pools(backend,project,profile,scripted)
+        let limits=rp.limits
+        let pools=DesktopPoolControl.new(rp.asked,rp.live,.Some(move rp.card),pretend_mib)
+        pe.ffi.wgpu.WgpuRaw.clear_resources(backend.wgpu_ctx)
+        let keeper=pe_render.Keeper.within(size[0u64],size[1u64],limits)
+        return .Ok(OpenedWindowPicture {
+            picture:LiveWindowPicture {
+                limits,pools:move pools,keeper:move keeper,scene:ShownScene.open_plane()
+                stage_files:.None,copy:.None,size:SizeWatch.of(size),shown_level:move active_level
+            }
+            lacks:[]
+        })
+    }
     // 1. Sealed build with `manifest.json`: open pre-cooked `pe_stage.ScenePack` + `art.PackFiles` directly
     // for the active level (`""` or `levels/<20hex>/` from `levels.json`) so cooked scenery, 2K detail
     // arrays, 4K virtual tiles, cloth, and hair stream from disk without re-cooking.
@@ -3203,7 +3249,14 @@ priv fn LiveWindowPicture.show(
     let size = picture_size(seen)
     let _ = g.size.is_due(size, now_frame)
     let prior = g.scene.last_shown
-    b.configure_display(mut session.settings.video)?
+    if g.scene.planar {
+        // Orthographic atlas colors are authored in SDR. Keep the user's
+        // spatial output preference intact across visits and renderer swaps.
+        let previous=std.mem.replace(mut session.settings.video.requested_output,"sdr")
+        let configured=b.configure_display(mut session.settings.video)
+        session.settings.video.requested_output=move previous
+        configured?
+    } else { b.configure_display(mut session.settings.video)? }
     let budget = g.pools.live.gpu_budget_mib
     if !g.scene.stage.is_empty() { g.scene.stage[0u64].picture.gpu_budget_mib = .Some(budget) }
     else if !g.scene.picture.is_empty() { g.scene.picture[0u64].gpu_budget_mib = .Some(budget) }
@@ -3273,28 +3326,32 @@ priv fn LiveWindowPicture.show(
     if session.camera_cut {g.scene.reset_cut();session.camera_cut=false}
     let before=g.scene.apply_view(session.presentation_lens())
     let reduce=!g.scene.menu && interface.j_get_flag(session.ui.viewport_preferences,"reducedMotion")
-    let draw=match session.run {
+    let draw=if g.scene.planar { Result<(),str>.Ok(()) } else { match session.run {
         .Some(r) => {
             if g.scene.frame_cut(r.state.play) {session.look.previous=[0.0f64;2]}
             g.scene.draw(mut g.keeper, r.state.play, session.alpha(), session.look, reduce, .Some(r.plugins))
         }
         .None => g.scene.still(mut g.keeper)
-    }
+    } }
     g.scene.restore_view(before)
     draw?
     session.arm_listener = if g.scene.menu { .None } else { g.scene.arm.listener }
-    let will_draw_ui = g.scene.draw_ui(mut g.keeper, mut session.ui.surface, mut session.ui.atlas, size)? > 0u32
+    let sample: Option<view interface.PlaneBatch> = match session.ui.plane { .Some(p)=>.Some(p), .None=>.None }
+    let will_draw_ui = g.scene.draw_ui(mut g.keeper,mut session.ui.surface,mut session.ui.atlas,size,sample)? > 0u32
 
     clock.mark(CPU_ENCODE, std.perf.now_ns())
     if g.scene.swapchain_present {
-        b.defer_present(will_draw_ui)
+        // A spatial picture submits its scene first and then the overlay.
+        // The planar renderer draws both sprites and UI in a single submit.
+        b.defer_present(will_draw_ui && !g.scene.planar)
         if capture_now { b.arm_window_capture() }
         g.send(b)?
         clock.mark(CPU_SUBMIT, std.perf.now_ns())
     } else {
         g.send(b)?
         clock.mark(CPU_SUBMIT, std.perf.now_ns())
-        let _ = g.copy.record(mut g.keeper) catch { e => return .Err("the pass into the window could not be prepared: ${e}") }
+        let .Some(copy)=g.copy else { return .Err("missing offscreen window pass") }
+        let _ = copy.record(mut g.keeper) catch { e => return .Err("the pass into the window could not be prepared: ${e}") }
         if capture_now { b.arm_window_capture() }
         g.send(b)?
     }
@@ -3489,6 +3546,7 @@ needs {
     let installed = match move open_window_graphics(
         BackendChoices.read(window.surface.kind), window.surface, ray_switch, root, project_copy,
         arcade_opt, size, session.settings.profile(cli.profile), cli.graphics_memory_mib, !(cli.script is .None),
+        session.ui.surface.package.config.plane is .Some(_),
     ) {
         .Ok(value) => move value
         .Err(e) => {
@@ -3863,7 +3921,7 @@ needs {
                     .Some(r) => match r.template() { .Some(tp) => tp.clone_project(), .None => project.clone_project() }
                     .None => project.clone_project()
                 }
-                match move LiveWindowPicture.open_project(session.root, active_proj_op, mut backend, a_view_op, sz_op, session.settings.profile(cli.profile), saved_pretend, scripted) {
+                match move LiveWindowPicture.open_project(session.root, active_proj_op, mut backend, a_view_op, sz_op, session.settings.profile(cli.profile), saved_pretend, scripted, session.ui.surface.package.config.plane is .Some(_)) {
                     .Ok(rebuilt) => {
                         let OpenedWindowPicture { picture: next_pic, lacks: op_lacks } = move rebuilt
                         for li in 0u64..op_lacks.len() {
@@ -4003,7 +4061,7 @@ needs {
                     .Some(r) => match r.template() { .Some(tp) => tp.clone_project(), .None => project.clone_project() }
                     .None => project.clone_project()
                 }
-                match move LiveWindowPicture.open_project(session.root, active_proj_lvl, mut backend, a_view_lvl, sz_lvl, session.settings.profile(cli.profile), saved_pretend, scripted) {
+                match move LiveWindowPicture.open_project(session.root, active_proj_lvl, mut backend, a_view_lvl, sz_lvl, session.settings.profile(cli.profile), saved_pretend, scripted, session.ui.surface.package.config.plane is .Some(_)) {
                     .Ok(rebuilt) => {
                         let OpenedWindowPicture { picture: next_pic, lacks: lvl_lacks } = move rebuilt
                         for li in 0u64..lvl_lacks.len() {
@@ -4062,7 +4120,11 @@ needs {
             let ui_model = build_ui_game_model(mut session,closing,window,mode_keeper,devices,hold)
             let log_w = if window.seen.logical_w > 0u32 { window.seen.logical_w } else { window.seen.pixel_w }
             let log_h = if window.seen.logical_h > 0u32 { window.seen.logical_h } else { window.seen.pixel_h }
-            match session.ui.update_scripted(move ui_model, session.settings, log_w, log_h, window.seen.scale, elapsed_ms) {
+            let updated = match session.prepare_plane(log_w,log_h,window.seen.scale) {
+                .Ok(_) => session.ui.update_scripted(move ui_model, session.settings, log_w, log_h, window.seen.scale, elapsed_ms)
+                .Err(e) => Result<Vec<std.json.Value>,str>.Err(e)
+            }
+            match updated {
                 .Ok(view_cmds) => {
                     for ci in 0u64..view_cmds.len() {
                         dispatch_desktop_command(view_cmds[ci], mut session, mut closing, mut window, mut devices, mut speaker, mut hold, mut shown.pools, now)
@@ -4120,6 +4182,7 @@ needs {
                     let reopened = match move open_window_graphics(
                         move choices, window.surface, saved_ray_switch, session.root, project, a_view,
                         sz, session.settings.profile(cli.profile), shown.pools.pretend_mib, scripted,
+                        session.ui.surface.package.config.plane is .Some(_),
                     ) {
                         .Ok(value) => move value
                         .Err(e) => return .Err(GpuRecovery.failed_reopen(said, e))

@@ -1,0 +1,151 @@
+/// An orthographic presentation owns one atlas renderer and a color target.
+/// It has no scene mesh pool, sky, material table, depth history or 3D camera.
+namespace pe_player_web
+
+pub struct WebPlane {
+    pub keeper: pe_render.Keeper
+    pub paint: pe_render.PlanarRenderer
+    pub sequence: u64 = 0u64
+    pub picture: Option<pe_gpu_abi.Image> = .None
+    pub target: Option<pe_gpu_abi.ImageView> = .None
+    pub readback: Option<pe_gpu_abi.Buffer> = .None
+    pub copy: Option<pe_render.ReadbackPlan> = .None
+    pub present: Option<WebPresentBlit> = .None
+    pub drawn: bool = false
+}
+
+priv fn WebPlane.configure(mut p: WebPlane, w: u32, h: u32) -> Result<(),str> {
+    if p.picture is .Some(tex) && tex.width==w && tex.height==h { return .Ok(()) }
+    let .Some(layout) = pe_render.plan_readback(w,h,4u32,268435456u64) else {
+        return .Err("invalid orthographic display extent")
+    }
+    if p.target.take() is .Some(v) { p.keeper.let_go([v.lease]) }
+    if p.picture.take() is .Some(tex) { p.keeper.release(.Rest,tex) }
+    if p.readback.take() is .Some(rb) { p.keeper.release_buffer(.Rest,rb) }
+    p.drawn=false
+    p.copy=.None
+    let (texture,view) = p.keeper.seen(.Rest,"planar display",pe_gpu_abi.ImageDesc {
+        width:w, height:h, format:pe_gpu_abi.FMT_BGRA8UNORM
+        usage:gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_COPY_SRC | gpu.TEX_SAMPLED
+    },pe_gpu_abi.VIEW_2D) catch {
+        pe_render.KeepError.Full { wanted,left,.. } => return .Err("the planar display is over its memory limit")
+        pe_render.KeepError.Format { .. } => return .Err("unsupported planar display format")
+        e => return .Err("could not allocate planar display: ${e}")
+    }
+    p.paint.resize(w,h)
+    p.picture=.Some(texture)
+    p.target=.Some(view)
+    p.copy=.Some(layout)
+    .Ok(())
+}
+
+fn WebPlane.execute(
+    mut p: WebPlane, mut ui: WebUiSession, width: u32, height: u32,
+    tick: u32, advance: bool, display: bool, show: bool, copy: bool,
+) -> Result<pe_gpu_abi.FrameHeader,str> {
+    p.sequence+=1u64
+    p.keeper.sent(p.sequence)
+    if p.sequence>=2u64 { p.keeper.finished(p.sequence-1u64) }
+    if !show { return .Ok(p.keeper.dev.finish_frame()) }
+    let .Some(surf)=ui.surface else { return .Err("no plane interface mounted") }
+    let .Some(plane)=ui.plane else { return .Err("missing committed orthographic sample") }
+    let .Some(atlas)=ui.atlas.take() else { return .Err("missing plane atlas") }
+    defer { ui.atlas=.Some(move atlas) }
+    p.configure(width,height)?
+    let .Some(view)=p.target else { return .Err("missing orthographic target") }
+    let enc=pe_gpu_abi.CommandEncoder.new()
+    let _=pe_render.encode_planar_interface(
+        mut p.keeper,mut enc,mut p.paint.ui_pipes,surf,mut atlas,view.id,[width,height],plane)?
+    if copy { read_ui_target(mut p.keeper,mut enc,p.picture,p.copy,mut p.readback)? }
+    if display {
+        let blit=match p.present.take() {
+            .Some(v) => move v
+            .None => WebPresentBlit.new(mut p.keeper,view) catch { e => return .Err("failed to build display blit: ${e}") }
+        }
+        blit.rebind_picture(mut p.keeper,view) catch { e => return .Err("failed to resize display blit: ${e}") }
+        enc.begin_wide_pass("web_present_swapchain",[pe_gpu_abi.PassColor {
+            view:0u32,load:pe_gpu_abi.LOAD_CLEAR
+        }],.None,pe_gpu_abi.PassExtra {})
+        enc.set_render_pipeline(blit.present_pipe)
+        enc.set_bind_group(pe_gpu_abi.PASS_RENDER,0u32,blit.present_bg,[])
+        enc.draw(3u32,1u32,0u32,0u32)
+        enc.end_render_pass()
+        p.present=.Some(move blit)
+    }
+    let _=p.keeper.submit(enc) catch { e => return .Err("planar frame submission failed: ${e}") }
+    if advance {
+        p.paint.frames+=1u32
+        p.paint.last_tick=tick
+        p.paint.presented=true
+    }
+    p.drawn=true
+    .Ok(p.keeper.dev.finish_frame())
+}
+
+/// Report the same retained surface and last GPU view used for drawing. A
+/// freshly decoded package has no nodes yet, so its load-time count is stale.
+fn WebUiSession.write_graphics(
+    ui: WebUiSession, mut w: std.json.Writer, pass: str, pipes: Option<pe_render.UiOverlayPipelines>,
+    view: pe_render.UiOverlayView,
+) {
+    w.begin_object()
+    w.field_bool("loaded",ui.loaded)
+    w.field_str("backend","wgpu")
+    if ui.loaded {
+        w.field_str("pass",pass)
+        w.field_u64("gpuBytes",match pipes { .Some(q)=>q.memory_bytes, .None=>0u64 })
+        if ui.atlas is .Some(atlas) { w.field("draw",atlas.report()) }
+        if ui.surface is .Some(surf) {
+            w.field_str("package",surf.package.digest)
+            w.field_u64("nodes",surf.tree.nodes.len())
+        }
+        w.key("projection");w.begin_array()
+        for i in 0u64..16u64 { w.f32(view.vp[i]) }
+        w.end_array()
+        w.key("sceneDepthOffset");w.begin_array()
+        w.f32(view.depth_offset[0u64]);w.f32(view.depth_offset[1u64]);w.end_array()
+        w.key("timing");w.begin_object()
+        w.field("gpu",std.json.Value.Null)
+        w.field_str("reason","No resolved timestamp sample")
+        w.end_object()
+    }
+    w.end_object()
+}
+
+fn WebPlane.report(p: WebPlane,ui: WebUiSession) -> str {
+    let w=std.json.Writer.new()
+    w.begin_object()
+    w.field_str("mode","planar")
+    w.field_str("profile",if p.paint.compact { "compact" } else { "standard" })
+    w.field_u64("frame",p.paint.frames.to_u64())
+    w.field_u64("tick",p.paint.last_tick.to_u64())
+    w.key("internal"); w.begin_array(); w.u64(p.paint.width.to_u64()); w.u64(p.paint.height.to_u64()); w.end_array()
+    if ui.plane is .Some(batch) {
+        w.field("plane",batch.report())
+        w.key("matrix"); w.begin_array()
+        for i in 0u64..16u64 { w.f32(batch.clip[i]) }
+        w.end_array()
+    }
+    let primary=pe_render.UiOverlayView.screen_default(p.paint.width,p.paint.height,0u32)
+    if ui.plane is .Some(batch) { primary.vp = batch.clip }
+    w.key("interface")
+    ui.write_graphics(mut w,"sprites and interface",p.paint.ui_pipes,primary)
+    let bytes=match p.paint.ui_pipes { .Some(q)=>q.memory_bytes, .None=>0u64 }
+    let color=p.paint.width.to_u64()*p.paint.height.to_u64()*4u64
+    let capture=match p.copy { .Some(c)=>if p.readback is .Some(_) { c.stripe_bytes } else { 0u64 }, .None=>0u64 }
+    w.field_u64("memoryEstimate",bytes+color+capture+4u64)
+    w.key("allocations");w.begin_array()
+    for (name,count) in [("interface",bytes),("display",color),("readback",capture),("depthBinding",4u64)] {
+        w.begin_object(); w.field_str("id",name);w.field_u64("bytes",count);w.end_object()
+    }
+    w.end_array()
+    w.key("lighting");w.begin_object();w.field_u64("bytes",0u64)
+    w.field_str("unavailable","Unlit orthographic scene");w.end_object()
+    w.key("localLights");w.begin_array();w.end_array()
+    w.key("materials");w.begin_array();w.end_array()
+    w.field_u64("materialBytes",0u64)
+    w.key("geometry");w.begin_object();w.key("resident");w.begin_array();w.end_array()
+    w.field_str("unavailable","Planar scenes use the shared atlas");w.end_object()
+    w.end_object()
+    w.finish()
+}

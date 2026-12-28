@@ -1354,7 +1354,8 @@ export function createGpuDriver(device, options = {}) {
           const width = cmds[ip + 1], height = cmds[ip + 2], format = fmtName(cmds[ip + 3])
           const alphaMode = cmds[ip + 4] === 1 ? 'premultiplied' : 'opaque'
           if (options.context && typeof options.context.configure === 'function') {
-            options.context.configure({ device, format, alphaMode, width, height })
+            sizePresentationCanvas(options.context.canvas, width, height)
+            options.context.configure({ device, format, alphaMode })
           }
           break
         }
@@ -1857,6 +1858,15 @@ function gpuLayout(e, call, args, words) {
 
 // Copy browser WebIDL properties explicitly. WebGPU interfaces expose them
 // on their prototypes, so JSON.stringify(device.limits) usually yields {}.
+// WebGPU configures the attached canvas. GPUCanvasConfiguration has no
+// width or height, so leaving the backing store untouched draws into its
+// default 300x150 buffer. Reassigning either dimension clears it.
+function sizePresentationCanvas(canvas, width, height) {
+  if (!canvas) return
+  if (canvas.width !== width) canvas.width = width
+  if (canvas.height !== height) canvas.height = height
+}
+
 function gpuDevicePlan(device, options, compact, preferredFormat, context, pages) {
   const e = requireWasm().exports
   const l = device.limits ?? {}
@@ -2186,6 +2196,7 @@ export class Renderer {
       width = a1 >>> 0
       height = (a2 ?? 180) >>> 0
       options = (rest[0] && typeof rest[0] === 'object') ? rest[0] : {}
+      compact = Boolean(options.compact)
     } else {
       if (a1 && typeof a1 === 'object') attachedGame = a1
       sceneryText = typeof a2 === 'string' ? a2 : (a2 ? JSON.stringify(a2) : '')
@@ -2222,6 +2233,7 @@ export class Renderer {
     const plan = gpuDevicePlan(device, options, compact, preferredFormat, context)
     let surface
     let failure
+    sizePresentationCanvas(context?.canvas ?? canvas, width, height)
     for (const candidate of plan.surfaces) {
       try {
         context?.configure?.({ device, ...candidate.descriptor })
@@ -2264,7 +2276,13 @@ export class Renderer {
 
     let handle = 0n
     let scenePainter = false
-    if (attachedGame?._handle && mode !== 'planar' && typeof e.pe_gpu_open_scene === 'function') {
+    if (mode === 'planar') {
+      handle = guardWasmCall(() => e.pe_gpu_open_plane(width >>> 0, height >>> 0, compact ? 1 : 0))
+      if (!handle) {
+        driver.close()
+        throw new Error('Could not open the orthographic display')
+      }
+    } else if (attachedGame?._handle && typeof e.pe_gpu_open_scene === 'function') {
       handle = withU8(e, sceneryText, (sPtr, sLen) =>
         withU8(e, baseBytes ?? new Uint8Array(0), (bPtr, bLen) =>
           withU8(e, optsJson, (oPtr, oLen) =>
@@ -2399,6 +2417,13 @@ export class Renderer {
     }
 
     // Flush pending/dirty portable UI frame with the live `game` before drawing (matches Rust `Overlay::record`).
+    if (this._info.mode === 'planar') {
+      // A stable HUD can share its view while the game camera and sprites
+      // still interpolate between consecutive committed samples.
+      this._uiAlpha = alpha
+      this._uiDirty = true
+      this._uiLastFrame ??= { model: {}, viewport: { size: [this._info.width, this._info.height] }, events: [] }
+    }
     if ((this._uiPendingFrame || this._uiDirty) && this._game) {
       this._flushInterfaceFrame(this._game)
     }
@@ -2441,7 +2466,13 @@ export class Renderer {
       } : null,
     }
     let res
-    if (gameHandle && typeof e.pe_gpu_draw_scene === 'function') {
+    if (this._info.mode === 'planar') {
+      if (!gameHandle) throw new Error('Planar rendering requires an attached game')
+      res = this._driver.executeSessionFrame(this._handle, (h, ptr, words) =>
+        e.pe_gpu_draw_plane(h, gameHandle, this._info.hasSurface ? 1 : 0, ptr, words),
+        frameOpts,
+      )
+    } else if (gameHandle && typeof e.pe_gpu_draw_scene === 'function') {
       res = this._driver.executeSessionFrame(this._handle, (h, ptr, words) =>
         withU8(e, optsText, (oPtr, oLen) => e.pe_gpu_draw_scene(h, gameHandle, 1, oPtr, oLen, ptr, words)),
         frameOpts,
@@ -2479,6 +2510,7 @@ export class Renderer {
   resize(width, height, scale, resolveWidth, resolveHeight) {
     const w = Math.max(1, width >>> 0)
     const h = Math.max(1, height >>> 0)
+    sizePresentationCanvas(this._info.context?.canvas, w, h)
     this._info.width = w
     this._info.height = h
     if (Number.isFinite(scale)) this._info.scale = scale
@@ -2648,7 +2680,8 @@ export class Renderer {
 
   report(bounded = false) {
     const e = requireWasm().exports
-    const report = this._scenePainter
+    const measured = this._scenePainter || this._info.mode === 'planar'
+    const report = measured
       ? JSON.parse(callOutString(e, 'pe_gpu_report', 'pe_gpu_read_out', null, this._handle, [bounded ? 1 : 0], 8192, false))
       : this._stockReport()
     if (this._info.deviceReport) {
@@ -2658,7 +2691,7 @@ export class Renderer {
     report.resources = this._driver.resourceCount()
     if (report.customMaterials) this._driver.materialTimes(report.customMaterials)
     this._driver.applyGpuTimings(report)
-    if (!this._scenePainter) report.memoryEstimate = e.memory.buffer.byteLength
+    if (!measured) report.memoryEstimate = e.memory.buffer.byteLength
     report.timing = {
       cpuMs: this._lastDrawMs,
       draws: this._lastHeader?.drawCalls ?? 0,
@@ -2671,9 +2704,10 @@ export class Renderer {
         ...report.interface,
         loaded: true,
         backend: 'wgpu',
-        pass: 'interface',
+        pass: this._info.mode === 'planar' ? report.interface?.pass ?? 'sprites and interface' : 'interface',
         package: this._uiInfo?.digest ?? '',
-        nodes: this._uiInfo?.nodes ?? 0,
+        nodes: report.interface?.nodes ?? this._uiInfo?.nodes ?? 0,
+        cpuMs: this._lastInterfaceMs ?? 0,
       }
     }
     return JSON.stringify(report)
@@ -3464,9 +3498,10 @@ export class Renderer {
     this._uiDirty = false
     // The portable interface program, game model, events, state and layout
     // run in the same WebAssembly instance. Pass only the host frame and handles.
+    const started = globalThis.performance?.now()
     const game = gameOverride ?? this._game
     const frame = JSON.stringify({
-      program: true, validating, model: parsed.model ?? {},
+      program: true, validating, model: parsed.model ?? {}, alpha: this._uiAlpha ?? 1,
       viewport: parsed.viewport ?? { size: [this._info.width, this._info.height] },
       timeMs: parsed.timeMs ?? parsed.time ?? 0, diegetic: parsed.diegetic ?? null,
       events: pending ? (parsed.events ?? (parsed.event ? [parsed.event] : [])) : [],
@@ -3474,6 +3509,7 @@ export class Renderer {
     this._uiFeedback = withU8(e, frame, (ptr, len) =>
       callOutString(e, 'pe_gpu_ui_frame_game', 'pe_gpu_ui_read_out', 'pe_gpu_ui_last_error',
         this._handle, [game?._handle ?? 0n, ptr, len], 8192, true))
+    if (started != null) this._lastInterfaceMs = Math.max(0, performance.now() - started)
     this._uiMounted = true
   }
 

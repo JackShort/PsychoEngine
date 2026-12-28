@@ -50,10 +50,25 @@ pub fn project_interface(mut surf: interface.Surface, vp: [f32; 16], changed: bo
     .Ok(())
 }
 
+/// Draw a sampled orthographic world and its UI into one color target.
+/// Recreate consumed font patches before appending the plane, including
+/// on the first frame after a renderer handoff.
+pub fn encode_planar_interface(
+    mut k: Keeper, mut enc: pe_gpu_abi.CommandEncoder, mut pipelines: Option<UiOverlayPipelines>,
+    surf: interface.Surface, mut atlas: interface.Atlas, target: u32,
+    size: [u32; 2], plane: interface.PlaneBatch,
+) -> Result<u32, str> {
+    if pipelines is .None { atlas.new_target(surf.package) catch { e => return .Err(e.message()) } }
+    atlas.prepare(surf) catch { e => return .Err(e.message()) }
+    atlas.composite_plane(plane) catch { e => return .Err(e.message()) }
+    let full = UiOverlayView.screen_default(size[0u64],size[1u64],0u32)
+    encode_interface_batch(mut k,mut enc,mut pipelines,mut atlas,target,full,true,true)
+}
+
 priv fn encode_interface_batch(
     mut k: Keeper, mut enc: pe_gpu_abi.CommandEncoder,
     mut pipelines: Option<UiOverlayPipelines>, mut atlas: interface.Atlas,
-    target: u32, view: UiOverlayView, first: bool,
+    target: u32, view: UiOverlayView, first: bool, planar: bool = false,
 ) -> Result<u32, str> {
     if atlas.quads.is_empty() { return .Ok(0u32) }
     // Each camera writes the same quad and display buffers. Order the
@@ -72,7 +87,7 @@ priv fn encode_interface_batch(
     defer { pipelines = .Some(move up) }
     let draw = view
     draw.clear_alpha = 0.0f32
-    let count = encode_ui_atlas_overlay(mut up, mut k.dev, mut enc, target, draw, mut atlas, false, first) catch {
+    let count = encode_ui_atlas_overlay(mut up, mut k.dev, mut enc, target, draw, mut atlas, planar, first) catch {
         e => return .Err("could not draw the interface layer: ${e}")
     }
     .Ok(count)

@@ -774,6 +774,9 @@ priv fn AtlasCacheKey.eq_ak(a: AtlasCacheKey, b: AtlasCacheKey) -> bool {
 
 pub struct Atlas {
     pub quads: Vec<UiDraw>
+    // A cached HUD may span many samples of the same world. The sprite list
+    // for the previous presentation must be replaced when only poses change.
+    priv plane_quads: u64 = 0u64
     /// Layout points of the draw list. The output image can be much denser on
     /// a high-DPI display, or smaller when capturing a scaled preview.
     pub logical_size: Option<[f32; 2]> = .None
@@ -1303,6 +1306,7 @@ priv fn Atlas.process_tree(
     filter: DrawFilter,
 ) -> bool {
     a.quads.clear()
+    a.plane_quads = 0u64
     a.text_count = 0u64
     a.dropped = 0u64
     a.refused = .None
@@ -1702,11 +1706,12 @@ pub fn Atlas.finish_views(mut a: Atlas) { a.begun = false }
 /// Inserts a 2D orthographic `PlaneBatch` underneath the existing UI draw list.
 pub fn Atlas.composite_plane(mut a: Atlas, batch: PlaneBatch) fails { UiError } {
     let extra = batch.items.len() + 1u64
-    if a.quads.len() + a.panels.len() + extra > MAX_QUADS {
+    let first = std.num.min(a.quads.len(),a.plane_quads)
+    if a.quads.len() - first + a.panels.len() + extra > MAX_QUADS {
         fail UiError.LimitExceeded("planar world and UI exceed ${fmt_u64(MAX_QUADS)} quads")
     }
     let viewport: [f32; 4] = [0.0f32, 0.0f32, batch.logical.x, batch.logical.y]
-    let plane_quads = Vec.with_capacity<UiDraw>(extra + a.quads.len())
+    let plane_quads = Vec.with_capacity<UiDraw>(extra + a.quads.len() - first)
     plane_quads.push(UiDraw {
         rect: ui_f32x4_arr(viewport)
         x: ui_f32x4(1.0f32, 0.0f32, 0.0f32, -1.0f32)
@@ -1746,7 +1751,8 @@ pub fn Atlas.composite_plane(mut a: Atlas, batch: PlaneBatch) fails { UiError } 
             shape: ui_f32x4(0.0f32, 0.0f32, if item.nearest { 3.0f32 } else { 2.0f32 }, 0.0f32)
         })
     }
-    for i in 0u64..a.quads.len() { plane_quads.push(a.quads[i]) }
+    for i in first..a.quads.len() { plane_quads.push(a.quads[i]) }
+    a.plane_quads = extra
     a.quads = move plane_quads
     a.draw_version += 1u64
 }

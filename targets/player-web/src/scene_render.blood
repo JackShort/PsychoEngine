@@ -688,7 +688,7 @@ pub struct WebPresentBlit {
     pub samp: pe_gpu_abi.Sampler
 }
 
-priv fn WebPresentBlit.new(mut k: pe_render.Keeper, picture_view: pe_gpu_abi.ImageView) -> WebPresentBlit fails { pe_gpu_abi.AbiError } {
+fn WebPresentBlit.new(mut k: pe_render.Keeper, picture_view: pe_gpu_abi.ImageView) -> WebPresentBlit fails { pe_gpu_abi.AbiError } {
     let sh = k.dev.create_shader_module("web_present_blit", PRESENT_BLIT_WGSL)?
     let present_pipe = k.dev.create_wide_pipeline(pe_gpu_abi.PipelineDesc {
         label: "web_present_blit"
@@ -725,7 +725,7 @@ priv fn WebPresentBlit.new(mut k: pe_render.Keeper, picture_view: pe_gpu_abi.Ima
     }
 }
 
-priv fn WebPresentBlit.rebind_picture(mut b: WebPresentBlit, mut k: pe_render.Keeper, picture_view: pe_gpu_abi.ImageView) fails { pe_gpu_abi.AbiError } {
+fn WebPresentBlit.rebind_picture(mut b: WebPresentBlit, mut k: pe_render.Keeper, picture_view: pe_gpu_abi.ImageView) fails { pe_gpu_abi.AbiError } {
     if b.present_src_id == picture_view.id { return }
     k.let_go([b.present_bg.lease])
     b.present_bg = k.dev.create_bind_group(
@@ -2236,6 +2236,34 @@ pub fn WebScenePainter.resize(
     .Ok(sp.keeper.dev.finish_frame())
 }
 
+fn read_ui_target(
+    mut k: pe_render.Keeper, mut enc: pe_gpu_abi.CommandEncoder,
+    texture: Option<pe_gpu_abi.Image>, copy: Option<pe_render.ReadbackPlan>,
+    mut pending: Option<pe_gpu_abi.Buffer>,
+) -> Result<(),str> {
+    let .Some(layer) = texture else { return .Err("interface layer texture unavailable") }
+    let .Some(plan) = copy else { return .Err("interface copy layout unavailable") }
+    if plan.stripe_count != 1u32 { return .Err("interface capture exceeds the per-buffer limit") }
+    // Gameplay composites the resident texture directly. Allocate the
+    // padded CPU readback buffer only for an explicit capture.
+    if pending is .None {
+        let buffer = k.buffer(.Rest, "web_ui_layer_readback", plan.stripe_bytes, gpu.BUF_MAP_READ) catch {
+            pe_render.KeepError.Full { wanted, left, .. } => return .Err("UI capture needs ${wanted} bytes of graphics memory, ${left} remain")
+            pe_render.KeepError.Format { .. } => return .Err("invalid UI capture format")
+            e => return .Err("could not allocate the interface readback: ${e}")
+        }
+        pending = .Some(buffer)
+    }
+    let .Some(rb) = pending else { return .Err("interface readback unavailable") }
+    enc.copy_image(
+        .Image { image: layer.id, mip: 0u32, origin: [0u32, 0u32, 0u32] },
+        .Texels { buffer: rb.id, offset: 0u32, row_bytes: plan.aligned_bpr, rows: layer.height },
+        [layer.width, layer.height, 1u32],
+    )
+    enc.read_later(UI_LAYER_READBACK_ID, rb, 0u32, plan.stripe_bytes.to_u32())
+    .Ok(())
+}
+
 /// Renders the portable `interface` overlay onto the dedicated offscreen transparent BGRA8 texture
 /// on `sp.keeper.dev` for `interface_layer` / `interface_pixels`.
 pub fn WebScenePainter.execute_ui_layer(
@@ -2254,26 +2282,7 @@ pub fn WebScenePainter.execute_ui_layer(
     let enc = pe_gpu_abi.CommandEncoder.new()
     let _ = sp.encode_layer(mut ui, mut enc, true)?
     if readback {
-        let .Some(layer) = sp.ui_layer_tex else { return .Err("interface layer texture unavailable") }
-        let .Some(plan) = sp.ui_layer_plan else { return .Err("interface copy layout unavailable") }
-        if plan.stripe_count != 1u32 { return .Err("interface capture exceeds the per-buffer limit") }
-        // Gameplay composites the resident texture directly. Allocate the
-        // padded CPU readback buffer only for an explicit capture.
-        if sp.ui_layer_readback is .None {
-            let buffer = sp.keeper.buffer(.Rest, "web_ui_layer_readback", plan.stripe_bytes, gpu.BUF_MAP_READ) catch {
-                pe_render.KeepError.Full { wanted, left, .. } => return .Err("UI capture needs ${wanted} bytes of graphics memory, ${left} remain")
-                pe_render.KeepError.Format { .. } => return .Err("invalid UI capture format")
-                e => return .Err("could not allocate the interface readback: ${e}")
-            }
-            sp.ui_layer_readback = .Some(buffer)
-        }
-        let .Some(rb) = sp.ui_layer_readback else { return .Err("interface readback unavailable") }
-        enc.copy_image(
-            .Image { image: layer.id, mip: 0u32, origin: [0u32, 0u32, 0u32] },
-            .Texels { buffer: rb.id, offset: 0u32, row_bytes: plan.aligned_bpr, rows: layer.height },
-            [layer.width, layer.height, 1u32],
-        )
-        enc.read_later(UI_LAYER_READBACK_ID, rb, 0u32, plan.stripe_bytes.to_u32())
+        read_ui_target(mut sp.keeper,mut enc,sp.ui_layer_tex,sp.ui_layer_plan,mut sp.ui_layer_readback)?
     }
     let _ = sp.keeper.submit(enc) catch {
         e => return .Err("failed to submit interface layer frame: ${e}")
@@ -3736,13 +3745,12 @@ pub fn WebScenePainter.report_json(mut sp: WebScenePainter, ui: WebUiSession, bo
     jw.end_object()
 
     jw.key("interface")
-    jw.begin_object()
-    jw.field_bool("loaded", ui.loaded)
-    jw.field_str("backend", "wgpu")
+    let primary=pe_render.UiOverlayView.screen_default(sp.shown[0u64],sp.shown[1u64],0u32)
     if ui.loaded {
-        jw.field_str("pass", "interface")
+        let screens=rsl[0u64].painter.interface_views(sp.shown)
+        if !screens.is_empty() { primary=screens[0u64] }
     }
-    jw.end_object()
+    ui.write_graphics(mut jw,"interface",sp.ui_pipes,primary)
 
     jw.field_bool("inheritedMaterials", false)
     let vt = pool_rep.vt
