@@ -76,7 +76,20 @@ node tests/e2e/city-worker.mjs "$RUST_WEB"/app-* "$VENOM_WEB"/app-* \
   --bench target/city-worker.json
 ```
 
-Each path runs twice in separate Node processes in forward and reverse order. Each measurement uses 200 warmup ticks and 1,800 timed ticks. The input has 1,000 drivers and either zero or 1,000 independent kinematic spheres. The harness verifies the complete final ledger and digest, then repeats the comparison at ticks 1,920, 480, 1,985, 120, 0 and 2,000. It records raw times, binary hashes and linear memory at load, opening, warmup and completion. It measures the worker calls synchronously and excludes scheduling, graphics and the cost of a linked game program. Recheck those costs in a threaded export under active camera input.
+Each path runs twice in separate Node processes in forward and reverse order. Each measurement uses 200 warmup ticks and 1,800 timed ticks. The input has 1,000 drivers. They have either no bodies or 1,000 independent spheres. In the latter case, zero, 50 or all 1,000 fall under gravity. The others are kinematic. Collision masks and terrain contacts are disabled. The harness verifies the complete final ledger and digest, then repeats the comparison at ticks 1,920, 480, 1,985, 120, 0 and 2,000. It records raw times, binary hashes and linear memory at load, opening, warmup and completion. It measures the worker calls synchronously and excludes scheduling, graphics and the cost of a linked game program. Recheck those costs in a threaded export under active camera input.
+
+### Unlinked tick costs
+
+These are means of the two process medians in milliseconds and final Wasm linear memory in MiB, before inspection or seeking. The measurements used Node v24.24.0 on macOS arm64. The first 16 SHA-256 digits of the players were `089fe07b0b836164` for the Rust city export and `b13abeedc1b6482f` for the Venom verification build through `84186d9f3`. The scene was `a2c4d60132de1f98`. Each path matched the ledger and digest at all seven checks.
+
+| Motion | Rust ms | Venom serial ms | Venom worker ms | Rust MiB | Venom serial MiB | Venom worker MiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Drivers only | 0.136 | 0.019 | 0.052 | 38.31 | 16.63 | 18.25 |
+| All kinematic | 0.176 | 0.059 | 0.124 | 40.19 | 27.13 | 30.13 |
+| 50 falling | 0.242 | 0.101 | 0.180 | 43.00 | 28.25 | 31.38 |
+| 1,000 falling | 1.972 | 0.978 | 1.202 | 45.69 | 49.38 | 59.63 |
+
+Dense motion exposed a memory regression against Rust despite faster tick times. Linear memory includes retained allocator capacity. The table cannot distinguish live state from allocator slack or predict the frame rate of a linked game.
 
 ## Linked game setup
 

@@ -25,15 +25,15 @@ assert.equal(project.scripts[project.game.rules], '')
 assert.ok(project.scene.entities[0].components.Camera)
 delete project.files
 
-function fixture(actors, falling, kind = 'dynamic') {
+function fixture(actors, bodies, kind = 'dynamic', moving = 0) {
   const w = { ...project, scene: { ...project.scene,
     entities: structuredClone(project.scene.entities.slice(0, actors + 1)) } }
   assert.equal(w.scene.entities.length, actors + 1)
   for (const [i, actor] of w.scene.entities.entries()) {
     if (!i) continue
     actor.components.Driver = {}
-    if (i <= falling) actor.components.Body = {
-      kind, shape: { type: 'sphere', radius: 0.018 }, mask: 0, terrain: false,
+    if (i <= bodies) actor.components.Body = {
+      kind: i <= moving ? 'dynamic' : kind, shape: { type: 'sphere', radius: 0.018 }, mask: 0, terrain: false,
     }
   }
   return JSON.stringify(w)
@@ -98,8 +98,17 @@ function compare(actors, falling) {
 // --bench report.json runs the three paths in fresh processes. Isolate the
 // cost of making and publishing a tick. Worker sleep, scheduling and draws
 // need separate end-to-end tests in a threaded player.
-function sample(mode, bodies) {
-  const world = fixture(1000, bodies, 'kinematic')
+// Keep the roster size fixed. Isolate pose-only, quiescent, sparse motion
+// and dense motion costs. Falling bodies have no contacts or terrain.
+const fixtures = {
+  actors: [0, 'kinematic'],
+  stationary: [1000, 'kinematic'],
+  sparse: [1000, 'kinematic', 50],
+  falling: [1000, 'dynamic', 1000],
+}
+function sample(mode, name) {
+  const [bodies, kind, moving = 0] = fixtures[name]
+  const world = fixture(1000, bodies, kind, moving)
   const bytes = () => e.memory.buffer.byteLength
   const initial = bytes()
   const started = performance.now()
@@ -147,7 +156,7 @@ function sample(mode, bodies) {
     const sorted = samples.slice().sort()
     const percentile = p => sorted[Math.ceil(count * p) - 1]
     return {
-      mode, actors: 1000, bodies, warmup, count, startupMs, p50: percentile(.5), p95: percentile(.95),
+      mode, name, actors: 1000, bodies, moving, warmup, count, startupMs, p50: percentile(.5), p95: percentile(.95),
       p99: percentile(.99), memoryBytes: { initial, opened, warmed, final },
       digest, ledger, seeks, samplesMs: [...samples],
     }
@@ -164,7 +173,7 @@ function benchmark(output) {
   const report = { node: process.version, arch: process.arch, platform: process.platform,
     rust: hash(read(root, 'player_bg.wasm')), venom: hash(read(client, 'player_bg.wasm')),
     scene: hash(read(root, 'world.json')), orders: hash(orders), runs: [] }
-  for (const n of [0, 1000]) {
+  for (const n of Object.keys(fixtures)) {
     let reference
     for (const mode of ['rust', 'serial', 'worker', 'worker', 'serial', 'rust']) {
       const child = spawnSync(process.execPath, [process.argv[1], root, client, '--sample', mode, String(n)],
@@ -184,7 +193,7 @@ function benchmark(output) {
   writeFileSync(output, JSON.stringify(report) + '\n', { flag: 'wx' })
 }
 if (option === '--sample') {
-  console.log(JSON.stringify(sample(target, Number(scenario))))
+  console.log(JSON.stringify(sample(target, scenario)))
 } else {
   for (const [actors, falling] of [[31, 0], [32, 0], [65, 3], [65, 65]]) compare(actors, falling)
   if (option === '--bench') benchmark(target)
