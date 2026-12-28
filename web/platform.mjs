@@ -4,7 +4,7 @@ import {PadHub,Haptics,ActionQueue,PlayCursor,XrInput,afterRules,playerBindings,
 import {Mixer,audioConfig} from './audio.mjs'
 import {Saves,States,Loading,told} from './storage.mjs'
 import {Progress,Keeper} from './progress.mjs'
-import {connectDisplay,deviceProfile,Resolution,Cadence,GraphicsSettings,GRAPHICS_OPTIONS,QUALITY_MODES,shadowCacheBudget,sceneSize,outputPreference,ANTI_ALIASING_MODES} from './resolution.mjs'
+import {connectDisplay,deviceProfile,Resolution,Cadence,GraphicsSettings,GRAPHICS_OPTIONS,QUALITY_MODES,shadowCacheBudget,sceneSize,displayPreferences,ANTI_ALIASING_MODES} from './resolution.mjs'
 import {phone,webgpuIssue,failureText,watchViewport,outputOptions,storeOutput,watchRange} from './support.mjs'
 import {Stereo,support as headsetSupport,anchorDiegetic,buildXrHandsPreview} from './xr.mjs'
 const byId=s=>document.getElementById(s)
@@ -15,19 +15,39 @@ const prefs={sound:true,volume:.76,ambient:.78,music:.55,effects:.94,ui:.7,dialo
 function preference(key){
   try{return localStorage.getItem(key)}catch{return null}
 }
-const preferred=preference('game.renderer.profile')
-const resolveProfile=choice=>deviceProfile(choice,phone(),innerWidth,navigator.hardwareConcurrency)
-let qualityChoice=['auto','mobile','compact','standard','high','ultra'].includes(preferred)?preferred:'auto'
-let profile=resolveProfile(qualityChoice)
-const resolution=new Resolution(profile,Number(preference('game.renderer.resolution')))
-let outputResolution=outputPreference(preference('game.renderer.outputResolution'))
-const savedAA=preference('game.renderer.antiAliasing')
-let antiAliasing=ANTI_ALIASING_MODES.includes(savedAA)?savedAA:'tsr'
-let renderFeatures={},reportDisplay=false
 const shadowKey='game.renderer.shadowCacheMiB'
-let shadowLimit=shadowCacheBudget(preference(shadowKey))??'auto'
 const graphicsKey='game.renderer.graphics'
+// Keep one raw snapshot for the worker and the page. A resize while the
+// worker starts changes the viewport, never the profile it connected with.
+const displayInputs={
+  w:Math.max(64,innerWidth),h:Math.max(48,innerHeight),dpr:devicePixelRatio,
+  mobile:phone(),cores:navigator.hardwareConcurrency,
+  preferences:{
+    quality:preference('game.renderer.profile'),
+    resolution:Number(preference('game.renderer.resolution')),
+    outputResolution:preference('game.renderer.outputResolution'),
+    antiAliasing:preference('game.renderer.antiAliasing'),
+    frameLimit:Number(preference('game.renderer.cadence')),
+    shadowCacheMiB:preference(shadowKey),
+  }
+}
+const resolveProfile=choice=>deviceProfile(choice,phone(),innerWidth,navigator.hardwareConcurrency)
+const resolution=new Resolution()
+const cadence=new Cadence()
 const graphicsSettings=GraphicsSettings.fromStored(preference(graphicsKey))
+let qualityChoice,profile,outputResolution,antiAliasing,shadowLimit
+let renderFeatures={},reportDisplay=false
+function restoreDisplay(){
+  const saved=displayPreferences(displayInputs.preferences)
+  qualityChoice=saved.quality
+  outputResolution=saved.outputResolution
+  antiAliasing=saved.antiAliasing
+  shadowLimit=saved.shadowCacheMiB??'auto'
+  profile=deviceProfile(qualityChoice,displayInputs.mobile,displayInputs.w,displayInputs.cores)
+  resolution.retarget(profile,0,0,saved.resolution)
+  cadence.retarget(profile,0,saved.frameLimit)
+  graphicsSettings.connect()
+}
 export function setShadowCacheBudget(value,persist=true){
   const next=shadowCacheBudget(value)
   if(next===undefined)return false
@@ -36,7 +56,6 @@ export function setShadowCacheBudget(value,persist=true){
   return true
 }
 const currentFrame=()=>presented.at(-1)?.frame??0
-const cadence=new Cadence(profile,Number(preference('game.renderer.cadence')))
 let outputChoice=outputOptions().output
 function resetPresentation(frame=currentFrame()){resolution.reset(frame);cadence.reset(frame)}
 let worker,game,hud,ready=false,busy=false,tick=0,sequence=0,frame,phase='menu',camera,menuCamera,view
@@ -1288,18 +1307,13 @@ try{
  worker=new Worker(new URL('./runtime.mjs',import.meta.url),{type:'module'})
  worker.addEventListener('message',afterRules(receive,fatal,bindings=>{
    connectDisplay(bindings)
-   profile=resolveProfile(qualityChoice)
-   resolution.retarget(profile)
-   cadence.retarget(profile)
+   restoreDisplay()
    view=size()
    actions()
  }))
  worker.addEventListener('error',e=>fatal(e.message||'Runtime stopped'))
  headsetSupport().then(s=>{xr={...xr,supported:s.immersive,binding:s.webgpuBinding}})
- send('init',{canvas,build,displayInputs:{
-   w:Math.max(64,innerWidth),h:Math.max(48,innerHeight),dpr:devicePixelRatio,choice:qualityChoice,
-   mobile:phone(),cores:navigator.hardwareConcurrency,mode:outputResolution,fixed:Number(resolution.mode)
- },antiAliasing,renderer:outputOptions()},[canvas])
+ send('init',{canvas,build,displayInputs,renderer:outputOptions()},[canvas])
  // Moving to a display with another range changes what auto presents.
  watchRange(output=>{if(output.output==='auto'&&ready){busy=true;send('output',{output})}})
  requestAnimationFrame(loop)

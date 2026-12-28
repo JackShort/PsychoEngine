@@ -5,15 +5,29 @@ namespace pe_player_web
 
 priv fn display_settings(text: str) -> str {
     let input = std.json.Value.parse(text) catch { _ => return "" }
+    if interface.j_get_flag(input, "catalog") { return display_catalog().encode() }
+    if input.get_view("preferences") is .Some(prefs) {
+        return display_preferences(prefs.to_owned()).encode()
+    }
     let stored = if input.get_view("stored") is .Some(v) { v.as_str() ?? "{}" } else { "{}" }
     let settings = pe_render.GraphicsSettings.from_stored(stored)
+    if interface.j_get_str(input, "load") is .Some(load) { settings = settings.load_stored(load) }
     if input.get_view("patch") is .Some(patch) {
         if settings.apply_patch(patch.to_owned()) is .Err(message) {
             let problem = interface.j_str(message).encode()
             return "{\"error\":${problem}}"
         }
-        return settings.model_json()
     }
+    if interface.j_get_flag(input, "read") {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_raw("model", settings.model_json()) catch { _ => return "" }
+        if settings.to_stored() is .Some(saved) { w.field_str("stored", saved) }
+        else { w.field_null("stored") }
+        w.end_object()
+        return w.finish()
+    }
+    if interface.j_has(input, "patch") { return settings.model_json() }
     let relief: Option<std.json.Value> = .None
     if input.get_view("relief") is .Some(v) { relief = .Some(v.to_owned()) }
     let shading = settings.compile_shading_with_relief(relief) ?? "null"

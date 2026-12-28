@@ -1,96 +1,92 @@
-// The worker plans the opening grid. The page connects before presenting it.
-let Policy
-export function connectDisplay(bindings){Policy=bindings.DisplayPolicy}
-const lowProfile=profile=>profile==='mobile'||profile==='compact'
+// The worker and the page use their own instance of the same compiled player.
+// Wait for that instance before interpreting stored choices or raw display data.
+let Policy,catalog
+export let ANTI_ALIASING_MODES,QUALITY_MODES,GRAPHICS_OPTIONS,QUALITY_TIERS,MAX_CANVAS_DIMENSION
+function freeze(obj){
+  if(!obj||typeof obj!=='object')return obj
+  for(const child of Object.values(obj))freeze(child)
+  return Object.freeze(obj)
+}
+function settings(request){
+  const text=JSON.stringify(request)
+  const result=Policy.settings(text)
+  if(result.error)throw Error(result.error)
+  return result
+}
+export function connectDisplay(bindings,descriptor){
+  Policy=bindings.DisplayPolicy
+  catalog=freeze(descriptor??settings({catalog:true}))
+  if(!catalog.profiles)throw Error('Missing compiled display catalog')
+  ANTI_ALIASING_MODES=catalog.antiAliasingModes
+  QUALITY_MODES=catalog.qualityModes
+  GRAPHICS_OPTIONS=catalog.graphicsOptions
+  QUALITY_TIERS=catalog.tiers
+  MAX_CANVAS_DIMENSION=catalog.maxDimension
+}
+export function displayPreferences(preferences){
+  return settings({preferences})
+}
+function profileData(profile){
+  return catalog&&(Object.hasOwn(catalog.profiles,profile)?catalog.profiles[profile]:catalog.profiles.auto)
+}
 function remember(history,entry){
   history.push(entry)
-  if(history.length>32)history.shift()
+  if(history.length>catalog.history)history.shift()
   return entry
 }
-// Browser pacing policy. Decisions affect only spatial render targets and
-// optional shading relief in auto mode. Never change the projection, sampling
-// budget, population, clock or UI scale.
-const clamp=(v,min,max)=>Math.max(min,Math.min(max,v))
-export const ANTI_ALIASING_MODES=Object.freeze(['tsr','fxaa','off'])
-export const QUALITY_MODES=Object.freeze(['auto','mobile','compact','standard','high','ultra'])
-export const GRAPHICS_OPTIONS=Object.freeze({
-  shadows:Object.freeze(['auto','low','medium','high']),
-  ambientOcclusion:Object.freeze(['auto','off','low','high']),
-  reflections:Object.freeze(['auto','low','medium','high']),
-  geometry:Object.freeze(['auto','low','medium','high']),
-  surfaceDetail:Object.freeze(['auto','low','medium','high']),
-  postProcess:Object.freeze(['auto','low','medium','high']),
-  bloom:Object.freeze(['auto','off','on']),
-  motionBlur:Object.freeze(['auto','off','on']),
-  depthOfField:Object.freeze(['auto','off','on']),
-  outerSunCascade:Object.freeze(['auto','off','on']),
-  distantCasterLod:Object.freeze(['auto','off','on']),
-  extendedLightGrid:Object.freeze(['auto','off','on']),
-  tsrSharpening:Object.freeze(['auto','off','on']),
-})
-const GRAPHICS_KEYS=Object.freeze(Object.keys(GRAPHICS_OPTIONS))
 export class GraphicsSettings {
   constructor(initial=null){
-    this.reset()
-    if(initial&&typeof initial==='object')this.load(initial)
-  }
-  reset(){
-    for(const key of GRAPHICS_KEYS)this[key]='auto'
-  }
-  get customized(){
-    return GRAPHICS_KEYS.some(key=>this[key]!=='auto')
-  }
-  load(obj){
-    for(const key of GRAPHICS_KEYS){
-      const v=obj?.[key]
-      if(typeof v==='string'&&GRAPHICS_OPTIONS[key].includes(v))this[key]=v
-    }
+    this._stored=initial==null?null:JSON.stringify(initial)
+    if(Policy)this.connect()
   }
   static fromStored(text){
-    const g=new GraphicsSettings()
-    if(typeof text!=='string'||!text)return g
-    try{
-      const parsed=JSON.parse(text)
-      if(parsed&&typeof parsed==='object'&&!Array.isArray(parsed))g.load(parsed)
-    }catch{}
+    const g=Object.create(this.prototype)
+    g._stored=text
+    if(Policy)g.connect()
     return g
   }
-  toStored(){
-    if(!this.customized)return null
-    const out={}
-    for(const key of GRAPHICS_KEYS)if(this[key]!=='auto')out[key]=this[key]
-    return JSON.stringify(out)
+  connect(){
+    if(Policy&&!this._model)this.read()
   }
+  read(action){
+    const {model,stored}=settings({stored:this._stored,read:true,...action})
+    this._stored=stored
+    this._model=model
+    Object.assign(this,model)
+    this._compiled=null
+  }
+  reset(){
+    this._stored=null
+    this._model=null
+    this.connect()
+  }
+  load(obj){
+    this.read({load:JSON.stringify(obj)})
+  }
+  toStored(){this.connect();return this._stored}
   applyPatch(patch){
-    const model=Policy.settings(JSON.stringify({stored:this.toStored(),patch:patch??null}))
-    if(model.error)throw Error(model.error)
-    this.load(model)
+    this.read({patch:patch??null})
     return this.model()
   }
-  model(){
-    const out={}
-    for(const key of GRAPHICS_KEYS)out[key]=this[key]
-    out.customized=this.customized
-    return out
-  }
+  model(){this.connect();return {...this._model}}
   compile(relief=null){
-    const key=JSON.stringify({stored:this.toStored(),relief})
-    if(key!==this._lastKey){
-      this._compiled=Policy.settings(key)
+    this.connect()
+    const key=JSON.stringify(relief)
+    if(!this._compiled||key!==this._lastKey){
+      this._compiled=settings({stored:this._stored,relief})
       this._lastKey=key
     }
     const {shading,clusterErrorScale}=this._compiled
     return {shading:shading&&{...shading},clusterErrorScale}
   }
 }
-const heights=[540,720,900,1080,1440,2160,2880,4320]
-const outputs=['auto',...heights.map(h=>h+'p'),'native']
-export const outputPreference=value=>outputs.includes(value)?value:'auto'
+export const outputPreference=outputResolution=>displayPreferences({outputResolution}).outputResolution
+export const shadowCacheBudget=shadowCacheMiB=>displayPreferences({shadowCacheMiB}).shadowCacheMiB??undefined
 
-export const MAX_CANVAS_DIMENSION=16384
 // Translate display mode names and raw platform measurements at the ABI.
 // The same compiled grid is used during worker boot, resize and XR presentation.
 function planGrid(w,h,dpr,limit,choice,mobile,cores,mode,xr,fixed){
+  const outputs=catalog.outputs
   const [width,height,ratio,resolveWidth,resolveHeight,tier,mask,scale]=Policy.grid(
     w,h,dpr,limit,QUALITY_MODES.indexOf(choice),mobile,cores,outputs.indexOf(mode),xr,fixed)
   const outputResolutions=outputs.filter((_,i)=>mask&(1<<i))
@@ -101,8 +97,13 @@ export function deviceProfile(choice,mobile,w,cores){
   if(!Policy)return choice
   return planGrid(w,48,1,MAX_CANVAS_DIMENSION,choice,mobile,cores,'auto',false,0).profile
 }
-export function bootDisplay(bindings,{w,h,dpr,choice,mobile,cores,mode,fixed}){
-  connectDisplay(bindings)
+export function bootDisplay(bindings,{w,h,dpr,choice,mobile,cores,mode,fixed,preferences},descriptor){
+  connectDisplay(bindings,descriptor)
+  if(preferences){
+    const saved=displayPreferences(preferences)
+    const grid=planGrid(w,h,dpr,MAX_CANVAS_DIMENSION,saved.quality,mobile,cores,saved.outputResolution,false,Number(saved.resolution))
+    return {...grid,antiAliasing:saved.antiAliasing}
+  }
   return planGrid(w,h,dpr,MAX_CANVAS_DIMENSION,choice,mobile,cores,mode,false,fixed)
 }
 export function sceneSize(w,h,pixelRatio,profile,mode,maxDimension=MAX_CANVAS_DIMENSION,xr=false){
@@ -115,46 +116,23 @@ export function sceneSize(w,h,pixelRatio,profile,mode,maxDimension=MAX_CANVAS_DI
 export function quantizeScale(scale,resolveWidth=0,resolveHeight=0,floor=.5,ceiling=1){
   return Policy.quantize(scale,resolveWidth,resolveHeight,floor,ceiling)
 }
-// Preserve a deliberate zero. Invalid or missing preferences must never turn
-// the pool off through Number(null) or enable an accidental oversized cache.
-export function shadowCacheBudget(value){
-  if(value==='auto')return value
-  if(typeof value==='string'&&/^(0|[1-9]\d*)$/.test(value))value=Number(value)
-  return Number.isInteger(value)&&value>=0&&value<=0xffffffff?value:undefined
-}
-// Ordered optional shading relief steps, least noticeable first. Activated only
-// in auto mode once adaptive scale is already at its floor and GPU p90 stays
-// persistently far over budget. Compact/Mobile already omit meshTracing and
-// soft shadows, so their ladder skips those no-op steps.
-export const QUALITY_TIERS={
-  standard:[
-    {label:'full',disabled:[],shading:{}},
-    {label:'no-mesh-tracing',disabled:['meshTracing'],shading:{meshTracing:false}},
-    {label:'no-sun-detail',disabled:['meshTracing','sunDetail'],shading:{meshTracing:false,sunDetail:false}},
-    {label:'hard-shadows',disabled:['meshTracing','sunDetail','softShadows','localSoftShadows'],shading:{meshTracing:false,sunDetail:false,softShadows:false,localSoftShadows:false}},
-    {label:'no-ambient-occlusion',disabled:['meshTracing','sunDetail','softShadows','localSoftShadows','ambientOcclusion'],shading:{meshTracing:false,sunDetail:false,softShadows:false,localSoftShadows:false,ambientOcclusion:false}},
-  ],
-  low:[
-    {label:'full',disabled:[],shading:{}},
-    {label:'no-sun-detail',disabled:['sunDetail'],shading:{sunDetail:false}},
-    {label:'no-ambient-occlusion',disabled:['sunDetail','ambientOcclusion'],shading:{sunDetail:false,ambientOcclusion:false}},
-  ],
-}
 export class QualityController {
-  constructor(profile='standard',{demoteRatio=1.8,demoteWindows=2,promoteWindows=6}={}){
-    this.low=lowProfile(profile)
-    this.tiers=this.low?QUALITY_TIERS.low:QUALITY_TIERS.standard
-    this.demoteRatio=demoteRatio
-    this.demoteWindows=demoteWindows
-    this.promoteWindows=promoteWindows
+  constructor(profile='standard',options={}){
+    this.profile=profile
+    this.options=options
     this.history=[]
     this.clear()
   }
-  get maxTier(){return this.tiers.length-1}
-  get active(){return this.tier>0}
-  get label(){return this.tiers[this.tier].label}
-  get disabled(){return this.tiers[this.tier].disabled}
-  get shading(){return this.tier>0?{...this.tiers[this.tier].shading}:null}
+  get low(){return profileData(this.profile)?.low}
+  get tiers(){return QUALITY_TIERS?.[profileData(this.profile).ladder]}
+  get demoteRatio(){return this.options.demoteRatio??catalog?.demoteRatio}
+  get demoteWindows(){return this.options.demoteWindows??catalog?.demoteWindows}
+  get promoteWindows(){return this.options.promoteWindows??catalog?.promoteWindows}
+  get maxTier(){return this.tiers?this.tiers.length-1:null}
+  get active(){return this.tiers?.[this.tier].active??false}
+  get label(){return this.tiers?.[this.tier].label}
+  get disabled(){return this.tiers?.[this.tier].disabled??[]}
+  get shading(){return this.active?{...this.tiers[this.tier].shading}:null}
   resetWindow(){if(this.policy)this.policy.read('relief',null,this.low,false,true,false,false,0,0,false,0,0,0,0,0)}
   clear(){
     this.tier=0
@@ -172,37 +150,39 @@ export class QualityController {
     const demoteBudget=row[26],promoteBudget=row[27],fromTier=row[28],toTier=row[10]
     const fromLabel=this.tiers[fromTier].label
     this.last={frame,p90,samples,drops,memory,demoteBudget,promoteBudget,tier:fromTier,label:fromLabel}
-    if(fromTier===toTier)return
+    if(!row[30])return
     this.tier=toTier
     const entry=this.tiers[toTier]
     return remember(this.history,{kind:'relief',frame,p90,samples,drops,memory,demoteBudget,promoteBudget,
       fromTier,toTier,fromLabel,toLabel:entry.label,label:entry.label,
-      disabled:entry.disabled.slice(),shading:{...entry.shading},reason:toTier>fromTier?'gpu relief':'relief headroom'})
+      disabled:entry.disabled.slice(),shading:{...entry.shading},reason:catalog.reliefReasons[row[30]]})
   }
   report(){
     return {active:this.active,tier:this.tier,maxTier:this.maxTier,label:this.label,
-      disabled:this.disabled.slice(),shading:{...this.tiers[this.tier].shading},
+      disabled:this.disabled.slice(),shading:{...this.shading},
       demoteRatio:this.demoteRatio,last:this.last,history:this.history.slice()}
   }
 }
 
-const scaleReasons=['','memory','headroom','gpu far over','gpu','missed frames','little gain']
-const scaleMode=mode=>typeof mode==='number'&&Number.isFinite(mode)&&mode>=.46&&mode<=2
 export class Resolution {
   constructor(profile='standard',mode='auto',options={}){
     this.history=[]
-    this.mode=scaleMode(mode)?mode:'auto'
+    this.mode=mode
     this.setResolveSize(options.resolveWidth,options.resolveHeight)
     this.retarget(profile,0,options.floor)
   }
-  get shading(){return this.mode==='auto'?this.relief.shading:null}
+  get low(){return profileData(this.profile)?.low}
+  get shading(){return this.relief.shading}
   setResolveSize(width,height){
-    this.resolveWidth=Number.isFinite(width)&&width>=16?Math.round(width):0
-    this.resolveHeight=Number.isFinite(height)&&height>=16?Math.round(height):0
+    this.resolveWidth=width
+    this.resolveHeight=height
+    this.policy?.call('size',width,height)
   }
   connect(){
     if(!this.policy&&Policy){
       this.policy=new Policy('scale')
+      this.setResolveSize(this.resolveWidth,this.resolveHeight)
+      this.mode=displayPreferences({resolution:this.mode}).resolution
       this.apply(this.boundary,true)
     }
   }
@@ -211,22 +191,23 @@ export class Resolution {
     this.memory=this.last=this.unhelped=null
     this.relief.clear()
     if(this.policy){
-      this.read(this.policy.read('configure',null,this.low,this.profile==='mobile',this.floor,
+      this.read(this.policy.read('configure',null,this.low,profileData(this.profile).mobile,this.floor,
         this.mode==='auto'?0:this.mode,frame,retarget))
     }
   }
-  retarget(profile='standard',frame=0,floor=0){
+  retarget(profile='standard',frame=0,floor=0,mode=this.mode){
     this.profile=profile
-    this.low=lowProfile(profile)
     this.floor=floor
+    this.mode=mode
+    this.boundary=frame
     this.relief=new QualityController(profile)
-    if(Policy)this.policy??=new Policy('scale')
-    this.apply(frame,true)
+    if(!this.policy)this.connect()
+    else this.apply(frame,true)
   }
   configure(mode,frame=0){
-    if(mode!=='auto'&&!scaleMode(mode))return false
-    this.mode=mode
     this.connect()
+    if(!this.policy||displayPreferences({resolution:mode}).resolution!==mode)return false
+    this.mode=mode
     this.apply(frame,false)
     return true
   }
@@ -249,14 +230,13 @@ export class Resolution {
   update({frame,bytes,gpu,renderer,device,memoryBudgetMiB,memoryPools,scalableTargetBytes=0,
           sunCascadeRefresh,resolveWidth,resolveHeight},targetHz=0){
     this.connect()
-    if(this.mode!=='auto'||renderer!=='spatial')return
-    const rw=Number.isFinite(resolveWidth)&&resolveWidth>=16?resolveWidth:this.resolveWidth
-    const rh=Number.isFinite(resolveHeight)&&resolveHeight>=16?resolveHeight:this.resolveHeight
+    if(renderer!=='spatial'||!this.policy)return
     const cache=sunCascadeRefresh?.staticCache,rest=memoryPools?.other
     const from=this.scale
     const row=this.policy.read('update',gpu??[],frame,bytes,memoryBudgetMiB,scalableTargetBytes,
       cache?.mode==='auto'?cache.usedBytes:0,!!rest,rest?.used,rest?.limit,
-      device?.timestampsAvailable===false,targetHz,rw,rh)
+      device?.timestampsAvailable===false,targetHz,resolveWidth,resolveHeight)
+    if(!row[31])return
     this.read(row)
     this.memory={bytes:row[11],budget:this.memoryBudget,leastBytes:row[12],over:!!row[13],scaleCanFit:!!row[14]}
     if(!row[15])return
@@ -266,7 +246,7 @@ export class Resolution {
     this.last=this.windows?window:null
     if(relief)return {...window,...relief,from,to:this.scale}
     if(row[23])return remember(this.history,{kind:'scale',...window,from,to:this.scale,
-      reason:scaleReasons[row[23]],...(row[23]===6&&{saved:row[24]})})
+      reason:catalog.scaleReasons[row[23]],...(Number.isFinite(row[24])&&{saved:row[24]})})
   }
   report(){
     this.connect()
@@ -277,34 +257,33 @@ export class Resolution {
 }
 
 export class Cadence {
-  constructor(profile='standard', preference='auto'){
-    this.base=lowProfile(profile)?30:60
-    this.refresh=1000/60
+  constructor(profile='standard',preference='auto'){
+    this.profile=profile
     this.pending=[]
     this.history=[]
-    this.mode='auto'
-    this.initial=preference
-    this.selected=this.base
-    this.p80=null
+    this.mode=preference
     this.boundary=0
     this.connect()
   }
+  get base(){return profileData(this.profile)?.base}
   connect(){
     if(this.policy||!Policy)return
     this.policy=new Policy('cadence')
-    if(!this.configure(this.initial,this.boundary))this.reset(this.boundary)
+    this.refresh=catalog.refresh
+    this.mode=displayPreferences({frameLimit:this.mode}).frameLimit
+    this.configure(this.mode,this.boundary)
     for(const scan of this.pending)this.callback(scan)
     this.pending=[]
   }
-  retarget(profile='standard',frame=0){
-    this.base=lowProfile(profile)?30:60
+  retarget(profile='standard',frame=0,mode=this.mode){
+    this.profile=profile
+    this.mode=mode
     this.reset(frame)
   }
   configure(hz,frame=0){
     this.connect()
-    if(!this.policy)return false
-    if(hz!=='auto'&&(typeof hz!=='number'||!hz))return false
-    const selected=this.policy.call('reset',this.base===30,hz==='auto'?0:hz,frame)
+    if(!this.policy||displayPreferences({frameLimit:hz}).frameLimit!==hz)return false
+    const selected=this.policy.call('reset',profileData(this.profile).low,Number(hz)||0,frame)
     if(!selected)return false
     this.mode=hz
     this.selected=selected
@@ -313,8 +292,8 @@ export class Cadence {
   }
   reset(frame=0){
     this.boundary=frame
-    this.connect()
-    if(this.policy)this.configure(this.mode,frame)
+    if(!this.policy)this.connect()
+    else this.configure(this.mode,frame)
   }
   callback(scan){
     this.connect()
@@ -323,19 +302,20 @@ export class Cadence {
   }
   feedback({frame,gpu}){
     this.connect()
-    if(!gpu)return
+    if(!this.policy||!gpu)return
     const from=this.selected
     const [to,p80,reason,displayHz,p95,samples]=this.policy.read('feedback',gpu,frame)
     this.selected=to
     this.p80=p80<0?null:p80
     if(reason)return remember(this.history,{frame,from,to,displayHz,p80,p95,samples,
-      reason:['','pressure','initial headroom','sustained headroom'][reason]})
+      reason:catalog.cadenceReasons[reason]})
   }
   due(time,active,hasEvents=false){
     this.connect()
+    if(!this.policy)return false
     return !!this.policy.call('due',time,active,hasEvents)
   }
   report(){
-    return {mode:this.mode,targetHz:this.selected,callbackHz:1000/this.refresh,p80:this.p80,history:this.history.slice()}
+    return {mode:this.mode,targetHz:this.selected,callbackHz:this.refresh?1000/this.refresh:null,p80:this.p80,history:this.history.slice()}
   }
 }

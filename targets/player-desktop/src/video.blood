@@ -3,9 +3,6 @@
 /// presented in the native swapchain.
 namespace pe_player_desktop
 
-priv const VIDEO_LINES: [u32; 8] = [540u32, 720u32, 900u32, 1080u32, 1440u32, 2160u32, 2880u32, 4320u32]
-priv const VIDEO_CAP: u32 = 16_384u32
-
 pub struct DesktopVideo {
     requested_output: str = "sdr"
     vsync: str = "on"
@@ -25,7 +22,7 @@ pub struct DesktopVideo {
 priv fn video_fit(physical: [u32; 2], lines: u32) -> [u32; 2] {
     let w = std.num.max(physical[0u64], 1u32).to_f64()
     let h = std.num.max(physical[1u64], 1u32).to_f64()
-    let scale = std.num.min(1.0f64, std.num.min(VIDEO_CAP.to_f64() / w, std.num.min(lines, VIDEO_CAP).to_f64() / h))
+    let scale = std.num.min(1.0f64, std.num.min(pe_render.DISPLAY_CAP.to_f64() / w, std.num.min(lines, pe_render.DISPLAY_CAP).to_f64() / h))
     [std.num.max(std.f64.round(w * scale).to_u32(), 64u32), std.num.max(std.f64.round(h * scale).to_u32(), 48u32)]
 }
 
@@ -37,16 +34,16 @@ fn DesktopVideo.resolve(v: DesktopVideo, physical: [u32; 2], factor: f32) -> [u3
         let fit = std.num.min(std.num.min(ratio, 2.0f64), std.num.min(1280.0f64 / w, 960.0f64 / h))
         return [std.num.max(std.f64.round(w * fit).to_u32(), 64u32), std.num.max(std.f64.round(h * fit).to_u32(), 48u32)]
     }
-    for h in VIDEO_LINES {
+    for h in pe_render.DISPLAY_LINES {
         if v.output == "${h}p" { return video_fit(physical, h) }
     }
-    video_fit(physical, VIDEO_CAP)
+    video_fit(physical, pe_render.DISPLAY_CAP)
 }
 
 fn DesktopVideo.drawn(v: DesktopVideo, shown: [u32; 2]) -> [u32; 2] {
     let scale = (v.scale ?? v.pacing.scale).to_f32()
     let tier_scale = v.tier.internal_scale(scale, shown[0u64], shown[1u64])
-    let cap = VIDEO_CAP.to_f32() / std.num.max(shown[0u64], shown[1u64]).to_f32()
+    let cap = pe_render.DISPLAY_CAP.to_f32() / std.num.max(shown[0u64], shown[1u64]).to_f32()
     let s = pe_math.f32_min(pe_math.f32_clamp(tier_scale, 0.46f32, 2.0f32), cap)
     let w = std.num.max((shown[0u64].to_f32() * s).to_u32(), 8u32)
     let h = std.num.max((shown[1u64].to_f32() * s).to_u32(), 8u32)
@@ -57,16 +54,16 @@ fn DesktopVideo.configure(mut v: DesktopVideo, data: std.json.Value) {
     if data.as_str() == .Some("auto") {
         v.scale = .None
         v.pacing.configure(v.tier.is_compact(), v.frame)
-    } else if data.as_f64() is .Some(scale) && scale >= 0.46f64 && scale <= 2.0f64 {
+    } else if data.as_f64() is .Some(scale) && pe_render.fixed_display_scale(scale) {
         v.scale = .Some(scale)
         v.pacing.configure(v.tier.is_compact(), v.frame)
     }
 }
 
 fn DesktopVideo.choose_output(mut v: DesktopVideo, mode: str, physical: [u32; 2]) -> bool {
-    let limit = video_fit(physical, VIDEO_CAP)[1u64]
+    let limit = video_fit(physical, pe_render.DISPLAY_CAP)[1u64]
     let can_use = mode == "native" || mode == "auto" || mode == v.output
-    for h in VIDEO_LINES { if h < limit && mode == "${h}p" { can_use = true } }
+    for h in pe_render.DISPLAY_LINES { if h < limit && mode == "${h}p" { can_use = true } }
     if can_use { v.output = mode.clone() }
     can_use
 }
@@ -84,7 +81,7 @@ fn DesktopVideo.restore(mut v: DesktopVideo, stored: std.json.Value) {
         v.aa = pe_render.AntiAliasing.parse(mode) ?? pe_render.AntiAliasing.Tsr
     }
     if interface.j_get_str(stored, "outputResolution") is .Some(mode) {
-        let _ = v.choose_output(mode, [VIDEO_CAP, VIDEO_CAP])
+        let _ = v.choose_output(mode, [pe_render.DISPLAY_CAP, pe_render.DISPLAY_CAP])
     }
     if stored.get_view("frameLimit") is .Some(value) && value.as_f64() is .Some(limit) && limit >= 20.0f64 && limit <= 1000.0f64 { v.cadence.configure(v.tier.is_compact(), .Some(limit), v.frame) }
     if stored.get_view("resolution") is .Some(sc) { v.configure(sc) }
@@ -111,7 +108,7 @@ fn DesktopVideo.describe(v: DesktopVideo, seen: pe.ffi.sdl3.PeSdlWindowState, qu
     let resolved = if v.pacing.relief.fewer { v.pacing.size() } else { v.resolve(physical, seen.scale) }
     let choices = Vec.new<std.json.Value>()
     choices.push(interface.j_str("auto"))
-    for h in VIDEO_LINES {
+    for h in pe_render.DISPLAY_LINES {
         if h < physical[1u64] || v.output == "${h}p" { choices.push(interface.j_str("${h}p")) }
     }
     choices.push(interface.j_str("native"))
@@ -124,14 +121,14 @@ fn DesktopVideo.describe(v: DesktopVideo, seen: pe.ffi.sdl3.PeSdlWindowState, qu
     opts.push("targetHz", interface.j_f64(v.cadence.selected))
     opts.push("profile", interface.j_str(v.tier.name()))
     opts.push("quality", interface.j_str(quality))
-    opts.push("qualityModes", interface.j_list([interface.j_str("auto"), interface.j_str("mobile"), interface.j_str("compact"), interface.j_str("standard"), interface.j_str("high"), interface.j_str("ultra")]))
+    opts.push("qualityModes", pe_render.display_quality_modes())
     opts.push("outputResolution", interface.j_str(v.output))
     opts.push("outputResolutions", interface.j_list(choices))
     opts.push("outputSize", interface.j_list([interface.j_u64(resolved[0u64].to_u64()), interface.j_u64(resolved[1u64].to_u64())]))
     opts.push("resolution", match v.scale { .Some(s) => interface.j_f64(s), .None => interface.j_str("auto") })
     opts.push("scale", interface.j_f64(v.scale ?? v.pacing.scale))
     opts.push("antiAliasing", interface.j_str(v.aa.name()))
-    opts.push("antiAliasingModes", interface.j_list([interface.j_str("tsr"), interface.j_str("fxaa"), interface.j_str("off")]))
+    opts.push("antiAliasingModes", pe_render.display_aa_modes())
     opts.push("graphics", std.json.Value.parse(v.graphics.model_json()) catch { _ => interface.j_empty_obj() })
     opts.push("graphicsOptions", std.json.Value.parse(pe_render.GraphicsSettings.options_json()) catch { _ => interface.j_empty_obj() })
     opts.finish()

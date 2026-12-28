@@ -599,14 +599,12 @@ function earlyMaterials(){
 function awaitingVisibleBase(){
   return materialRequests.length>0&&streamPolicy.material(materialRequests,renderer.materialDemand?.(),false,false,null,true)>=0
 }
-// Mobile is Compact's content (256 px materials, no extra detail or photographed
-// sky) with smaller renderer targets. Standard and Compact pass no tier, so
-// their Renderer.connect call is the same as before the Mobile tier existed.
-// Declared here, inside the part of this file that
-// tests/unit/material-queue.test.mjs runs on its own.
-function reduced(){return quality==='compact'||quality==='mobile'}
+// Streaming and the renderer follow the profile selected at boot. Arcade
+// and custom players also carry this descriptor, without importing the page.
+function reduced(){return !!streamPolicy.display.profiles[quality]?.low}
 function connectOptions(){
-  const options=['mobile','compact','standard','high','ultra'].includes(quality)?{...rendererOptions,tier:quality}:rendererOptions
+  const tier=streamPolicy.display.qualityModes.indexOf(quality)
+  const options=tier>0?{...rendererOptions,tier:quality}:rendererOptions
   return options&&JSON.stringify(options)
 }
 async function start(data) {
@@ -683,7 +681,9 @@ async function start(data) {
   streamPolicy=new bindings.StreamPolicy()
   if(data.displayInputs){
     const {bootDisplay}=await import('./resolution.mjs')
-    ;({width,height,resolveWidth,resolveHeight,profile:quality,scale}=bootDisplay(bindings,data.displayInputs))
+    const grid=bootDisplay(bindings,data.displayInputs,streamPolicy.display)
+    ;({width,height,resolveWidth,resolveHeight,profile:quality,scale}=grid)
+    antiAliasing=grid.antiAliasing??antiAliasing
   }
   startTicks(bindings,module,wasm.memory)
   // The original single-seat interface needs its first display size before

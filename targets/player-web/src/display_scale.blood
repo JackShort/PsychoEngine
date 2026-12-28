@@ -1,10 +1,11 @@
 /// Numeric transfer for the shared spatial-resolution and shading policy.
-/// The page retains browser-specific labels and the public change history.
+/// Keep the page grid independent of transient headset or delayed frame sizes.
 namespace pe_player_web
 
 priv struct WebDisplayScale {
     policy: pe_render.DisplayResolution
     fixed: bool
+    grid: [u32; 2] = [0u32; 2]
 }
 
 priv fn WebDisplayScale.new() -> WebDisplayScale {
@@ -29,11 +30,15 @@ priv fn WebDisplayScale.report(s: WebDisplayScale, mut out: [f64]) {
     out[9] = r.most
     out[10] = r.relief.step.to_f64()
     out[25] = 0.0
+    if out.len() >= 32u64 { out[30] = 0.0; out[31] = display_flag(!s.fixed) }
     if r.relief.evaluation is .Some(budgets) {
         out[25] = 1.0
         out[26] = budgets.demote
         out[27] = budgets.promote
         out[28] = budgets.tier.to_f64()
+        if out.len() >= 32u64 && r.relief.step != budgets.tier {
+            out[30] = if r.relief.step > budgets.tier { 1.0 } else { 2.0 }
+        }
     }
     out[29] = r.relief.max_step().to_f64()
 }
@@ -55,11 +60,10 @@ priv fn WebDisplayScale.window(s: WebDisplayScale, held: pe_render.DisplayMemory
         out[22] = display_flag(sample.fits)
     }
     if r.changed is .Some(change) {
-        out[23] = match change.reason {
-            "memory" => 1.0, "headroom" => 2.0, "gpu far over" => 3.0, "gpu" => 4.0,
-            "missed frames" => 5.0, "little gain" => 6.0, _ => 0.0
+        for i in 0u64..DISPLAY_SCALE_REASONS.len() {
+            if change.reason == DISPLAY_SCALE_REASONS[i] { out[23] = i.to_f64(); break }
         }
-        out[24] = change.saved ?? 0.0
+        out[24] = change.saved ?? std.f64.NAN
     }
 }
 
@@ -76,10 +80,24 @@ pub fn pe_scale_open() -> u64 {
 @export("pe_scale_close")
 pub fn pe_scale_close(handle: u64) -> bool { std.hot.try_box_drop<std.Box<WebDisplayScale>>(handle) }
 
+priv fn web_resolve_edge(n: f64, fallback: u32, rounded: bool = false) -> u32 {
+    if !std.f64.is_finite(n) || n < 16.0 { return fallback }
+    if rounded { std.f64.round(n).to_u32() } else { n.to_u32() }
+}
+
+@export("pe_scale_size")
+pub fn pe_scale_size(handle: u64, width: f64, height: f64) -> bool {
+    let .Some(b) = std.hot.try_box_take<std.Box<WebDisplayScale>>(handle) else { return false }
+    defer { std.hot.box_put<std.Box<WebDisplayScale>>(handle, move b) }
+    let c = b.view_of_mut()
+    c[0].grid = [web_resolve_edge(width, 0u32, true), web_resolve_edge(height, 0u32, true)]
+    true
+}
+
 @export("pe_scale_configure")
 pub fn pe_scale_configure(handle: u64, low: bool, mobile: bool, floor: f64, fixed: f64,
     frame: f64, retarget: bool, mut out: [f64]) -> bool {
-    if out.len() < 30u64 || !std.f64.is_finite(fixed) || (fixed != 0.0 && (fixed < 0.46 || fixed > 2.0)) { return false }
+    if out.len() < 30u64 || !std.f64.is_finite(fixed) || (fixed != 0.0 && !pe_render.fixed_display_scale(fixed)) { return false }
     let .Some(b) = std.hot.try_box_take<std.Box<WebDisplayScale>>(handle) else { return false }
     defer { std.hot.box_put<std.Box<WebDisplayScale>>(handle, move b) }
     let c = b.view_of_mut()
@@ -125,7 +143,8 @@ pub fn pe_scale_update(handle: u64, frame: f64, bytes: f64, budget_mib: f64, sca
             scalable
             reclaim: if pool { 0.0 } else { reclaim }
         }
-        c[0].policy.update_f64(frame.to_u32(), held, gpu, !unavailable, target_hz, [width.to_u32(), height.to_u32()])
+        let size = [web_resolve_edge(width, c[0].grid[0]), web_resolve_edge(height, c[0].grid[1])]
+        c[0].policy.update_f64(frame.to_u32(), held, gpu, !unavailable, target_hz, size)
         c[0].window(held, mut out)
     }
     c[0].report(mut out)
