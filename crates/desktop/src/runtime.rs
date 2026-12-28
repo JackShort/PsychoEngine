@@ -4618,6 +4618,30 @@ mod tests {
     }
 
     #[test]
+    fn oversized_virtual_page_is_ready_once_without_evicting_a_resident_page() {
+        for limit in [0, 32] {
+            let mut stream = VirtualPageStream::new(limit);
+            if limit > 0 {
+                stream.cache_store("kept".into(), vec![7; limit]);
+            }
+            let file = "materials/3-v0-0-0.mat".to_owned();
+            let generation = stream.begin_job(file.clone());
+            assert!(
+                stream
+                    .finish_job(generation, 3, file.clone(), file.clone(), Some(vec![5; 80]), Ok(vec![19]))
+                    .is_none()
+            );
+            assert_eq!(stream.cached_bytes(), limit);
+            assert_eq!(stream.cached_pages(), usize::from(limit > 0));
+            assert!(stream.cache_get(&file).is_none());
+            assert_eq!(stream.take_ready(), Some((3, file, vec![19])));
+            assert!(stream.take_ready().is_none());
+            assert_eq!(stream.stats.fetched, 1);
+            assert_eq!(stream.stats.decoded, 1);
+        }
+    }
+
+    #[test]
     fn virtual_page_stream_lru_generation_fence_and_retry_storm_guard() {
         let (dir_a, bundle_a) = write_bundle(
             "vt-a",

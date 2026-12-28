@@ -147,6 +147,9 @@ class VirtualPages{
   reset(){
     this.generation++
     this.pending=new Set();this.failed=new Set();this.ready=[]
+    // A completed fetch owns one slot until its first decode or withdrawal.
+    // The LRU may evict the same bytes independently of that consumer.
+    this.arrivals=new Map();this.frame=0
     this.loading=0;this.decoding=0;this.idle=this.idleFrames
     this.cache.clear();this.cached=0
   }
@@ -155,21 +158,28 @@ class VirtualPages{
   get busy(){return this.loading>0||this.decoding>0||this.ready.length>0||this.idle<this.idleFrames}
   pump(requests,format){
     this.idle=requests?.length?0:this.idle+1
-    if(!requests)return
-    const generation=this.generation
+    if(!requests?.length){this.arrivals.clear();return}
+    const generation=this.generation,frame=++this.frame
     for(let i=0;i+4<requests.length;i+=5){
       const [slot,level,x,y,mask]=requests.subarray?requests.subarray(i,i+5):requests.slice(i,i+5)
       const name=VirtualPages.file(slot,level,x,y)
-      const bytes=this.cache.get(name)
+      const arrival=this.arrivals.get(name),resident=this.cache.get(name)
+      if(arrival)arrival.frame=frame
       const action=streamPolicy.e.pe_stream_tile(this.pending.has(name),this.failed.has(name),
-        !!bytes,this.loading,this.fetches,this.decoding,this.decodes())
+        !!(resident||arrival),this.loading+this.arrivals.size,this.fetches,this.decoding,this.decodes())
       if(action===2){
-        // Most recently used last.
-        this.cache.delete(name);this.cache.set(name,bytes)
-        this.stats.hits++
+        if(arrival)this.arrivals.delete(name)
+        if(resident){
+          this.cache.delete(name);this.cache.set(name,resident)
+          this.stats.hits++
+        }
+        // The worker transfers the backing buffer. Copy only if the cache
+        // still needs it or the view shares storage with other data.
+        const bytes=resident||arrival.data
+        const payload=resident||bytes.byteLength!==bytes.buffer.byteLength?bytes.slice():bytes
         this.pending.add(name);this.decoding++
         const start=performance.now()
-        this.decode(bytes.slice(),mask,format).then(packet=>{
+        this.decode(payload,mask,format).then(packet=>{
           if(generation!==this.generation)return
           this.stats.decoded++;this.stats.decodeMs+=performance.now()-start
           this.ready.push({slot,name,packet})
@@ -180,15 +190,24 @@ class VirtualPages{
         this.fetch(name).then(data=>{
           if(generation!==this.generation)return
           this.stats.fetched++;this.stats.fetchedBytes+=data.byteLength
+          this.arrivals.set(name,{data,frame})
           this.store(name,data)
         },()=>{if(generation===this.generation){this.failed.add(name);this.stats.failed++}})
           .finally(()=>{if(generation===this.generation){this.loading--;this.pending.delete(name)}})
       }
     }
+    if(this.arrivals.size)for(const [name,item] of this.arrivals){
+      if(item.frame!==frame)this.arrivals.delete(name)
+    }
   }
   store(name,data){
-    this.cache.set(name,data);this.cached+=data.byteLength
-    let drop=this.cached>this.limit?streamPolicy.evict(this.cache,this.cached,this.limit):0
+    this.cache.set(name,data)
+    const used=this.cached+data.byteLength
+    let drop=used>this.limit?streamPolicy.evict(this.cache,used,this.limit):0
+    // The compiled eviction plan includes the newest page only when it
+    // cannot fit on its own. Bypass the cache and retain the older entries.
+    if(drop===this.cache.size){this.cache.delete(name);return}
+    this.cached=used
     for(const [old,bytes] of this.cache){
       if(!drop--)break
       this.cache.delete(old);this.cached-=bytes.byteLength
@@ -204,7 +223,7 @@ class VirtualPages{
     return item
   }
   report(){return {...this.stats,cachedBytes:this.cached,cachedPages:this.cache.size,limit:this.limit,
-    loading:this.loading,decoding:this.decoding,ready:this.ready.length,failedPages:this.failed.size}}
+    loading:this.loading,waiting:this.arrivals.size,decoding:this.decoding,ready:this.ready.length,failedPages:this.failed.size}}
 }
 // End of VirtualPages.
 const virtualPages=new VirtualPages({
