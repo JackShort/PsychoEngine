@@ -1,0 +1,101 @@
+/// Closing a neck can separate a few triangles from their original shell.
+/// Their error includes both the size of the detached fragment and how
+/// far the points it represented must travel to the remaining triangles.
+namespace pe_modeler
+
+priv fn level_crumb(w:LevelsWeb,p:u32)->Option<Vec<u32>> {
+    let open:Vec<u32> = [p]
+    let known:Vec<u32> = [p]
+    let own=Vec.new<u32>()
+    while !open.is_empty() {
+        let q=open.pop() catch {_=>return .None}
+        for t in w.around[q.to_u64()] {if !own.contains(t) {own.push(t)}}
+        if own.len()>24 {return .None}
+        for r in w.next(q) {
+            if known.contains(r) {continue}
+            known.push(r)
+            open.push(r)
+        }
+    }
+    if own.is_empty() {.None} else {.Some(move own)}
+}
+
+priv fn level_extent2(w:LevelsWeb,list:[u32])->f64 {
+    if list.is_empty() {return 0.0}
+    let lo=w.place(list[0])[0]
+    let hi=lo
+    for t in list {
+        for p in w.place(t) {lo=kernel.min3(lo,p);hi=kernel.max3(hi,p)}
+    }
+    kernel.distance_squared(lo,hi)*0.25
+}
+
+priv fn level_missed(w:LevelsWeb,list:[u32])->(f64,Vec<(u32,LevelsWitness)>) {
+    let old=Vec.new<LevelsWitness>()
+    for t in list {for point in w.witnesses[t.to_u64()] {old.push(point)}}
+    if old.is_empty() {return (0.0,[])}
+    let lo=kernel.single.wide(old[0].at)
+    let hi=lo
+    for item in old {
+        let p=kernel.single.wide(item.at)
+        lo=kernel.min3(lo,p)
+        hi=kernel.max3(hi,p)
+    }
+    // A box farther away than the closest corner plus the diameter
+    // cannot be closest to any point of the fragment.
+    let middle=(lo+hi)*0.5
+    let diameter=(hi-lo).length()
+    let nearest=std.f64.INFINITY
+    let boxes=Vec.new<(u32,f64)>()
+    for i in 0..w.triangles.len() {
+        let t=i.to_u32()
+        if w.triangles[i][0]==LEVELS_NONE || slice_contains_u32(list,t) {continue}
+        let c=w.place(t)
+        let min=kernel.min3(c[0],kernel.min3(c[1],c[2]))
+        let max=kernel.max3(c[0],kernel.max3(c[1],c[2]))
+        for p in c {nearest=kernel.min(nearest,kernel.distance_squared(middle,p))}
+        boxes.push((t,level_box_distance(middle,min,max)))
+    }
+    let bound=std.f64.sqrt(nearest)+diameter
+    let close=Vec.new<(u32,[DVec3;3])>()
+    for row in boxes {
+        if row.1<=bound*bound {close.push((row.0,w.place(row.0)))}
+    }
+    let heirs=Vec.new<(u32,LevelsWitness)>()
+    let far=0.0
+    for item in old {
+        let at=kernel.single.wide(item.at)
+        let next=LEVELS_NONE
+        let best=std.f64.INFINITY
+        for row in close {
+            let off=kernel.distance_squared(at,kernel.check.closest(at,row.1).point)
+            if off<best {next=row.0;best=off}
+        }
+        if next==LEVELS_NONE {continue}
+        far=kernel.max(far,best)
+        let kind=if w.kind(next)==item.kind {item.kind} else {LEVELS_NONE}
+        heirs.push((next,LevelsWitness{at:item.at,far:best.to_f32(),kind}))
+    }
+    (far,move heirs)
+}
+
+priv fn level_thin(mut list:Vec<LevelsWitness>) {
+    if list.len()<=32 {return}
+    list.sort_by(|a:LevelsWitness,b:LevelsWitness|->Ordering{if a.far>b.far {.Less} else if a.far<b.far {.Greater} else {.Equal}})
+    let step=(list.len()-16+15)/16
+    let index=16u64
+    let n=16u64
+    while index<list.len() {list[n]=list[index];index+=step;n+=1}
+    list.truncate(n)
+}
+
+priv fn level_inherit(mut w:LevelsWeb,heirs:[(u32,LevelsWitness)]) {
+    let changed=Vec.new<u32>()
+    for item in heirs {
+        w.witnesses[item.0.to_u64()].push(item.1)
+        changed.push(item.0)
+    }
+    changed.sort_unstable()
+    changed.dedup()
+    for t in changed {level_thin(mut w.witnesses[t.to_u64()])}
+}

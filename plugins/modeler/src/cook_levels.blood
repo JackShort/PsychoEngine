@@ -32,10 +32,28 @@ priv fn piece_finish(p:MeshPiece,painted:bool)->art.Finish {
     }
 }
 
-priv fn piece_draw(p:MeshPiece)->(Vec<art.ModelVertex>,Vec<u32>) {
+priv fn piece_draw(p:MeshPiece,original:Option<art.ModelFile> = .None,piece:u64=0u64,finest:bool=false)->(Vec<art.ModelVertex>,Vec<u32>) {
     let vertices=Vec.with_capacity<art.ModelVertex>(p.positions.len())
     let indices=Vec.with_capacity<u32>(3*p.triangles.len())
     for t in p.triangles {for i in 0..3 {indices.push(t[i])}}
+    // mesh_set_from_model_file numbers local vertices on their first
+    // appearance in the index stream. Keep the imported bytes in that
+    // order. Normalising a quantised 8-bit normal a second time can
+    // shift a component by one, even when the geometry never changed.
+    if finest && original is .Some(file) {
+        let fine=file.model.detail is .Some(_)
+        let level:art.Level=if fine {.Fine{step:0}} else {.Base}
+        let start=file.model.range(level,piece)[0].to_u64()
+        for j in 0..indices.len() {
+            if indices[j].to_u64()!=vertices.len() {continue}
+            if fine {
+                vertices.push(file.detail.vertices[file.detail.indices[start+j].to_u64()])
+            } else {
+                vertices.push(file.stream.vertices[file.stream.indices[start+j].to_u64()])
+            }
+        }
+        return (move vertices,move indices)
+    }
     let tangents=p.tangents.len()==p.positions.len()
     for i in 0..p.positions.len() {
         vertices.push(art.ModelVertex{
@@ -92,7 +110,7 @@ priv fn level_pixels(rows:[LodRow])->Vec<f32> {
     pixels
 }
 
-priv fn cook_layers(source_label:str,set:MeshSet,wants:Vec<LevelWant>,moves:Vec<str>=[])->CookedModel fails {pe_plugin.PluginError} {
+priv fn cook_layers(source_label:str,set:MeshSet,wants:Vec<LevelWant>,moves:Vec<str>=[],original:Option<art.ModelFile> = .None)->CookedModel fails {pe_plugin.PluginError} {
     if set.triangle_count()==0 {fail pe_plugin.refused("empty_mesh","The model has no triangles to cook.","{}")}
     let layers:Vec<MeshSet> = [set.clone()]
     let (packets,slot)=level_original_maps(mut layers[0])?
@@ -190,7 +208,7 @@ priv fn cook_layers(source_label:str,set:MeshSet,wants:Vec<LevelWant>,moves:Vec<
         }
         let first=base.indices.len().to_u32()
         let offset=base.vertices.len().to_u32()
-        let (coarse,indices)=piece_draw(layers[last].pieces[i])
+        let (coarse,indices)=piece_draw(layers[last].pieces[i],original,i,last==0)
         let boxes=Vec.new<[[f32;3];2]>()
         let solids=art.solid_boxes(coarse,indices,pe_math.Vec3.from_array(lo),pe_math.Vec3.from_array(hi),false,!p.morphs.is_empty())
         for k in 0..std.num.min(solids.len(),art.VISUAL_MAX_PROXY_BOXES) {
@@ -200,7 +218,7 @@ priv fn cook_layers(source_label:str,set:MeshSet,wants:Vec<LevelWant>,moves:Vec<
         for idx in indices {base.indices.push(offset+idx)}
         let fine_start=detail.vertices.len().to_u32()
         for k in 0..last {
-            let (v,index)=piece_draw(layers[k].pieces[i])
+            let (v,index)=piece_draw(layers[k].pieces[i],original,i,k==0)
             let at=detail.vertices.len().to_u32()
             ranges[k].push([pending[k].len().to_u32(),index.len().to_u32()])
             for x in v {detail.vertices.push(x)}
