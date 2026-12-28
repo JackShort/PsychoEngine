@@ -1,5 +1,4 @@
 """Build the standalone, import-free Venom transfer decoder for static hosts."""
-import base64
 import os
 from pathlib import Path
 import shutil
@@ -30,24 +29,30 @@ def build(root, compiler, destination):
                        check=True, cwd=stage, stdin=subprocess.DEVNULL)
         release_env.verify(wasm)
         release_env.for_game(wasm)
-        subprocess.run(["node", "-e", """
-const m = new WebAssembly.Module(require('node:fs').readFileSync(process.argv[1]))
-const names = new Set(WebAssembly.Module.exports(m).map(x => x.name))
-if (WebAssembly.Module.imports(m).length || WebAssembly.Module.customSections(m, 'name').length ||
-    ['memory','blood_alloc','blood_free','pe_decode','pe_read','pe_release'].some(x=>!names.has(x)))
-  throw Error('Invalid transfer Wasm ABI')
-""", str(wasm)], check=True)
-        src = (stage / "targets/transfer/adapter.mjs").read_bytes()
-        if src.count(b"VENOM_TRANSFER_WASM") != 1:
-            raise ValueError("missing decoder slot")
-        data = src.replace(b"VENOM_TRANSFER_WASM", base64.b64encode(wasm.read_bytes()))
+        if wasm.stat().st_size > 1_048_576:
+            raise ValueError("oversized transfer.wasm")
+        # Exercise the shipped binding, including its arity and memory checks.
+        # An incomplete generated client must not replace an installed one.
+        subprocess.run(["node", "--input-type=module", "-e", """
+import { readFileSync } from "node:fs"
+import { pathToFileURL } from "node:url"
+const { bindTransfer } = await import(pathToFileURL(process.argv[1]))
+const module = new WebAssembly.Module(readFileSync(process.argv[2]))
+if (WebAssembly.Module.customSections(module, "name").length)
+  throw Error("Unexpected debug section in transfer.wasm")
+const unpack = bindTransfer(module)
+const packed = new Uint8Array(Buffer.from("GzkA4KVAyPoQYISBRqpML78UaSyDcpEB","base64"))
+const text = "compression algorithm transformation structured dictionary"
+if (new TextDecoder().decode(unpack(packed,text.length)) !== text)
+  throw Error("Invalid transfer.wasm decoder")
+""", str(root / "web/transfer.mjs"), str(wasm)], check=True)
         destination.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=destination.parent) as pending:
             file = Path(pending) / destination.name
-            file.write_bytes(data)
+            shutil.copyfile(wasm, file)
             os.replace(file, destination)
 
 
 if __name__ == "__main__":
-    dest = Path(sys.argv[1]) if len(sys.argv) > 1 else ROOT / "target/client/transfer.mjs"
+    dest = Path(sys.argv[1]) if len(sys.argv) > 1 else ROOT / "target/client/transfer.wasm"
     build(ROOT, os.environ["VENOM_BIN"], dest.resolve())

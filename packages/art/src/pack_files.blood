@@ -43,8 +43,8 @@ pub struct PackArrival {
     pub name: str
     /// What the wish asked for, or why it cannot be had
     pub bytes: Result<Vec<u8>, str>
-    /// For `PackWork.Tiles` that came from the disk also the file itself. It is small, and
-    /// `ask_held` makes other tiles of it.
+    /// A successfully read tile page, or the original file lent with
+    /// `ask_returning` even when processing the requested mask fails.
     pub file: Vec<u8>
 }
 
@@ -71,6 +71,7 @@ priv struct PackJob {
     work: PackWork
     /// The file, if whoever asks has it
     held: Option<Vec<u8>>
+    returning: bool = false
 }
 
 /// One reader. It takes one file after the other.
@@ -123,8 +124,10 @@ priv fn pack_fetch(name: str, move source: PackSource, pin: PackPin) -> Result<V
     if transfer is .Some(t) {
         // A broken plain file must be reported. Only absence can select
         // the alternate representation when both were advertised.
-        if t.only || t.direct && !(std.sys.Fs.exists(path) catch { _ => true }) {
-            if !t.direct { return .Err("Unsupported compressed file • ${name}") }
+        let absent = !t.only && t.direct && !(std.sys.Fs.exists(path) catch { _ => true })
+        let choice = transfer_source(t.only, t.direct, absent, true)
+        if choice == .Unsupported { return .Err("Unsupported compressed file • ${name}") }
+        if choice == .Required || choice == .Preferred {
             let raw = try { std.sys.Fs.read("${path}.br")? } catch {
                 std.sys.IoError { kind, .. } => return .Err("Could not load ${name}.br (${kind})")
             }
@@ -168,10 +171,11 @@ fn pack_said(e: ArtError) -> str {
 }
 
 priv fn pack_answer(move job: PackJob) -> PackArrival needs { std.sys.Fs } {
-    let PackJob { id, name, source, pin, work, held } = move job
+    let PackJob { id, name, source, pin, work, held, returning } = move job
     let ticket = PackTicket { id }
     if move held is .Some(data) {
-        return PackArrival { ticket, name, bytes: pack_prepare(data.view_of(), work), file: [] }
+        let bytes = pack_prepare(data.view_of(), work)
+        return PackArrival { ticket, name, bytes, file: if returning { move data } else { [] } }
     }
     match pack_file(name, move source, pin) {
         .Err(why) => PackArrival { ticket, name, bytes: .Err(why), file: [] }
@@ -336,10 +340,21 @@ pub fn PackFiles.ask(mut p: PackFiles, lane: PackLane, name: str, work: PackWork
 /// The same for a file that is already here, as `PackArrival.file` gave it. Nothing is read, and it
 /// was checked when it came.
 pub fn PackFiles.ask_held(mut p: PackFiles, lane: PackLane, name: str, move file: Vec<u8>, work: PackWork) -> PackTicket {
+    p.queue_held(lane, name, move file, work, false)
+}
+
+/// Lend an authenticated file for one job. The caller regains its buffer
+/// through `PackArrival.file` on both success and decode failure. As with any
+/// withdrawn request, cancellation releases it without publishing a reply.
+pub fn PackFiles.ask_returning(mut p: PackFiles, lane: PackLane, name: str, move file: Vec<u8>, work: PackWork) -> PackTicket {
+    p.queue_held(lane, name, move file, work, true)
+}
+
+priv fn PackFiles.queue_held(mut p: PackFiles, lane: PackLane, name: str, move file: Vec<u8>, work: PackWork, returning: bool) -> PackTicket {
     let id = p.next
     p.next += 1u64
     let pin = PackPin { bytes: file.len(), sha256: [0u8; 32], sound: false, shared: false }
-    let job = PackJob { id, name: name.clone(), source: PackSource { path: "", held: .None }, pin, work, held: .Some(file) }
+    let job = PackJob { id, name: name.clone(), source: PackSource { path: "", held: .None }, pin, work, held: .Some(move file), returning }
     match lane { .Maps => p.maps.put(id, move job), .Tiles => p.tiles.put(id, move job), .Cells => p.cells.put(id, move job) }
     PackTicket { id }
 }

@@ -1,0 +1,353 @@
+/// A request and its compressed residency on disk and in the browser. The
+/// reader keeps each payload, keyed by a ticket allocated once per name and
+/// generation. No texture bytes cross this scheduling interface.
+namespace pe_render
+
+@derive(Copy, Eq)
+priv enum TransferStage { Free, Reading, Waiting, Decoding, Ready }
+
+@derive(Copy)
+priv struct TransferTicket {
+    stage: TransferStage = .Free
+    failures: u32 = 0u32
+    published: bool = false
+    requested: bool = false
+    cost: u32 = 0u32
+    older: u32 = 0u32
+    newer: u32 = 0u32
+}
+
+/// Both ends of the LRU and both links use zero as their sentinel. The
+/// cost of a bundle is one page, a virtual texture costs its byte size.
+pub struct StreamBook {
+    entries: Vec<TransferTicket> = [TransferTicket {}]
+    oldest: u32 = 0u32
+    newest: u32 = 0u32
+    used: u64 = 0u64
+    limit: u64
+    retired: Vec<u32> = []
+    next_retired: u64 = 0u64
+    loading: u32 = 0u32
+    decoding: u32 = 0u32
+    ready: u32 = 0u32
+    failures: u32 = 0u32
+    waiting: Vec<u32> = []
+    idle: u32 = 4294967295u32
+}
+
+pub fn StreamBook.new(limit: u64) -> StreamBook { StreamBook { limit } }
+
+pub fn StreamBook.register(mut b: StreamBook) -> u32 {
+    let id = b.entries.len().to_u32()
+    b.entries.push(TransferTicket {})
+    id
+}
+
+priv fn StreamBook.valid(b: StreamBook, id: u32) -> bool {
+    id > 0u32 && id.to_u64() < b.entries.len()
+}
+
+priv fn StreamBook.ticket(b: StreamBook, id: u32) -> TransferTicket {
+    if id.to_u64() < b.entries.len() { b.entries[id.to_u64()] } else { TransferTicket {} }
+}
+
+priv fn StreamBook.stage(mut b: StreamBook, id: u32, next: TransferStage) {
+    match b.entries[id.to_u64()].stage {
+        .Reading => b.loading -= 1u32
+        .Decoding => b.decoding -= 1u32
+        .Ready => b.ready -= 1u32
+        _ => {}
+    }
+    b.entries[id.to_u64()].stage = next
+    match next {
+        .Reading => b.loading += 1u32
+        .Decoding => b.decoding += 1u32
+        .Ready => b.ready += 1u32
+        _ => {}
+    }
+}
+
+priv fn StreamBook.unlink(mut b: StreamBook, id: u32) {
+    let t = b.ticket(id)
+    if t.cost == 0u32 { return }
+    if t.older == 0u32 { b.oldest = t.newer }
+    else { b.entries[t.older.to_u64()].newer = t.newer }
+    if t.newer == 0u32 { b.newest = t.older }
+    else { b.entries[t.newer.to_u64()].older = t.older }
+    b.used -= t.cost.to_u64()
+    b.entries[id.to_u64()].cost = 0u32
+}
+
+priv fn StreamBook.link(mut b: StreamBook, id: u32, cost: u32) {
+    b.entries[id.to_u64()].cost = cost
+    b.entries[id.to_u64()].older = b.newest
+    b.entries[id.to_u64()].newer = 0u32
+    if b.newest == 0u32 { b.oldest = id }
+    else { b.entries[b.newest.to_u64()].newer = id }
+    b.newest = id
+    b.used += cost.to_u64()
+}
+
+/// Touch an entry only when the reader really takes its bytes.
+pub fn StreamBook.touch(mut b: StreamBook, id: u32) -> bool {
+    let cost = b.ticket(id).cost
+    if cost == 0u32 { return false }
+    if id != b.newest {
+        b.unlink(id)
+        b.link(id, cost)
+    }
+    true
+}
+
+pub fn StreamBook.pending(b: StreamBook, id: u32) -> bool { b.ticket(id).stage != .Free }
+pub fn StreamBook.resident(b: StreamBook, id: u32) -> bool { b.ticket(id).cost != 0u32 }
+
+/// Admit a native job whose reader and decoder work in one operation.
+pub fn StreamBook.begin(mut b: StreamBook, id: u32) -> bool {
+    if !b.valid(id) || b.pending(id) { return false }
+    b.stage(id, .Reading)
+    true
+}
+
+pub fn StreamBook.store(mut b: StreamBook, id: u32, cost: u32) -> bool {
+    if !b.valid(id) || cost == 0u32 || cost.to_u64() > b.limit { return false }
+    b.unlink(id)
+    while b.used > b.limit - cost.to_u64() {
+        let old = b.oldest
+        b.retired.push(old)
+        b.unlink(old)
+    }
+    b.link(id, cost)
+    true
+}
+
+/// Only the original in-flight transfer may return resident bytes. Keep
+/// recency and cost unchanged on success. Never resurrect an eviction.
+pub fn StreamBook.reclaim(mut b: StreamBook, id: u32, bytes: u32) -> bool {
+    let t = b.ticket(id)
+    if t.cost == 0u32 || (t.stage != .Reading && t.stage != .Decoding) { return false }
+    if bytes != t.cost {
+        b.unlink(id)
+        return false
+    }
+    true
+}
+
+pub fn StreamBook.evicted(mut b: StreamBook) -> u32 {
+    if b.next_retired >= b.retired.len() { return 0u32 }
+    let old = b.retired[b.next_retired]
+    b.next_retired += 1u64
+    if b.next_retired == b.retired.len() {
+        b.next_retired = 0u64
+        b.retired.clear()
+    }
+    old
+}
+pub fn StreamBook.cached(b: StreamBook) -> u64 { b.used }
+pub fn StreamBook.loading(b: StreamBook) -> u32 { b.loading }
+pub fn StreamBook.decoding(b: StreamBook) -> u32 { b.decoding }
+pub fn StreamBook.failed(b: StreamBook) -> u32 { b.failures }
+pub fn StreamBook.attempts(b: StreamBook, id: u32) -> u32 { b.ticket(id).failures }
+
+pub fn StreamBook.retry(mut b: StreamBook) -> u32 {
+    let n = b.failures
+    if n > 0u32 {
+        for i in 0u64..b.entries.len() { b.entries[i].failures = 0u32 }
+        b.failures = 0u32
+    }
+    n
+}
+
+pub fn StreamBook.reject(mut b: StreamBook, id: u32) {
+    if !b.valid(id) { return }
+    b.finish(id)
+    if b.entries[id.to_u64()].failures == 0u32 { b.failures += 1u32 }
+    if b.entries[id.to_u64()].failures < 4294967295u32 { b.entries[id.to_u64()].failures += 1u32 }
+}
+
+/// Suppress further requests until the renderer installs this delivery.
+pub fn StreamBook.queue(mut b: StreamBook, id: u32) -> bool {
+    let t = b.ticket(id)
+    if t.stage != .Reading && t.stage != .Decoding { return false }
+    b.stage(id, .Ready)
+    true
+}
+
+pub fn StreamBook.finish(mut b: StreamBook, id: u32) {
+    if !b.valid(id) { return }
+    if b.ticket(id).stage == .Waiting {
+        for i in 0u64..b.waiting.len() {
+            if b.waiting[i] == id { let _ = b.waiting.try_remove(i); break }
+        }
+    }
+    b.stage(id, .Free)
+}
+
+/// Publish only after the renderer accepts the manifest.
+pub fn StreamBook.publish(mut b: StreamBook, id: u32) {
+    if !b.valid(id) { return }
+    b.finish(id)
+    b.entries[id.to_u64()].published = true
+}
+
+pub fn StreamBook.frame(mut b: StreamBook, wanted: bool) {
+    for i in 0u64..b.waiting.len() {
+        let id = b.waiting[i]
+        b.entries[id.to_u64()].requested = false
+    }
+    if wanted { b.idle = 0u32 } else if b.idle < 4294967295u32 { b.idle += 1u32 }
+}
+
+pub fn StreamBook.busy(b: StreamBook, idle: u32) -> bool {
+    b.loading > 0u32 || b.decoding > 0u32 || b.ready > 0u32 || !b.waiting.is_empty() || b.idle < idle
+}
+
+/// Release the next unread arrival withdrawn by this frame's feedback.
+/// This drops only the first consumer's reference, leaving the LRU alone.
+pub fn StreamBook.withdraw(mut b: StreamBook) -> u32 {
+    for i in 0u64..b.waiting.len() {
+        let id = b.waiting[i]
+        if !b.ticket(id).requested {
+            b.finish(id)
+            return id
+        }
+    }
+    0u32
+}
+
+/// 0 waits, 1 reads, 2 decodes a resident, 3 takes the first delivery
+/// of a nonresident. Current feedback supplies the mask, format and order.
+pub fn StreamBook.tile(mut b: StreamBook, id: u32, reads: u32, decoders: u32) -> u32 {
+    if !b.valid(id) { return 0u32 }
+    if b.ticket(id).stage == .Waiting {
+        b.entries[id.to_u64()].requested = true
+        if b.decoding >= decoders { return 0u32 }
+        b.finish(id)
+        b.stage(id, .Decoding)
+        return if b.touch(id) { 2u32 } else { 3u32 }
+    }
+    let action = stream_tile(b.pending(id), b.attempts(id) > 0u32, b.resident(id),
+        b.loading + b.waiting.len().to_u32(), reads, b.decoding, decoders)
+    if action == 1u32 { b.stage(id, .Reading) }
+    else if action == 2u32 {
+        let _ = b.touch(id)
+        b.stage(id, .Decoding)
+    }
+    action
+}
+
+/// 0 stale, 1 cached, 2 uncacheable. Decode even an oversized page once,
+/// without evicting useful entries or repeatedly reading it.
+pub fn StreamBook.fetched(mut b: StreamBook, id: u32, bytes: u32) -> u32 {
+    if b.ticket(id).stage != .Reading { return 0u32 }
+    // The first delivery owns a read slot even if the LRU evicts it.
+    let cached = b.store(id, bytes)
+    b.stage(id, .Waiting)
+    b.waiting.push(id)
+    if cached { 1u32 } else { 2u32 }
+}
+
+pub fn StreamBook.once(mut b: StreamBook, decoders: u32) -> u32 {
+    if b.decoding >= decoders || b.waiting.is_empty() { return 0u32 }
+    let id = b.waiting[0u64]
+    let _ = b.waiting.try_remove(0u64)
+    b.stage(id, .Decoding)
+    id
+}
+
+pub fn StreamBook.page(mut b: StreamBook, id: u32, limit: u32, present: bool) -> u32 {
+    if !b.valid(id) { return 0u32 }
+    let action = stream_page(b.pending(id), b.attempts(id), b.loading >= limit, present, false)
+    if action == 2u32 { b.stage(id, .Reading) }
+    action
+}
+
+/// The caller supplies file presence, never request history. Zero keys
+/// represent missing files in the signed inventory.
+pub fn StreamBook.cell(mut b: StreamBook, id: u32, limit: u32, direct: bool, page: bool,
+                       paged: bool, manifest: u32, bundle: u32) -> u32 {
+    if !b.valid(id) { return 0u32 }
+    let action = stream_cell(b.pending(id), b.attempts(id), b.loading >= limit, direct, false,
+        page, paged, b.valid(manifest), b.ticket(manifest).published, b.pending(manifest),
+        b.attempts(manifest), b.valid(bundle), b.resident(bundle), b.pending(bundle), b.attempts(bundle))
+    if action == 2u32 { b.stage(id, .Reading) }
+    else if action == 3u32 { b.stage(manifest, .Reading) }
+    else if action == 4u32 { b.stage(bundle, .Reading) }
+    else if action == 5u32 {
+        let _ = b.touch(bundle)
+        b.stage(id, .Decoding)
+    }
+    action
+}
+
+/// Disk IO uses paths, while the browser interns them before crossing Wasm.
+pub struct StreamNames {
+    keys: std.Map<str, u32> = std.Map.new<str, u32>()
+}
+pub fn StreamNames.key(mut n: StreamNames, mut book: StreamBook, name: str) -> u32 {
+    if n.keys.get_cloned(name) is .Some(id) { return id }
+    let id = book.register()
+    let _ = n.keys.insert(name.clone(), id)
+    id
+}
+pub fn StreamNames.find(n: StreamNames, name: str) -> u32 { n.keys.get_cloned(name) ?? 0u32 }
+
+pub fn stream_tile(pending: bool, failed: bool, cached: bool, loading: u32,
+    fetches: u32, decoding: u32, decoders: u32) -> u32 {
+    if pending || failed { return 0u32 }
+    if cached { return if decoding < decoders { 2u32 } else { 0u32 } }
+    if loading < fetches { 1u32 } else { 0u32 }
+}
+
+pub fn stream_page(busy: bool, failures: u32, full: bool, present: bool, pending: bool) -> u32 {
+    if full { return 1 }
+    if busy || failures >= 3 || !present || pending { 0 } else { 2 }
+}
+
+pub fn stream_cell(busy: bool, failures: u32, full: bool, direct: bool, reading: bool,
+                     page: bool, paged: bool, manifest: bool, metadata: bool,
+                     fetching: bool, meta_errors: u32, bundle: bool, resident: bool,
+                     loading: bool, bundle_errors: u32) -> u32 {
+    if busy || failures >= 3 { return 0 }
+    if !page || (!paged && (direct || !bundle)) {
+        return stream_page(false, failures, full, direct, reading)
+    }
+    if metadata && resident { return 5 }
+    if full { return 0 }
+    if !metadata {
+        if !manifest || fetching || meta_errors >= 3 { return 0 }
+        return 3
+    }
+    if !bundle || loading || bundle_errors >= 3 { 0 } else { 4 }
+}
+
+/// Signed byte count for a speculative package. Positive admits the hint,
+/// negative reports its measured cost but declines it, zero means unknown.
+/// Called once per new hint. Keep the exact set, including optional pieces.
+pub fn prefetch_quote(metadata: [u8], ceiling: u64) -> f64 {
+    let input = std.json.Value.parse(std.text.from_utf8_slice(metadata) catch { _ => return 0.0 }) catch { _ => return 0.0 }
+    let .List { items } = input else { return 0.0 }
+    if items.len() != 4u64 { return 0.0 }
+    let .List { items: needed } = items[0u64] else { return 0.0 }
+    let names = std.Map.new<str, bool>()
+    let total = 0u64
+    for i in 0u64..needed.len() {
+        let .List { items: pair } = needed[i] else { return 0.0 }
+        if pair.len() != 2u64 { return 0.0 }
+        let .Some(name) = pair[0u64].as_str() else { return 0.0 }
+        let n = pair[1u64].as_u64() ?? 0u64
+        if n == 0u64 || n > 9007199254740991u64 - total || name.is_empty() || names.get_cloned(name) is .Some(_) { return 0.0 }
+        let _ = names.insert(name, true)
+        total += n
+    }
+    let cap = items[2u64].as_u64() ?? 0u64
+    if cap < 1024u64 || cap > ceiling || total > cap || items[3u64].as_u64() != .Some(total) { return -total.to_f64() }
+    let .List { items: listed } = items[1u64] else { return -total.to_f64() }
+    if listed.len() != needed.len() { return -total.to_f64() }
+    for i in 0u64..listed.len() {
+        let .Some(name) = listed[i].as_str() else { return -total.to_f64() }
+        if names.get_cloned(name) != .Some(true) { return -total.to_f64() }
+        let _ = names.insert(name, false)
+    }
+    total.to_f64()
+}

@@ -28,7 +28,7 @@ The worker checks the encoded length and SHA-256 before decoding. It checks the 
 
 ### Distribution
 
-`scripts/wasm.sh web` builds a self-contained `target/client/transfer.mjs` with an embedded Venom WebAssembly decoder. Ship the generated file alongside `player.js` and `player_bg.wasm`. The source file at `web/transfer.mjs` points to this build for checkout tests. Exports include the generated module in their manifest. The [release inventory](release-licenses.md) records the decoder and its license.
+`scripts/wasm.sh web` builds an import-free Venom decoder at `target/client/transfer.wasm`. Install it beside `player.js` and `player_bg.wasm`. The browser binding in `web/transfer.mjs` checks the compiled interface and uses the decoder in an isolated memory. The exporter verifies the helper, records its size and SHA-256, and always includes its ordinary URL so a static host can serve it before any decoder is available. A custom client can use the standard helper from `target/client` when it has no copy. The [release inventory](release-licenses.md) records the decoder and its license.
 
 The browser loads the decoder on demand. It can decode the player before compiling that player, including on hosts without shared memory. Each input and output is capped at 512 MiB. The adapter transfers the result through a 256 KiB window and releases Wasm arenas above 32 MiB after use. Desktop uses the same decoder with a 4 GiB output ceiling and verifies both representations. These limits apply per file.
 

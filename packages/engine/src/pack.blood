@@ -460,7 +460,7 @@ priv fn bundle_skip_json_val(bytes: [u8], start: u64) -> Option<u64> {
 
 /// Extracts exact UTF-8 byte ranges `(start, end)` of every direct member inside a top-level
 /// `"cells"` object in a paged bundle (`stream/bundles/p*.json`), matching
-/// `web/levels.mjs::extractBundleCellSlices` 1:1 with zero JSON float reformatting drift.
+/// the compiled StreamArchive 1:1 with zero JSON float reformatting drift.
 pub fn extract_bundle_cell_slices(bytes: [u8]) -> Option<pe_codec.SortedMap<(u64, u64)>> {
     let i = bundle_skip_ws(bytes, 0u64)
     if i >= bytes.len() || bytes[i] != 123u8 { return .None }
@@ -1204,8 +1204,13 @@ pub fn verify_packed_bundle(bundle: PackedBundle) -> Result<u64, EngineFault> ne
     let scenery_text: Option<str> = .None
     let levels_text: Option<str> = .None
     let verified: u64 = 0u64
+    let transfer_needed = false
+    let transfer_binding = false
     for i in 0u64..bundle.entries.len() {
         let e = bundle.entries[i]
+        if e.logical_path == "transfer.wasm" && (e.brotli_only || e.brotli_direct) {
+            return .Err(EngineFault.new("verify_failed","transfer.wasm must bootstrap without a decoder"))
+        }
         if e.brotli_only {
             if bundle.files.contains(e.delivery_path) || bundle.files.contains("${e.delivery_path}.gz") {
                 return .Err(EngineFault.new("verify_failed", "unexpected uncompressed copy for compressed-only file '${e.delivery_path}'"))
@@ -1246,6 +1251,11 @@ pub fn verify_packed_bundle(bundle: PackedBundle) -> Result<u64, EngineFault> ne
         if fbytes.len() != e.raw_bytes || pe_codec.sha256(fbytes.view_of()) != e.sha256 || pe_codec.digest(fbytes.view_of()) != e.blake3 {
             return .Err(EngineFault.new("verify_failed", "checksum mismatch for '${e.delivery_path}'"))
         }
+        if e.logical_path == "runtime.mjs" { transfer_needed = needs_transfer(fbytes.view_of()) }
+        if e.logical_path == "transfer.mjs" { transfer_binding = needs_transfer(fbytes.view_of()) }
+        if e.logical_path == "transfer.wasm" && validate_transfer(fbytes.view_of()) is .Err(why) {
+            return .Err(EngineFault.new("verify_failed",why))
+        }
         let _ = present_logical.insert(e.logical_path.clone(), true)
         let _ = startup_map.insert(e.logical_path.clone(), e.startup)
         let _ = files_meta.insert(e.logical_path.clone(), (e.raw_bytes, e.sha256.clone()))
@@ -1281,6 +1291,9 @@ pub fn verify_packed_bundle(bundle: PackedBundle) -> Result<u64, EngineFault> ne
             }
         }
         verified += 1u64
+    }
+    if transfer_needed && (!transfer_binding || !present_logical.contains("transfer.wasm")) {
+        return .Err(EngineFault.new("verify_failed","missing transfer.wasm or transfer.mjs binding"))
     }
     if scenery_text is .Some(st) {
         let _ = verify_scenery_foundation_parts(st, present_logical)?
@@ -2296,6 +2309,34 @@ pub fn verify_web_export_dir(
             }
             if has_only && present_logical.contains("main.mjs") && !present_logical.contains("transfer.mjs") {
                 return .Err(EngineFault.new("verify_failed", "compressed-only export requires transfer.mjs"))
+            }
+
+            // Older adapters are self-contained. The compiled reader needs
+            // a normal, authenticated resource even on compressed-only hosts.
+            let base = "${dir}/${folder}"
+            let transfer_needed = false
+            if files_obj.get_view("runtime.mjs") is .Some(pin) {
+                let runtime = read_logical_export_file(base, "runtime.mjs", .Some(pin.to_owned()))?
+                transfer_needed = needs_transfer(runtime.view_of())
+            }
+            if transfer_needed || present_logical.contains("transfer.wasm") {
+                let .Some(adapter) = files_obj.get_view("transfer.mjs") else {
+                    return .Err(EngineFault.new("verify_failed","missing transfer.mjs"))
+                }
+                let js = read_logical_export_file(base, "transfer.mjs", .Some(adapter.to_owned()))?
+                if !needs_transfer(js.view_of()) { return .Err(EngineFault.new("verify_failed","incompatible transfer.mjs")) }
+                let .Some(pin) = files_obj.get_view("transfer.wasm") else {
+                    return .Err(EngineFault.new("verify_failed","missing transfer.wasm"))
+                }
+                if pin.get_view("brotli") is .Some(br) {
+                    if j_opt_u64(br,"only",0u64)? == 1u64 || j_opt_u64(br,"direct",0u64)? == 1u64 {
+                        return .Err(EngineFault.new("verify_failed","transfer.wasm must bootstrap without a decoder"))
+                    }
+                }
+                let reader = read_transfer_client("${base}/transfer.wasm")?
+                if reader.len() != j_opt_u64(pin,"bytes",0u64)? || pe_codec.sha256(reader.view_of()) != j_req_str(pin,"sha256")? {
+                    return .Err(EngineFault.new("verify_failed","invalid transfer.wasm pin"))
+                }
             }
 
             // Verify scenery foundation parts

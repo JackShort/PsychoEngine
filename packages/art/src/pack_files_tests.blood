@@ -94,10 +94,45 @@ test "files arrive checked and what cannot be had says why" {
         assert said(got[3u64]) == "Incomplete file • materials/2-256.mat"
         assert said(got[4u64]).starts_with("Could not load materials/3-256.mat (")
         assert got[5u64].bytes is .Err(_) && got[6u64].bytes is .Err(_) && got[6u64].file.is_empty()
+        let lent = p.ask_returning(.Maps, "lent", std.bytes.of_str("not a tile"), .Tiles { format: .Bc7, mask: 1u32 })
+        assert r.step()
+        assert p.take(.Maps, 1u64, mut got) == 1u64
+        assert got[7u64].ticket == lent && got[7u64].bytes is .Err(_)
+        assert got[7u64].file == std.bytes.of_str("not a tile")
         PackReader.close(move r)
         PackFiles.close(move p)
     }
     assert material_tiles_file("levels/a/", 3u32, 1u32, 2u32, 0u32) == "levels/a/materials/3-v1-2-0.mat"
+}
+
+test "files arrive with the original lent virtual page and a masked packet" {
+    let n = (VT_SLOT * VT_SLOT).to_u64()
+    let rgb = Vec.filled<u8>(n * 3u64, 140u8)
+    let jpeg = jpeg_encode_baseline(rgb.view_of(), VT_SLOT, VT_SLOT, 3u8, 85u32)?
+    let extra = std.compress.deflate.deflate_level(Vec.filled<u8>(n * 2u64, 255u8).view_of(), 1u8)
+    let planes: Vec<Vec<u8>> = []
+    for _ in 0u32..16u32 {
+        planes.push(jpeg.view_of().to_vec())
+        planes.push(jpeg.view_of().to_vec())
+        planes.push(extra.view_of().to_vec())
+    }
+    let page = write_virtual_page(1024u32, 0u32, 0u32, 0u32, MAT_FLAG_MODEL, VT_PLANES, planes.view_of())
+    let digest = pe_codec.sha256(page.view_of())
+    let packet = prepare_virtual_page(page.view_of(), 5u32, .Rgba8)?
+    let manifest = PackManifest.read("/g", listed([("source", "unused")], 1u32, ""))?
+    provide { std.sys.MemFs } {
+        let files = PackFiles.new(move manifest)
+        let reader = files.reader(.Tiles)
+        let ticket = files.ask_returning(.Tiles, "cached", move page, .Tiles { format: .Rgba8, mask: 5u32 })
+        assert reader.step()
+        let replies: Vec<PackArrival> = []
+        assert files.take(.Tiles, 1u64, mut replies) == 1u64
+        assert replies[0u64].ticket == ticket
+        assert replies[0u64].bytes == .Ok(packet)
+        assert pe_codec.sha256(replies[0u64].file.view_of()) == digest
+        PackReader.close(move reader)
+        PackFiles.close(move files)
+    }
 }
 
 test "a withdrawn wish has no answer" {

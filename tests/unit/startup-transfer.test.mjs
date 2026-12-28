@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {brotliCompressSync,brotliDecompressSync,constants} from 'node:zlib'
-import {unpack} from '../../web/transfer.mjs'
+import {unpack} from '../runtime/transfer-player.mjs'
 
 function encode(plain,q,postfix=0) {
   return brotliCompressSync(plain,{params:{

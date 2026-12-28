@@ -30,7 +30,7 @@ def run(engine, out):
         assert value["deliverable"] and value["rightsError"] is None
         assert value["target"] == value["budgets"]["target"] == "any"
         assert value["inputs"]["target"] == "webgpu" and value["inputs"]["api"] == 1
-        for key in ["player_bg.wasm", "player.js", "arcade.html", "platform.html", "THIRD-PARTY-NOTICES.txt"]:
+        for key in ["player_bg.wasm", "player.js", "transfer.mjs", "transfer.wasm", "arcade.html", "platform.html", "THIRD-PARTY-NOTICES.txt"]:
             assert len(value["inputs"]["client"][key]) == 64
         assert value["limits"]["sceneryVertices"] == value["budgets"]["geometry"]["vertices"] - 500000
         assert value["sourceBytes"] == value["usage"]["source"]["bytes"]

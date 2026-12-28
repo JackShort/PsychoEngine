@@ -84,14 +84,20 @@ pub fn FarField.has_manifest(f: FarField, page: str) -> bool { f.manifests.conta
 
 pub fn FarField.read_bundle(f: FarField, name: str, move raw: Vec<u8>, frame: u64) -> Result<FarBundle, str> {
     let .Some(m) = f.manifests.get_view(name) else { return .Err("missing page manifest") }
+    m.read_bundle(move raw, frame)
+}
+
+priv fn FarPageManifest.read_bundle(m: FarPageManifest, move raw: Vec<u8>, frame: u64) -> Result<FarBundle, str> {
+    let name = m.name
     let .Some(b) = m.bundle else { return .Err("missing bundle metadata") }
     if b.bytes != raw.len() || b.sha256 != pe_codec.sha256(raw.view_of()) {
         return .Err("streamed bundle ${name} failed digest verification")
     }
+    if !far_bundle_header(raw.view_of(), m) { return .Err("invalid streamed bundle header") }
     let .Some(parts) = far_extract_object_slices(raw.view_of(), "cells") else {
         return .Err("invalid streamed cell bundle")
     }
-    if parts.len() != m.cells.len() { return .Err("incorrect bundle length") }
+    if parts.is_empty() || parts.len() != m.cells.len() { return .Err("incorrect bundle length") }
     let offsets = pe_codec.SortedMap.new<(u64, u64)>()
     for i in 0u64..parts.len() {
         let key = parts[i].0
@@ -103,16 +109,28 @@ pub fn FarField.read_bundle(f: FarField, name: str, move raw: Vec<u8>, frame: u6
 
 pub fn FarField.install_cached(mut f: FarField, bundle: FarBundle, key: str) -> Result<(), str> {
     let .Some(m) = f.manifests.get_view(bundle.name) else { return .Err("missing page manifest") }
+    f.install_member(m, bundle, key)
+}
+
+priv fn FarBundle.member(bundle: FarBundle, m: FarPageManifest, key: str) -> Result<(u64, u64), str> {
     let .Some(cm) = m.cells.get_view(key) else { return .Err("unlisted bundled cell") }
     let .Some((lo, hi)) = bundle.offsets.get_cloned(key) else { return .Err("missing bundled cell") }
     let slice = bundle.raw[lo..hi]
     if cm.bytes != slice.len() || cm.sha256 != pe_codec.sha256(slice) {
         return .Err("streamed bundled cell ${key} failed digest verification")
     }
+    let (p, y) = far_page_of(cm.cell)
+    if far_cell_key(cm.cell) != key || far_page_name(p, y) != m.name { return .Err("wrong manifest coordinates") }
+    .Ok((lo, hi))
+}
+
+priv fn FarField.install_member(mut f: FarField, m: FarPageManifest, bundle: FarBundle, key: str) -> Result<(), str> {
+    let (lo, hi) = bundle.member(m, key)?
+    let slice = bundle.raw[lo..hi]
     let text = std.text.from_utf8(slice.to_vec()) catch { _ => return .Err("invalid bundled cell encoding") }
     let v = std.json.Value.parse(text) catch { _ => return .Err("invalid bundled cell") }
     let pack = far_parse_pack(v)?
-    if pack.cell != cm.cell || far_cell_key(pack.cell) != key { return .Err("wrong bundled cell coordinates") }
+    if far_cell_key(pack.cell) != key { return .Err("wrong bundled cell coordinates") }
     let _ = f.packs.insert(key.clone(), move pack)
     f.signature = 0u64
     .Ok(())
@@ -687,6 +705,170 @@ priv fn far_parse_manifest_file(v: std.json.Value) -> Option<FarManifestFileMeta
     .Some(FarManifestFileMeta { path, bytes, sha256: sha })
 }
 
+priv fn far_manifest(v: std.json.Value) -> Result<FarPageManifest, str> {
+    let ver = far_j_u64(v, "version", 0u64).to_u32()
+    let mode = far_j_str(v, "mode", "")
+    let name = far_j_str(v, "name", "")
+    if ver != 1u32 || name.is_empty() || (mode != "inline" && mode != "paged") {
+        return .Err("invalid streamed page manifest header")
+    }
+    let .Some(pfv) = v.get_view("pageFile") else { return .Err("missing pageFile") }
+    let .Some(page_file) = far_parse_manifest_file(pfv) else { return .Err("invalid pageFile") }
+    let bundle: Option<FarManifestFileMeta> = match v.get_view("bundle") {
+        .Some(bv) if bv.is_object() => far_parse_manifest_file(bv)
+        _ => .None
+    }
+    if mode == "paged" && bundle is .None {
+        return .Err("paged stream manifest missing bundle metadata")
+    }
+    let pg: [i32; 2] = [0i32, 0i32]
+    if v.get_view("page") is .Some(.List { items }) && items.len() == 2u64 {
+        pg = [(items[0u64].as_f64() ?? 0.0).to_i32(), (items[1u64].as_f64() ?? 0.0).to_i32()]
+    }
+    let y = far_j_i64(v, "y", 0i64).to_i32()
+    let cells = pe_codec.SortedMap.new<FarManifestCellMeta>()
+    if v.get_view("cells") is .Some(.Object { keys, values }) {
+        for i in 0u64..keys.len() {
+            let cv = values[i]
+            let c_coord = match cv.get_view("cell") { .Some(x) => far_j_cell(x) ?? world.CellCoord.zero(), .None => world.CellCoord.zero() }
+            let c_bytes = far_j_u64(cv, "bytes", 0u64)
+            let c_sha = far_j_str(cv, "sha256", "")
+            let _ = cells.insert(keys[i].clone(), FarManifestCellMeta { cell: c_coord, bytes: c_bytes, sha256: move c_sha })
+        }
+    }
+    .Ok(FarPageManifest {
+        version: ver, mode: move mode, page: pg, y, name: move name, page_file: move page_file
+        bundle: move bundle, cells: move cells
+    })
+}
+
+/// Validate only the outer header. Cell values remain exact UTF-8 ranges
+/// until a renderer requests them. A repeated header is ambiguous.
+priv fn far_bundle_header(bytes: [u8], m: FarPageManifest) -> bool {
+    let i = far_skip_ws(bytes, 0u64)
+    if i >= bytes.len() || bytes[i] != 123u8 { return false }
+    i = far_skip_ws(bytes, i + 1u64)
+    let seen = 0u32
+    while i < bytes.len() && bytes[i] != 125u8 {
+        let .Some((key, next)) = far_read_json_str(bytes, i) else { return false }
+        i = far_skip_ws(bytes, next)
+        if i >= bytes.len() || bytes[i] != 58u8 { return false }
+        let start = far_skip_ws(bytes, i + 1u64)
+        let .Some(end) = far_skip_json_val(bytes, start) else { return false }
+        if end <= start || end > bytes.len() { return false }
+        let bit = match key {
+            "version" => 1u32
+            "name" => 2u32
+            "page" => 4u32
+            "y" => 8u32
+            "cells" => 16u32
+            "partial" => 32u32
+            _ => 0u32
+        }
+        if (seen & bit) != 0u32 { return false }
+        seen |= bit
+        if bit == 16u32 {
+            if bytes[start] != 123u8 { return false }
+        } else if bit != 0u32 {
+            if end - start > 4096u64 { return false }
+            let v = std.json.Value.parse(std.text.from_utf8_lossy(bytes[start..end])) catch { _ => return false }
+            if bit == 1u32 && v.as_u64() != .Some(1u64) { return false }
+            if bit == 2u32 && (v.as_str() ?? "") != m.name { return false }
+            if bit == 4u32 {
+                let .List { items } = v else { return false }
+                if items.len() != 2u64 || items[0u64].as_i64() != .Some(m.page[0u64].to_i64())
+                    || items[1u64].as_i64() != .Some(m.page[1u64].to_i64()) { return false }
+            }
+            if bit == 8u32 && v.as_i64() != .Some(m.y.to_i64()) { return false }
+            if bit == 32u32 && v.as_bool() != .Some(false) { return false }
+        }
+        i = far_skip_ws(bytes, end)
+        if i >= bytes.len() || bytes[i] == 125u8 { break }
+        if bytes[i] != 44u8 { return false }
+        i = far_skip_ws(bytes, i + 1u64)
+        if i >= bytes.len() || bytes[i] == 125u8 { return false }
+    }
+    (seen & 31u32) == 31u32 && i < bytes.len() && bytes[i] == 125u8 && far_skip_ws(bytes, i + 1u64) == bytes.len()
+}
+
+/// Cell coordinates are signed. This is also used by the native disk reader.
+pub fn stream_cell_page(stem: str) -> Option<str> {
+    let b: [u8] = stem
+    if !stem.starts_with("c") { return .None }
+    let parts = std.text.from_utf8_lossy(b[1u64..b.len()]).split("_")
+    if parts.len() != 3u64 { return .None }
+    let coords = std.json.Value.parse("[${parts[0u64]},${parts[1u64]},${parts[2u64]}]") catch { _ => return .None }
+    let .List { items } = coords else { return .None }
+    if items.len() != 3u64 { return .None }
+    let c = world.CellCoord.new((items[0u64].as_f64() ?? 0.0).to_i32(), (items[1u64].as_f64() ?? 0.0).to_i32(), (items[2u64].as_f64() ?? 0.0).to_i32())
+    if far_cell_key(c) != stem { return .None }
+    let (p, y) = far_page_of(c)
+    .Some(far_page_name(p, y))
+}
+
+/// Verified page data retained independently of the renderer's current view.
+/// A level replacement drops the entire archive, even for reused file names.
+pub struct StreamArchive {
+    manifests: pe_codec.SortedMap<FarPageManifest> = pe_codec.SortedMap.new<FarPageManifest>()
+    bundles: pe_codec.SortedMap<FarBundle> = pe_codec.SortedMap.new<FarBundle>()
+}
+
+pub fn StreamArchive.accept(mut a: StreamArchive, path: str, text: str) -> bool {
+    let raw: [u8] = path
+    if !path.ends_with(".json") { return false }
+    if path.starts_with("stream/manifests/") && raw.len() > 22u64 {
+        return a.manifest(std.text.from_utf8_lossy(raw[17u64..raw.len()-5u64]), text)
+    }
+    if path.starts_with("stream/pages/") && raw.len() > 18u64 {
+        let bytes: [u8] = text
+        return a.page(std.text.from_utf8_lossy(raw[13u64..raw.len()-5u64]), bytes)
+    }
+    path.starts_with("stream/cells/")
+}
+
+pub fn StreamArchive.manifest(mut a: StreamArchive, name: str, text: str) -> bool {
+    let v = std.json.Value.parse(text) catch { _ => return false }
+    let .Ok(m) = far_manifest(v) else { return false }
+    if m.name != name || far_page_name(m.page, m.y) != name
+        || m.page_file.path != "stream/pages/${name}.json" || m.page_file.bytes == 0u64
+        || m.page_file.sha256.len() != 64u64 { return false }
+    if m.mode == "paged" {
+        let .Some(b) = m.bundle else { return false }
+        if b.path != "stream/bundles/${name}.json" || b.bytes == 0u64 || b.sha256.len() != 64u64 { return false }
+    }
+    a.discard(name)
+    let _ = a.manifests.insert(name.clone(), move m)
+    true
+}
+
+pub fn StreamArchive.page(a: StreamArchive, name: str, raw: [u8]) -> bool {
+    let .Some(m) = a.manifests.get_view(name) else { return true }
+    m.page_file.bytes == raw.len() && m.page_file.sha256 == pe_codec.sha256(raw)
+}
+
+pub fn StreamArchive.bundle(mut a: StreamArchive, name: str, move raw: Vec<u8>) -> bool {
+    let .Some(m) = a.manifests.get_view(name) else { return false }
+    let .Ok(bundle) = m.read_bundle(move raw, 0u64) else { return false }
+    let _ = a.bundles.insert(name.clone(), move bundle)
+    true
+}
+
+pub fn StreamArchive.discard(mut a: StreamArchive, name: str) { let _ = a.bundles.remove(name) }
+
+pub fn StreamArchive.valid(a: StreamArchive, name: str, key: str) -> bool {
+    let .Some(m) = a.manifests.get_view(name) else { return false }
+    let .Some(b) = a.bundles.get_view(name) else { return false }
+    b.member(m, key).is_ok()
+}
+
+pub fn StreamArchive.install(a: StreamArchive, mut field: FarField, name: str, key: str) -> bool {
+    let .Some(m) = a.manifests.get_view(name) else { return false }
+    let .Some(b) = a.bundles.get_view(name) else { return false }
+    if field.install_member(m, b, key) is .Err(_) { return false }
+    let _ = field.bundles.insert(name.clone(), true)
+    true
+}
+
 impl LampCellSource for FarField {
     fn lamps(f: FarField, cell: world.CellCoord) -> Option<Vec<PlacedLamp>> {
         let .Some(pk) = f.packs.get_view(far_cell_key(cell)) else { return .None }
@@ -837,40 +1019,9 @@ pub fn FarField.install_data(mut f: FarField, text: str) -> Result<(), str> {
 
     // 1. Per-page manifest (`stream/manifests/p*.json`).
     if !(v.get_view("pageFile") is .None) && !(v.get_view("cells") is .None) {
-        let ver = far_j_u64(v, "version", 0u64).to_u32()
-        let mode = far_j_str(v, "mode", "")
-        let name = far_j_str(v, "name", "")
-        if ver != 1u32 || name.is_empty() || (mode != "inline" && mode != "paged") {
-            return .Err("invalid streamed page manifest header")
-        }
-        let .Some(pfv) = v.get_view("pageFile") else { return .Err("missing pageFile") }
-        let .Some(page_file) = far_parse_manifest_file(pfv) else { return .Err("invalid pageFile") }
-        let bundle: Option<FarManifestFileMeta> = match v.get_view("bundle") {
-            .Some(bv) if bv.is_object() => far_parse_manifest_file(bv)
-            _ => .None
-        }
-        if mode == "paged" && bundle is .None {
-            return .Err("paged stream manifest missing bundle metadata")
-        }
-        let pg: [i32; 2] = [0i32, 0i32]
-        if v.get_view("page") is .Some(.List { items }) && items.len() == 2u64 {
-            pg = [(items[0u64].as_f64() ?? 0.0).to_i32(), (items[1u64].as_f64() ?? 0.0).to_i32()]
-        }
-        let y = far_j_i64(v, "y", 0i64).to_i32()
-        let cells = pe_codec.SortedMap.new<FarManifestCellMeta>()
-        if v.get_view("cells") is .Some(.Object { keys, values }) {
-            for i in 0u64..keys.len() {
-                let cv = values[i]
-                let c_coord = match cv.get_view("cell") { .Some(x) => far_j_cell(x) ?? world.CellCoord.zero(), .None => world.CellCoord.zero() }
-                let c_bytes = far_j_u64(cv, "bytes", 0u64)
-                let c_sha = far_j_str(cv, "sha256", "")
-                let _ = cells.insert(keys[i].clone(), FarManifestCellMeta { cell: c_coord, bytes: c_bytes, sha256: move c_sha })
-            }
-        }
-        let _ = f.manifests.insert(name.clone(), FarPageManifest {
-            version: ver, mode: move mode, page: pg, y, name: move name, page_file: move page_file
-            bundle: move bundle, cells: move cells
-        })
+        let m = far_manifest(v)?
+        let name = m.name.clone()
+        let _ = f.manifests.insert(move name, move m)
         return .Ok(())
     }
 

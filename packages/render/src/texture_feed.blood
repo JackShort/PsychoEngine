@@ -50,6 +50,7 @@ pub struct TextureNotice {
 /// A virtual tile page read in flight on `art.PackLane.Tiles`.
 priv struct VtRead {
     ticket: art.PackTicket
+    borrowed: bool
     slot: u32
     file: str
 }
@@ -109,11 +110,10 @@ pub struct TextureFeed {
     failed: Vec<bool>
     /// Virtual tile page reads currently in flight
     vt_reading: Vec<VtRead> = []
-    /// Virtual page files that failed or are missing from the pack
-    vt_failed: Vec<str> = []
-    /// LRU cache of raw `MVP1` page files keyed by full manifest path
-    vt_cache: Vec<(str, Vec<u8>)> = []
-    vt_cache_bytes: u64 = 0u64
+    /// The same admission and residency state used by the asynchronous web reader.
+    vt_book: StreamBook = StreamBook.new(VT_PAGE_CACHE_LIMIT)
+    vt_names: StreamNames = StreamNames {}
+    vt_cache: std.Map<u32, Vec<u8>> = std.Map.new<u32, Vec<u8>>()
     vt_stats: VirtualTransferStats = VirtualTransferStats {}
     /// The picture whose sizes ranked the surfaces last
     ranked: u32 = 0u32
@@ -124,15 +124,18 @@ pub struct TextureFeed {
 
 pub fn TextureFeed.virtual_transfer(f: TextureFeed) -> VirtualTransferStats {
     let out = f.vt_stats
-    out.cached_bytes = f.vt_cache_bytes
+    out.cached_bytes = f.vt_book.cached()
     out.cached_pages = f.vt_cache.len()
     out.active = f.vt_reading.len()
-    out.failed_pages = f.vt_failed.len()
+    out.failed_pages = f.vt_book.failed().to_u64()
     out
 }
 
 /// Apply the host's compressed-page budget to a newly opened feed.
 pub fn TextureFeed.begin_transfer(mut f: TextureFeed, stats: VirtualTransferStats) {
+    f.vt_book = StreamBook.new(stats.limit)
+    f.vt_names = StreamNames {}
+    f.vt_cache.clear()
     f.vt_stats = stats
 }
 
@@ -368,11 +371,15 @@ priv fn TextureFeed.stream_virtual(mut f: TextureFeed, mut s: TextureStore, mut 
             let .Some(at) = found else { f.vt_stats.dropped_stale+=1u64; continue }
             let job = try { f.vt_reading.remove(at)? } catch { _ => continue }
             let art.PackArrival { ticket: _, name: _, bytes, file } = move a
-            if !file.is_empty() {
+            let id = f.vt_names.find(job.file)
+            if job.borrowed {
+                f.vt_cache_return(id, move file)
+            } else if !file.is_empty() {
                 f.vt_stats.fetched += 1u64
                 f.vt_stats.fetched_bytes += file.len()
                 f.vt_cache_store(job.file.clone(), move file)
             }
+            f.vt_book.finish(id)
             match move bytes {
                 .Ok(packet) => {
                     f.vt_stats.decoded += 1u64
@@ -398,68 +405,60 @@ priv fn TextureFeed.stream_virtual(mut f: TextureFeed, mut s: TextureStore, mut 
         let base = pi * 5u64
         let (slot, level, px, py, mask) = (wanted[base], wanted[base + 1u64], wanted[base + 2u64], wanted[base + 3u64], wanted[base + 4u64])
         let full = art.material_tiles_file(f.prefix, slot, level, px, py)
-        if f.vt_is_pending(full) || f.vt_is_failed(full) { continue }
+        let id = f.vt_names.key(mut f.vt_book, full)
+        if f.vt_book.pending(id) || f.vt_book.attempts(id) > 0u32 { continue }
         if !files.has(full) {
             f.vt_mark_failed(full)
             continue
         }
         let work = art.PackWork.Tiles { format: s.format, mask }
-        let ticket = match f.vt_cache_get(full) {
-            .Some(raw) => files.ask_held(.Tiles, full.clone(), move raw, work)
-            .None => files.ask(.Tiles, full.clone(), work)
+        let cached = f.vt_cache_get(full)
+        let (ticket, borrowed) = match move cached {
+            .Some(raw) => (files.ask_returning(.Tiles, full.clone(), move raw, work), true)
+            .None => (files.ask(.Tiles, full.clone(), work), false)
         }
+        let _ = f.vt_book.begin(id)
         f.vt_stats.requested += 1u64
-        f.vt_reading.push(VtRead { ticket, slot, file: move full })
+        f.vt_reading.push(VtRead { ticket, borrowed, slot, file: move full })
     }
 }
 
-priv fn TextureFeed.vt_is_pending(f: TextureFeed, full: str) -> bool {
-    for i in 0u64..f.vt_reading.len() { if f.vt_reading[i].file == full { return true } }
-    false
-}
-
-priv fn TextureFeed.vt_is_failed(f: TextureFeed, full: str) -> bool {
-    for i in 0u64..f.vt_failed.len() { if f.vt_failed[i] == full { return true } }
-    false
-}
-
 priv fn TextureFeed.vt_mark_failed(mut f: TextureFeed, full: str) {
-    if !f.vt_is_failed(full) {
+    let id = f.vt_names.key(mut f.vt_book, full)
+    if f.vt_book.attempts(id) == 0u32 {
         f.vt_stats.failed += 1u64
-        f.vt_failed.push(full.clone())
+        f.vt_book.reject(id)
     }
 }
 
 priv fn TextureFeed.vt_cache_get(mut f: TextureFeed, key: str) -> Option<Vec<u8>> {
-    for i in 0u64..f.vt_cache.len() {
-        if f.vt_cache[i].0 == key {
-            let entry = try { f.vt_cache.remove(i)? } catch { _ => return .None }
-            let copy = entry.1.clone()
-            f.vt_stats.hits += 1u64
-            f.vt_cache.push(move entry)
-            return .Some(move copy)
-        }
+    let id = f.vt_names.find(key)
+    if !f.vt_book.touch(id) { return .None }
+    f.vt_stats.hits += 1u64
+    // Retain the reservation while its one owner is decoding. A normal
+    // eviction can still remove this empty entry before the reply arrives.
+    f.vt_cache.replace(id, [])
+}
+
+priv fn TextureFeed.vt_cache_return(mut f: TextureFeed, id: u32, move file: Vec<u8>) {
+    let size = if file.len() <= 4294967295u64 { file.len().to_u32() } else { 0u32 }
+    if f.vt_book.reclaim(id, size) {
+        let _ = f.vt_cache.insert(id, move file)
+    } else {
+        let _ = f.vt_cache.remove(id)
     }
-    .None
 }
 
 priv fn TextureFeed.vt_cache_store(mut f: TextureFeed, key: str, move bytes: Vec<u8>) {
-    let sz = bytes.len()
-    if sz == 0u64 || sz > f.vt_stats.limit { return }
-    for i in 0u64..f.vt_cache.len() {
-        if f.vt_cache[i].0 == key {
-            let old = try { f.vt_cache.remove(i)? } catch { _ => break }
-            f.vt_cache_bytes = std.u64.saturating_sub(f.vt_cache_bytes, old.1.len())
-            break
-        }
+    let id = f.vt_names.key(mut f.vt_book, key)
+    if bytes.len() > 4294967295u64 || !f.vt_book.store(id, bytes.len().to_u32()) { return }
+    loop {
+        let old = f.vt_book.evicted()
+        if old == 0u32 { break }
+        let _ = f.vt_cache.remove(old)
     }
-    while f.vt_cache_bytes + sz > f.vt_stats.limit && !f.vt_cache.is_empty() {
-        let evicted = try { f.vt_cache.remove(0u64)? } catch { _ => break }
-        f.vt_cache_bytes = std.u64.saturating_sub(f.vt_cache_bytes, evicted.1.len())
-    }
-    f.vt_cache_bytes += sz
-    if f.vt_cache_bytes>f.vt_stats.peak_cached { f.vt_stats.peak_cached=f.vt_cache_bytes }
-    f.vt_cache.push((key.clone(), move bytes))
+    let _ = f.vt_cache.insert(id, move bytes)
+    f.vt_stats.peak_cached = std.num.max(f.vt_stats.peak_cached, f.vt_book.cached())
 }
 
 /// One frame of loading. `covers` says how much of the screen each slot covers, and `others` how many
@@ -527,9 +526,9 @@ pub fn TextureFeed.leave(mut f: TextureFeed, mut files: art.PackFiles) {
     f.ready.clear()
     f.wishes.clear()
     f.vt_reading.clear()
-    f.vt_failed.clear()
+    f.vt_book = StreamBook.new(f.vt_stats.limit)
+    f.vt_names = StreamNames {}
     f.vt_cache.clear()
-    f.vt_cache_bytes = 0u64
 }
 
 // ---------------------------------------------------------------------------
@@ -736,6 +735,30 @@ priv fn TextureStore.wanted(s: TextureStore, of: Textures, covers: [f32]) -> Vec
     all.sort_by(|a: (u64, u32), b: (u64, u32)| if worth(a.0) > worth(b.0) { std.Ordering.Less } else if worth(a.0) < worth(b.0) { std.Ordering.Greater } else { a.0.cmp(b.0) })
     all.truncate(FINEST_MAPS)
     all
+}
+
+test "virtual transfers lend a resident page without republishing after eviction" {
+    let feed = TextureFeed {
+        prefix:"",compact:false,layers:[],held:[],wishes:[],reading:[],ready:[],jobs:[],failed:[],barrier:[],notices:[]
+    }
+    feed.begin_transfer(VirtualTransferStats { limit: 4u64 })
+    feed.vt_cache_store("a",[1u8,2u8])
+    let id = feed.vt_names.find("a")
+    let .Some(first) = feed.vt_cache_get("a") else { assert false; return }
+    assert feed.vt_book.begin(id)
+    assert feed.vt_cache.get_cloned(id) == .Some([])
+    assert feed.virtual_transfer().cached_bytes == 2u64
+    feed.vt_cache_return(id,move first)
+    feed.vt_book.finish(id)
+    let .Some(second) = feed.vt_cache_get("a") else { assert false; return }
+    assert second.len() == 2u64 && second[1u64] == 2u8
+    assert feed.vt_book.begin(id)
+    feed.vt_cache_store("b",[3u8,4u8,5u8])
+    feed.vt_cache_return(id,move second)
+    feed.vt_book.finish(id)
+    assert feed.vt_cache_get("a").is_none()
+    assert feed.virtual_transfer().cached_bytes == 3u64
+    assert feed.virtual_transfer().cached_pages == 1u64
 }
 
 test "virtual transfers count cache hits, bound bytes and retire stale jobs across resource changes" {

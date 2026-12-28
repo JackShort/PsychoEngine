@@ -40,6 +40,8 @@ function stream(requests,{pages=0,prepare=decoded,slow=false}={}){
     send:(_,warn)=>warnings.push(warn),message:String
   }
   const api=vm.runInNewContext([
+    source.match(/^const transferPolicy=.*$/m)[0],
+    functions('hasTransfer','loadTransfer'),
     functions('nextGeneration','selectLevel'),
     functions('lostPage','queueMaterials'),
     functions('nextMaterial','connectOptions'),
@@ -450,6 +452,18 @@ function threaded(pages){
   })
   return {...lab,workers,saves}
 }
+
+test('geometry readers receive a pinned raw bootstrap only when usable',()=>{
+  for (const direct of [false,true]) {
+    const {ctx,workers,tick}=threaded(2)
+    const pin={bytes:190000,sha256:'f'.repeat(64)}
+    if (direct) pin.brotli={direct:1}
+    ctx.manifest.files['transfer.mjs']={}
+    ctx.manifest.files['transfer.wasm']=pin
+    tick()
+    assert.equal(workers[0].request.decoder,direct?false:pin)
+  }
+})
 
 test('page reads are bounded and the next scene cannot receive even a queued reply from the previous worker',()=>{
   const {ctx,workers,tick,reset,saves,events}=threaded(80)

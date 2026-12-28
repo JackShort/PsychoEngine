@@ -49,6 +49,9 @@ async function check(page, server, brotli) {
     const got = responses.filter(([n])=>n===file || n===file+'.br')
     assert.deepEqual(got, brotli ? [[file,'br']] : [[file+'.br','identity']])
   }
-  assert.equal(responses.filter(([n])=>n==='transfer.mjs').length,brotli ? 0 : 1)
+  for (const file of ['transfer.mjs','transfer.wasm']) {
+    assert.equal(responses.filter(([n])=>n===file).length,brotli ? 0 : 1)
+    assert.equal(responses.filter(([n])=>n===file+'.br').length,0)
+  }
   console.log('Linked game reached play with', brotli ? 'HTTP Brotli' : 'direct Brotli')
 }

@@ -35,7 +35,10 @@ if (native && packed) {
   writeFileSync(join(packed, 'manifest.json'), JSON.stringify(manifest))
 }
 verify('transfer.mjs', file('transfer.mjs'), files['transfer.mjs'])
-const { unpack } = await import(pathToFileURL(join(app, 'transfer.mjs')))
+const {bindTransfer} = await import(pathToFileURL(join(app, 'transfer.mjs')))
+const decoder = verify('transfer.wasm', file('transfer.wasm'), files['transfer.wasm'])
+assert.ok(!files['transfer.wasm'].brotli?.only && !files['transfer.wasm'].brotli?.direct)
+const unpack = bindTransfer(new WebAssembly.Module(decoder))
 const payload = name => {
   const pin = files[name]
   if (!pin.brotli) return verify(name, file(name), pin)

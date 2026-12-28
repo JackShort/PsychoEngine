@@ -5,13 +5,13 @@ namespace pe_player_desktop
 
 priv const CELL_FLIGHTS: u64 = 16u64
 priv const CELL_BUNDLE_PAGES: u64 = 32u64
-priv const CELL_RETRIES: u32 = 3u32
 
 struct StreamedCellFeed {
     frame: u64 = 0u64
-    pending: pe_codec.SortedMap<bool> = pe_codec.SortedMap.new<bool>()
-    failed: pe_codec.SortedMap<u32> = pe_codec.SortedMap.new<u32>()
-    bundles: Vec<pe_render.FarBundle> = []
+    book: pe_render.StreamBook = pe_render.StreamBook.new(CELL_BUNDLE_PAGES)
+    names: pe_render.StreamNames = pe_render.StreamNames {}
+    archive: pe_render.StreamArchive = pe_render.StreamArchive {}
+    bundle_names: std.Map<u32, str> = std.Map.new<u32, str>()
     bytes: u64 = 0u64
     installed: u64 = 0u64
     manifests_loaded: u64 = 0u64
@@ -25,21 +25,9 @@ struct StreamedCellFeed {
     loading_models: bool = false
 }
 
-priv fn StreamedCellFeed.failure(mut f: StreamedCellFeed, key: str) {
-    let count = f.failed.get_cloned(key) ?? 0u32
-    let _ = f.failed.insert(key.clone(), count + 1u32)
-}
-
-priv fn StreamedCellFeed.lost(f: StreamedCellFeed, key: str) -> bool {
-    (f.failed.get_cloned(key) ?? 0u32) >= CELL_RETRIES
-}
-
 priv fn StreamedCellFeed.ask(mut f: StreamedCellFeed, mut files: art.PackFiles, key: str) {
-    if f.lost(key) { return }
-    f.waiting = true
-    if f.pending.len() >= CELL_FLIGHTS || f.pending.contains(key) { return }
     let _ = files.ask(.Cells, key, .Raw)
-    let _ = f.pending.insert(key.clone(), true)
+    f.waiting = true
 }
 
 priv fn cell_stem(path: str) -> str {
@@ -49,45 +37,31 @@ priv fn cell_stem(path: str) -> str {
     std.text.from_utf8_lossy(bytes[0u64..bytes.len() - 5u64])
 }
 
-priv fn cell_page_name(stem: str) -> Option<str> {
-    let b: [u8] = stem
-    if !stem.starts_with("c") { return .None }
-    let parts = std.text.from_utf8_lossy(b[1u64..b.len()]).split("_")
-    if parts.len() != 3u64 { return .None }
-    let coords = std.json.Value.parse("[${parts[0u64]},${parts[1u64]},${parts[2u64]}]") catch { _ => return .None }
-    let .List { items } = coords else { return .None }
-    if items.len() != 3u64 { return .None }
-    let c = world.CellCoord.new((items[0u64].as_f64() ?? 0.0).to_i32(), (items[1u64].as_f64() ?? 0.0).to_i32(), (items[2u64].as_f64() ?? 0.0).to_i32())
-    if pe_render.far_cell_key(c) != stem { return .None }
-    let (p, y) = pe_render.far_page_of(c)
-    .Some(pe_render.far_page_name(p, y))
-}
-
-priv fn StreamedCellFeed.arrive(mut f: StreamedCellFeed, mut field: pe_render.FarField, key: str, move raw: Vec<u8>) -> Result<(), str> {
+priv fn StreamedCellFeed.arrive(mut f: StreamedCellFeed, mut field: pe_render.FarField,
+                               id: u32, key: str, move raw: Vec<u8>) -> bool {
     f.bytes += raw.len()
     if key.starts_with("stream/bundles/") {
         let page = cell_stem(key)
-        let bundle = field.read_bundle(page, move raw, f.frame)?
-        if f.bundles.len() >= CELL_BUNDLE_PAGES {
-            let oldest = 0u64
-            for i in 1u64..f.bundles.len() {
-                if f.bundles[i].used < f.bundles[oldest].used { oldest = i }
-            }
-            let _ = try f.bundles.remove(oldest)
+        if !f.archive.bundle(page, move raw) || !f.book.store(id, 1u32) { return false }
+        let _ = f.bundle_names.insert(id, page)
+        loop {
+            let old = f.book.evicted()
+            if old == 0u32 { break }
+            if f.bundle_names.remove(old) is .Some(name) { f.archive.discard(name) }
         }
-        f.bundles.push(move bundle)
         f.bundles_loaded += 1u64
     } else {
-        let text = std.text.from_utf8(raw) catch { _ => return .Err("invalid UTF-8") }
-        field.install_data(text)?
+        let text = std.text.from_utf8(raw) catch { _ => return false }
+        if !f.archive.accept(key, text) || field.install_data(text) is .Err(_) { return false }
         if key.starts_with("stream/manifests/") {
-            if !field.has_manifest(cell_stem(key)) { return .Err("page manifest name does not match its path") }
             f.manifests_loaded += 1u64
-        } else {
-            f.installed += 1u64
+            f.book.publish(id)
+            return true
         }
+        f.installed += 1u64
     }
-    .Ok(())
+    f.book.finish(id)
+    true
 }
 
 priv fn StreamedCellFeed.collect(mut f: StreamedCellFeed, mut files: art.PackFiles, mut field: pe_render.FarField) {
@@ -95,55 +69,55 @@ priv fn StreamedCellFeed.collect(mut f: StreamedCellFeed, mut files: art.PackFil
     let _ = files.take(.Cells, CELL_FLIGHTS, mut ready)
     for item in move ready {
         let art.PackArrival { name, bytes, .. } = move item
-        let _ = f.pending.remove(name)
+        let id = f.names.find(name)
+        if !f.book.pending(id) { continue }
         match move bytes {
-            .Ok(raw) => if f.arrive(mut field, name, move raw) is .Err(_) { f.failure(name) }
-            .Err(_) => f.failure(name)
+            .Ok(raw) => if !f.arrive(mut field, id, name, move raw) { f.book.reject(id) }
+            .Err(_) => f.book.reject(id)
         }
     }
 }
 
 priv fn StreamedCellFeed.request(mut f: StreamedCellFeed, mut files: art.PackFiles, mut field: pe_render.FarField, move want: std.json.Value) {
     f.missing = 0u64
-    f.waiting = !f.pending.is_empty()
+    f.waiting = f.book.loading() != 0u32
     let paged = interface.j_get_str(want, "mode") == .Some("paged")
+    let restored = Vec.new<u32>()
     if want.get_view("cells") is .Some(.List { items }) {
         for i in 0u64..items.len() {
             let .Some(key) = items[i].as_str() else { continue }
             f.missing += 1u64
-            if f.lost(key) { continue }
-            if !paged {
-                f.ask(mut files, key)
-                continue
-            }
+            let id = f.names.key(mut f.book, key)
+            let direct = files.has(key)
             let cell = cell_stem(key)
-            let .Some(page) = cell_page_name(cell) else { f.failure(key); continue }
-            if !field.has_manifest(page) {
-                f.ask(mut files, "stream/manifests/${page}.json")
-                continue
-            }
-            let index = for j in 0u64..f.bundles.len() {
-                if f.bundles[j].name == page { break j }
-            } else { f.bundles.len() }
-            if index == f.bundles.len() {
-                f.ask(mut files, "stream/bundles/${page}.json")
-                continue
-            }
-            f.bundles[index].used = f.frame
-            if field.install_cached(f.bundles[index], cell) is .Err(_) {
-                f.failure(key)
-                f.waiting = true
-            } else {
-                f.installed += 1u64
-                f.missing -= 1u64
+            let page = pe_render.stream_cell_page(cell) ?? ""
+            let mk = "stream/manifests/${page}.json"
+            let bk = "stream/bundles/${page}.json"
+            let m = if files.has(mk) { f.names.key(mut f.book, mk) } else { 0u32 }
+            let b = if files.has(bk) { f.names.key(mut f.book, bk) } else { 0u32 }
+            let action = f.book.cell(id, CELL_FLIGHTS.to_u32(), direct, !page.is_empty(), paged, m, b)
+            if action == 2u32 { f.ask(mut files, key) }
+            if action == 3u32 { f.ask(mut files, mk) }
+            if action == 4u32 { f.ask(mut files, bk) }
+            if action == 5u32 {
+                if !f.archive.install(mut field, page, cell) {
+                    f.book.reject(id)
+                    f.waiting = f.waiting || f.book.attempts(id) < 3u32
+                } else {
+                    restored.push(id)
+                    f.installed += 1u64
+                    f.missing -= 1u64
+                }
             }
         }
     }
+    for id in restored { f.book.finish(id) }
     if want.get_view("pages") is .Some(.List { items }) {
         for i in 0u64..items.len() {
             let .Some(key) = items[i].as_str() else { continue }
             f.missing += 1u64
-            f.ask(mut files, key)
+            let id = f.names.key(mut f.book, key)
+            if f.book.page(id, CELL_FLIGHTS.to_u32(), files.has(key)) == 2u32 { f.ask(mut files, key) }
         }
     }
     f.wanted = move want
@@ -193,10 +167,10 @@ fn StreamedCellFeed.report(f: StreamedCellFeed) -> Option<std.json.Value> {
     let .Object { keys, values } = f.wanted else { return .None }
     let obj = std.json.object()
     obj.push("phase", interface.j_str("cells"))
-    obj.push("inFlight", interface.j_u64(f.pending.len()))
+    obj.push("inFlight", interface.j_u64(f.book.loading().to_u64()))
     obj.push("installed", interface.j_u64(f.installed))
     obj.push("bytes", interface.j_u64(f.bytes))
-    obj.push("failed", interface.j_u64(f.failed.len()))
+    obj.push("failed", interface.j_u64(f.book.failed().to_u64()))
     obj.push("manifestsLoaded", interface.j_u64(f.manifests_loaded))
     obj.push("bundlesLoaded", interface.j_u64(f.bundles_loaded))
     for i in 0u64..keys.len() { obj.push(keys[i].clone(), values[i].clone()) }

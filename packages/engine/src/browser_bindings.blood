@@ -31,6 +31,38 @@ priv fn requests(files: pe_codec.SortedMap<Vec<u8>>, path: str, usage: str) -> b
     binding_code(source.view_of(), usage)
 }
 
+/// The codec can run before the player and also inside an ordinary page
+/// worker. A custom threaded player must never supply a shared-memory codec.
+fn needs_transfer(source: [u8]) -> bool {
+    binding_code(source, "bindTransfer(")
+}
+
+fn validate_transfer(bytes: [u8]) -> Result<(),str> {
+    if bytes.len() > 1_048_576u64 { return .Err("oversized transfer.wasm") }
+    let .Some(api) = client_functions(bytes) else { return .Err("invalid transfer.wasm or unexpected host imports") }
+    for (key,count) in [
+        ("pe_decode",3u64), ("pe_read",4u64), ("pe_release",1u64),
+        ("blood_alloc",2u64), ("blood_free",2u64),
+    ] {
+        if api.get_cloned(key) != .Some(count) { return .Err("incompatible transfer.wasm export ${key}") }
+    }
+    .Ok(())
+}
+
+fn read_transfer_client(path: str) -> Result<Vec<u8>, EngineFault> needs { std.sys.Fs } {
+    let file = std.sys.Fs.stat(path) catch {
+        _ => return .Err(EngineFault.new("missing_player","missing ${path}, rebuild with scripts/wasm.sh web"))
+    }
+    if !(file.kind is .File) || file.len > 1_048_576u64 {
+        return .Err(EngineFault.new("invalid_player","invalid transfer.wasm file or size"))
+    }
+    let bytes = std.sys.Fs.read(path) catch {
+        _ => return .Err(EngineFault.new("missing_player","cannot read ${path}"))
+    }
+    if validate_transfer(bytes.view_of()) is .Err(why) { return .Err(EngineFault.new("invalid_player",why)) }
+    .Ok(move bytes)
+}
+
 priv fn required_calls(functions: pe_codec.SortedMap<u64>, glue: [u8], binding: str, required: [(str, u64)]) -> Result<(),str> {
     let declaration = "export class ${binding} "
     if !binding_code(glue, declaration) {
@@ -117,8 +149,45 @@ priv fn check_client_calls(
         check_web_adapter(files, glue, wasm.view_of(), threaded)?
         check_active_bindings(exports, glue, mode, requests(files, "player.js", "gpuLayout(e, 'pe_display_targets'"))?
     }
+    if requests(files,"runtime.mjs","bindTransfer(") {
+        if !requests(files,"transfer.mjs","bindTransfer(") { return .Err("missing transfer.mjs binding") }
+        let .Some(decoder) = files.get_view("transfer.wasm") else { return .Err("missing transfer.wasm") }
+        validate_transfer(decoder.view_of())?
+    }
+    if requests(files,"runtime.mjs","const transferPolicy=") &&
+            !requests(files,"runtime.mjs",art.transfer_declaration()) {
+        return .Err("runtime.mjs transfer policy is stale")
+    }
     if requests(files,"runtime.mjs",".pe_worker_plan(") {
         required_calls(exports,glue,"StreamPolicy",[("pe_worker_plan", 1u64)])?
+    }
+    if requests(files,"levels.mjs",".pe_level_quote(") {
+        required_calls(exports,glue,"StreamPolicy",[("pe_level_quote",2u64)])?
+    }
+    if requests(files,"levels.mjs",".StreamArchive(") {
+        required_calls(exports,glue,"StreamArchive",[
+            ("pe_stream_archive_new", 0u64),("pe_stream_archive_free", 1u64),("pe_stream_archive_region", 4u64),
+            ("pe_stream_archive_accept", 5u64),("pe_stream_archive_bundle", 5u64),("pe_gpu_cell_receive", 6u64),
+            ("pe_stream_archive_valid", 5u64),("pe_stream_archive_discard", 3u64),("pe_gpu_cell_restore", 6u64)
+        ])?
+    }
+    if requests(files,"runtime.mjs","book.withdraw(") {
+        required_calls(exports,glue,"StreamBook",[("pe_stream_book_withdraw",1u64)])?
+    }
+    if requests(files,"runtime.mjs","book.reclaim(") {
+        required_calls(exports,glue,"StreamBook",[("pe_stream_book_reclaim",3u64)])?
+    }
+    if requests(files,"runtime.mjs",".streamBook(") || requests(files,"levels.mjs",".StreamBook(") {
+        required_calls(exports,glue,"StreamBook",[
+            ("pe_stream_book_new", 1u64),("pe_stream_book_free", 1u64),("pe_stream_book_register", 1u64),
+            ("pe_stream_book_store", 3u64),("pe_stream_book_evicted", 1u64),("pe_stream_book_cached", 1u64),
+            ("pe_stream_book_loading", 1u64),("pe_stream_book_decoding", 1u64),("pe_stream_book_failed", 1u64),
+            ("pe_stream_book_attempts", 2u64),("pe_stream_book_retry", 1u64),("pe_stream_book_reject", 2u64),
+            ("pe_stream_book_queue", 2u64),("pe_stream_book_finish", 2u64),("pe_stream_book_publish", 2u64),
+            ("pe_stream_book_frame", 2u64),("pe_stream_book_busy", 2u64),("pe_stream_book_tile", 4u64),
+            ("pe_stream_book_fetched", 3u64),("pe_stream_book_once", 2u64),("pe_stream_book_page", 4u64),
+            ("pe_stream_book_cell", 8u64)
+        ])?
     }
     if requests(files,"runtime.mjs",".pe_stream_capacity(") {
         required_calls(exports,glue,"StreamPolicy",[
@@ -173,6 +242,36 @@ fn verify_client_calls(
 }
 
 priv fn mini_client_wasm() -> [u8] { b"\x00asm\x01\x00\x00\x00\x01\x05\x01`\x01\x7f\x00\x03\x02\x01\x00\x05\x03\x01\x00\x01\x07\x1b\x02\x06memory\x02\x00\x0epe_worker_plan\x00\x00\x0a\x04\x01\x02\x00\x0b" }
+
+test "browser bindings require a standalone transfer reader only for its new adapter" {
+    let files = pe_codec.SortedMap.new<Vec<u8>>()
+    let _ = files.insert("player_bg.wasm",mini_client_wasm().to_vec())
+    let _ = files.insert("player.js",std.bytes.of_str("export class StreamPolicy {}"))
+    let _ = files.insert("runtime.mjs",std.bytes.of_str("binding.bindTransfer(mod)"))
+    assert check_client_calls(files) is .Err(e) && e.contains("transfer.mjs")
+    let _ = files.insert("transfer.mjs",std.bytes.of_str("export function bindTransfer(mod) {}"))
+    assert check_client_calls(files) is .Err(e) && e.contains("transfer.wasm")
+    let _ = files.insert("transfer.wasm",mini_client_wasm().to_vec())
+    assert check_client_calls(files) is .Err(e) && e.contains("pe_decode")
+    let reader: [u8] = b"\x00asm\x01\x00\x00\x00\x01\x20\x05`\x03\x7f\x7f\x7f\x01\x7e`\x04\x7e\x7f\x7f\x7f\x01\x7f`\x01\x7e\x01\x7f`\x02\x7f\x7f\x01\x7f`\x02\x7f\x7f\x00\x03\x06\x05\x00\x01\x02\x03\x04\x05\x03\x01\x00\x01\x07H\x06\x06memory\x02\x00\x09pe_decode\x00\x00\x07pe_read\x00\x01\x0ape_release\x00\x02\x0bblood_alloc\x00\x03\x0ablood_free\x00\x04\x0a\x18\x05\x04\x00B\x00\x0b\x04\x00A\x00\x0b\x04\x00A\x00\x0b\x04\x00A\x00\x0b\x02\x00\x0b"
+    let _ = files.insert("transfer.wasm",reader.to_vec())
+    assert check_client_calls(files) is .Ok(_)
+    assert validate_transfer(reader[0u64..reader.len() - 1u64]) is .Err(_)
+    assert validate_transfer(Vec.filled<u8>(1_048_577u64, 0u8).view_of()) is .Err(_)
+    assert !is_standalone_brotli("transfer.wasm",200_000u64)
+    assert !is_direct_brotli("app-id/transfer.wasm",200_000u64,100_000u64,50_000u64)
+    assert is_standalone_brotli("app-id/player_bg.wasm",200_000u64)
+}
+
+test "browser bindings reject a stale bootstrap transfer table" {
+    let files = pe_codec.SortedMap.new<Vec<u8>>()
+    let _ = files.insert("player_bg.wasm",mini_client_wasm().to_vec())
+    let _ = files.insert("player.js",std.bytes.of_str("export class StreamPolicy {}"))
+    let _ = files.insert("runtime.mjs",std.bytes.of_str(art.transfer_declaration()))
+    assert check_client_calls(files) is .Ok(_)
+    let _ = files.insert("runtime.mjs",std.bytes.of_str("const transferPolicy={}"))
+    assert check_client_calls(files) is .Err(e) && e.contains("transfer policy")
+}
 
 test "browser bindings reject stale adapters and accept a trimmed set of features" {
     let files = pe_codec.SortedMap.new<Vec<u8>>()

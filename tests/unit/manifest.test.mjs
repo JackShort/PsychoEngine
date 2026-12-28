@@ -69,7 +69,11 @@ test('package.json npm test stays in exact sync with unit-node tier', () => {
       assert.deepEqual(requires, ['wasm-player'], `unexpected external tools for ${name}`)
       assert.match(PKG.scripts.pretest, /run-tests\.py --prepare-player/)
       const testSource = fs.readFileSync(path.join(TESTS_DIR, name), 'utf8')
-      assert.match(testSource, /import (?:.* from )?'\.\.\/runtime\/display-player\.mjs'/)
+      const binding = testSource.match(/import (?:.* from )?'\.\.\/runtime\/((?:display|level|transfer)-player\.mjs)'/)
+      assert.ok(binding, `missing compiled test helper for ${name}`)
+      const helper = MANIFEST.files[`runtime/${binding[1]}`]
+      assert.equal(helper.tier, 'helper')
+      assert.deepEqual(helper.requires, ['wasm-player'])
     } else {
       assert.deepEqual(requires, [], `unit-node test ${name} must not require external tools (${requires})`)
     }

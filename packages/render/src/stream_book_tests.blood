@@ -1,0 +1,144 @@
+namespace pe_render
+
+test "stream book keeps residency separate from delivery" {
+    let b = StreamBook.new(10u64)
+    let a = b.register()
+    let c = b.register()
+    let d = b.register()
+    assert b.tile(a, 1, 1) == 1
+    assert b.tile(a, 1, 1) == 0
+    assert b.tile(c, 1, 1) == 0
+    assert b.fetched(a, 4) == 1
+    assert b.fetched(a, 2) == 0
+    assert b.store(c, 6)
+    assert b.tile(a, 1, 1) == 2
+    assert b.tile(c, 1, 1) == 0
+    assert b.store(d, 5)
+    assert b.evicted() == c
+    assert b.evicted() == 0
+    assert b.cached() == 9u64
+    assert b.queue(a)
+    assert !b.queue(a)
+    assert b.tile(a, 1, 1) == 0
+    b.finish(a)
+    assert b.tile(a, 1, 1) == 2
+    b.reject(a)
+    assert b.tile(a, 1, 1) == 0
+    assert b.retry() == 1
+    assert b.tile(a, 1, 1) == 2
+    assert b.store(a, 3)
+    assert b.cached() == 8u64
+    assert !b.store(a, 11)
+    assert b.cached() == 8u64 && b.evicted() == 0
+}
+
+test "stream book serves tiny caches and respects large native budgets" {
+    let b = StreamBook.new(0u64)
+    let a = b.register()
+    let c = b.register()
+    assert b.tile(a, 1, 0) == 1
+    assert b.fetched(a, 8) == 2
+    assert b.once(0) == 0
+    assert b.tile(c, 1, 1) == 0
+    assert b.busy(0)
+    assert b.once(1) == a
+    assert b.once(1) == 0
+    assert b.queue(a)
+    b.finish(a)
+    assert !b.busy(0) && b.cached() == 0u64
+    let large = StreamBook.new(16u64 << 30u64)
+    for _ in 0u64..6u64 {
+        let id = large.register()
+        assert large.store(id, 1073741824u32)
+    }
+    assert large.cached() == 6442450944u64 && large.evicted() == 0
+}
+
+test "stream book cells wait for installed manifests and bound retries" {
+    let b = StreamBook.new(1u64)
+    let id = b.register()
+    let m = b.register()
+    let p = b.register()
+    let other = b.register()
+    assert b.cell(id, 1, false, true, true, m, p) == 3
+    assert b.cell(id, 1, false, true, true, m, p) == 0
+    assert b.queue(m)
+    assert b.cell(id, 1, false, true, true, m, p) == 0
+    b.publish(m)
+    assert b.cell(id, 1, false, true, true, m, p) == 4
+    assert b.page(other, 1, true) == 1
+    assert b.store(p, 1)
+    b.finish(p)
+    assert b.page(other, 1, true) == 2
+    for _ in 0u64..3u64 {
+        assert b.cell(id, 1, false, true, true, m, p) == 5
+        assert b.cell(id, 1, false, true, true, m, p) == 0
+        b.reject(id)
+    }
+    assert b.cell(id, 1, false, true, true, m, p) == 0
+    assert b.failed() == 1 && b.attempts(id) == 3
+    assert b.loading() == 1 && b.decoding() == 0
+    assert b.page(0, 1, true) == 0
+}
+
+test "stream book reclaims only unexpired transfers" {
+    let book = StreamBook.new(8u64)
+    let a = book.register()
+    let b = book.register()
+    let c = book.register()
+    assert book.store(a, 4u32)
+    assert !book.reclaim(a, 4u32)
+    assert book.tile(a, 2u32, 1u32) == 2u32
+    assert book.tile(a, 2u32, 1u32) == 0u32
+    assert book.store(b, 4u32)
+    assert book.reclaim(a, 4u32)
+    book.reject(a)
+    assert book.retry() == 1u32
+    assert book.store(c, 4u32)
+    assert book.evicted() == a
+    assert book.begin(b)
+    assert book.store(a, 4u32)
+    assert book.evicted() == b
+    assert !book.reclaim(b, 4u32)
+    book.finish(b)
+    assert book.cached() == 8u64
+    assert book.tile(a, 2u32, 1u32) == 2u32
+    assert !book.reclaim(a, 0u32)
+    book.reject(a)
+    assert book.cached() == 4u64
+    assert book.retry() == 1u32
+    assert book.tile(a, 2u32, 1u32) == 1u32
+    assert !book.reclaim(0u32, 1u32)
+}
+
+test "stream book holds bounded arrivals across eviction and withdrawal" {
+    let b = StreamBook.new(4u64)
+    let a = b.register()
+    let c = b.register()
+    let d = b.register()
+    assert b.tile(a, 2, 0) == 1
+    assert b.tile(c, 2, 0) == 1
+    assert b.fetched(a, 4) == 1
+    assert b.fetched(c, 4) == 1
+    assert b.evicted() == a
+    b.frame(true)
+    assert b.tile(a, 2, 0) == 0
+    assert b.tile(c, 2, 0) == 0
+    assert b.tile(d, 2, 0) == 0
+    assert b.withdraw() == 0
+    b.frame(true)
+    assert b.tile(a, 2, 1) == 3
+    assert b.tile(a, 2, 1) == 0
+    assert b.tile(d, 2, 1) == 1
+    assert b.withdraw() == c
+    assert b.withdraw() == 0
+    assert b.resident(c)
+    assert b.fetched(d, 9) == 2
+    b.frame(false)
+    assert b.withdraw() == d
+    assert b.withdraw() == 0
+    b.finish(a)
+    assert !b.busy(0)
+    assert b.tile(c, 2, 1) == 2
+    assert b.cached() == 4u64
+}

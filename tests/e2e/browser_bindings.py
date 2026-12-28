@@ -1,6 +1,8 @@
 """Exercise export.web with an out-of-date installed player and a repaired pair."""
 from argparse import ArgumentParser
 from pathlib import Path
+import hashlib
+import json
 import os
 import shutil
 import sys
@@ -25,7 +27,7 @@ def check(binary, home, work):
         shutil.copytree(home / "web", local / "web")
         player = local / "target/client"
         player.mkdir(parents=True)
-        for name in ("player.js", "player_bg.wasm"):
+        for name in ("player.js", "player_bg.wasm", "transfer.wasm"):
             shutil.copyfile(home / "target/client" / name, player / name)
         client.env["ENGINE_HOME"] = str(local)
 
@@ -36,6 +38,27 @@ def check(binary, home, work):
             if job["state"] != "succeeded":
                 raise RuntimeError(str(job))
             return client("export.web", build=job["build"], path="dist/" + label, requestKey=label)
+
+        reader = player / "transfer.wasm"
+        verified = reader.read_bytes()
+        assert b"pe_decode" in verified
+        for label in ["no-transfer", "short-transfer", "old-transfer"]:
+            if label == "no-transfer":
+                reader.unlink()
+            elif label == "short-transfer":
+                reader.write_bytes(verified[:-1])
+            else:
+                reader.write_bytes(verified.replace(b"pe_decode", b"zz_decode"))
+            try:
+                export(label)
+            except RuntimeError as failure:
+                assert "transfer.wasm" in str(failure), failure
+                assert not (project / "dist" / label / "index.html").exists()
+                print("Refused", label)
+            else:
+                raise AssertionError("missing or stale reader passed export: " + label)
+            finally:
+                reader.write_bytes(verified)
 
         for name, before in [("player.js", b"export class SoundPlayer "),
                              ("player_bg.wasm", b"pe_worker_plan"),
@@ -99,6 +122,14 @@ def check(binary, home, work):
 
         export("repaired")
         assert (project / "dist/repaired/index.html").is_file()
+        root = project / "dist/repaired"
+        files = json.loads((root / "manifest.json").read_bytes())["files"]
+        for source in [local / "web/transfer.mjs", player / "transfer.wasm"]:
+            pin = files[source.name]
+            verified = source.read_bytes()
+            assert (root / pin["path"]).read_bytes() == verified
+            assert pin["bytes"] == len(verified) and pin["sha256"] == hashlib.sha256(verified).hexdigest()
+            assert not any(pin.get("brotli", {}).get(flag) for flag in ("only", "direct"))
         print("Exported with the repaired player")
     finally:
         client.env["ENGINE_HOME"] = str(home.resolve())

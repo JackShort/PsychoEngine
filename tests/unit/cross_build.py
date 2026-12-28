@@ -353,7 +353,13 @@ out.write_bytes((root / "targets/player-web/src/lib.blood").read_bytes())
         command = """
 from pathlib import Path
 import signal, sys
-import wasm_stage
+import transfer, wasm_stage
+# This fixture controls both compiler outputs and pauses the player
+# compilation after the independent decoder has reached staging.
+def build_reader(root, compiler, destination):
+    assert destination.name == "transfer.wasm"
+    destination.write_text("reader-" + sys.argv[1])
+transfer.build = build_reader
 signal.signal(signal.SIGTERM, wasm_stage.interrupt)
 project = Path.cwd()
 with wasm_stage.build(project, project / "db", project / sys.argv[1], False,
@@ -396,6 +402,7 @@ with wasm_stage.build(project, project / "db", project / sys.argv[1], False,
 
         env = {"PE_LINK_GAME": "fixture", "BLOOD_CC": "clang", "BLOOD_WASM_LD": "wasm-ld"}
         with mock.patch.dict(os.environ, env), mock.patch("link_game.configured"), \
+                mock.patch("transfer.build"), \
                 mock.patch.object(wasm_stage, "run", compiler), self.assertRaises(InterruptedError):
             wasm_stage.build(self.base, database, self.base / "player", True, ["venom"])
         self.assertTrue(paths["db"].is_relative_to(paths["stage"]))
@@ -414,18 +421,23 @@ with wasm_stage.build(project, project / "db", project / sys.argv[1], False,
         self.assertEqual(first.wait(timeout=15), 0)
         self.assertEqual(second.wait(timeout=15), 0)
         self.assertFalse(stage.exists())
-        self.assertEqual((self.base / "second/player_bg.wasm").read_text(), "second")
+        for name in ("first", "second"):
+            self.assertEqual((self.base / name / "player_bg.wasm").read_text(), name)
+            self.assertEqual((self.base / name / "transfer.wasm").read_text(), "reader-" + name)
 
     def test_cancelled_build_releases_checkout_and_preserves_player(self):
         previous = self.base / "first/player_bg.wasm"
         previous.parent.mkdir()
         previous.write_text("previous")
+        decoder = previous.with_name("transfer.wasm")
+        decoder.write_text("previous reader")
         first = self.launch("first")
         stage = self.running_stage()
         first.terminate()
         self.assertNotEqual(first.wait(timeout=15), 0)
         self.assertFalse(stage.exists())
         self.assertEqual(previous.read_text(), "previous")
+        self.assertEqual(decoder.read_text(), "previous reader")
         self.assertEqual(self.launch("second").wait(timeout=15), 0)
 
 

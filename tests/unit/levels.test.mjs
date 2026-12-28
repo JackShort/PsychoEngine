@@ -1,23 +1,29 @@
 import assert from 'node:assert/strict'
 import {createHash} from 'node:crypto'
 import {readFileSync} from 'node:fs'
-import {LevelStream as Stream, foundationFiles, readFoundation, CellFeed as Feed, extractBundleCellSlices, finishCellFrame} from '../../web/levels.mjs'
+import {LevelStream as Stream, foundationFiles, readFoundation, CellFeed as Feed, finishCellFrame as finish} from '../../web/levels.mjs'
+import {policy} from '../runtime/level-player.mjs'
 
-import {pathToFileURL} from 'node:url'
-
-// Exercise the same compiled player used by web/runtime.mjs. The default
-// release lives at target/client. A threaded build can be supplied by path.
-const app=process.env.PE_LEVEL_PLAYER?pathToFileURL(process.env.PE_LEVEL_PLAYER+'/'):new URL('../../target/client/',import.meta.url)
-const bindings=await import(new URL('player.js',app))
-bindings.initSync({module:new WebAssembly.Module(readFileSync(new URL('player_bg.wasm',app)))})
-const policy=bindings.levelPolicy()
-assert.equal(typeof policy.pe_level_observe,'function','build the current player with scripts/wasm.sh release')
 class LevelStream extends Stream {
   constructor(index,files,options){super(index,files,{...options,policy})}
 }
+// The same compiled archive verifies each arrival. Only the GPU sink
+// is replaced with the fixture recording the names of accepted cells.
+function cellSink(renderer){
+  return {...renderer,
+    cellArchive:()=>new policy.StreamArchive(),
+    cellReceive(archive,path,bytes){
+      if(!archive.accept(path,bytes))return false
+      renderer.cellData(new TextDecoder().decode(bytes))
+      return true
+    },
+  }
+}
 class CellFeed extends Feed {
   constructor(files,asset,options){super(files,asset,{...options,policy})}
+  tick(renderer,game){super.tick(cellSink(renderer),game)}
 }
+function finishCellFrame(renderer,...args){return finish(cellSink(renderer),...args)}
 
 const index = {
   version: 1,
@@ -383,12 +389,6 @@ function makePage(page, y) {
   const bundleText = `{"version":1,"page":[0,0],"y":0,"name":"p0_0_0","cells":{"c0_0_0":${c0Text},"c1_0_0":${c1Text}}}`
   const bundleBytes = enc.encode(bundleText)
 
-  // Verify raw slice extractor reproduces exact canonical cell bytes.
-  const slices = extractBundleCellSlices(bundleBytes)
-  assert.equal(slices.size, 2)
-  assert.equal(sha256(slices.get('c0_0_0')), sha256(c0Bytes))
-  assert.equal(sha256(slices.get('c1_0_0')), sha256(c1Bytes))
-
   const manifestObj = {
     version: 1,
     mode: 'paged',
@@ -404,6 +404,25 @@ function makePage(page, y) {
     },
   }
   const manifestBytes = enc.encode(JSON.stringify(manifestObj))
+
+  // Check exact UTF-8 members with the production reader, then evict
+  // the bundle and confirm that only its digest metadata remains.
+  const archive=new policy.StreamArchive()
+  try {
+    assert.equal(archive.region('stream/cells/c-17_-3_16.json'),'p-2_-3_1')
+    assert.equal(archive.region('stream/cells/c-16_2_-1.json'),'p-1_2_-1')
+    assert.equal(archive.region('stream/cells/c16_2_01.json'),'')
+    assert.equal(archive.bundle('p0_0_0',bundleBytes),false)
+    assert.equal(archive.accept('stream/manifests/p0_0_0.json',manifestBytes),true)
+    assert.equal(archive.bundle('p0_0_0',bundleBytes),true)
+    assert.equal(archive.valid('p0_0_0','c0_0_0'),true)
+    assert.equal(archive.valid('p0_0_0','c1_0_0'),true)
+    assert.equal(archive.valid('p0_0_0','c2_0_0'),false)
+    archive.discard('p0_0_0')
+    assert.equal(archive.valid('p0_0_0','c1_0_0'),false)
+    assert.equal(archive.bundle('p0_0_0',bundleBytes),true)
+    assert.equal(archive.accept('stream/pages/p0_0_0.json',pageBytes.slice(1)),false)
+  } finally {archive.free()}
 
   const store = {
     'stream/manifests/p0_0_0.json': manifestBytes,
@@ -426,6 +445,11 @@ function makePage(page, y) {
       stats: {pages: residentPage ? 1 : 0, packs: residentCells.size},
       instances: [0, 0, 0],
     }),
+    cellRestore(archive,page,key) {
+      if(!archive.valid(page,key))return false
+      residentCells.add('stream/cells/'+key+'.json')
+      return true
+    },
     cellData: payload => {
       const obj = JSON.parse(payload)
       installedPayloads.push(obj)
@@ -519,6 +543,11 @@ function makePage(page, y) {
       stats: {packs: residentCells.size},
       instances: [0, 0, 0],
     }),
+    cellRestore(archive,page,key) {
+      if(!archive.valid(page,key))return false
+      residentCells.add('stream/cells/'+key+'.json')
+      return true
+    },
     cellData: payload => {
       const obj = JSON.parse(payload)
       if (obj.page && obj.cells && !obj.pageFile) {
@@ -535,7 +564,7 @@ function makePage(page, y) {
   assert.equal(residentCells.has('stream/cells/c0_0_0.json'), true, 'untampered sibling cell installs cleanly')
   assert.equal(residentCells.has('stream/cells/c1_0_0.json'), false, 'tampered bundled cell stays empty')
   assert.ok(feed.report().failed >= 1, 'tampered bundled cell increments failed counter')
-  assert.equal(feed.failed.get('stream/cells/c1_0_0.json'), 3, 'tampered cell stops retrying after 3 attempts')
+  assert.equal(feed.attempts('stream/cells/c1_0_0.json'), 3, 'tampered cell stops retrying after 3 attempts')
 }
 
 // 9. Tampered outer bundle bytes fail bundle SHA-256 verification and stop retrying after 3 attempts.
@@ -650,30 +679,36 @@ console.log('PASS LevelStream >32 scenes up to 4096 and CellFeed lifted defaults
 {
   const key='stream/cells/c0_0_0.json'
   const requests=[], delivered=[]
-  const feed=new CellFeed({[key]:{}},()=>new Promise((resolve,reject)=>requests.push({resolve,reject})),{every:1})
+  const ready='stream/cells/c1_0_0.json',bad='stream/cells/c2_0_0.json'
+  const feed=new CellFeed({[key]:{},[ready]:{},[bad]:{}},path=>{
+    if(path===ready)return Promise.resolve(enc.encode('stale'))
+    if(path===bad)return Promise.reject(Error('old failure'))
+    return new Promise((resolve,reject)=>requests.push({resolve,reject}))
+  },{every:1})
   let asking=true
   const renderer={
     cellGeneration:0,
-    cellWants:()=>JSON.stringify({mode:'inline',cells:asking?[key]:[],pages:[]}),
+    cellWants:()=>JSON.stringify({mode:'inline',cells:asking?(renderer.cellGeneration?[key]:[key,ready,bad]):[],pages:[]}),
     cellData:value=>delivered.push(value),
   }
   const turn=()=>new Promise(resolve=>setImmediate(resolve))
   feed.tick(renderer,{})
   assert.equal(requests.length,1)
-  feed.manifests.set('p0_0_0',{old:true})
-  feed.bundles.set('p0_0_0',{old:true})
-  feed.failed.set('stream/pages/p0_0_0.json',3)
-  feed.enqueue('stream/pages/p0_0_0.json','stale')
+  await turn()
+  assert.equal(feed.ready.length,1)
+  assert.equal(feed.attempts(bad),1)
+  const old=feed.archive
   renderer.cellGeneration++
   feed.tick(renderer,{})
   assert.equal(requests.length,2)
-  assert.equal(feed.manifests.size+feed.bundles.size+feed.failed.size,0)
+  assert.notEqual(feed.archive,old)
+  assert.equal(feed.ready.length+feed.report().failed,0)
   requests[0].resolve(enc.encode('old'))
   await turn()
   feed.tick(renderer,{})
   assert.equal(requests.length,2)
   assert.deepEqual(delivered,[])
-  assert.equal(feed.flight.size,1)
+  assert.equal(feed.report().inFlight,1)
   renderer.cellGeneration++
   feed.tick(renderer,{})
   requests[1].reject(new Error('old read failed'))
@@ -682,7 +717,99 @@ console.log('PASS LevelStream >32 scenes up to 4096 and CellFeed lifted defaults
   await turn()
   feed.tick(renderer,{})
   assert.deepEqual(delivered,['fresh'])
-  assert.equal(feed.failed.size,0)
+  assert.equal(feed.report().failed,0)
   assert.equal(feed.report().installed,1)
 }
 console.log('PASS CellFeed ignores old queued, cached and in-flight data after replacement')
+
+// An installed manifest authorizes the reader. The arrival of syntactically
+// correct bytes alone cannot publish it or let a bundle escape the retry cap.
+{
+  function group(x) {
+    const p=Math.floor(x/16), page=[p,0], name='p'+p+'_0_0', id='c'+x+'_0_0'
+    const mk='stream/manifests/'+name+'.json', bk='stream/bundles/'+name+'.json'
+    const pk='stream/pages/'+name+'.json', key='stream/cells/'+id+'.json'
+    // The hash covers UTF-8 and the original exponent spelling.
+    const raw='{"text":"snow ☃ \\" } ]","u":1.0000e-3,"cell":['+x+',0,0]}'
+    const value=enc.encode(raw)
+    const prefix='{"version":1,"page":['+p+',0],"y":0,"name":"'+name+'","cells":{'
+    const pair='"'+id+'":'+raw
+    const bytes=enc.encode(prefix+pair+'}}'),pageBytes=enc.encode('{}')
+    function manifest(bundle){
+      return enc.encode(JSON.stringify({version:1,mode:'paged',page,y:0,name,
+        pageFile:{path:pk,bytes:pageBytes.length,sha256:sha256(pageBytes)},
+        bundle:{path:bk,bytes:bundle.length,sha256:sha256(bundle)},
+        cells:{[id]:{cell:[x,0,0],name:id,bytes:value.length,sha256:sha256(value)}}}))
+    }
+    return {mk,bk,pk,key,name,id,manifest,bytes,prefix,pair,files:{[mk]:manifest(bytes),[bk]:bytes}}
+  }
+  const a=group(0),b=group(16),c=group(-17),files={...a.files,...b.files,...c.files}
+  const reads=[],shown=[]
+  let demand=a.key,reject=true
+  const feed=new CellFeed(files, async key=>{reads.push(key);return files[key]}, {every:1,bundleCacheLimit:2})
+  const renderer={
+    cellGeneration:0,
+    cellWants:()=>JSON.stringify({mode:'paged',pages:[],cells:demand?[demand,demand]:[]}),
+    cellData:()=>{if(reject)throw Error('renderer rejected manifest')},
+    cellRestore(archive,page,id){
+      if(!archive.valid(page,id))return false
+      shown.push(id)
+      demand=null
+      return true
+    },
+  }
+  const advance=async n=>{for(let i=0;i<n;i++){
+    feed.tick(renderer,{})
+    await new Promise(r=>setImmediate(r))
+  }}
+  await advance(7)
+  assert.deepEqual(reads,[a.mk,a.mk,a.mk])
+  assert.equal(feed.attempts(a.mk),3)
+  assert.equal(feed.report().manifestsLoaded,0)
+  reject=false
+  renderer.cellGeneration++
+  reads.length=0
+  for(const p of [a,b,a,c,b]){
+    demand=p.key
+    await advance(4)
+    assert.equal(demand,null)
+  }
+  assert.deepEqual(shown,[a.id,b.id,a.id,c.id,b.id])
+  assert.deepEqual(reads,[a.mk,a.bk,b.mk,b.bk,c.mk,c.bk,b.bk])
+  assert.equal(feed.report().installed,5)
+  assert.equal(feed.report().inFlight,0)
+  assert.equal(feed.report().failed,0)
+  feed.free()
+
+  const archive=new policy.StreamArchive()
+  for(const bytes of [enc.encode(a.prefix+a.pair+','+a.pair+'}}'),
+                      enc.encode(a.prefix+a.pair+'},"cells":{'+a.pair+'}}'),
+                      enc.encode(a.prefix.replace('[0,0]','[8,0]')+a.pair+'}}')]){
+    assert.equal(archive.accept(a.mk,a.manifest(bytes)),true)
+    assert.equal(archive.bundle(a.name,bytes),false)
+    assert.equal(archive.valid(a.name,a.id),false)
+  }
+  archive.free()
+}
+console.log('PASS CellFeed signed ranges, manifest rejection, duplicate reads and LRU across camera changes')
+
+// The cost remains available to reports when an otherwise valid package
+// is declined. Duplicate names may not replace an omitted member.
+{
+  const needed=[['scenery.json',12],['foundation.mesh',988],['coarse.mat',24]]
+  const listed=['coarse.mat','foundation.mesh','scenery.json']
+  const quote=(files=needed, rows=listed, cap=1024, estimate=1024)=>
+    policy.pe_level_quote(JSON.stringify([files,rows,cap,estimate]))
+  assert.equal(quote(),1024)
+  for(const cap of [null,'1024',1023,1024.5,536870913])assert.equal(quote(needed,listed,cap),-1024)
+  assert.equal(quote(needed,listed,1024,1025),-1024)
+  assert.equal(quote(needed,['coarse.mat','coarse.mat','scenery.json']),-1024)
+  assert.equal(quote(needed,[]),-1024)
+  assert.equal(quote([...needed,['x',0]]),0)
+  assert.equal(quote([...needed,['x',null]]),0)
+  assert.equal(quote([...needed,['x',0.5]]),0)
+  assert.equal(quote([...needed,['x',Number.MAX_SAFE_INTEGER]]),0)
+  assert.equal(quote([...needed,needed[1]]),0)
+  assert.equal(policy.pe_level_quote('{'),0)
+  console.log('PASS compiled prefetch budget, exact package members, invalid prices and overflow')
+}

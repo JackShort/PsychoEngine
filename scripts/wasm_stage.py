@@ -102,7 +102,7 @@ def build(root, database, output, threaded, compiler):
         # Compile the bootstrap before configuring an atomics-only toolchain.
         # The transfer module has to run even when shared memory is unavailable.
         from transfer import build as build_transfer
-        decoder = pending / "transfer.mjs"
+        decoder = pending / "transfer.wasm"
         build_transfer(root, compiler[0], decoder)
         if threaded:
             configure_threads(root, stage, database)

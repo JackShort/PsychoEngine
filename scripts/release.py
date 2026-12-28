@@ -157,7 +157,7 @@ def collect(args):
         ("engine", "target/release/engine"),
         ("nativePlayer", "target/native/psychoengine-player"),
         ("wasmPlayer", "target/client/player_bg.wasm"),
-        ("webTransfer", "target/client/transfer.mjs"),
+        ("webTransfer", "target/client/transfer.wasm"),
     ):
         p = root / rel
         if p.is_file():

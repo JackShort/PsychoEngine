@@ -16,7 +16,7 @@ case "$mode" in
 Usage: ./scripts/wasm.sh [web|release|dev] [--verification]
 
 Build the freestanding 0-import Pure-Venom wasm32 WebGPU player (`targets/player-web`)
-and install player_bg.wasm, player.js and the standalone transfer.mjs in target/client.
+and install player_bg.wasm, player.js and the standalone transfer.wasm in target/client.
 Set `PE_WEB_THREADS=1` to package the opt-in threaded client separately into
 `target/client-threaded/` with a shared env.memory import. This preserves the default `target/client/` release seed.
 EOF

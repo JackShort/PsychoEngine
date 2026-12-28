@@ -2960,7 +2960,7 @@ priv fn cook_streamed_level_files_from_world(
                 let cb = built[order[oi]]
                 bjb.push_str(cb.key)
                 bjb.push_byte(58u8)
-                // Emit exact verbatim canonical JSON bytes so `extractBundleCellSlices` matches SHA-256 1:1.
+                // Emit exact verbatim canonical JSON bytes so the compiled archive verifies each SHA-256 exactly.
                 bjb.push_raw(cb.json)
             }
             bjb.push_raw("}}")
@@ -3664,6 +3664,7 @@ priv fn is_portable_web_file(name: str) -> bool {
         || name == "pipelines.mjs"
         || name == "embed.mjs"
         || name == "transfer.mjs"
+        || name == "transfer.wasm"
         || name == "levels.mjs"
         || name == "keep.mjs"
         || name == "player.js"
@@ -3730,19 +3731,8 @@ fn web_client_sources(
         if !(de.kind is .File) { continue }
         if name == "network.mjs" || name == "network-render.mjs" { continue }
         if !is_web_asset_ext(name) { continue }
-        // The source checkout entry re-exports a development client.
-        // Ship the standalone decoder, available before player_bg.wasm,
-        // in the signed transfer.mjs slot for static hosts.
-        let bytes = if name == "transfer.mjs" {
-            std.sys.Fs.read("${client_dir}/transfer.mjs") catch {
-                _ => std.sys.Fs.read("${engine_home}/target/client/transfer.mjs") catch {
-                    _ => return .Err(EngineFault.new("missing_player", "missing transfer decoder, run scripts/wasm.sh web"))
-                }
-            }
-        } else {
-            std.sys.Fs.read("${web_dir}/${name}") catch {
-                _ => return .Err(EngineFault.new("io_error", "cannot read '${web_dir}/${name}'"))
-            }
+        let bytes = std.sys.Fs.read("${web_dir}/${name}") catch {
+            _ => return .Err(EngineFault.new("io_error", "cannot read '${web_dir}/${name}'"))
         }
         let _ = raw_files.insert(name.clone(), move bytes)
     }
@@ -3752,6 +3742,14 @@ fn web_client_sources(
         let _ = raw_files.insert("keep.mjs", std.bytes.of_str(KEEP_MJS_SOURCE))
     }
 
+    if raw_files.get_view("runtime.mjs") is .Some(worker) && needs_transfer(worker.view_of()) {
+        let own = "${client_dir}/transfer.wasm"
+        let present = std.sys.Fs.exists(own) catch { _ => false }
+        // The codec has no dependency on linked game code or shared memory.
+        let path = if !present { "${engine_home}/target/client/transfer.wasm" } else { own }
+        let reader = read_transfer_client(path)?
+        let _ = raw_files.insert("transfer.wasm", move reader)
+    }
     if profile is .Some(_) { verify_client_calls(raw_files,client_dir,threaded,profile)? }
     .Ok(move raw_files)
 }

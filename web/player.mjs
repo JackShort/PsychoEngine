@@ -1978,8 +1978,10 @@ function identityMatrix4() {
 export function levelPolicy() {
   const e = requireWasm().exports
   return {
+    StreamBook, StreamArchive,
     pe_level_observe: e.pe_level_observe,
     pe_level_prefetch: e.pe_level_prefetch,
+    pe_level_quote: metadata => withU8(e,metadata,(p,n)=>guardWasmCall(()=>e.pe_level_quote(p,n))),
     pe_level_retry: e.pe_level_retry,
     pe_level_batch: e.pe_level_batch,
     pe_level_tick: e.pe_level_tick,
@@ -4053,6 +4055,17 @@ export class Renderer {
       this._handle, [gh, Number(x) || 0, Number(y) || 0, Number(z) || 0], 16384,
     )
   }
+  cellArchive() { return new StreamArchive() }
+  cellReceive(archive,path,bytes) {
+    const e = archive.e
+    return withU8(e,path,(p,n)=>withU8(e,bytes,(k,m)=>
+      !!guardWasmCall(()=>e.pe_gpu_cell_receive(this._handle,archive.handle,p,n,k,m))))
+  }
+  cellRestore(archive,page,key) {
+    const e = archive.e
+    return withU8(e,page,(p,n)=>withU8(e,key,(k,m)=>
+      !!guardWasmCall(()=>e.pe_gpu_cell_restore(this._handle,archive.handle,p,n,k,m))))
+  }
   cellData(payload) {
     const e = activeWasm?.exports
     if (!this._scenePainter || !e || typeof e.pe_gpu_cell_data !== 'function' || !this._handle) return
@@ -5422,6 +5435,7 @@ export class StreamPolicy {
     freeBytes(this.e, this.slot.ptr, this.slot.cap)
     this.slot = { ptr: 0, cap: 0 }
   }
+  streamBook(limit) { return new StreamBook(BigInt(limit)) }
   rows(n, Type = Float64Array) {
     growScratch(this.e, this.slot, n * Type.BYTES_PER_ELEMENT)
     return new Type(this.e.memory.buffer, this.slot.ptr, n)
@@ -5563,6 +5577,57 @@ class BookHandle {
     pageBooks?.unregister(this)
     this.release(this.handle)
     this.handle = 0n
+  }
+}
+
+// Tickets are local to one stream generation. Never transfer the payload to
+// WebAssembly just to consult a scheduling decision.
+export class StreamBook extends BookHandle {
+  constructor(limit) {
+    const e = requireWasm().exports
+    super(e, guardWasmCall(() => e.pe_stream_book_new(limit)), e.pe_stream_book_free)
+  }
+  register() { return guardWasmCall(() => this.e.pe_stream_book_register(this.handle)) }
+  store(id, cost) { return !!guardWasmCall(() => this.e.pe_stream_book_store(this.handle, id, cost)) }
+  reclaim(id, cost) { return !!guardWasmCall(() => this.e.pe_stream_book_reclaim(this.handle, id, cost)) }
+  evicted() { return guardWasmCall(() => this.e.pe_stream_book_evicted(this.handle)) }
+  cached() { return guardWasmCall(() => this.e.pe_stream_book_cached(this.handle)) }
+  loading() { return guardWasmCall(() => this.e.pe_stream_book_loading(this.handle)) }
+  decoding() { return guardWasmCall(() => this.e.pe_stream_book_decoding(this.handle)) }
+  failed() { return guardWasmCall(() => this.e.pe_stream_book_failed(this.handle)) }
+  attempts(id) { return guardWasmCall(() => this.e.pe_stream_book_attempts(this.handle, id)) }
+  retry() { return guardWasmCall(() => this.e.pe_stream_book_retry(this.handle)) }
+  reject(id) { guardWasmCall(() => this.e.pe_stream_book_reject(this.handle, id)) }
+  queue(id) { return !!guardWasmCall(() => this.e.pe_stream_book_queue(this.handle, id)) }
+  finish(id) { guardWasmCall(() => this.e.pe_stream_book_finish(this.handle, id)) }
+  publish(id) { guardWasmCall(() => this.e.pe_stream_book_publish(this.handle, id)) }
+  frame(wanted) { guardWasmCall(() => this.e.pe_stream_book_frame(this.handle, wanted)) }
+  busy(idle) { return !!guardWasmCall(() => this.e.pe_stream_book_busy(this.handle, idle)) }
+  tile(id, reads, decoders) { return guardWasmCall(() => this.e.pe_stream_book_tile(this.handle, id, reads, decoders)) }
+  fetched(id, bytes) { return guardWasmCall(() => this.e.pe_stream_book_fetched(this.handle, id, bytes)) }
+  withdraw() { return guardWasmCall(() => this.e.pe_stream_book_withdraw(this.handle)) }
+  once(decoders) { return guardWasmCall(() => this.e.pe_stream_book_once(this.handle, decoders)) }
+  page(id, limit, present) { return guardWasmCall(() => this.e.pe_stream_book_page(this.handle, id, limit, present)) }
+  cell(id, limit, direct, page, paged, manifest, bundle) { return guardWasmCall(() => this.e.pe_stream_book_cell(this.handle, id, limit, direct, page, paged, manifest, bundle)) }
+}
+
+export class StreamArchive extends BookHandle {
+  constructor() {
+    const e = requireWasm().exports
+    super(e, guardWasmCall(() => e.pe_stream_archive_new()), e.pe_stream_archive_free)
+  }
+  region(path) {
+    return withU8(this.e, path, (p,n) => readStringExport('pe_stream_archive_region', [p,n]))
+  }
+  _read(fn,name,data) {
+    return withU8(this.e,name,(p,n)=>withU8(this.e,data,(k,m)=>
+      !!guardWasmCall(()=>fn(this.handle,p,n,k,m))))
+  }
+  accept(path,bytes) { return this._read(this.e.pe_stream_archive_accept,path,bytes) }
+  bundle(name,bytes) { return this._read(this.e.pe_stream_archive_bundle,name,bytes) }
+  valid(name,key) { return this._read(this.e.pe_stream_archive_valid,name,key) }
+  discard(name) {
+    withU8(this.e,name,(p,n)=>guardWasmCall(()=>this.e.pe_stream_archive_discard(this.handle,p,n)))
   }
 }
 
