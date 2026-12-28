@@ -1,0 +1,107 @@
+namespace pe_codec
+
+/// Number of keys from left found among the first k keys of the stable
+/// merge. Two neighbouring workers therefore agree on exactly one split.
+priv fn row_partition(left: [u64], right: [u64], k: u64) -> u64 {
+    let lo = if k > right.len() { k - right.len() } else { 0u64 }
+    let hi = std.num.min(k, left.len())
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1u64)
+        if left[mid] <= right[k - mid - 1u64] { lo = mid + 1u64 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn merge_key_window(all: [u64], at: u64, width: u64, mut dst: [u64]) {
+    let span = width * 2u64
+    let base = (at / span) * span
+    let center = std.num.min(base + width, all.len())
+    let end = std.num.min(base + span, all.len())
+    if center == end || all[center - 1u64] <= all[center] {
+        let _ = dst.copy_from(all[at..at+dst.len()])
+        return
+    }
+    let left = all[base..center]
+    let right = all[center..end]
+    let i = row_partition(left, right, at - base)
+    let j = at - base - i
+    let k = 0u64
+    while k < dst.len() && i < left.len() && j < right.len() {
+        let a = left[i]
+        let b = right[j]
+        let first = a <= b
+        dst[k] = if first { a } else { b }
+        if first { i += 1u64 } else { j += 1u64 }
+        k += 1u64
+    }
+    if k < dst.len() {
+        let tail = dst.len() - k
+        if i < left.len() { for x in 0u64..tail { dst[k+x] = left[i+x] } }
+        else { for x in 0u64..tail { dst[k+x] = right[j+x] } }
+    }
+}
+
+/// Order packed (distance, original row) keys. The output never depends
+/// on the number of workers. Both arrays keep their allocation for reuse.
+pub fn PreparePool.sort_rows(mut keys: Vec<u64>, mut scratch: Vec<u64>) {
+    let n = keys.len()
+    // The local radix implementation is faster than dividing most draw
+    // lists. At 1 MiB of keys, concurrent runs repay the merge passes.
+    if n < 131072u64 { keys.sort_u64(); return }
+    let workers = std.num.min(8u64, PreparePool.configured_threads())
+    if workers < 2u64 { keys.sort_u64(); return }
+    // Sorted and reverse-sorted input can bypass worker dispatch entirely.
+    let i = 1u64
+    while i < n && keys[i-1u64] <= keys[i] { i += 1u64 }
+    if i == n { return }
+    if i == 1u64 {
+        while i < n && keys[i-1u64] >= keys[i] { i += 1u64 }
+        if i == n { keys.reverse(); return }
+    }
+    let width = (n + workers - 1u64) / workers
+    PreparePool.par_chunks_mut<u64>(mut keys.slice_mut(0u64, n), width, |_: u64, mut chunk: [u64]| {
+        chunk.sort_u64()
+    })
+    if scratch.len() < n {
+        scratch.reserve(n - scratch.len())
+        while scratch.len() < n { scratch.push(0u64) }
+    } else { scratch.truncate(n) }
+    let run = width
+    while run < n {
+        let step = run
+        let source = keys.view_of()
+        PreparePool.par_chunks_mut<u64>(mut scratch.slice_mut(0u64, n), width, |id: u64, mut part: [u64]| {
+            merge_key_window(source, id * width, step, mut part)
+        })
+        std.mem.swap(mut keys, mut scratch)
+        run *= 2u64
+    }
+}
+
+test "ordered distance keys survive split duplicates, uneven tails, and reuse at 1, 2, 3, 4 and 8 workers" {
+    let input = Vec.new<u64>()
+    let r = 173u64
+    for i in 0u64..131081u64 {
+        r = (r * 1664525u64 + 1013904223u64) & 0xffff_ffffu64
+        input.push(((r >> 20u64) << 32u64) | i)
+    }
+    for threads in [1u64, 2u64, 3u64, 4u64, 8u64] {
+        std.sync.SimPool.with_threads<()>(threads, || {
+            let scratch = Vec.new<u64>()
+            let actual = input.clone()
+            for pattern in 0u32..5u32 {
+                if pattern == 1u32 { actual.reverse() }
+                if pattern == 2u32 { for i in 0u64..actual.len() { actual[i] = input[i] >> 40u64 } }
+                if pattern == 3u32 { actual.truncate(131072u64) }
+                if pattern == 4u32 { actual.truncate(4097u64); actual.reverse() }
+                let expected = actual.clone()
+                expected.sort_u64()
+                PreparePool.sort_rows(mut actual, mut scratch)
+                assert actual == expected
+            }
+            actual.clear()
+            PreparePool.sort_rows(mut actual, mut scratch)
+            assert actual.is_empty()
+        })
+    }
+}
