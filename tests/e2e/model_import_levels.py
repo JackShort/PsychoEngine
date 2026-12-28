@@ -107,10 +107,106 @@ def run(engine, out):
     print("Static merging, node transforms, coarse errors, multiple levels and refusals verified.")
 
 
+def large_sources(engine, out):
+    """Exercise the real file preflight, decoder and final project budgets."""
+    out.mkdir()
+    c = Client(engine, out / "state")
+    project = out / "project"
+    c("project.create", path=str(project), requestKey="new")
+    opened = c("session.open", project=str(project), requestKey="open")
+    c.session = opened["session"]
+    revision = opened["revision"]
+    assets = project / "assets"
+    assets.mkdir(exist_ok=True)
+    grid(assets / "grid.gltf")
+    gltf = json.loads((assets / "grid.gltf").read_bytes())
+    raw = base64.b64decode(gltf["buffers"][0].pop("uri").split(",", 1)[1])
+    source = assets / "islands.glb"
+    mib = 1024 * 1024
+
+    def source_glb(size):
+        # All variants describe the same grid with an unused tail in its binary
+        # buffer. A sparse file exercises the exact limit without wasting disk.
+        binary = size
+        while True:
+            gltf["buffers"][0]["byteLength"] = binary
+            document = json.dumps(gltf, separators=(",", ":")).encode()
+            document += b" " * (-len(document) % 4)
+            if binary == size - 28 - len(document):
+                break
+            binary = size - 28 - len(document)
+        assert binary >= len(raw) and not binary % 4
+        with source.open("wb") as f:
+            f.write(struct.pack("<4sIII4s", b"glTF", 2, size, len(document), b"JSON"))
+            f.write(document)
+            f.write(struct.pack("<I4s", binary, b"BIN\0"))
+            f.write(raw)
+            f.truncate(size)
+
+    def web(key, cap=None):
+        nonlocal revision
+        budget = dict(target="web")
+        if cap:
+            budget["assets"] = dict(maxFileBytes=cap, totalBytes=max(512 * mib, cap))
+        revision = c("scene.patch", base=revision, requestKey=key,
+                     ops=[dict(op="game.set", field="budgets", value=budget)])["revision"]
+
+    def cook(key):
+        nonlocal revision
+        reply = c("asset.import", base=revision, id=key, requestKey="load-" + key,
+                  path="assets/islands.glb", distribute=False, author="Engine tests",
+                  license="Generated geometry", settings=dict(visual=True))
+        revision = reply["revision"]
+        asset = reply["details"]["asset"]
+        assert asset["format"] == "model"
+        assert reply["details"]["report"]["triangles"] == 2400
+        cooked = (project / ".engine/blobs" / asset["digest"]).read_bytes()
+        assert cooked.startswith(b"VMD1") and len(cooked) == asset["bytes"]
+        print(key, source.stat().st_size, len(cooked), asset["digest"], flush=True)
+        return cooked
+
+    def reject(key):
+        before = (project / "game.json").read_bytes()
+        try:
+            cook(key)
+        except RuntimeError as exc:
+            assert ("file_too_large" in str(exc) or "384 MiB" in str(exc)
+                    or "asset limit" in str(exc)), str(exc)
+        else:
+            raise AssertionError(f"accepted {key}")
+        assert before == (project / "game.json").read_bytes()
+        assert not (assets / f"{key}.asset.json").exists()
+
+    # File budget limits the stored result independently of conversion.
+    source_glb(4 * mib)
+    web("tiny-limit", 1024)
+    reject("large-result")
+    web("web-cap")
+    expected = None
+    for size in (57, 122, 140, 384):
+        source_glb(size * mib)
+        made = cook(f"local-{size}")
+        if expected is None:
+            expected = made
+        assert made == expected
+    with source.open("ab") as f:
+        f.write(b"\0")
+    reject("too-large")
+    web("higher-limit", 385 * mib)
+    source_glb(385 * mib)
+    assert cook("larger-project") == expected
+    web("restore-web")
+    reject("over-project")
+    print("Verified local source reads, identical model bytes and independent cooked limits.")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--engine", type=Path, default=root / "target/release/engine")
     parser.add_argument("--out", type=Path)
+    parser.add_argument("--large", action="store_true", help="exercise 57 to 385 MiB local GLB imports")
     opts = parser.parse_args()
     with workplace(opts.out, "import-levels-") as directory:
         run(opts.engine.resolve(), directory)
+        if opts.large:
+            large_sources(opts.engine.resolve(), directory / "large")

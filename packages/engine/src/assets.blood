@@ -2,9 +2,17 @@
 /// distribution rights checks, and storage budget reporting matching `crates/engine/src/assets.rs`.
 namespace engine
 
-/// Bound the original source before opening it. Original bytes can differ
-/// from the cooked asset which is subject to the project's own budget.
-pub const MAX_ASSET_FILE_BYTES: u64 = 128u64 * 1024u64 * 1024u64
+/// Converting a local model or surface can make an asset much smaller.
+/// The project's limit still applies to the final bytes put in the project.
+pub const LOCAL_CONVERSION_BYTES: u64 = 384u64 * 1024u64 * 1024u64
+
+fn raw_asset_limit(max_file: u64, ending: str, kind: str, stream: bool) -> u64 {
+    if stream { return 0xffff_ffffu64 }
+    if kind == "surface" || (kind != "profile" && is_model_source_ending(ending)) {
+        if max_file < LOCAL_CONVERSION_BYTES { return LOCAL_CONVERSION_BYTES }
+    }
+    max_file
+}
 
 fn source_allowance(p: Project) -> world.ResolvedAssetBudgets {
     if p.files.files.get_view("game.json") is .Some(g) { return world.source_asset_budgets(g.text) }
@@ -280,4 +288,18 @@ test "surface asset validation keeps high slots and rejects aliases and malforme
         let _ = p.assets.insert("stone", a.clone_asset())
         assert !validate_assets_list(p).is_empty()
     }
+}
+
+test "local conversion file limits honor project budgets separately from stored assets" {
+    let web = world.DEFAULT_ASSET_MAX_FILE_BYTES
+    let large = 425u64 * 1024u64 * 1024u64
+    for ext in ["glb", "gltf", "obj", "fbx", "usdz", "zip"] {
+        assert raw_asset_limit(web, ext, "", false) == 384u64 * 1024u64 * 1024u64
+        assert raw_asset_limit(large, ext, "", false) == large
+    }
+    assert raw_asset_limit(web, "png", "surface", false) == 384u64 * 1024u64 * 1024u64
+    assert raw_asset_limit(web, "png", "profile", false) == web
+    assert raw_asset_limit(web, "png", "", false) == web
+    assert raw_asset_limit(web, "wav", "", true) == 0xffff_ffffu64
+    assert raw_asset_limit(world.UNLIMITED_BYTES, "glb", "", false) == world.UNLIMITED_BYTES
 }

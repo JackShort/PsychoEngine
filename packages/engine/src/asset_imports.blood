@@ -149,16 +149,16 @@ priv fn EngineService.import_asset_impl(
     let name = match rsplit_once_byte(path, 47u8) { .Some((_, last)) => last, .None => path.clone() }
     let .Some((_, ending_raw)) = rsplit_once_byte(name, 46u8) else { return .Err(EngineFault.new("invalid_request", "missing file extension")) }
     let ending = std.text.ascii_lower_str(ending_raw)
-    let limit = if j_opt_bool(settings,"stream",false) { 0xffff_ffffu64 } else { MAX_ASSET_FILE_BYTES }
+    let base = j_req_str(args, "base")?
+    let old = svc.store.read_revision(base)?
+    let kind = j_opt_str(settings, "kind") ?? ""
+    let limit = raw_asset_limit(source_allowance(old).max_file_bytes, ending, kind, j_opt_bool(settings, "stream", false))
     let raw = Errands.bring(svc.store.root_label, path, limit)?
     let raw_digest = pe_codec.digest(raw.view_of())
     if j_opt_str(args, "digest") is .Some(pin) && pin != raw_digest {
         return .Err(EngineFault.with_detail("digest_mismatch", "source digest mismatch", "{\"digest\":\"${raw_digest}\"}"))
     }
 
-    let base = j_req_str(args, "base")?
-    let old = svc.store.read_revision(base)?
-    let kind = j_opt_str(settings, "kind") ?? ""
     let has_stream = settings.get_view("stream") is .Some(sv) && !(sv is .Null)
     let file = if has_stream && isolate_recordings {
         if kind == "surface" || !j_opt_bool(settings,"stream",false) {
