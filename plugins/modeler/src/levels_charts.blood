@@ -1,0 +1,198 @@
+/// UV islands used by the reduction queue. Retain both islands when two
+/// touch, and recognize mirrored charts and materials on separate images.
+namespace pe_modeler
+
+priv const LEVEL_TEXELS:u64=1024
+
+priv struct LevelCharts {
+    of:Vec<[u32;2]>
+    sheets:Vec<Vec<[u32;2]>>
+}
+
+priv struct LevelCoverage {
+    cells:Vec<[u32;2]>
+    touched:Vec<u64>
+    size:Vec<u64>
+    both:Map<(u32,u32),u64>
+    pairs:Vec<(u32,u32)>
+}
+
+priv fn level_top(mut up:Vec<u32>,vertex:u32)->u32 {
+    let v=vertex
+    while up[v.to_u64()]!=v {
+        let parent=up[v.to_u64()]
+        up[v.to_u64()]=up[parent.to_u64()]
+        v=up[v.to_u64()]
+    }
+    v
+}
+
+priv fn level_union(mut up:Vec<u32>,x:u32,y:u32) {
+    let a=level_top(mut up,x)
+    let b=level_top(mut up,y)
+    up[std.num.max(a,b).to_u64()]=std.num.min(a,b)
+}
+
+@inline
+priv fn level_coord(x:f32)->u64 {
+    if x<=0.0f32 {0u64} else {std.num.min(LEVEL_TEXELS-1,x.to_u64())}
+}
+
+priv fn level_chart_cells(mut cover:LevelCoverage,chart:u32,uv:[[f32;2];3]) {
+    let c=uv
+    for k in 0..3 {
+        c[k][0]*=LEVEL_TEXELS.to_f32()
+        c[k][1]*=LEVEL_TEXELS.to_f32()
+    }
+    let x0=level_coord(std.num.min(c[0][0],std.num.min(c[1][0],c[2][0])))
+    let x1=level_coord(std.num.max(c[0][0],std.num.max(c[1][0],c[2][0])))
+    let y0=level_coord(std.num.min(c[0][1],std.num.min(c[1][1],c[2][1])))
+    let y1=level_coord(std.num.max(c[0][1],std.num.max(c[1][1],c[2][1])))
+    for y in y0..y1+1 {
+        for x in x0..x1+1 {
+            let neg=false
+            let pos=false
+            for k in 0..3 {
+                let a=c[k]
+                let b=c[(k+1)%3]
+                let side=(b[0]-a[0])*(y.to_f32()+0.5f32-a[1])-(b[1]-a[1])*(x.to_f32()+0.5f32-a[0])
+                if side<0.0f32 {neg=true}
+                if side>0.0f32 {pos=true}
+            }
+            if neg && pos {continue}
+            let i=y*LEVEL_TEXELS+x
+            cover.size[chart.to_u64()]+=1
+            let cell=cover.cells[i]
+            if cell[0]==LEVELS_NONE {
+                cover.cells[i][0]=chart
+                cover.touched.push(i)
+            } else if cell[0]!=chart {
+                let pair=(cell[0],chart)
+                let old=cover.both.get_cloned(pair) ?? 0u64
+                if old==0 {cover.pairs.push(pair)}
+                cover.both.insert(pair,old+1)
+                if cell[1]==LEVELS_NONE {cover.cells[i][1]=chart}
+            }
+        }
+    }
+}
+
+priv fn level_chart_sheet(mut charts:LevelCharts,mut cover:LevelCoverage,mut up:Vec<u32>,triangles:[u64]) {
+    for pair in cover.pairs {
+        let least=std.num.min(cover.size[pair.0.to_u64()],cover.size[pair.1.to_u64()])
+        let count=cover.both.get_cloned(pair) ?? 0u64
+        if least>=64 && count.to_f64()>0.6*least.to_f64() {level_union(mut up,pair.0,pair.1)}
+    }
+    let sheet=charts.sheets.len()
+    for i in 0..charts.sheets.len() {
+        let overlap=0u64
+        for cell in cover.touched {
+            if charts.sheets[i][cell][0]!=LEVELS_NONE {overlap+=1}
+        }
+        if overlap.to_f64()<=0.1*cover.touched.len().to_f64() {sheet=i;break}
+    }
+    if sheet==charts.sheets.len() {
+        charts.sheets.push(Vec.filled<[u32;2]>(LEVEL_TEXELS*LEVEL_TEXELS,[LEVELS_NONE;2]))
+    }
+    for t in triangles {
+        charts.of[t][1]=sheet.to_u32()
+        cover.size[charts.of[t][0].to_u64()]=0
+    }
+    for i in cover.touched {
+        let old=charts.sheets[sheet][i][0]
+        charts.sheets[sheet][i]=if old==LEVELS_NONE {cover.cells[i]} else {[old,cover.cells[i][0]]}
+        cover.cells[i]=[LEVELS_NONE;2]
+    }
+    cover.touched.clear()
+    cover.both.clear()
+    cover.pairs.clear()
+}
+
+priv fn level_pad_charts(mut sheet:Vec<[u32;2]>,mut up:Vec<u32>) {
+    for i in 0..sheet.len() {
+        for k in 0..2 {
+            let chart=sheet[i][k]
+            if chart!=LEVELS_NONE {sheet[i][k]=level_top(mut up,chart)}
+        }
+    }
+    let full=[cell[0]!=LEVELS_NONE for cell in sheet]
+    kernel.finish.outward(LEVEL_TEXELS,mut full,|i:u64,near:[u64]| {sheet[i]=sheet[near[0]]})
+}
+
+priv fn level_charts(mesh:LevelsMesh)->Option<LevelCharts> {
+    if mesh.uvs.is_empty() || mesh.triangles.is_empty() {return .None}
+    let uv=mesh.uvs[0].at.view_of()
+    for p in uv {
+        if p[0]< -0.001f32 || p[1]< -0.001f32 || p[0]>1.001f32 || p[1]>1.001f32 {return .None}
+    }
+    let same=Map.new<(u32,u32,u32),u32>()
+    let up=[v.to_u32() for v in 0..uv.len()]
+    let order=[i for i in 0..mesh.triangles.len()]
+    for i in 0..mesh.triangles.len() {
+        let tri=mesh.triangles[i]
+        for v in tri {
+            if v.to_u64()>=uv.len() {return .None}
+            let p=uv[v.to_u64()]
+            let key=(mesh.material(i),p[0].to_bits(),p[1].to_bits())
+            if same.get_cloned(key) is .Some(other) {
+                level_union(mut up,v,other)
+            } else {same.insert(key,v)}
+            level_union(mut up,tri[0],v)
+        }
+    }
+    order.sort_by(|a:u64,b:u64|->Ordering {
+        let x=mesh.material(a)
+        let y=mesh.material(b)
+        if x<y || x==y && a<b {.Less} else if x>y || x==y && a>b {.Greater} else {.Equal}
+    })
+    let charts=LevelCharts{of:[],sheets:[]}
+    for tri in mesh.triangles {charts.of.push([level_top(mut up,tri[0]),0u32])}
+    let cover=LevelCoverage{
+        cells:Vec.filled<[u32;2]>(LEVEL_TEXELS*LEVEL_TEXELS,[LEVELS_NONE;2])
+        touched:[],size:Vec.filled<u64>(uv.len(),0u64),both:Map.new<(u32,u32),u64>(),pairs:[]
+    }
+    let start=0u64
+    while start<order.len() {
+        let end=start
+        while end<order.len() && mesh.material(order[start])==mesh.material(order[end]) {
+            let t=order[end]
+            let tri=mesh.triangles[t]
+            level_chart_cells(mut cover,charts.of[t][0],[uv[tri[0].to_u64()],uv[tri[1].to_u64()],uv[tri[2].to_u64()]])
+            end+=1
+        }
+        level_chart_sheet(mut charts,mut cover,mut up,order[start..end])
+        start=end
+    }
+    for t in 0..charts.of.len() {
+        let chart=charts.of[t][0]
+        charts.of[t][0]=level_top(mut up,chart)
+    }
+    for i in 0..charts.sheets.len() {level_pad_charts(mut charts.sheets[i],mut up)}
+    .Some(move charts)
+}
+
+@inline
+priv fn level_wrap_coord(x:f64)->u64 {
+    let n=std.f64.floor(x).to_i64()%LEVEL_TEXELS.to_i64()
+    if n<0 {(n+LEVEL_TEXELS.to_i64()).to_u64()} else {n.to_u64()}
+}
+
+priv fn level_stray(charts:LevelCharts,triangle:u32,c:[DVec2;3])->f64 {
+    let long=0.0f64
+    for i in 0..3 {long=kernel.max(long,DVec2.length(c[i]-c[(i+1)%3]))}
+    let n=kernel.clamp(std.f64.ceil(long*LEVEL_TEXELS.to_f64()*0.5),1.0,14.0).to_u64()
+    let key=charts.of[triangle.to_u64()]
+    let all=0u64
+    let off=0u64
+    for i in 0..n+1 {
+        for j in 0..n-i+1 {
+            let u=(i.to_f64()+1.0/3.0)/(n+1).to_f64()
+            let v=(j.to_f64()+1.0/3.0)/(n+1).to_f64()
+            let p=(c[0]+(c[1]-c[0])*u+(c[2]-c[0])*v)*LEVEL_TEXELS.to_f64()
+            let cell=charts.sheets[key[1].to_u64()][level_wrap_coord(p.y)*LEVEL_TEXELS+level_wrap_coord(p.x)]
+            all+=1
+            if cell[0]!=key[0] && cell[1]!=key[0] {off+=1}
+        }
+    }
+    off.to_f64()/all.to_f64()
+}

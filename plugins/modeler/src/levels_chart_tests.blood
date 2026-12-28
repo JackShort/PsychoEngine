@@ -1,0 +1,93 @@
+/// Tiny disconnected pieces make the queue order observable without a GPU.
+namespace pe_modeler
+
+priv fn level_plates(z:[f32],materials:[u32])->LevelsMesh {
+    let m=LevelsMesh.empty()
+    for i in 0..z.len() {
+        let first=m.positions.len().to_u32()
+        for point in [Vec3.ZERO,Vec3.X,Vec3.Y] {
+            m.positions.push(point+Vec3.Z*z[i])
+            m.normals.push(Vec3.Z)
+        }
+        m.triangles.push([first,first+1u32,first+2u32])
+        m.materials.push(materials[i])
+    }
+    m
+}
+
+test "level reduction reprices disconnected shells after a removal and carries the state between cuts" {
+    let m=level_plates([0.0f32,0.00390625f32,0.03125f32],[0u32;3])
+    let w=LevelsWeb.new(move m,[0u32],[0u32;9],levels_costs(2.0))
+    let (q,rest)=level_pending(w)
+    assert rest.parts.len()==3 && rest.parts[0].faces==[0u32]
+    assert std.f64.sqrt(level_reach2(rest,0u32,q.gone))==0.00390625
+    let trial=q.clone()
+    let copy=w.clone()
+    assert level_continue(mut copy,mut trial,rest,1,0.001)==0.0
+    assert copy.live==3 && w.live==3
+    let cost=level_continue(mut w,mut q,rest,1,0.01)
+    assert w.live==2 && q.gone==[true,false,false]
+    assert cost==0.00390625
+    assert std.f64.sqrt(level_reach2(rest,1u32,q.gone))==0.02734375
+    assert level_continue(mut w,mut q,rest,0,std.f64.INFINITY)==0.02734375
+    let (_,_,of)=w.to_mesh()
+    assert of==[2u32] && w.live==1 && w.left==[1u64]
+}
+
+test "level reduction retains each material and every piece even with overlapping plates" {
+    let m=level_plates([0.0f32,0.00390625f32,0.03125f32,0.0f32],[0u32,1u32,0u32,0u32])
+    let piece:Vec<u32>=[0,0,0,0,0,0,0,0,0,1,1,1]
+    let w=LevelsWeb.new(move m,[0u32,1u32],piece,levels_costs(2.0))
+    let _=level_reduce(mut w,0,std.f64.INFINITY)
+    let (reduced,_,of)=w.to_mesh()
+    assert w.live==3 && of.contains(1u32) && of.contains(3u32)
+    assert reduced.materials.contains(1u32)
+    assert w.left==[1u64,1u64,1u64]
+}
+
+test "level reduction checks support through the tree including same material and gone leaves" {
+    let m=level_plates([0.0f32,0.125f32,0.25f32,0.375f32,0.5f32,0.625f32,0.75f32,0.875f32],
+                       [0u32,1u32,0u32,1u32,0u32,1u32,0u32,1u32])
+    let w=LevelsWeb.new(move m,[0u32,1u32],[0u32;24],levels_costs(2.0))
+    let rest=level_rest(w)
+    assert rest.nodes.len()>1
+    let gone=Vec.filled<bool>(8,false)
+    assert std.f64.sqrt(level_reach2(rest,0u32,gone))==0.25
+    gone[2]=true
+    assert std.f64.abs(std.f64.sqrt(level_reach2(rest,0u32,gone))-std.f64.sqrt(0.5/6.0))<1.0e-12
+}
+
+test "level reduction of crumbs passes their original witnesses to the closest live face" {
+    let m=level_plates([0.0f32,0.125f32,0.5f32],[0u32;3])
+    let w=LevelsWeb.new(move m,[0u32],[0u32;9],levels_costs(2.0))
+    let .Some(first)=level_crumb(w,0u32) else {assert false;return}
+    assert first==[0u32]
+    let (far,heirs)=level_missed(w,first)
+    assert far==0.015625 && !heirs.is_empty()
+    for (t,point) in heirs {assert t==1u32 && point.far==0.015625f32}
+    w.drop_shell(first)
+    level_inherit(mut w,heirs)
+    let (next,_)=level_missed(w,[1u32])
+    assert next==0.25
+    assert level_crumb(w,0u32) is .None
+}
+
+test "level reduction costs a crossing between UV islands but permits repeats and separate images" {
+    let m=level_plates([0.0f32,0.5f32,1.0f32],[0u32,0u32,1u32])
+    let left=DVec2.new(0.125,0.125)
+    let right=DVec2.new(0.625,0.625)
+    let x=DVec2.new(0.25,0.0)
+    let y=DVec2.new(0.0,0.25)
+    let uv=Vec.new<[f32;2]>()
+    for p in [left,right,left] {
+        for q in [p,p+x,p+y] {uv.push([q.x.to_f32(),q.y.to_f32()])}
+    }
+    m.uvs.push(LevelsUvSet{name:"main",at:move uv})
+    let .Some(charts)=level_charts(m) else {assert false;return}
+    assert charts.sheets.len()==2
+    assert level_stray(charts,0u32,[left,left+x,left+y])==0.0
+    assert level_stray(charts,0u32,[right,right+x,right+y])==1.0
+    assert level_stray(charts,2u32,[left,left+x,left+y])==0.0
+    m.uvs[0].at[0][0]=1.5f32
+    assert level_charts(m) is .None
+}

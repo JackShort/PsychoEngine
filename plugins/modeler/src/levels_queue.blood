@@ -26,7 +26,7 @@ priv struct LevelQueue {
 }
 
 priv fn level_before(a:LevelItem,b:LevelItem)->bool {
-    if a.cost!=b.cost {return a.cost<b.cost}
+    if a.cost.to_bits()!=b.cost.to_bits() {return a.cost.to_bits()<b.cost.to_bits()}
     if a.kind!=b.kind {return a.kind<b.kind}
     if a.u!=b.u {return a.u<b.u}
     if a.v!=b.v {return a.v<b.v}
@@ -66,7 +66,7 @@ priv fn level_pop(mut heap:Vec<LevelItem>)->Option<LevelItem> {
 
 priv fn level_offer(mut queue:Vec<LevelItem>,w:LevelsWeb,u:u32,v:u32) {
     if w.plan(u,v) is .Some(plan) {
-        level_push(mut queue,LevelItem{u,v,stamp:[w.stamp[u.to_u64()],w.stamp[v.to_u64()]],cost:kernel.max(plan.cost,0.0)})
+        level_push(mut queue,LevelItem{u,v,stamp:[w.stamp[u.to_u64()],w.stamp[v.to_u64()]],cost:plan.cost})
     }
 }
 
@@ -98,7 +98,8 @@ priv fn level_orientation(v:[DVec2;3])->f64 {
 
 /// Reject topology changes that leave an open rim pinched shut, inverted
 /// faces, overlapping back-to-back triangles, or a texture island inside out.
-priv fn level_sound(w:LevelsWeb,plan:LevelsPlan,sides:[u32])->Option<f64> {
+priv fn level_sound(w:LevelsWeb,plan:LevelsPlan,sides:[u32],charts:Option<LevelCharts>)->Option<(f64,f64)> {
+    let spots=0.0f64
     if sides.is_empty() || sides.len()>2 || !w.spares(sides) {return .None}
     let u=plan.kept
     let v=plan.gone
@@ -165,11 +166,16 @@ priv fn level_sound(w:LevelsWeb,plan:LevelsPlan,sides:[u32])->Option<f64> {
                 uv[k]=level_uv(merged,plan.at,set)
                 let y=level_orientation(uv)
                 let span=w.metres[set]*w.costs.texture
-                if std.f64.abs(x)>1.0e-9*span*span && x*y<=0.0 {return .None}
+                let least=1.0e-9*(w.metres[set]*w.metres[set])*(w.costs.texture*w.costs.texture)
+                if std.f64.abs(x)>least && x*y<=0.0 {return .None}
+                if set==0 && span>0.0 && charts is .Some(atlas) {
+                    let coords=[uv[0]/span,uv[1]/span,uv[2]/span]
+                    spots+=4.0*level_stray(atlas,t,coords)*tri_cross(now).length()*0.5
+                }
             }
         }
     }
-    if remaining.len()>2 || sides.len()==1 && !remaining.is_empty() {.Some(extra)} else {.None}
+    if remaining.len()>2 || sides.len()==1 && !remaining.is_empty() {.Some((extra,spots))} else {.None}
 }
 
 /// Carry old vertices and representative points forward so many individually
@@ -289,9 +295,9 @@ priv fn level_continue(mut w:LevelsWeb,mut queue:LevelQueue,rest:LevelRest,most:
         if w.stamp[edge.u.to_u64()]!=edge.stamp[0] || w.stamp[edge.v.to_u64()]!=edge.stamp[1] || w.around[edge.u.to_u64()].is_empty() {continue}
         let .Some(plan)=w.plan(edge.u,edge.v) else {continue}
         let sides=w.sides(plan.kept,plan.gone)
-        let .Some(extra)=level_sound(w,plan,sides) else {queue.parked.push((edge.u,edge.v));continue}
+        let .Some((extra,spots))=level_sound(w,plan,sides,rest.charts) else {queue.parked.push((edge.u,edge.v));continue}
         let (deviation,witnesses)=level_error(w,plan,sides)
-        let real=(plan.cost+deviation)*extra
+        let real=(plan.cost+deviation+spots)*extra
         if real>error*error || real>edge.cost*1.0001 && !queue.open.is_empty() && queue.open[0].cost<real {
             let more=edge
             more.cost=real
