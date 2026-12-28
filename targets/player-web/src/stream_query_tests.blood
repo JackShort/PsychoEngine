@@ -1,0 +1,46 @@
+/// Read-only streaming queries must leave the very same scene installed.
+/// Probe lengths through empty spans, read each query twice, then draw again.
+namespace pe_player_web
+
+test "stream_queries_preserve_the_open_scene_between_sizes_reads_and_draws" {
+    let .Ok(g) = WebGameSession.open(FIRST_GAME_WORLD_JSON, []) else { assert false; return }
+    let game = hot_box_game_session(move g)
+    let header = [0u32; 12]
+    let h = pe_gpu_open_scene(game, [], [], [], [], 320u32, 180u32, 320u32, 180u32,
+        0u32, 0u32, 134_217_728u64, 1u32, b"{}", mut header)
+    assert h != 0u64
+    assert pe_gpu_draw_scene(h, game, 1.0f32, b"{}", mut header) == 1u32
+    let previous = header[4u64]
+    let words = [0u32; 4096]
+    let demand = [0.0f32; 4096]
+    let goals = [0u32; 4096]
+    let pages = [0u32; 4096]
+    let nr = pe_gpu_resident_materials(h, mut words)
+    let nd = pe_gpu_material_demand(h, mut demand)
+    let ng = pe_gpu_material_goals(h, mut goals)
+    let np = pe_gpu_virtual_requests(h, mut pages)
+    let format = pe_gpu_virtual_format(h)
+    let room = pe_gpu_virtual_room(h)
+    let found = pe_gpu_tiles_found(h)
+    assert nr <= 4096u32 && nd <= 4096u32 && ng <= 4096u32 && np <= 4096u32
+    let u = [0u32; 4096]
+    let f = [0.0f32; 4096]
+    assert pe_gpu_resident_materials(h, mut u[0u64..0u64]) == nr
+    assert pe_gpu_material_demand(h, mut f[0u64..0u64]) == nd
+    assert pe_gpu_material_goals(h, mut u[0u64..0u64]) == ng
+    assert pe_gpu_virtual_requests(h, mut u[0u64..0u64]) == np
+    assert pe_gpu_resident_materials(h, mut u) == nr
+    for i in 0u64..nr.to_u64() { assert u[i] == words[i] }
+    assert pe_gpu_material_demand(h, mut f) == nd
+    for i in 0u64..nd.to_u64() { assert f[i] == demand[i] }
+    assert pe_gpu_material_goals(h, mut u) == ng
+    for i in 0u64..ng.to_u64() { assert u[i] == goals[i] }
+    assert pe_gpu_virtual_requests(h, mut u) == np
+    for i in 0u64..np.to_u64() { assert u[i] == pages[i] }
+    assert pe_gpu_virtual_format(h) == format && pe_gpu_virtual_room(h) == room
+    assert pe_gpu_tiles_found(h) == found
+    assert pe_gpu_draw_scene(h, game, 1.0f32, b"{}", mut header) == 1u32
+    assert header[4u64] == previous + 1u32
+    assert pe_gpu_close(h)
+    assert pe_game_close(game)
+}
