@@ -232,6 +232,7 @@ fn Arcade.stage_tick(mut a: Arcade, lend_actors: bool = false) -> Arcade {
         std.mem.swap(mut next.sdk.actors, mut a.sdk.actors)
         std.mem.swap(mut next.sdk.undo, mut a.sdk.undo)
         next.sdk.begin_actor_edits()
+        next.swap_motion_tables(mut a)
     }
     std.mem.swap(mut next.physics, mut a.physics)
     next.physics.prepare_reads()
@@ -241,7 +242,16 @@ fn Arcade.stage_tick(mut a: Arcade, lend_actors: bool = false) -> Arcade {
     move next
 }
 
+/// Motion indexes, clip metadata and bone bindings are fixed for a level.
+/// The live pose, animation and physics data remain transactional. Independent
+/// forks and snapshots keep owning copies of the two catalogues.
+fn Arcade.swap_motion_tables(mut a: Arcade, mut other: Arcade) {
+    std.mem.swap(mut a.timelines, mut other.timelines)
+    std.mem.swap(mut a.animated_catalog, mut other.animated_catalog)
+}
+
 fn Arcade.reject_tick(mut a: Arcade, mut next: Arcade) {
+    if next.sdk.undo.active { next.swap_motion_tables(mut a) }
     next.sdk.give_back_actors(mut a.sdk)
     a.physics.rebuild_shapes()
     next.poses.roll_back()
@@ -250,6 +260,7 @@ fn Arcade.reject_tick(mut a: Arcade, mut next: Arcade) {
 }
 
 fn Arcade.tick_checkpoint(a: Arcade, ready: bool, lend_actors: bool = false) -> Arcade {
+    let lend_motion = !ready && lend_actors
     Arcade {
         physics: a.physics.copy_physics(ready)
         terrain: a.terrain.clone_terrain()
@@ -283,8 +294,8 @@ fn Arcade.tick_checkpoint(a: Arcade, ready: bool, lend_actors: bool = false) -> 
         runtime: a.runtime.clone_runtime()
         hierarchy: a.hierarchy.clone()
         external_native_states_json: a.external_native_states_json.clone()
-        animated_catalog: a.animated_catalog.clone_catalog()
-        timelines: a.timelines.clone_timelines()
+        animated_catalog: if lend_motion { AnimatedCatalog.empty() } else { a.animated_catalog.clone_catalog() }
+        timelines: if lend_motion { Timelines.empty() } else { a.timelines.clone_timelines() }
     }
 }
 

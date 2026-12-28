@@ -69,3 +69,66 @@ test "SDK actor edits restore the pre-stream layout and bindings in either playe
     play.abort_recorded(move backup)
     assert actors_json(play.sdk) == before
 }
+
+priv fn add_motion_binding(mut play: Arcade) {
+    let motion = ActorMotionBinding {
+        asset: "runner", offset: [0.0, 1.0, 2.0], scale: [1.0, 1.0, 1.0]
+        rotation: [0.0, 0.0, 0.0, 1.0], speed: 2.0, looping: true
+    }
+    let model = ActorModel {
+        asset_id: motion.asset.clone(), default_clip: .Some("stride")
+        speed: motion.speed, looping: motion.looping, visual_translation: motion.offset
+        visual_rotation: motion.rotation, visual_scale: motion.scale, visual_size: motion.scale
+    }
+    let _ = play.timelines.actors.insert("one", move motion)
+    let _ = play.animated_catalog.actors.insert("one", move model)
+}
+
+priv fn check_motion_binding(play: Arcade, present: bool) {
+    assert play.timelines.actors.contains("one") == present
+    assert play.animated_catalog.actors.contains("one") == present
+    if present {
+        let .Some(motion) = play.timelines.actors.get_view("one") else { assert false; return }
+        let .Some(model) = play.animated_catalog.actors.get_view("one") else { assert false; return }
+        assert motion.asset == "runner" && model.default_clip == .Some("stride")
+        assert motion.speed == 2.0 && model.visual_translation[2] == 2.0
+    }
+}
+
+test "Live motion tables survive staged and recorded rejection and remain independent in snapshots" {
+    let .Ok(play) = echo_build_arcade() else { assert false; return }
+    add_motion_binding(mut play)
+    let fork = play.clone_arcade()
+    let sparse = play.checkpoint_copy(true, true)
+    for lend in [false, true] {
+        let stage = play.stage_tick(lend)
+        check_motion_binding(play, !lend)
+        check_motion_binding(stage, true)
+        change_first_actor(mut stage)
+        if !lend {
+            stage.timelines = Timelines.empty()
+            stage.animated_catalog = AnimatedCatalog.empty()
+        }
+        play.reject_tick(mut stage)
+        check_motion_binding(play, true)
+        let saved = play.before_recorded(lend)
+        play.poses.stage()
+        check_motion_binding(saved, !lend)
+        check_motion_binding(play, true)
+        change_first_actor(mut play)
+        if !lend {
+            play.timelines = Timelines.empty()
+            play.animated_catalog = AnimatedCatalog.empty()
+        }
+        play.abort_recorded(move saved)
+        check_motion_binding(play, true)
+    }
+    let accepted = play.stage_tick(true)
+    accepted.sdk.finish_actor_edits()
+    check_motion_binding(accepted, true)
+    let _ = accepted.timelines.actors.remove("one")
+    let _ = accepted.animated_catalog.actors.remove("one")
+    check_motion_binding(accepted, false)
+    check_motion_binding(fork, true)
+    check_motion_binding(sparse, true)
+}
