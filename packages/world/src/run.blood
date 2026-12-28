@@ -98,6 +98,8 @@ pub fn Command.clone_cmd(c: Command) -> Command {
 pub struct Tape {
     pub commands: Vec<Command>
     keys: std.Map<str, u32> = std.Map.new<str, u32>()
+    // Allocate the streaming checksum only for runs with recorded input.
+    written: Vec<WrittenInputs> = []
 }
 
 pub fn Tape.new() -> Tape { Tape { commands: Vec.new<Command>() } }
@@ -128,6 +130,7 @@ priv fn Tape.span(t: Tape, tick: u32) -> (u64, u64) {
 
 pub fn Tape.push(mut t: Tape, move cmd: Command) {
     let at = t.after(cmd.tick)
+    t.unwrite_after(at)
     let _ = t.keys.insert(cmd.id.clone(), cmd.tick)
     if at == t.commands.len() {
         t.commands.push(move cmd)
@@ -138,6 +141,7 @@ pub fn Tape.push(mut t: Tape, move cmd: Command) {
 
 pub fn Tape.cut(mut t: Tape, tick: u32) {
     let n = t.after(tick)
+    t.unwrite_after(n)
     for i in n..t.commands.len() { let _ = t.keys.remove(t.commands[i].id) }
     t.commands.truncate(n)
 }
@@ -1051,6 +1055,7 @@ fn Run.commit_stepped<M: GameplayModule, P: PluginSet>(
         r.keep_progress(next_tick, cmds, std.mem.replace(mut st.progress, Option<Vec<ProgressSection>>.None))
         r.horizon = r.state.tick
     }
+    if !cmds.is_empty() { r.write_inputs(next_tick) }
     let keep_seeks = match r.template {
         .Some(tp) => tp.game.cache_seeks ?? true
         .None => true
@@ -1456,59 +1461,42 @@ pub fn Run.fork<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>, tick: u32) ->
 /// Full `origin/main`-format `SavedRecording` including both full-state `digest` and
 /// player-visible `seen`, sealed with `origin/main`'s exact BLAKE3 checksum.
 pub fn Run.full_recording<M: GameplayModule, P: PluginSet>(r: Run<M, P>) -> SavedRecording {
-    let inputs = Vec.new<Command>()
-    for i in 0u64..r.inputs.commands.len() {
-        inputs.push(r.inputs.commands[i].clone_cmd())
-    }
-    let out = SavedRecording {
-        epochs: r.epoch_stamps()
-        version: ENGINE_API
-        simulation: r.simulation.clone()
-        seed: r.state.seed
-        seat: r.state.player
-        inputs: move inputs
-        ticks: r.state.tick
-        digest: r.digest()
-        seen: r.seen()
-        integrity: ""
-    }
+    let out = r.recording_frame(r.digest(), r.seen())
+    out.inputs = r.inputs.commands.clone()
     out.seal()
     out
 }
 
+fn Run.recording_frame<M, P>(r: Run<M, P>, move digest: str, move seen: str) -> SavedRecording {
+    SavedRecording {
+        epochs: r.epoch_stamps()
+        version: ENGINE_API
+        simulation: r.simulation.clone()
+        seed: r.initial.seed
+        seat: r.initial.player
+        inputs: []
+        ticks: r.state.tick
+        digest: move digest
+        seen: move seen
+        integrity: ""
+    }
+}
+
 /// Byte-for-byte `origin/main` JSON text of the current run's recording.
 pub fn Run.recording_text<M: GameplayModule, P: PluginSet>(r: Run<M, P>) -> str {
-    r.full_recording().text()
+    r.recording_frame(r.digest(), r.seen()).tape_text(r.inputs)
 }
 
 /// Recording of ticks strictly after `after` up to `r.state.tick` alone (for a journal written
 /// while the game plays). Has no `digest` or `seen` (`origin/main:crates/world/src/run.rs::stretch`).
 pub fn Run.stretch<M: GameplayModule, P: PluginSet>(r: Run<M, P>, after: u32) -> SavedRecording {
-    let inputs = Vec.new<Command>()
-    for i in 0u64..r.inputs.commands.len() {
-        let t = r.inputs.commands[i].tick
-        if t > after && t <= r.state.tick {
-            inputs.push(r.inputs.commands[i].clone_cmd())
-        }
-    }
-    let out = SavedRecording {
-        epochs: r.epoch_stamps()
-        version: ENGINE_API
-        simulation: r.simulation.clone()
-        seed: r.state.seed
-        seat: r.state.player
-        inputs: move inputs
-        ticks: r.state.tick
-        digest: ""
-        seen: ""
-        integrity: ""
-    }
+    let end = r.inputs.after(r.state.tick)
+    let start = if after < r.state.tick { r.inputs.after(after) } else { end }
+    let inputs = Vec.with_capacity<Command>(end - start)
+    for i in start..end { inputs.push(r.inputs.commands[i].clone_cmd()) }
+    let out = r.recording_frame("", "")
+    out.inputs = move inputs
     out
-}
-
-/// Identifies this run up to its current tick regardless of future inputs.
-pub fn Run.played<M: GameplayModule, P: PluginSet>(r: Run<M, P>) -> str {
-    r.full_recording().played(r.state.tick)
 }
 
 /// Whether this run produces exactly `rec` (`origin/main:crates/world/src/run.rs::recorded`).

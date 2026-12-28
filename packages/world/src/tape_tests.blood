@@ -66,3 +66,43 @@ test "input tape replacement at capacity counts only retained commands" {
     assert run.inputs.keys.len() == 129u64 && run.inputs.count_at_tick(1u32) == 128u64
     assert run.inputs.count_at_tick(900u32) == 1u64 && run.horizon == 1u32
 }
+
+test "input tape streaming saves match full serialization after seek, revisions, pending input and branch" {
+    let .Ok(game) = echo_build_arcade() else { assert false; return }
+    let .Ok(run) = Run.new(SimState.new(move game, 1u32, 3600u32, 0u8), StillModule.new(), "test") else { assert false; return }
+    assert run.inputs.written.is_empty()
+    assert run.recording_text() == run.full_recording().text()
+    assert run.issue(Command.input("future", 7u32, 0u8, "{}")) == .Ok(7u32)
+    for i in 0u64..32u64 {
+        assert run.issue(Command.input("initial-${i}", 1u32, 0u8, "{ \"moveX\": 0.5 }")) == .Ok(1u32)
+    }
+    assert run.recording_text() == run.full_recording().text()
+    assert run.step_n(1u32) is .Ok(_)
+    assert run.inputs.written.len() == 1u64 && run.inputs.written[0u64].count == 32u64
+    assert run.issue(Command.input("middle", 3u32, 0u8, "{}")) == .Ok(3u32)
+    for i in 0u64..6u64 {
+        assert run.recording_text() == run.full_recording().text()
+        assert run.played() == run.full_recording().played(run.state.tick)
+        assert run.step_n(1u32) is .Ok(_)
+    }
+    assert run.inputs.written[0u64].count == 34u64
+    assert run.recording_text() == run.full_recording().text()
+    run.simulation = "different\"é"
+    assert run.recording_text() == run.full_recording().text()
+    assert run.seek(3u32) is .Ok(_)
+    assert run.recording_text() == run.full_recording().text()
+    assert run.played() == run.full_recording().played(run.state.tick)
+    let part = run.stretch(1u32)
+    assert part.inputs.len() == 1u64 && part.inputs[0u64].id == "middle"
+    assert run.stretch(4u32).inputs.is_empty()
+    assert run.issue(Command.input("branch", 4u32, 0u8, "{}")) == .Ok(4u32)
+    assert run.inputs.written.is_empty()
+    assert run.recording_text() == run.full_recording().text()
+    assert run.step_n(1u32) is .Ok(_)
+    assert run.inputs.written[0u64].count == 34u64
+    let expected = run.full_recording().text()
+    assert run.recording_text() == expected
+    run.inputs = run.inputs.clone_tape()
+    assert run.inputs.written.is_empty()
+    assert run.recording_text() == expected
+}

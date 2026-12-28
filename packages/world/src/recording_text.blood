@@ -112,13 +112,7 @@ priv fn SavedRecording.push_head(r: SavedRecording, mut out: JsonBuf) {
     out.push_raw(",\"inputs\":[")
 }
 
-priv fn SavedRecording.text_with(r: SavedRecording, integrity: str) -> str {
-    let out = JsonBuf.with_capacity(512u64 + r.inputs.len() * 128u64)
-    r.push_head(mut out)
-    for i in 0u64..r.inputs.len() {
-        if i > 0u64 { out.push_raw(",") }
-        push_command(mut out, r.inputs[i])
-    }
+priv fn SavedRecording.push_tail(r: SavedRecording, mut out: JsonBuf) {
     out.push_raw("],\"ticks\":")
     out.push_u32(r.ticks)
     out.push_raw(",\"digest\":")
@@ -128,9 +122,19 @@ priv fn SavedRecording.text_with(r: SavedRecording, integrity: str) -> str {
         out.push_str(r.seen)
     }
     out.push_raw(",\"integrity\":")
+}
+
+priv fn SavedRecording.text_with(r: SavedRecording, integrity: str) -> str {
+    let out = JsonBuf.with_capacity(512u64 + r.inputs.len() * 128u64)
+    r.push_head(mut out)
+    for i in 0u64..r.inputs.len() {
+        if i > 0u64 { out.push_raw(",") }
+        push_command(mut out, r.inputs[i])
+    }
+    r.push_tail(mut out)
     out.push_str(integrity)
     out.push_raw("}")
-    out.into_str()
+    out.bytes.into_str_lossy()
 }
 
 pub fn SavedRecording.text(r: SavedRecording) -> str { r.text_with(r.integrity) }
@@ -441,4 +445,89 @@ priv fn epoch_of(row: std.json.Cursor) -> Result<RecordingEpoch, str> fails { st
     }
     if met != 127u32 { return .Err("an epoch of a recording lacks a field") }
     .Ok(move e)
+}
+
+/// An optional serialization of the committed prefix. It never owns the
+/// commands or determines the replay state. Forks can rebuild it on demand.
+struct WrittenInputs {
+    head: str
+    body: JsonBuf
+    count: u64
+    hash: pe_codec.Blake3Hasher
+}
+
+fn Tape.unwrite_after(mut t: Tape, count: u64) {
+    if !t.written.is_empty() && count < t.written[0u64].count { t.written = [] }
+}
+
+fn Run.write_inputs<M, P>(mut r: Run<M, P>, tick: u32) {
+    let end = r.inputs.after(tick)
+    if end == 0u64 { return }
+    if r.inputs.written.is_empty() {
+        let out = JsonBuf.with_capacity(192u64)
+        r.recording_frame("", "").push_head(mut out)
+        let head = out.into_str()
+        let hash = pe_codec.Blake3Hasher.new()
+        hash.update_str(head)
+        r.inputs.written.push(WrittenInputs { head: move head, hash: move hash, count: 0u64, body: JsonBuf.with_capacity(512u64) })
+    }
+    r.inputs.written[0u64].append(r.inputs.commands.view_of(), end)
+}
+
+priv fn WrittenInputs.append(mut w: WrittenInputs, commands: [Command], end: u64) {
+    if end <= w.count { return }
+    let start = w.body.bytes.len()
+    for i in w.count..end {
+        if i != 0u64 { w.body.push_byte(44u8) }
+        push_command(mut w.body, commands[i])
+    }
+    w.hash.update(w.body.bytes.view_of()[start..])
+    w.count = end
+}
+
+/// The header may have changed at a live program revision. Reuse the
+/// command text in either case, but reuse its checksum only under the
+/// original header. Pending commands belong in the save too.
+fn SavedRecording.tape_text(r: SavedRecording, t: Tape) -> str {
+    let written = if t.written.is_empty() { 0u64 } else { t.written[0u64].count }
+    let bytes = if written == 0u64 { 0u64 } else { t.written[0u64].body.bytes.len() }
+    let out = JsonBuf.with_capacity(512u64 + bytes + (t.commands.len() - written) * 128u64)
+    r.push_head(mut out)
+    let hash = pe_codec.Blake3Hasher.new()
+    let hashed = 0u64
+    if written != 0u64 {
+        let cache = t.written[0u64]
+        let same = cache.head == out.into_str()
+        out.bytes.push_bytes(cache.body.bytes.view_of())
+        if same {
+            hash = cache.hash.clone()
+            hashed = out.bytes.len()
+        }
+    }
+    for i in written..t.commands.len() {
+        if i != 0u64 { out.push_byte(44u8) }
+        push_command(mut out, t.commands[i])
+    }
+    r.push_tail(mut out)
+    hash.update(out.bytes.view_of()[hashed..])
+    hash.update_str("\"\"}")
+    out.push_str(hash.finish_hex())
+    out.push_byte(125u8)
+    out.bytes.into_str_lossy()
+}
+
+/// Identifies this run up to its current tick regardless of future inputs.
+pub fn Run.played<M: GameplayModule, P: PluginSet>(r: Run<M, P>) -> str {
+    let end = r.inputs.after(r.state.tick)
+    let out = JsonBuf.with_capacity(192u64)
+    r.recording_frame("", "").push_head(mut out)
+    if !r.inputs.written.is_empty() {
+        let cache = r.inputs.written[0u64]
+        if cache.count == end && cache.head == out.into_str() { return cache.hash.finish_hex() }
+    }
+    for i in 0u64..end {
+        if i != 0u64 { out.push_byte(44u8) }
+        push_command(mut out, r.inputs.commands[i])
+    }
+    out.blake3_hex()
 }
