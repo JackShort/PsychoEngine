@@ -1,6 +1,7 @@
 //! Decisions made between a browser device event and the portable input and UI queues.
 //! The caller owns DOM handles, pointer capture, trusted user activation and the clock.
 mod actions;
+mod lifecycle;
 use super::{Modifiers, PlayerInput, interaction};
 use serde_json::{Value, json};
 
@@ -134,6 +135,7 @@ impl Surface {
     pub(super) fn request(&mut self, input: &mut PlayerInput, v: &Value) -> Value {
         match text(&v["kind"]) {
             "actions" => actions::request(v),
+            "lifecycle" => lifecycle::request(v),
             "tracked" => self.tracked.request(v),
             "arcade" => self.arcade.request(v),
             "key" => key_down(input, v),
