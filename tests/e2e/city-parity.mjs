@@ -5,11 +5,12 @@ import { createHash } from 'node:crypto'
 import { readdirSync, writeFileSync } from 'node:fs'
 import { initFixture, observe, openGPU, serve } from '../runtime/harness.mjs'
 
-const [root, tag, orders, clock, count, warm, replayMode] = process.argv.slice(2)
+const [root, tag, orders, clock, count, warm, replayMode, movement = 'static'] = process.argv.slice(2)
 const width = 960, height = 540, frames = Number(count), warmup = Number(warm)
 const apps = readdirSync(root).filter(name => name.startsWith('app-'))
 assert.equal(apps.length, 1)
 assert.ok(['tick', 'omitted', 'fixed'].includes(clock))
+assert.ok(['static', 'orbit'].includes(movement))
 assert.ok(['orders.psbc', 'orders.venom'].includes(orders))
 assert.ok(Number.isInteger(frames) && frames > 0 && Number.isInteger(warmup) && warmup > 0)
 
@@ -30,7 +31,7 @@ try {
     width, height, scale: 1, compact: false, fixedProducts: false,
     client: apps[0], content: apps[0], orders,
   })
-  const result = await page.evaluate(async ({ frames, warmup, clock }) => {
+  const result = await page.evaluate(async ({ frames, warmup, clock, movement }) => {
     for (const p of meta.pages.slice(1)) await load(p.id)
     const camera = world.scene.entities.find(e => e.components.Camera).components
     const lens = {
@@ -38,6 +39,11 @@ try {
       scale: 1, jitter: true, cut: false, clearGi: false, alpha: 1,
     }
     function draw() {
+      if (movement === 'orbit') {
+        const angle = g.tick() * Math.PI / 720
+        const [x, y, z] = camera.Transform.translation
+        lens.eye = [x * Math.cos(angle) + z * Math.sin(angle), y, z * Math.cos(angle) - x * Math.sin(angle)]
+      }
       if (clock !== 'omitted') lens.seconds = clock === 'fixed' ? 0 : g.tick() / 60
       if (!r.draw(g, JSON.stringify(lens))) throw Error('No picture at tick ' + g.tick())
     }
@@ -78,7 +84,7 @@ try {
     await frame()
     return { samples, gpu, growth, report, tick: g.tick(), memory: [opened, ready, after],
       actors: world.scene.entities.length }
-  }, { frames, warmup, clock })
+  }, { frames, warmup, clock, movement })
   const pixels = await page.locator('canvas').screenshot({ path: tag + '.png' })
   // Keep CPU-only replay out of the frame sample and the image. Test the
   // full retention window, including eviction and crossing tick 120.
@@ -119,7 +125,7 @@ try {
   assert.equal(result.tick, warmup + frames)
   const { samples, report } = result
   const summary = {
-    width, height, clock, warmup, frames, adapter: info.adapter,
+    width, height, clock, movement, warmup, frames, adapter: info.adapter,
     tick: result.tick, memory: result.memory, internal: report.internal,
     gpuMemoryEstimate: report.memoryEstimate, step: stats(samples, 0), draw: stats(samples, 1),
     frame: stats(samples, 2), interval: stats(samples.slice(1), 3), gpu: stats(result.gpu, 1),

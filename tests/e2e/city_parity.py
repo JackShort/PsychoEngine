@@ -17,7 +17,32 @@ from author import Client, await_build
 from output_switch import png
 
 
-def export(engine, home, base):
+def moving_roster(project):
+    """Replace the last thousand buildings with two opposing moving groups.
+
+    Motion, culling and rendering are live. No AI, collisions or weapon
+    effects are present, so these timings cover only those three costs.
+    """
+    path = project / "scenes/main.scene.json"
+    scene = json.loads(path.read_text())
+    for i in range(1000):
+        group = 1 if i < 500 else -1
+        x = ((i % 25) - 12) * .45
+        z = group * (1 + ((i % 500) // 25) * .42)
+        scene["entities"].append(dict(id=f"unit{i}", name="Unit", tags=[],
+            components=dict(
+                Transform=dict(translation=[x, .45, z], rotation=[0, 0, 0, 1], scale=[1, 1, 1]),
+                Visual=dict(kind="box", color="#c26930" if group > 0 else "#2569b4",
+                            size=[.23, .7, .27]),
+                Driver={},
+                Body=dict(kind="dynamic", shape=dict(type="sphere", radius=.11),
+                          mask=0, terrain=False, gravityScale=0,
+                          velocity=[group * .1, 0, group * -.5]))))
+    assert len(scene["entities"]) == 24265
+    path.write_text(json.dumps(scene, separators=(",", ":")))
+
+
+def export(engine, home, base, moving=False):
     """Register an already authored project in a new database on each side."""
     base.mkdir()
     client = Client(engine.resolve(), base / "state")
@@ -25,7 +50,9 @@ def export(engine, home, base):
     template, project = base / "blank", base / "city"
     client("project.create", path=str(template), id="city", template="blank", requestKey="city")
     shutil.copytree(template, project, ignore=shutil.ignore_patterns(".engine", "dist"))
-    add_city(project, roster=0, foreground=0)
+    add_city(project, roster=1000 if moving else 0, foreground=0)
+    if moving:
+        moving_roster(project)
     opened = client("session.open", project=str(project), requestKey="open")
     client.session = opened["session"]
     job = await_build(client, client("build.create", revision=opened["revision"],
@@ -45,7 +72,7 @@ def sha(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def check_projects(roots):
+def check_projects(roots, moving=False):
     projects = {}
     inputs = {}
     for label, root in roots.items():
@@ -59,7 +86,9 @@ def check_projects(roots):
     rust, venom = projects["rust"], projects["venom"]
     assert rust["game"] == venom["game"], "different game settings"
     for p in (rust, venom):
-        assert len(p["scene"]["entities"]) == 24265
+        entities = p["scene"]["entities"]
+        assert len(entities) == 24265
+        assert sum("Body" in e["components"] for e in entities) == (1000 if moving else 0)
     for a, b in zip(rust["scene"]["entities"], venom["scene"]["entities"]):
         assert a == b, (a, b)
     assert inputs["rust"]["mesh"] == inputs["venom"]["mesh"], "different foundation mesh"
@@ -102,7 +131,7 @@ def measure(roots, out, clock, args):
         orders = "orders.venom" if label == "venom" else "orders.psbc"
         subprocess.run(["node", Path(__file__).with_name("city-parity.mjs"),
                         roots[label], prefix, orders, clock, str(args.frames), str(args.warmup),
-                        "replay" if args.replay else "frames"],
+                        "replay" if args.replay else "frames", "orbit" if args.orbit else "static"],
                        cwd=ROOT, check=True, timeout=max(240, args.frames + args.warmup))
         row = json.loads(prefix.with_suffix(".json").read_text())
         work = workload(row)
@@ -136,6 +165,10 @@ def main():
     parser.add_argument("--clock", choices=["tick", "omitted", "fixed"], action="append")
     parser.add_argument("--warmup", type=int, default=60)
     parser.add_argument("--frames", type=int, default=96)
+    parser.add_argument("--moving", action="store_true",
+                        help="use 1,000 moving dynamic bodies within the same total entity count")
+    parser.add_argument("--orbit", action="store_true",
+                        help="orbit the camera by a quarter degree per tick")
     parser.add_argument("--replay", action="store_true",
                         help="also compare 3,106 ticks, cache growth and eight forward and backward seeks")
     parser.add_argument("--channel-tolerance", type=int, default=0,
@@ -149,10 +182,11 @@ def main():
     out.mkdir(parents=True, exist_ok=True)
     if any(out.iterdir()):
         parser.error("choose an empty output directory")
-    roots = dict(rust=args.rust_web or export(args.rust_engine, args.rust_home, out / "rust"),
-                 venom=args.venom_web or export(args.engine, ROOT, out / "venom"))
+    roots = dict(rust=args.rust_web or export(args.rust_engine, args.rust_home, out / "rust", args.moving),
+                 venom=args.venom_web or export(args.engine, ROOT, out / "venom", args.moving))
     roots = {label: path.resolve() for label, path in roots.items()}
-    report = dict(inputs=check_projects(roots), channelTolerance=args.channel_tolerance, runs={})
+    report = dict(artifacts=check_projects(roots, args.moving), channelTolerance=args.channel_tolerance,
+                  moving=args.moving, orbit=args.orbit, runs={})
     if args.replay:
         states = subprocess.run(["node", Path(__file__).with_name("city-actors.mjs"),
                                  roots["rust"], roots["venom"]],
