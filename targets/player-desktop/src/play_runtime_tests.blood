@@ -558,3 +558,44 @@ test "play_runtime: LiveSession world query, live params, O(N) look/visibility s
         std.test.assert_eq("restored tick-5 digest matches", session.digest(), digest_t5_before)
     }
 }
+
+test "play_runtime: typed HUD, legacy replacement and audio share committed values" {
+    let .Ok(phys) = world.Physics.new(world.PhysicsConfig.default()) else { assert false; return }
+    let a = world.Arcade.bare(move phys, world.Terrain.flat(0.0f32), -100.0f32, world.SdkStore.new("t"))
+    let text = "{\"play\":{\"tension\":0.25},\"tension\":0.75,\"camera\":{\"gains\":{\"music\":0.125}},\"gains\":{\"music\":0.625},\"ok\":true}"
+    assert a.publish_hud(text.clone(),32768u64) is .Ok(_)
+    let slot = DesktopViewValue {}
+    let first = heard_from_view(mut slot,a)
+    assert first.tension == 0.25f64 && first.gains[0u64] == 0.125f64 && !slot.ready
+    assert a.hud_value() is .Some(h) && h.get_view("ok") is .Some(.Bool { value }) && value
+    let out = std.json.object()
+    if a.hud_value() is .Some(hud) { inspect_hud(mut out,hud) }
+    let inspect = out.finish()
+    assert inspect.get_view("camera") is .None
+    assert inspect.get_view("ok") is .Some(.Bool { value }) && value
+    assert a.publish_hud(text.clone(),1u64) is .Err(_)
+    assert a.publish_hud("false",32768u64) is .Err(_)
+    assert a.publish_hud("{",32768u64) is .Err(_)
+    assert a.ui_json == text && a.hud_value() is .Some(_)
+    let checkpoint = a.clone_arcade()
+    assert checkpoint.ui_json == text && checkpoint.hud_value() is .None
+    assert heard_from_arcade(checkpoint).tension == 0.25f64
+
+    // Direct legacy writes, including two writes at the same tick, must not
+    // observe the last compiled object or reuse the first parsed value.
+    a.ui_json = "{\"tension\":0.375,\"gains\":{\"music\":0.625}}"
+    assert a.hud_value() is .None
+    let second = heard_from_view(mut slot,a)
+    assert second.tension == 0.375f64 && second.gains[0u64] == 0.625f64 && slot.ready
+    a.ui_json = "{\"tension\":0.875}"
+    assert heard_from_view(mut slot,a).tension == 0.875f64
+    assert heard_from_view(mut slot,a).tension == 0.875f64
+    a.ui_json = "{"
+    assert heard_from_view(mut slot,a).tension == 0.0f64 && slot.value.is_object()
+    assert a.publish_hud(text.clone(),32768u64) is .Ok(_)
+    assert heard_from_view(mut slot,a).tension == 0.25f64 && heard_from_arcade(a).gains[0u64] == 0.125f64
+    let _ = a.runtime.sound_rt.parameters.insert("gain.music",0.5f32)
+    let _ = a.runtime.sound_rt.parameters.insert("tension",0.75f32)
+    let last = heard_from_view(mut slot,a)
+    assert last.tension == 0.75f64 && last.gains[0u64] == 0.5f64
+}

@@ -49,6 +49,20 @@ fn sounds_of_game(p: world.Project) -> sound.SoundPlan {
 /// Extracts listener ear, music `tension` (`0..1`), and cutscene bus `gains` (`[music, ambient,
 /// effects, dialogue, ui, master]`, clamped `0..4`) directly from a live `world.Arcade`.
 pub fn heard_from_arcade(a: world.Arcade) -> sound.SoundScene {
+    if a.hud_value() is .Some(hud) { return heard_with_hud(a, hud) }
+    if a.ui_json.is_empty() || a.ui_json == "{}" { return heard_with_hud(a, .Null) }
+    let hud = std.json.Value.parse(a.ui_json) catch { _ => std.json.Value.Null }
+    heard_with_hud(a, hud)
+}
+
+priv fn hud_bus_gains(hud: std.json.Value) -> Option<view std.json.Value> {
+    if hud.get_view("camera") is .Some(cam) && cam.get_view("gains") is .Some(gains) {
+        return .Some(gains)
+    }
+    hud.get_view("gains")
+}
+
+priv fn heard_with_hud(a: world.Arcade, hud: std.json.Value) -> sound.SoundScene {
     let ear = listener_ear(a.camera, sound_origin(a))
     let scene = sound.SoundScene.new()
     scene.ear = .Some(ear)
@@ -61,19 +75,11 @@ pub fn heard_from_arcade(a: world.Arcade) -> sound.SoundScene {
             _ => .None
         }
     }
-    let ui_parsed: Option<std.json.Value> = if !a.ui_json.is_empty() && a.ui_json != "{}" {
-        match try std.json.Value.parse(a.ui_json) { .Ok(v) => .Some(move v), .Err(_) => .None }
-    } else { .None }
-
     if tension is .None {
-        if ui_parsed is .Some(uv) {
-            if uv.get_view("play") is .Some(pv) {
-                if pv.get_view("tension") is .Some(tv) { tension = tv.as_f64() }
-            }
-            if tension is .None {
-                if uv.get_view("tension") is .Some(tv) { tension = tv.as_f64() }
-            }
+        if hud.get_view("play") is .Some(pv) && pv.get_view("tension") is .Some(tv) {
+            tension = tv.as_f64()
         }
+        if tension is .None && hud.get_view("tension") is .Some(tv) { tension = tv.as_f64() }
     }
     if tension is .Some(t) && std.f64.is_finite(t) {
         scene.tension = std.f64.clamp(t, 0.0f64, 1.0f64)
@@ -82,22 +88,11 @@ pub fn heard_from_arcade(a: world.Arcade) -> sound.SoundScene {
     // 2. Cutscene bus gains (`[music, ambient, effects, dialogue, ui, master]`).
     let bus_names: [str; 6] = ["music", "ambient", "effects", "dialogue", "ui", "master"]
     let explicit_gain = false
-    if ui_parsed is .Some(uv) {
-        let gains_opt: Option<std.json.Value> = match uv.get_view("camera") {
-            .Some(cv) => match cv.get_view("gains") { .Some(gv) => .Some(gv.to_owned()), .None => .None }
-            .None => .None
-        }
-        if gains_opt is .None {
-            if uv.get_view("gains") is .Some(gv) { gains_opt = .Some(gv.to_owned()) }
-        }
-        if gains_opt is .Some(gv) {
-            for i in 0u64..6u64 {
-                if gv.get_view(bus_names[i]) is .Some(v) {
-                    if v.as_f64() is .Some(g) && std.f64.is_finite(g) {
-                        scene.gains[i] = std.f64.clamp(g, 0.0f64, 4.0f64)
-                        explicit_gain = true
-                    }
-                }
+    if hud_bus_gains(hud) is .Some(gv) {
+        for i in 0u64..6u64 {
+            if gv.get_view(bus_names[i]) is .Some(v) && v.as_f64() is .Some(g) && std.f64.is_finite(g) {
+                scene.gains[i] = std.f64.clamp(g, 0.0f64, 4.0f64)
+                explicit_gain = true
             }
         }
     }
@@ -1443,6 +1438,27 @@ priv fn persistence_json_kept(slot: str, tick: u64, place: Option<pe_stage.SaveP
     o.finish()
 }
 
+/// Read wire-only values once per change. A rollback or a replacement at the
+/// same tick can supply a new value, so compare the complete source.
+priv struct DesktopViewValue {
+    ready: bool = false
+    source: str = ""
+    value: std.json.Value = .Null
+}
+
+fn refresh_view_value(mut slot: DesktopViewValue, source: str) {
+    if slot.ready && source == slot.source { return }
+    slot.value = std.json.Value.parse(source) catch { _ => interface.j_empty_obj() }
+    slot.source = source.clone()
+    slot.ready = true
+}
+
+fn heard_from_view(mut slot: DesktopViewValue, a: world.Arcade) -> sound.SoundScene {
+    if a.hud_value() is .Some(hud) { return heard_with_hud(a, hud) }
+    refresh_view_value(mut slot,a.ui_json)
+    heard_with_hud(a, slot.value)
+}
+
 /// Complete live runtime session for playing a project from disk with:
 /// - Live `world.Run` backed by `world.VenomScriptModule` and ALL 14 runtime `pe_stock.DesktopPluginSet` plugins
 /// - Real compiled native `pe_script.GameLibrary` execution for typed `pe.Frame` games
@@ -1450,6 +1466,8 @@ priv fn persistence_json_kept(slot: str, tick: u64, place: Option<pe_stage.SaveP
 /// - `PlayerSettings` + `PlayerUi` (HUD, Pause Menu, Settings, TextEntry, Clipboard, Accessibility)
 /// - `GpuRecovery` (3-losses-within-60-seconds circuit breaker).
 pub struct PlaySession {
+    view_state: DesktopViewValue = DesktopViewValue {}
+    legacy_hud: DesktopViewValue = DesktopViewValue {}
     ticks: DesktopTicks = DesktopTicks {}
     description: str = ""
     changed_preferences: bool = false
@@ -1996,7 +2014,7 @@ fn PlaySession.hear_committed(
 ) needs { pe.ffi.sdl3.Sdl3Raw } {
     s.played_any = true
     let news = s.log.news(run.events.view_of())
-    let scene_audio = heard_from_arcade(run.state.play)
+    let scene_audio = heard_from_view(mut s.legacy_hud,run.state.play)
     scene_audio.listener_cut = run.state.play.listener_jumps(run.state.tick)
     if s.listener_lens() is .Some(viewpoint) && (s.view_camera is .Some(_) || (run.state.play.camera.arm is .Some(_) && !run.state.play.camera.cut)) {
         scene_audio.ear = .Some(listener_ear(viewpoint,sound_origin(run.state.play)))
@@ -3729,7 +3747,7 @@ needs {
             let game_owns = session.is_playing() && session.mode!="replay" && devices.is_bound(ev)
             if !game_owns && window.takes(ev, now) { continue }
             if session.ui.script_rt.active {
-                let model_now = build_ui_game_model(session,closing,window,mode_keeper,devices,hold)
+                let model_now = build_ui_game_model(mut session,closing,window,mode_keeper,devices,hold)
                 let k = page_scale(window.seen)
                 let is_mouse_ev = ev.kind == pe.ffi.sdl3.EV_MOUSE_MOTION || ev.kind == pe.ffi.sdl3.EV_MOUSE_DOWN || ev.kind == pe.ffi.sdl3.EV_MOUSE_UP
                 let drag_routed = false
@@ -3823,7 +3841,7 @@ needs {
             let act_ev = std.json.object()
             act_ev.push("type", interface.j_str("activate"))
             act_ev.push("node", interface.j_str(pid))
-            let model_now = build_ui_game_model(session,closing,window,mode_keeper,devices,hold)
+            let model_now = build_ui_game_model(mut session,closing,window,mode_keeper,devices,hold)
             let cmds = session.route_ui(act_ev.finish(), model_now)
             for ci in 0u64..cmds.len() {
                 dispatch_desktop_command(cmds[ci], mut session, mut closing, mut window, mut devices, mut speaker, mut hold, mut shown.pools, now)
@@ -3897,7 +3915,7 @@ needs {
             }
             if session.ui.script_rt.active {
                 for key in news.keys {
-                    let model = build_ui_game_model(session,closing,window,mode_keeper,devices,hold)
+                    let model = build_ui_game_model(mut session,closing,window,mode_keeper,devices,hold)
                     let event = interface.j_obj_kv([("type",interface.j_str("gamepad")),("key",interface.j_str(key)),("source",interface.j_str("device"))])
                     let cmds = session.route_ui(event,model)
                     for cmd in cmds {
@@ -4044,7 +4062,7 @@ needs {
         // 11. Evaluate `interface.pui` `view(u)` (in logical points), apply view commands, notify `closing.seen()`, and sync macOS NSAccessibility!
         if session.ui.script_rt.active {
             let closing_asked = closing.requested()
-            let ui_model = build_ui_game_model(session,closing,window,mode_keeper,devices,hold)
+            let ui_model = build_ui_game_model(mut session,closing,window,mode_keeper,devices,hold)
             let log_w = if window.seen.logical_w > 0u32 { window.seen.logical_w } else { window.seen.pixel_w }
             let log_h = if window.seen.logical_h > 0u32 { window.seen.logical_h } else { window.seen.pixel_h }
             match session.ui.update_scripted(move ui_model, session.settings, log_w, log_h, window.seen.scale, elapsed_ms) {

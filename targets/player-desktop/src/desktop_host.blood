@@ -50,7 +50,7 @@ pub fn PlatformOp.is_stored(op: PlatformOp) -> bool {
 
 /// Builds the `u.game` model object passed to `view(u)` and `handle(e, s, u)` in `interface.pui`.
 pub fn build_ui_game_model(
-    session: PlaySession,
+    mut session: PlaySession,
     closing: Closing,
     window: GameWindow,
     mode_keeper: WindowModeKeeper,
@@ -68,18 +68,19 @@ pub fn build_ui_game_model(
     g.push("controller",std.json.Value.parse(devices.input.hub.controller_json()) catch { _=>std.json.Value.Null })
     g.push("progress",std.json.Value.parse(session.progress.progress.book.status.text()) catch { _=>std.json.Value.Null })
 
-    // Expose live script state JSON (`u.game.state`, e.g. bell-yard `u.game.state.rung`)
-    let script_state = match session.run {
-        .Some(r) => std.json.Value.parse(r.module.snapshot_state_json()) catch { _ => interface.j_empty_obj() }
-        .None => interface.j_empty_obj()
+    if session.run is .Some(r) {
+        refresh_view_value(mut session.view_state,r.module.state_json)
+        g.push("state",session.view_state.value)
+        if r.state.play.hud_value() is .Some(hud) {
+            g.push("hud",hud)
+        } else {
+            refresh_view_value(mut session.legacy_hud,r.state.play.ui_json)
+            g.push("hud",session.legacy_hud.value)
+        }
+    } else {
+        g.push("state",interface.j_empty_obj())
+        g.push("hud",interface.j_empty_obj())
     }
-    g.push("state", script_state)
-
-    let hud_val = match session.run {
-        .Some(r) => std.json.Value.parse(r.state.play.ui_json) catch { _ => interface.j_empty_obj() }
-        .None => interface.j_empty_obj()
-    }
-    g.push("hud", hud_val)
     if session.run is .Some(r) {
         g.push("outcome",std.json.Value.parse(r.state.outcome_json()) catch { _ => std.json.Value.Null })
         g.push("camera",std.json.Value.parse(r.state.play.camera_json()) catch { _ => std.json.Value.Null })
@@ -806,6 +807,16 @@ pub struct DesktopGraphicsExtra {
     pub gpu_rows: Vec<f32> = Vec.new<f32>()
 }
 
+priv fn inspect_hud(mut out: std.json.ObjectBuilder, hud: std.json.Value) {
+    if hud is .Object { keys, values } {
+        let n = std.num.min(keys.len(), values.len())
+        for i in 0u64..n {
+            let key = keys[i]
+            if key != "level" && key != "camera" && key != "controls" { out.push(key, values[i]) }
+        }
+    }
+}
+
 /// Builds the full `inspect()` JSON document matching `origin/main:crates/desktop/src/platform.rs::inspect`,
 /// `desktop_player.py`, `desktop_lifecycle.py`, `desktop_split.py`, `first_use.py`, `texture_pool.py`,
 /// `ray_queries.py`, and `geometry_pool.py`.
@@ -904,16 +915,12 @@ pub fn build_inspect_json(
     let play_obj = std.json.object()
     play_obj.push("level", lvl_obj.finish())
     if session.run is .Some(r) {
-        let ui_raw = r.state.play.ui_json.trim()
-        if !ui_raw.is_empty() && ui_raw != "{}" {
-            if (try std.json.Value.parse(ui_raw)) is .Ok(.Object { keys, values }) {
-                let n = if keys.len() < values.len() { keys.len() } else { values.len() }
-                for i in 0u64..n {
-                    let k = keys[i]
-                    if k == "level" || k == "camera" || k == "controls" { continue }
-                    play_obj.push(k.clone(), values[i].clone())
-                }
-            }
+        if r.state.play.hud_value() is .Some(hud) {
+            inspect_hud(mut play_obj,hud)
+        } else if session.legacy_hud.ready && session.legacy_hud.source == r.state.play.ui_json {
+            inspect_hud(mut play_obj,session.legacy_hud.value)
+        } else if (try std.json.Value.parse(r.state.play.ui_json)) is .Ok(hud) {
+            inspect_hud(mut play_obj,hud)
         }
         let cam_v = std.json.Value.parse(r.state.play.camera_json()) catch { _ => std.json.Value.Null }
         let ctrl_v = std.json.Value.parse(r.state.play.controls_json()) catch { _ => interface.j_empty_obj() }
@@ -1275,7 +1282,7 @@ pub fn step_desktop_script(
         script.frames = 0u64
         script.streamed = 0u64
 
-        let game_model = build_ui_game_model(session,closing,window,mode_keeper,devices,hold)
+        let game_model = build_ui_game_model(mut session,closing,window,mode_keeper,devices,hold)
 
         // Script input uses the same logical coordinates, modifier bits,
         // and command dispatch as a physical keyboard, mouse or touch.
