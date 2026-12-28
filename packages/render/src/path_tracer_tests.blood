@@ -1547,3 +1547,27 @@ test "a trace reads clustered scenery from the absolute prototype range" {
     assert packed[0u64] == [12u32, 6u32, 0u32]
     assert packed[1u64] == [12u32, 6u32, 185769u32]
 }
+
+test "baked triangle metadata preserves lightmap edges, layers and UV precision" {
+    for layers in [2u32, 4u32] {
+        for edge in [1u32, 19u32, art.LIGHT_MAX_EDGE] {
+            let .Ok(bits) = gpu_baked_dimensions([edge, art.LIGHT_MAX_EDGE], layers) else { assert false; return }
+            assert (bits & 65535u32) == edge
+            assert ((bits >> 16u32) & 32767u32) == art.LIGHT_MAX_EDGE
+            assert ((bits >> 31u32) == 1u32) == (layers == 4u32)
+            let tri = BakedTriangle {
+                texel_offset: 0x3fff_ffffu32, dimensions: bits
+                uv0: [0.000017f32, 0.8f32], uv1: [1.1f32, 1.2f32], uv2: [999.002f32, 3.333333f32]
+            }
+            let raw = std.pod.to_bytes<BakedTriangle>(tri)
+            assert raw.len() == 32u64
+            let words = gpu_pt_bytes_to_f32(raw.view_of())
+            assert std.f32.to_bits(words[0u64]) == tri.texel_offset
+            assert std.f32.to_bits(words[1u64]) == bits
+            assert words[2u64] == tri.uv0[0u64] && words[6u64] == tri.uv2[0u64] && words[7u64] == tri.uv2[1u64]
+        }
+    }
+    assert gpu_baked_dimensions([1u32, 0u32], 2u32) is .Err(_)
+    assert gpu_baked_dimensions([1u32, art.LIGHT_MAX_EDGE + 1u32], 4u32) is .Err(_)
+    assert gpu_baked_dimensions([1u32, 1u32], 3u32) is .Err(_)
+}

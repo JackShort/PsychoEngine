@@ -1815,10 +1815,9 @@ pub fn GpuBakedUvSidecar.lookup(
 pub const WGSL_PATH_BAKED_VIEW: str = r#"
 // ---- Real GPU Baked-Light View (PELIGHT1 + PBUV1) ----
 @group(2) @binding(0) var<storage,read> pb_tri_uv:array<vec4u>;
-@group(2) @binding(1) var<storage,read> pb_parts:array<vec4u>;
-@group(2) @binding(2) var<storage,read> pb_texels:array<u32>;
-@group(2) @binding(3) var<storage,read> pb_probes:array<Probe>;
-@group(2) @binding(4) var<storage,read> pb_cubes:array<u32>;
+@group(2) @binding(1) var<storage,read> pb_texels:array<u32>;
+@group(2) @binding(2) var<storage,read> pb_probes:array<Probe>;
+@group(2) @binding(3) var<storage,read> pb_cubes:array<u32>;
 fn pb_rgb9e5(w:u32)->vec3f{
     let e=exp2(f32(w>>27u)-24.);
     return vec3f(f32(w&511u),f32((w>>9u)&511u),f32((w>>18u)&511u))*e;
@@ -1835,10 +1834,9 @@ fn pb_eval_texel(off:u32,area:u32,layers:u32,idx:u32,n:vec3f)->vec3f{
     let lean=sqrt(u1*u1+u2*u2+u3*u3);
     return max(vec3f(0.),most*(1.-lean+u1*n.x+u2*n.y+u3*n.z));
 }
-fn pb_sample_part(part_i:u32,uv:vec2f,n:vec3f)->vec3f{
-    let info=pb_parts[part_i];
-    let off=info.x;let w=info.y;let h=info.z;let layers=info.w;
-    if w==0u||h==0u||(layers!=2u&&layers!=4u){return vec3f(0.);}
+fn pb_sample_part(info:vec2u,uv:vec2f,n:vec3f)->vec3f{
+    let off=info.x;let w=info.y&65535u;let h=(info.y>>16u)&32767u;
+    let layers=select(2u,4u,(info.y&0x80000000u)!=0u);
     let area=w*h;
     let px=clamp(uv.x-.5,0.,f32(w-1u));
     let py=clamp(uv.y-.5,0.,f32(h-1u));
@@ -2014,8 +2012,8 @@ fn pb_shade_baked_hit(tri:PathTriangle,hit:PathHit,d:vec3f,width:f32,cone_y:f32,
         let lm_uv=vec2f(bitcast<f32>(uv_a.z),bitcast<f32>(uv_a.w))*w0
             +vec2f(bitcast<f32>(uv_b.x),bitcast<f32>(uv_b.y))*hit.bary.x
             +vec2f(bitcast<f32>(uv_b.z),bitcast<f32>(uv_b.w))*hit.bary.y;
-        ind_diff=pb_sample_part(uv_a.x,lm_uv,s.n);
-        ind_spec_fb=pb_sample_part(uv_a.x,lm_uv,gather_n);
+        ind_diff=pb_sample_part(uv_a.xy,lm_uv,s.n);
+        ind_spec_fb=pb_sample_part(uv_a.xy,lm_uv,gather_n);
     }else{
         let air=pb_sample_air(s.p,s.n,gather_n);
         ind_diff=mix(pt_sky(s.n,false),air.n,air.weight);
@@ -2113,8 +2111,8 @@ fn pb_trace_ray(eye:vec3f,dir:vec3f,near:f32,q_sun:vec2f,aa_k:u32,spin:f32)->vec
             let lm_uv=vec2f(bitcast<f32>(uv_a.z),bitcast<f32>(uv_a.w))*w0
                 +vec2f(bitcast<f32>(uv_b.x),bitcast<f32>(uv_b.y))*hit.bary.x
                 +vec2f(bitcast<f32>(uv_b.z),bitcast<f32>(uv_b.w))*hit.bary.y;
-            ind_diff=pb_sample_part(uv_a.x,lm_uv,s.n);
-            ind_spec_fb=pb_sample_part(uv_a.x,lm_uv,gather_n);
+            ind_diff=pb_sample_part(uv_a.xy,lm_uv,s.n);
+            ind_spec_fb=pb_sample_part(uv_a.xy,lm_uv,gather_n);
         }else{
             let air=pb_sample_air(s.p,s.n,gather_n);
             ind_diff=mix(pt_sky(s.n,false),air.n,air.weight);
@@ -2297,11 +2295,38 @@ pub fn GpuPathBakedKernels.as_trace_kernels(bk: GpuPathBakedKernels) -> GpuPathT
 /// Uploaded `@group(2)` GPU storage buffers holding `PELIGHT1` + `PBUV1` + air probes + reflection cubemaps.
 pub struct GpuBakedBuffers {
     pub tri_uv_buf: pe_gpu_abi.Buffer
-    pub parts_buf: pe_gpu_abi.Buffer
     pub texels_buf: pe_gpu_abi.Buffer
     pub probes_buf: pe_gpu_abi.Buffer
     pub cubes_buf: pe_gpu_abi.Buffer
     pub matched_tris: u64
+}
+
+@pod
+@repr(C, nopad)
+struct BakedTriangle {
+    texel_offset: u32
+    dimensions: u32
+    uv0: [f32; 2]
+    uv1: [f32; 2]
+    uv2: [f32; 2]
+}
+
+/// PELIGHT1 stores two or four layers and edges up to 16384. Keep both
+/// dimensions and the layer flag in the triangle's spare word. The old
+/// part index becomes a direct texel offset. No extra buffer fetch is
+/// needed, and the full shader fits Metal's ten storage-buffer bindings.
+fn gpu_baked_dimensions(size: [u32; 2], layers: u32) -> Result<u32, str> {
+    if size[0u64] == 0u32 || size[0u64] > art.LIGHT_MAX_EDGE ||
+       size[1u64] == 0u32 || size[1u64] > art.LIGHT_MAX_EDGE ||
+       (layers != 2u32 && layers != 4u32) {
+        return .Err("invalid baked lightmap dimensions or layer count")
+    }
+    let flag = if layers == 4u32 { 0x8000_0000u32 } else { 0u32 }
+    .Ok(flag | (size[1u64] << 16u32) | size[0u64])
+}
+
+priv fn gpu_baked_point(raw: [u8], at: u64) -> pe_math.Vec3 {
+    pe_math.Vec3.new(gpu_pb_read_f32_le(raw, at), gpu_pb_read_f32_le(raw, at + 4u64), gpu_pb_read_f32_le(raw, at + 8u64))
 }
 
 /// Uploads `PELIGHT1` lightmaps, `PBUV1` triangle UV mappings, 16-word `Probe` air grid, and
@@ -2314,34 +2339,42 @@ pub fn gpu_pt_upload_baked_buffers(
     uv_sidecar_bytes: Option<Vec<u8>>,
     reflection_probes: [world.ReflectionProbe],
 ) -> Result<GpuBakedBuffers, str> {
-    let corners = gpu_pt_bytes_to_f32(points_raw)
+    let parts = Vec.with_capacity<[u32; 2]>(kept.blocks.len())
+    let offset = 0u64
+    for pi in 0u64..kept.blocks.len() {
+        let size = kept.blocks[pi].size
+        let dims = gpu_baked_dimensions(size, kept.layers)?
+        parts.push([offset.to_u32(), dims])
+        offset += size[0u64].to_u64() * size[1u64].to_u64() * kept.layers.to_u64()
+        if offset > kept.texels.len() || offset > (1u64 << 30u64) { return .Err("invalid baked lightmap texel range") }
+    }
     let sc_opt: Option<GpuBakedUvSidecar> = match uv_sidecar_bytes {
         .Some(ub) => match gpu_pt_decode_pbuv1(ub.view_of()) { .Ok(sc) => .Some(move sc), .Err(_) => .None }
         .None => .None
     }
 
-    // 1. `pb_tri_uv`: 2 vec4u per captured triangle (`[part_idx, 0, u0, v0]`, `[u1, v1, u2, v2]`)
+    // Two vec4u per triangle. UV components retain their original f32 bits.
+    // An offset of 0xffffffff selects probe lighting for an unmatched face.
     let n_tris = std.num.max(total_tris.to_u64(), 1u64)
-    let tri_uv_words = Vec.filled<u32>(n_tris * 8u64, 0u32)
+    let missing = BakedTriangle {
+        texel_offset: 0xffff_ffffu32, dimensions: 0u32
+        uv0: [0.0f32; 2], uv1: [0.0f32; 2], uv2: [0.0f32; 2]
+    }
+    let tri_uv_words = Vec.filled<BakedTriangle>(n_tris, missing)
     let matched: u64 = 0u64
     for ti in 0u64..total_tris.to_u64() {
-        let base = ti * 8u64
-        tri_uv_words[base] = 0xffff_ffffu32
         if sc_opt is .Some(sc) {
-            let co = ti * PT_POINT_WORDS
-            if co + 9u64 <= corners.len() {
-                let p0 = pe_math.Vec3.new(corners[co], corners[co + 1u64], corners[co + 2u64])
-                let p1 = pe_math.Vec3.new(corners[co + 3u64], corners[co + 4u64], corners[co + 5u64])
-                let p2 = pe_math.Vec3.new(corners[co + 6u64], corners[co + 7u64], corners[co + 8u64])
+            let co = ti * PT_POINT_WORDS * 4u64
+            if co + 36u64 <= points_raw.len() {
+                let p0 = gpu_baked_point(points_raw, co)
+                let p1 = gpu_baked_point(points_raw, co + 12u64)
+                let p2 = gpu_baked_point(points_raw, co + 24u64)
                 if sc.lookup(p0, p1, p2) is .Some((pidx, uv0, uv1, uv2)) {
-                    if pidx.to_u64() < kept.blocks.len() {
-                        tri_uv_words[base] = pidx
-                        tri_uv_words[base + 2u64] = std.f32.to_bits(uv0[0u64])
-                        tri_uv_words[base + 3u64] = std.f32.to_bits(uv0[1u64])
-                        tri_uv_words[base + 4u64] = std.f32.to_bits(uv1[0u64])
-                        tri_uv_words[base + 5u64] = std.f32.to_bits(uv1[1u64])
-                        tri_uv_words[base + 6u64] = std.f32.to_bits(uv2[0u64])
-                        tri_uv_words[base + 7u64] = std.f32.to_bits(uv2[1u64])
+                    if pidx.to_u64() < parts.len() {
+                        let part = parts[pidx.to_u64()]
+                        tri_uv_words[ti] = BakedTriangle {
+                            texel_offset: part[0u64], dimensions: part[1u64], uv0, uv1, uv2
+                        }
                         matched += 1u64
                     }
                 }
@@ -2349,28 +2382,7 @@ pub fn gpu_pt_upload_baked_buffers(
         }
     }
 
-    // 2. `pb_parts`: 1 vec4u per part `[word_offset, width, height, layers]`
-    let n_parts = std.num.max(kept.blocks.len(), 1u64)
-    let parts_words = Vec.filled<u32>(n_parts * 4u64, 0u32)
-    let cur_off: u32 = 0u32
-    for pi in 0u64..kept.blocks.len() {
-        let blk = kept.blocks[pi]
-        let b = pi * 4u64
-        parts_words[b] = cur_off
-        parts_words[b + 1u64] = blk.size[0u64]
-        parts_words[b + 2u64] = blk.size[1u64]
-        parts_words[b + 3u64] = kept.layers
-        cur_off += blk.size[0u64] * blk.size[1u64] * kept.layers
-    }
-
-    // 3. `pb_texels`: `kept.texels` verbatim (non-empty)
-    let texels_words = if kept.texels.is_empty() {
-        Vec.filled<u32>(4u64, 0u32)
-    } else {
-        kept.texels.clone()
-    }
-
-    // 4. `pb_probes`: 16-word `Probe` header + `kept.probes` verbatim (exact `baked.wgsl::baked_probes` layout!)
+    // `pb_probes`: 16-word `Probe` header + `kept.probes` verbatim (exact `baked.wgsl::baked_probes` layout!)
     let probes_words = Vec.filled<u32>(16u64 + kept.probes.len(), 0u32)
     if kept.air is .Some(air) {
         let pcnt = air.dims[0u64] * air.dims[1u64] * air.dims[2u64]
@@ -2389,7 +2401,7 @@ pub fn gpu_pt_upload_baked_buffers(
         }
     }
 
-    // 5. `pb_cubes`: 4-word header `[vols, side, levels, each]` + `vols * 12` volume descriptors + `kept.cubes`
+    // `pb_cubes`: 4-word header `[vols, side, levels, each]` + `vols * 12` volume descriptors + `kept.cubes`
     let cubes_words = Vec.new<u32>()
     if kept.mirror is .Some(mir) && mir.side > 0u32 && mir.levels > 0u32 && !mir.captures.is_empty() {
         let vols = std.num.min(mir.captures.len(), reflection_probes.len())
@@ -2423,13 +2435,16 @@ pub fn gpu_pt_upload_baked_buffers(
         for _ in 0u64..4u64 { cubes_words.push(0u32) }
     }
 
-    let tri_uv_buf = pt_fill_buf(mut k, .Rest, "pb tri uv", gpu.BUF_STORAGE, gpu_pt_u32_to_bytes(tri_uv_words.view_of()).view_of())?
-    let parts_buf = pt_fill_buf(mut k, .Rest, "pb parts", gpu.BUF_STORAGE, gpu_pt_u32_to_bytes(parts_words.view_of()).view_of())?
-    let texels_buf = pt_fill_buf(mut k, .Rest, "pb texels", gpu.BUF_STORAGE, gpu_pt_u32_to_bytes(texels_words.view_of()).view_of())?
+    let tri_uv_buf = pt_fill_buf(mut k, .Rest, "pb tri uv", gpu.BUF_STORAGE, std.pod.vec_as_bytes<BakedTriangle>(tri_uv_words))?
+    let texels_buf = if kept.texels.is_empty() {
+        pt_fill_buf(mut k, .Rest, "pb texels", gpu.BUF_STORAGE, [0u8; 16])?
+    } else {
+        pt_fill_buf(mut k, .Rest, "pb texels", gpu.BUF_STORAGE, gpu_pt_u32_to_bytes(kept.texels.view_of()).view_of())?
+    }
     let probes_buf = pt_fill_buf(mut k, .Rest, "pb probes", gpu.BUF_STORAGE, gpu_pt_u32_to_bytes(probes_words.view_of()).view_of())?
     let cubes_buf = pt_fill_buf(mut k, .Rest, "pb cubes", gpu.BUF_STORAGE, gpu_pt_u32_to_bytes(cubes_words.view_of()).view_of())?
 
-    .Ok(GpuBakedBuffers { tri_uv_buf, parts_buf, texels_buf, probes_buf, cubes_buf, matched_tris: matched })
+    .Ok(GpuBakedBuffers { tri_uv_buf, texels_buf, probes_buf, cubes_buf, matched_tris: matched })
 }
 
 /// Real GPU session for rendering holding baked lights (`path_baked_view` -> `path_show` -> `Painter.finish`).
@@ -2480,8 +2495,8 @@ pub fn GpuPathBakedSession.create(
         err => return .Err("pb g1: ${err}")
     }
     let g2 = k.dev.create_bind_group(kernels.baked_view.id, pe_gpu_abi.BG_LAYOUT_COMPUTE_AUTO, 2u32, [
-        whole(0u32, baked.tri_uv_buf), whole(1u32, baked.parts_buf), whole(2u32, baked.texels_buf),
-        whole(3u32, baked.probes_buf), whole(4u32, baked.cubes_buf),
+        whole(0u32, baked.tri_uv_buf), whole(1u32, baked.texels_buf),
+        whole(2u32, baked.probes_buf), whole(3u32, baked.cubes_buf),
     ]) catch {
         err => return .Err("pb g2: ${err}")
     }
