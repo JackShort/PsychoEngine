@@ -160,126 +160,127 @@ pub fn rem_euclid_i32(a: i32, b: i32) -> i32 {
     if r < 0i32 { r + b } else { r }
 }
 
-/// Deterministic heapsort for `Vec<f32>` in ascending `f32_total_cmp` order.
+/// Deterministic total-order sort for `Vec<f32>` in ascending `f32_total_cmp` order.
 pub fn sort_f32_total(mut xs: Vec<f32>) {
+    if xs.len() <= 1u64 { return }
+    xs.sort_unstable_by(|a: f32, b: f32| -> Ordering { f32_total_cmp(a, b) })
+}
+
+/// Deterministic O(N) average (O(N log N) worst-case) `k`-th smallest selection
+/// under strict IEEE-754 `f32_total_key` total order (100% bit-exact with sorting).
+pub fn select_nth_f32_total(mut xs: Vec<f32>, k: u64) -> f32 {
     let n = xs.len()
-    if n <= 1u64 { return }
-    let i: u64 = n / 2u64
-    while i > 0u64 {
-        i -= 1u64
-        sift_down_f32(mut xs, i, n)
-    }
-    let end: u64 = n
-    while end > 1u64 {
-        end -= 1u64
-        let tmp = xs[0u64]
-        xs[0u64] = xs[end]
-        xs[end] = tmp
-        sift_down_f32(mut xs, 0u64, end)
-    }
+    if n == 0u64 { return 0.0f32 }
+    let target = if k >= n { n - 1u64 } else { k }
+    select_range_f32_total(mut xs, 0u64, n, target)
 }
 
-priv fn sift_down_f32(mut xs: Vec<f32>, start: u64, end: u64) {
-    let root = start
-    while true {
-        let child = root * 2u64 + 1u64
-        if child >= end { break }
-        let swap = root
-        if f32_total_key(xs[swap]) < f32_total_key(xs[child]) {
-            swap = child
-        }
-        if child + 1u64 < end && f32_total_key(xs[swap]) < f32_total_key(xs[child + 1u64]) {
-            swap = child + 1u64
-        }
-        if swap == root { break }
-        let tmp = xs[root]
-        xs[root] = xs[swap]
-        xs[swap] = tmp
-        root = swap
-    }
+/// Deterministic O(N) selection of two order statistics `k_lo <= k_hi` under
+/// strict `f32_total_key` total order (100% bit-exact with sorting).
+pub fn select_two_f32_total(mut xs: Vec<f32>, k_lo: u64, k_hi: u64) -> (f32, f32) {
+    let n = xs.len()
+    if n == 0u64 { return (0.0f32, 0.0f32) }
+    let hi = if k_hi >= n { n - 1u64 } else { k_hi }
+    let lo = if k_lo > hi { hi } else { k_lo }
+    let v_hi = select_range_f32_total(mut xs, 0u64, n, hi)
+    if lo == hi { return (v_hi, v_hi) }
+    let v_lo = select_range_f32_total(mut xs, 0u64, hi, lo)
+    (v_lo, v_hi)
 }
 
-/// Deterministic heapsort for `Vec<u64>` indices using an arbitrary comparator key `f32` descending,
-/// tie-breaking by `u64` descending (for MFD watershed routing).
+priv fn select_range_f32_total(mut xs: Vec<f32>, lo_in: u64, hi_in: u64, k: u64) -> f32 {
+    let lo = lo_in
+    let hi = hi_in
+    let budget: u32 = 64u32
+    while hi - lo > 16u64 {
+        if budget == 0u32 {
+            // Worst-case fallback: sort remaining subrange directly
+            let sub_len = hi - lo
+            let tmp = Vec.with_capacity<f32>(sub_len)
+            for i in lo..hi { tmp.push(xs[i]) }
+            sort_f32_total(mut tmp)
+            for i in 0u64..sub_len { xs[lo + i] = tmp[i] }
+            return xs[k]
+        }
+        budget -= 1u32
+        let mid = lo + ((hi - lo) >> 1u64)
+        let last = hi - 1u64
+        // Median-of-three pivot selection
+        let a = f32_total_key(xs[lo])
+        let b = f32_total_key(xs[mid])
+        let c = f32_total_key(xs[last])
+        let pivot_idx = if (a <= b && b <= c) || (c <= b && b <= a) {
+            mid
+        } else if (b <= a && a <= c) || (c <= a && a <= b) {
+            lo
+        } else {
+            last
+        }
+        let pivot_val = xs[pivot_idx]
+        let pivot_key = f32_total_key(pivot_val)
+        // Dutch National Flag 3-way partition `[lo..lt) < pivot`, `[lt..gt] == pivot`, `(gt..hi) > pivot`
+        let lt = lo
+        let i = lo
+        let gt = last
+        while i <= gt {
+            let ki = f32_total_key(xs[i])
+            if ki < pivot_key {
+                let t = xs[lt]; xs[lt] = xs[i]; xs[i] = t
+                lt += 1u64
+                i += 1u64
+            } else if ki > pivot_key {
+                let t = xs[i]; xs[i] = xs[gt]; xs[gt] = t
+                if gt == 0u64 { break }
+                gt -= 1u64
+            } else {
+                i += 1u64
+            }
+        }
+        if k < lt {
+            hi = lt
+        } else if k > gt {
+            lo = gt + 1u64
+        } else {
+            return pivot_val
+        }
+    }
+    // Small-subrange insertion sort
+    let i = lo + 1u64
+    while i < hi {
+        let v = xs[i]
+        let kv = f32_total_key(v)
+        let j = i
+        while j > lo && f32_total_key(xs[j - 1u64]) > kv {
+            xs[j] = xs[j - 1u64]
+            j -= 1u64
+        }
+        xs[j] = v
+        i += 1u64
+    }
+    xs[k]
+}
+
+/// Deterministic sort for `Vec<u64>` indices using `f32` height descending,
+/// tie-breaking by `u64` index descending (strict total order for MFD watershed routing).
 pub fn sort_indices_by_height_desc(mut order: Vec<u64>, heights: [f32]) {
-    let n = order.len()
-    if n <= 1u64 { return }
-    let i: u64 = n / 2u64
-    while i > 0u64 {
-        i -= 1u64
-        sift_down_h_desc(mut order, heights, i, n)
-    }
-    let end: u64 = n
-    while end > 1u64 {
-        end -= 1u64
-        let tmp = order[0u64]
-        order[0u64] = order[end]
-        order[end] = tmp
-        sift_down_h_desc(mut order, heights, 0u64, end)
-    }
-}
-
-// Max-heap order for sorting DESCENDING means the smallest (lowest height, lowest idx) bubbles to top
-// so after extraction into `end`, descending order remains at [0..n).
-priv fn h_desc_comes_after(a: u64, b: u64, heights: [f32]) -> bool {
-    let ka = f32_total_key(heights[a])
-    let kb = f32_total_key(heights[b])
-    if ka != kb { ka < kb } else { a < b }
-}
-
-priv fn sift_down_h_desc(mut order: Vec<u64>, heights: [f32], start: u64, end: u64) {
-    let root = start
-    while true {
-        let child = root * 2u64 + 1u64
-        if child >= end { break }
-        let swap = root
-        if h_desc_comes_after(order[child], order[swap], heights) {
-            swap = child
+    if order.len() <= 1u64 { return }
+    order.sort_unstable_by(|a: u64, b: u64| -> Ordering {
+        let ka = f32_total_key(heights[a])
+        let kb = f32_total_key(heights[b])
+        if ka != kb {
+            if ka > kb { .Less } else { .Greater }
+        } else if a != b {
+            if a > b { .Less } else { .Greater }
+        } else {
+            .Equal
         }
-        if child + 1u64 < end && h_desc_comes_after(order[child + 1u64], order[swap], heights) {
-            swap = child + 1u64
-        }
-        if swap == root { break }
-        let tmp = order[root]
-        order[root] = order[swap]
-        order[swap] = tmp
-        root = swap
-    }
+    })
 }
 
-/// Deterministic heapsort for `Vec<u64>` ascending.
+/// Deterministic sort for `Vec<u64>` ascending.
 pub fn sort_u64_asc(mut xs: Vec<u64>) {
-    let n = xs.len()
-    if n <= 1u64 { return }
-    let i: u64 = n / 2u64
-    while i > 0u64 {
-        i -= 1u64
-        sift_down_u64(mut xs, i, n)
-    }
-    let end: u64 = n
-    while end > 1u64 {
-        end -= 1u64
-        let tmp = xs[0u64]
-        xs[0u64] = xs[end]
-        xs[end] = tmp
-        sift_down_u64(mut xs, 0u64, end)
-    }
-}
-
-priv fn sift_down_u64(mut xs: Vec<u64>, start: u64, end: u64) {
-    let root = start
-    while true {
-        let child = root * 2u64 + 1u64
-        if child >= end { break }
-        let swap = root
-        if xs[swap] < xs[child] { swap = child }
-        if child + 1u64 < end && xs[swap] < xs[child + 1u64] { swap = child + 1u64 }
-        if swap == root { break }
-        let tmp = xs[root]
-        xs[root] = xs[swap]
-        xs[swap] = tmp
-        root = swap
-    }
+    if xs.len() <= 1u64 { return }
+    xs.sort_unstable_by(|a: u64, b: u64| -> Ordering { a.cmp(b) })
 }
 
 // ---------------------------------------------------------------------------

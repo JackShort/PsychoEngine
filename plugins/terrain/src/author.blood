@@ -481,98 +481,161 @@ pub fn TerrainAuthorPlugin.execute(
         } catch { TerrainError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message } }
 
         let c_opt: Option<ErosionStageCache> = .Some(std.mem.replace(mut p.stage_cache, ErosionStageCache.new(32u64)))
-        let eval_pair = try {
-            TerrainField.evaluate_stack(stored.spec, mut c_opt)?
+        let out_res = try {
+            run_sample3d_json(stored, pts.view_of(), ctx.revision, id, mut c_opt)?
         } catch {
-            TerrainError { message } => {
+            e => {
                 if c_opt is .Some(cb) { p.stage_cache = move cb }
-                fail pe_plugin.PluginError.ValidationFailed { reason: message }
+                fail e
             }
         }
         if c_opt is .Some(cb) { p.stage_cache = move cb }
-        let field = move eval_pair.0
-        let compiled_vol: Option<CompiledVolumeModifiers> = if stored.spec.has_volumetric_3d() {
-            .Some(CompiledVolumeModifiers.compile(stored.spec))
-        } else {
-            .None
-        }
-
-        let wlen = art.max_u64(field.material_count, 1u64)
-        let w_buf = Vec.filled<f32>(wlen, 0.0f32)
-        let samples = Vec.with_capacity<std.json.Value>(pts.len())
-
-        for pi in 0u64..pts.len() {
-            let x = pts[pi][0u64]; let z = pts[pi][1u64]
-            let y = field.sample_height(x, z)
-            let n = field.sample_normal(x, z)
-            let slope = field.sample_slope_deg(x, z)
-            let curv = field.sample_curvature(x, z)
-            let masks = field.sample_masks(x, z)
-            field.sample_weights(x, z, mut w_buf.items.slice_mut(0u64, wlen))
-
-            let best_m: u64 = 0u64
-            for mi in 1u64..wlen {
-                if f32_total_cmp(w_buf[mi], w_buf[best_m]) is .Greater { best_m = mi }
-            }
-            let dom_name = if best_m < stored.spec.materials.len() { stored.spec.materials[best_m].id.clone() } else { "" }
-
-            let lks = Vec.new<str>(); let lvs = Vec.new<std.json.Value>()
-            for mi in 0u64..stored.spec.materials.len() {
-                let w = if mi < wlen { w_buf[mi] } else { 0.0f32 }
-                if w > 0.001f32 { jpush_kv(mut lks, mut lvs, stored.spec.materials[mi].id, jf32(w)) }
-            }
-            let regs = Vec.new<std.json.Value>()
-            for ri in 0u64..stored.spec.regions.len() {
-                if region_signed_distance(stored.spec.regions[ri].shape, x, z) <= 0.0f32 {
-                    regs.push(jstr(stored.spec.regions[ri].id))
-                }
-            }
-            let mks = Vec.new<str>(); let mvs = Vec.new<std.json.Value>()
-            jpush_kv(mut mks, mut mvs, "flow", jf32(masks.flow))
-            jpush_kv(mut mks, mut mvs, "wear", jf32(masks.wear))
-            jpush_kv(mut mks, mut mvs, "sediment", jf32(masks.sediment))
-            jpush_kv(mut mks, mut mvs, "talus", jf32(masks.talus))
-            jpush_kv(mut mks, mut mvs, "wetness", jf32(masks.wetness))
-            jpush_kv(mut mks, mut mvs, "skyOcclusion", jf32(masks.sky_occlusion))
-
-            let rks = Vec.new<str>(); let rvs = Vec.new<std.json.Value>()
-            jpush_kv(mut rks, mut rvs, "point", jvec3([x, y, z]))
-            jpush_kv(mut rks, mut rvs, "normal", jvec3(n))
-            jpush_kv(mut rks, mut rvs, "slopeDeg", jf32(slope))
-            jpush_kv(mut rks, mut rvs, "curvature", jf32(curv))
-            jpush_kv(mut rks, mut rvs, "dominantMaterial", jstr(dom_name))
-            jpush_kv(mut rks, mut rvs, "layers", jobj(move lks, move lvs))
-            jpush_kv(mut rks, mut rvs, "roadMask", jf32(field.sample_road_mask(x, z)))
-            jpush_kv(mut rks, mut rvs, "regions", jlist(move regs))
-            jpush_kv(mut rks, mut rvs, "masks", jobj(move mks, move mvs))
-
-            if compiled_vol is .Some(cv) {
-                let step = pe_math.f32_clamp(stored.spec.resolution.resolve().voxel_size * 0.5f32, 0.25f32, 1.0f32)
-                let (y_lo, y_hi) = cv.partition_y_range(field, [x - 1.0f32, z - 1.0f32], [x + 1.0f32, z + 1.0f32], 3.0f32)
-                let hits = raycast_column(cv, stored.spec, field, x, z, y_lo, y_hi, step)
-                let h_arr = Vec.with_capacity<std.json.Value>(hits.len())
-                for hi in 0u64..hits.len() {
-                    let h = hits[hi]
-                    let hks = Vec.new<str>(); let hvs = Vec.new<std.json.Value>()
-                    jpush_kv(mut hks, mut hvs, "y", jf32(h.y))
-                    jpush_kv(mut hks, mut hvs, "normal", jvec3([h.normal.x, h.normal.y, h.normal.z]))
-                    jpush_kv(mut hks, mut hvs, "caveInterior", jf32(h.cave_interior))
-                    jpush_kv(mut hks, mut hvs, "overhang", jf32(h.overhang_mask))
-                    h_arr.push(jobj(move hks, move hvs))
-                }
-                jpush_kv(mut rks, mut rvs, "hits", jlist(move h_arr))
-            }
-            samples.push(jobj(move rks, move rvs))
-        }
-
-        let ks = Vec.new<str>(); let vs = Vec.new<std.json.Value>()
-        jpush_kv(mut ks, mut vs, "revision", jstr(ctx.revision))
-        jpush_kv(mut ks, mut vs, "id", jstr(id))
-        jpush_kv(mut ks, mut vs, "samples", jlist(move samples))
-        return jencode(jobj(move ks, move vs))
+        return out_res
     }
 
     fail pe_plugin.PluginError.UnknownMethod { plugin: "terrain", method: cmd.clone() }
+}
+
+priv fn push_json_f32_buf(mut b: std.bytes.Bytes, v: f32) {
+    if !std.f32.is_finite(v) {
+        b.push_str("null")
+    } else {
+        b.push_str(pe_codec.fmt_f32_shortest(if v == 0.0f32 { 0.0f32 } else { v }))
+    }
+}
+
+priv fn push_json_vec3_buf(mut b: std.bytes.Bytes, v: [f32; 3]) {
+    b.push_byte(91u8)
+    push_json_f32_buf(mut b, v[0u64])
+    b.push_byte(44u8)
+    push_json_f32_buf(mut b, v[1u64])
+    b.push_byte(44u8)
+    push_json_f32_buf(mut b, v[2u64])
+    b.push_byte(93u8)
+}
+
+/// Fast single-pass `terrain.sample3d` evaluator + direct JSON byte streamer
+/// (avoids 7x redundant bilinear lookups and ~12K intermediate JSON AST allocations).
+priv fn run_sample3d_json(
+    stored: StoredTerrain,
+    pts: [[f32; 2]],
+    revision: str,
+    id: str,
+    mut cache: Option<ErosionStageCache>,
+) -> str fails { pe_plugin.PluginError } {
+    let eval_pair = TerrainField.evaluate_stack(stored.spec, mut cache) catch {
+        TerrainError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+    }
+    let field = move eval_pair.0
+    let compiled_vol: Option<CompiledVolumeModifiers> = if stored.spec.has_volumetric_3d() {
+        .Some(CompiledVolumeModifiers.compile(stored.spec))
+    } else {
+        .None
+    }
+
+    let wlen = art.max_u64(field.material_count, 1u64)
+    let w_buf = Vec.filled<f32>(wlen, 0.0f32)
+    let mat_count = stored.spec.materials.len()
+    let mat_ids_json = Vec.with_capacity<str>(mat_count)
+    for mi in 0u64..mat_count {
+        mat_ids_json.push(std.json.Value.encode(std.json.Value.Str { value: stored.spec.materials[mi].id.clone() }))
+    }
+    let reg_count = stored.spec.regions.len()
+    let reg_ids_json = Vec.with_capacity<str>(reg_count)
+    for ri in 0u64..reg_count {
+        reg_ids_json.push(std.json.Value.encode(std.json.Value.Str { value: stored.spec.regions[ri].id.clone() }))
+    }
+
+    let b = std.bytes.Bytes.with_capacity(pts.len() * 256u64 + 128u64)
+    b.push_str("{\"revision\":")
+    b.push_str(std.json.Value.encode(std.json.Value.Str { value: revision.clone() }))
+    b.push_str(",\"id\":")
+    b.push_str(std.json.Value.encode(std.json.Value.Str { value: id.clone() }))
+    b.push_str(",\"samples\":[")
+
+    for pi in 0u64..pts.len() {
+        if pi > 0u64 { b.push_byte(44u8) }
+        let x = pts[pi][0u64]; let z = pts[pi][1u64]
+        let sp = field.sample_point_all(x, z, mut w_buf.items.slice_mut(0u64, wlen))
+
+        let best_m: u64 = 0u64
+        for mi in 1u64..wlen {
+            if f32_total_cmp(w_buf[mi], w_buf[best_m]) is .Greater { best_m = mi }
+        }
+        let dom_json = if best_m < mat_count { mat_ids_json[best_m] } else { "\"\"" }
+
+        b.push_str("{\"point\":")
+        push_json_vec3_buf(mut b, [x, sp.height, z])
+        b.push_str(",\"normal\":")
+        push_json_vec3_buf(mut b, sp.normal)
+        b.push_str(",\"slopeDeg\":")
+        push_json_f32_buf(mut b, sp.slope_deg)
+        b.push_str(",\"curvature\":")
+        push_json_f32_buf(mut b, sp.curvature)
+        b.push_str(",\"dominantMaterial\":")
+        b.push_str(dom_json)
+        b.push_str(",\"layers\":{")
+        let first_layer = true
+        for mi in 0u64..mat_count {
+            let w = if mi < wlen { w_buf[mi] } else { 0.0f32 }
+            if w > 0.001f32 {
+                if !first_layer { b.push_byte(44u8) }
+                first_layer = false
+                b.push_str(mat_ids_json[mi])
+                b.push_byte(58u8)
+                push_json_f32_buf(mut b, w)
+            }
+        }
+        b.push_str("},\"roadMask\":")
+        push_json_f32_buf(mut b, sp.road_mask)
+        b.push_str(",\"regions\":[")
+        let first_reg = true
+        for ri in 0u64..reg_count {
+            if region_signed_distance(stored.spec.regions[ri].shape, x, z) <= 0.0f32 {
+                if !first_reg { b.push_byte(44u8) }
+                first_reg = false
+                b.push_str(reg_ids_json[ri])
+            }
+        }
+        b.push_str("],\"masks\":{\"flow\":")
+        push_json_f32_buf(mut b, sp.masks.flow)
+        b.push_str(",\"wear\":")
+        push_json_f32_buf(mut b, sp.masks.wear)
+        b.push_str(",\"sediment\":")
+        push_json_f32_buf(mut b, sp.masks.sediment)
+        b.push_str(",\"talus\":")
+        push_json_f32_buf(mut b, sp.masks.talus)
+        b.push_str(",\"wetness\":")
+        push_json_f32_buf(mut b, sp.masks.wetness)
+        b.push_str(",\"skyOcclusion\":")
+        push_json_f32_buf(mut b, sp.masks.sky_occlusion)
+        b.push_byte(125u8)
+
+        if compiled_vol is .Some(cv) {
+            let step = pe_math.f32_clamp(stored.spec.resolution.resolve().voxel_size * 0.5f32, 0.25f32, 1.0f32)
+            let (y_lo, y_hi) = cv.partition_y_range(field, [x - 1.0f32, z - 1.0f32], [x + 1.0f32, z + 1.0f32], 3.0f32)
+            let hits = raycast_column(cv, stored.spec, field, x, z, y_lo, y_hi, step)
+            b.push_str(",\"hits\":[")
+            for hi in 0u64..hits.len() {
+                if hi > 0u64 { b.push_byte(44u8) }
+                let h = hits[hi]
+                b.push_str("{\"y\":")
+                push_json_f32_buf(mut b, h.y)
+                b.push_str(",\"normal\":")
+                push_json_vec3_buf(mut b, [h.normal.x, h.normal.y, h.normal.z])
+                b.push_str(",\"caveInterior\":")
+                push_json_f32_buf(mut b, h.cave_interior)
+                b.push_str(",\"overhang\":")
+                push_json_f32_buf(mut b, h.overhang_mask)
+                b.push_byte(125u8)
+            }
+            b.push_byte(93u8)
+        }
+        b.push_byte(125u8)
+    }
+
+    b.push_str("]}")
+    std.text.from_utf8_lossy(b.view_of())
 }
 
 /// Execute a deferred `scene.patch` operation (`terrain.build` or `terrain.remove`).
@@ -942,7 +1005,9 @@ impl pe_plugin.AuthorPlugin for TerrainAuthorDesc {
                 }
             }
 
-            let c_opt: Option<ErosionStageCache> = .Some(std.mem.replace(mut author.stage_cache, ErosionStageCache.new(32u64)))
+            // `TerrainAuthorDesc` is stateless per invocation; pass `.None` cache so
+            // `evaluate_stack` skips disposable per-stage deep clones & redundant derivatives.
+            let c_opt: Option<ErosionStageCache> = .None
             let receipt = try {
                 cook_terrain(true, mut author.project, spec.clone_spec(), mut c_opt)?
             } catch {
@@ -1136,9 +1201,12 @@ impl pe_plugin.AuthorPlugin for TerrainAuthorDesc {
                 let dv = std.json.Value.parse(raw) catch {
                     std.json.Bad { .. } => fail pe_plugin.PluginError.ValidationFailed { reason: "invalid JSON in ${doc_path}" }
                 }
-                let author = TerrainAuthorPlugin.new()
-                let _ = author.project.documents.insert(doc_key(id), move dv)
-                return author.execute(ctx, cmd, args_json)?
+                let stored = StoredTerrain.from_json(dv) catch {
+                    TerrainError { message } => fail pe_plugin.PluginError.ValidationFailed { reason: message }
+                }
+                // Stateless invocation: pass `.None` cache to avoid disposable stage clones & double JSON parse.
+                let none_cache: Option<ErosionStageCache> = .None
+                return run_sample3d_json(stored, pts.view_of(), ctx.revision, id, mut none_cache)?
             }
             // Support sampling project `world.Terrain` when `id` is `"ground"` or `"world"`
             if id == "ground" || id == "world" {

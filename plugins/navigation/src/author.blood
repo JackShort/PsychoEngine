@@ -353,6 +353,160 @@ pub fn nav_regions_to_json(rep: pe_walk.RegionsReport, revision: str, level: str
     std.text.from_utf8_lossy(b.view_of())
 }
 
+priv fn fmt_f32_canon(v: f32) -> str {
+    pe_codec.fmt_f32_shortest(pe_walk.canon_f32(v))
+}
+
+priv fn fmt_opt_f32(v: Option<f32>) -> str {
+    match v {
+        .Some(x) => fmt_f32_canon(x)
+        .None => "null"
+    }
+}
+
+priv fn fmt_avoidance_json(a: pe_walk.Avoidance) -> str {
+    "{\"enabled\":${if a.enabled { "true" } else { "false" }},\"horizon\":${fmt_f32_canon(a.horizon)},\"range\":${fmt_f32_canon(a.range)},\"neighbors\":${a.neighbors}}"
+}
+
+priv fn fmt_traversal_json(t: pe_walk.Traversal) -> str {
+    "{\"jumpDistance\":${fmt_f32_canon(t.jump_distance)},\"jumpHeight\":${fmt_f32_canon(t.jump_height)},\"dropHeight\":${fmt_f32_canon(t.drop_height)},\"climbHeight\":${fmt_f32_canon(t.climb_height)},\"airSpeed\":${fmt_f32_canon(t.air_speed)},\"climbSpeed\":${fmt_f32_canon(t.climb_speed)},\"gravity\":${fmt_f32_canon(t.gravity)},\"jumpCost\":${fmt_f32_canon(t.jump_cost)},\"dropCost\":${fmt_f32_canon(t.drop_cost)},\"climbCost\":${fmt_f32_canon(t.climb_cost)}}"
+}
+
+priv fn fmt_volume_json(v: pe_walk.Volume) -> str {
+    "{\"cell\":${fmt_f32_canon(v.cell)},\"floor\":${fmt_f32_canon(v.floor)},\"ceiling\":${fmt_f32_canon(v.ceiling)},\"clearance\":${fmt_f32_canon(v.clearance)}}"
+}
+
+priv fn fmt_profile_json(p: pe_walk.Profile) -> str {
+    let b = std.bytes.Bytes.with_capacity(256u64)
+    b.push_str("{\"radius\":${fmt_f32_canon(p.radius)},\"height\":${fmt_f32_canon(p.height)},\"stepHeight\":${fmt_f32_canon(p.step_height)},\"maxSlopeDegrees\":${fmt_f32_canon(p.max_slope_degrees)},\"padding\":${fmt_f32_canon(p.padding)},\"supportRadius\":${fmt_opt_f32(p.support_radius)},\"wadeDepth\":${fmt_opt_f32(p.wade_depth)},\"terrain\":${if p.terrain { "true" } else { "false" }},\"layer\":${p.layer},\"mask\":${p.mask}")
+    if p.traversal != pe_walk.Traversal.default() {
+        b.push_str(",\"traversal\":${fmt_traversal_json(p.traversal)}")
+    }
+    if !p.medium.is_walk() {
+        b.push_str(",\"medium\":\"${p.medium.name()}\"")
+    }
+    if p.volume != pe_walk.Volume.default() {
+        b.push_str(",\"volume\":${fmt_volume_json(p.volume)}")
+    }
+    b.push_byte(125u8)
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+priv fn fmt_grid_json(g: pe_walk.NavGrid) -> str {
+    "{\"width\":${g.width},\"height\":${g.height},\"bounds\":[${fmt_f32_canon(g.bounds[0u64])},${fmt_f32_canon(g.bounds[1u64])},${fmt_f32_canon(g.bounds[2u64])},${fmt_f32_canon(g.bounds[3u64])}],\"spacing\":[${fmt_f32_canon(g.spacing[0u64])},${fmt_f32_canon(g.spacing[1u64])}]}"
+}
+
+priv fn fmt_stats_json(st: pe_walk.BakeStats, portals_count: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(256u64)
+    b.push_str("{\"samples\":${st.samples},\"slope\":${st.slope},\"submerged\":${st.submerged},\"boundary\":${st.boundary},\"ledge\":${st.ledge},\"blocked\":${st.blocked},\"headroom\":${st.headroom},\"void\":${st.void_cols},\"accepted\":${st.accepted},\"connections\":${st.connections},\"portals\":${portals_count}")
+    if st.traversals != 0u64 {
+        b.push_str(",\"traversals\":${st.traversals}")
+    }
+    if st.rejected != 0u64 {
+        b.push_str(",\"rejected\":${st.rejected}")
+    }
+    if st.truncated {
+        b.push_str(",\"truncated\":true")
+    }
+    b.push_byte(125u8)
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+priv fn fmt_config_link_json(l: pe_walk.NavLink) -> str {
+    let b = std.bytes.Bytes.with_capacity(192u64)
+    b.push_str("{\"id\":${std.json.Value.encode(std.json.Value.Str { value: l.id.clone() })},\"kind\":\"${l.kind.name()}\",\"from\":${nav_fmt_pt_json(l.from)},\"to\":${nav_fmt_pt_json(l.to)},\"body\":${fmt_opt_str(l.body)}")
+    if l.ride is .Some(r) {
+        b.push_str(",\"ride\":{\"board\":${nav_fmt_pt_json(r.board)},\"exit\":${nav_fmt_pt_json(r.exit)},\"tolerance\":${fmt_f32_canon(r.tolerance)}}")
+    } else {
+        b.push_str(",\"ride\":null")
+    }
+    b.push_str(",\"width\":${fmt_f32_canon(l.width)},\"bidirectional\":${if l.bidirectional { "true" } else { "false" }},\"extraCost\":${fmt_f32_canon(l.extra_cost)}}")
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+priv fn fmt_walk_config_json(cfg: pe_walk.WalkConfig) -> str {
+    let b = std.bytes.Bytes.with_capacity(512u64)
+    let cb = cfg.bounds
+    b.push_str("{\"bounds\":[${fmt_f32_canon(cb[0u64])},${fmt_f32_canon(cb[1u64])},${fmt_f32_canon(cb[2u64])},${fmt_f32_canon(cb[3u64])}],\"cell\":${fmt_f32_canon(cfg.cell)},\"profiles\":{")
+    for i in 0u64..cfg.profiles.len() {
+        if i > 0u64 { b.push_byte(44u8) }
+        if cfg.profiles.key_at(i) is .Some(k) && cfg.profiles.val_at_view(i) is .Some(pv) {
+            b.push_str("${std.json.Value.encode(std.json.Value.Str { value: k.to_owned() })}:${fmt_profile_json(pv)}")
+        }
+    }
+    b.push_str("},\"links\":[")
+    for i in 0u64..cfg.links.len() {
+        if i > 0u64 { b.push_byte(44u8) }
+        b.push_str(fmt_config_link_json(cfg.links[i]))
+    }
+    b.push_str("],\"blockers\":${fmt_strs_json(cfg.blockers.view_of())},\"expansionsPerTick\":${cfg.expansions_per_tick}")
+    if cfg.avoidance != pe_walk.Avoidance.default() {
+        b.push_str(",\"avoidance\":${fmt_avoidance_json(cfg.avoidance)}")
+    }
+    if cfg.rebake_per_tick != 32u64 {
+        b.push_str(",\"rebakePerTick\":${cfg.rebake_per_tick}")
+    }
+    b.push_byte(125u8)
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+priv fn fmt_inspect_links_json(
+    mesh: pe_walk.NavMesh,
+    layer: pe_walk.NavLayer,
+    terrain: world.Terrain,
+    physics: world.Physics,
+    prof_name: str,
+    actor: Option<str>,
+    nav_rev: str,
+) -> str fails { pe_plugin.PluginError } {
+    let b = std.bytes.Bytes.with_capacity(mesh.config.links.len() * 192u64 + 2u64)
+    b.push_byte(91u8)
+    for i in 0u64..mesh.config.links.len() {
+        if i > 0u64 { b.push_byte(44u8) }
+        let l = mesh.config.links[i]
+        let (cells_s, blocked_opt): (str, Option<pe_walk.Block>) = match layer.links[i] {
+            .Failed { reason } => (
+                "null",
+                .Some(pe_walk.Block.new(reason, .None, .Some(l.id.clone()))),
+            )
+            .Resolved { pair } => {
+                let cs = "[${pair[0u64]},${pair[1u64]}]"
+                let tcells = Vec.with_capacity<u32>(2u64)
+                tcells.push(pair[0u64]); tcells.push(pair[1u64])
+                let tlinks = Vec.with_capacity<pe_walk.TicketLinkEntry>(1u64)
+                tlinks.push(pe_walk.TicketLinkEntry { index: 0u64, link_id: i.to_u16() })
+                let tkt = pe_walk.Ticket {
+                    mesh_revision: mesh.revision.clone()
+                    navigation_revision: nav_rev.clone()
+                    profile: prof_name.clone()
+                    actor: match actor { .Some(a) => .Some(a.clone()), .None => .None }
+                    cells: move tcells
+                    links: move tlinks
+                    to: layer.at(pair[1u64])
+                }
+                let chk = mesh.check(terrain, physics, pe_walk.RouteCheck { ticket: move tkt, from_index: 0u64 }) catch {
+                    e => fail nav_refused(e)
+                }
+                (cs, chk.blocked)
+            }
+        }
+        let open_s = if blocked_opt is .None { "true" } else { "false" }
+        let blk_s = match blocked_opt { .Some(bl) => fmt_block_json(bl), .None => "null" }
+        b.push_str("{\"id\":${std.json.Value.encode(std.json.Value.Str { value: l.id.clone() })},\"kind\":\"${l.kind.name()}\",\"body\":${fmt_opt_str(l.body)},\"from\":${nav_fmt_pt_json(l.from)},\"to\":${nav_fmt_pt_json(l.to)},\"bidirectional\":${if l.bidirectional { "true" } else { "false" }},\"open\":${open_s},\"blocked\":${blk_s},\"cells\":${cells_s},\"width\":${fmt_f32_canon(l.width)},\"extraCost\":${fmt_f32_canon(l.extra_cost)}")
+        if l.ride is .Some(r) {
+            b.push_str(",\"ride\":{\"board\":${nav_fmt_pt_json(r.board)},\"exit\":${nav_fmt_pt_json(r.exit)},\"tolerance\":${fmt_f32_canon(r.tolerance)}}")
+            let at_from = match l.body {
+                .Some(bid) => pe_walk.WalkBodies.find(physics, bid) is .Some(place) && pe_walk.WalkBodies.look(physics, place).enabled
+                .None => false
+            }
+            b.push_str(",\"dockedAtFrom\":${if at_from { "true" } else { "false" }},\"dockedAtTo\":${if at_from { "true" } else { "false" }}")
+        }
+        b.push_byte(125u8)
+    }
+    b.push_byte(93u8)
+    std.text.from_utf8_lossy(b.view_of())
+}
+
 pub fn nav_inspect_response_json(
     mesh: pe_walk.NavMesh,
     terrain: world.Terrain,
@@ -392,11 +546,20 @@ pub fn nav_inspect_response_json(
     }
 
     let layer = mesh.layer_view(prof_name) catch { e => fail nav_refused(e) }
-    let preview = pe_walk.Preview {
-        profile: prof_name.clone(), actor: actor.clone(), from: .None, to: .None, budget: .None, ceiling: .None, every_point: false,
+    // Compute exact live blocker count and navigationRevision matching Rust `View::new`
+    // without running a full-grid overlay scan (skip actor itself so `shared.count` == `moved().len()`
+    // and `shared.sum.text(actor)` == `View::revision()`).
+    let skip = Vec.new<bool>()
+    if actor is .Some(aid) {
+        if pe_walk.WalkBodies.find(physics, aid) is .Some(aplace) {
+            let n_bodies = pe_walk.WalkBodies.len(physics)
+            for bi in 0u64..n_bodies { skip.push(bi == aplace) }
+        }
     }
-    let ov = mesh.overlay(terrain, physics, preview) catch { e => fail nav_refused(e) }
-    if expected_rev is .Some(er) && ov.navigation_revision != er {
+    let all_live = mesh.live_bodies(terrain, physics, skip.view_of())
+    let shared = pe_walk.LiveShared.alone(mesh, physics, all_live, prof_name, actor) catch { e => fail nav_refused(e) }
+    let nav_rev = shared.sum.text(actor)
+    if expected_rev is .Some(er) && nav_rev != er {
         fail pe_plugin.PluginError.ValidationFailed { reason: "navigation revision changed, restart paging" }
     }
 
@@ -404,20 +567,26 @@ pub fn nav_inspect_response_json(
     let lvl_j = if level.is_empty() { "null" } else { std.json.Value.encode(std.json.Value.Str { value: level.clone() }) }
     let prof_j = std.json.Value.encode(std.json.Value.Str { value: prof_name.clone() })
     let mrev_j = std.json.Value.encode(std.json.Value.Str { value: mesh.revision.clone() })
-    let nrev_j = std.json.Value.encode(std.json.Value.Str { value: ov.navigation_revision.clone() })
+    let nrev_j = std.json.Value.encode(std.json.Value.Str { value: nav_rev.clone() })
+
+    let unmerged = layer.unmerged()
+    let merged = if unmerged { layer.compute_merge() } else { pe_walk.Merged.none() }
+    let polygons_view = if unmerged { merged.polygons.view_of() } else { layer.polygons.view_of() }
+    let portals_view = if unmerged { merged.portals.view_of() } else { layer.portals.view_of() }
 
     if table is .Some(tbl) {
         let b = std.bytes.Bytes.with_capacity(512u64)
-        b.push_str("{\"revision\":${rev_j},\"level\":${lvl_j},\"tick\":${tick},\"table\":\"${tbl}\",\"profile\":${prof_j},\"meshRevision\":${mrev_j},\"navigationRevision\":${nrev_j}")
+        b.push_str("{\"revision\":${rev_j},\"level\":${lvl_j},\"tick\":${tick},\"table\":\"${tbl}\",\"profile\":${prof_j},\"actor\":${fmt_opt_str(actor)},\"meshRevision\":${mrev_j},\"navigationRevision\":${nrev_j}")
         if tbl == "polygons" {
-            let total = layer.polygons.len()
+            let total = polygons_view.len()
             if offset > total { fail pe_plugin.PluginError.InvalidCommand { reason: "navigation offset beyond end" } }
             let end = if offset + limit < total { offset + limit } else { total }
-            b.push_str(",\"total\":${total},\"offset\":${offset},\"rows\":[")
+            let next_s = if end < total { "${end}" } else { "null" }
+            b.push_str(",\"total\":${total},\"offset\":${offset},\"next\":${next_s},\"rows\":[")
             for i in offset..end {
                 if i > offset { b.push_byte(44u8) }
-                let poly = layer.polygons[i]
-                b.push_str("{\"id\":${i},\"cells\":${poly.cells},\"corners\":[${nav_fmt_pt_json(poly.corners[0u64])},${nav_fmt_pt_json(poly.corners[1u64])},${nav_fmt_pt_json(poly.corners[2u64])},${nav_fmt_pt_json(poly.corners[3u64])}]}")
+                let poly = polygons_view[i]
+                b.push_str("{\"id\":${poly.id},\"support\":${std.json.Value.encode(std.json.Value.Str { value: poly.support.clone() })},\"normal\":${nav_fmt_pt_json(poly.normal)},\"cells\":${poly.cells},\"corners\":[${nav_fmt_pt_json(poly.corners[0u64])},${nav_fmt_pt_json(poly.corners[1u64])},${nav_fmt_pt_json(poly.corners[2u64])},${nav_fmt_pt_json(poly.corners[3u64])}],\"neighbors\":${fmt_u32s_json(poly.neighbors.view_of())}}")
             }
             b.push_str("]}")
             return std.text.from_utf8_lossy(b.view_of())
@@ -426,24 +595,27 @@ pub fn nav_inspect_response_json(
             let total = layer.spans.len()
             if offset > total { fail pe_plugin.PluginError.InvalidCommand { reason: "navigation offset beyond end" } }
             let end = if offset + limit < total { offset + limit } else { total }
-            b.push_str(",\"total\":${total},\"offset\":${offset},\"rows\":[")
+            let next_s = if end < total { "${end}" } else { "null" }
+            b.push_str(",\"total\":${total},\"offset\":${offset},\"next\":${next_s},\"rows\":[")
             for i in offset..end {
                 if i > offset { b.push_byte(44u8) }
                 let sp = layer.spans[i]
                 let pt = layer.at(i.to_u32())
-                b.push_str("{\"id\":${i},\"at\":${nav_fmt_pt_json(pt)},\"polygon\":${sp.poly},\"edges\":${sp.edges.len()}}")
+                let poly_id = if unmerged && i < merged.polys.len() { merged.polys[i] } else { sp.poly }
+                b.push_str("{\"id\":${i},\"at\":${nav_fmt_pt_json(pt)},\"polygon\":${poly_id},\"edges\":${sp.edges.len()}}")
             }
             b.push_str("]}")
             return std.text.from_utf8_lossy(b.view_of())
         }
         if tbl == "portals" {
-            let total = layer.portals.len()
+            let total = portals_view.len()
             if offset > total { fail pe_plugin.PluginError.InvalidCommand { reason: "navigation offset beyond end" } }
             let end = if offset + limit < total { offset + limit } else { total }
-            b.push_str(",\"total\":${total},\"offset\":${offset},\"rows\":[")
+            let next_s = if end < total { "${end}" } else { "null" }
+            b.push_str(",\"total\":${total},\"offset\":${offset},\"next\":${next_s},\"rows\":[")
             for i in offset..end {
                 if i > offset { b.push_byte(44u8) }
-                let pt = layer.portals[i]
+                let pt = portals_view[i]
                 b.push_str("{\"id\":${i},\"a\":${pt.polygons[0u64]},\"b\":${pt.polygons[1u64]},\"points\":[${nav_fmt_pt_json(pt.points[0u64])},${nav_fmt_pt_json(pt.points[1u64])}]}")
             }
             b.push_str("]}")
@@ -462,7 +634,8 @@ pub fn nav_inspect_response_json(
             let total = blocker_places.len()
             if offset > total { fail pe_plugin.PluginError.InvalidCommand { reason: "navigation offset beyond end" } }
             let end = if offset + limit < total { offset + limit } else { total }
-            b.push_str(",\"total\":${total},\"offset\":${offset},\"rows\":[")
+            let next_s = if end < total { "${end}" } else { "null" }
+            b.push_str(",\"total\":${total},\"offset\":${offset},\"next\":${next_s},\"rows\":[")
             for i in offset..end {
                 if i > offset { b.push_byte(44u8) }
                 let place = blocker_places[i]
@@ -477,14 +650,12 @@ pub fn nav_inspect_response_json(
             let total = layer.hops.len()
             if offset > total { fail pe_plugin.PluginError.InvalidCommand { reason: "navigation offset beyond end" } }
             let end = if offset + limit < total { offset + limit } else { total }
-            b.push_str(",\"total\":${total},\"offset\":${offset},\"rows\":[")
+            let next_s = if end < total { "${end}" } else { "null" }
+            b.push_str(",\"total\":${total},\"offset\":${offset},\"next\":${next_s},\"rows\":[")
             for i in offset..end {
                 if i > offset { b.push_byte(44u8) }
                 let gl = layer.hops[i]
-                let kname: str = match gl.kind {
-                    .Passage => "passage", .Door => "door", .Platform => "platform",
-                    .Jump => "jump", .Drop => "drop", .Climb => "climb", .Ladder => "ladder",
-                }
+                let kname: str = gl.kind.name()
                 b.push_str("{\"id\":${std.json.Value.encode(std.json.Value.Str { value: gl.id.clone() })},\"kind\":\"${kname}\",\"from\":${nav_fmt_pt_json(gl.from)},\"to\":${nav_fmt_pt_json(gl.to)},\"width\":${pe_codec.fmt_f32_shortest(gl.width)}}")
             }
             b.push_str("]}")
@@ -494,12 +665,23 @@ pub fn nav_inspect_response_json(
     }
 
     let want_source = json_opt_bool_field(args, "source", false)?
+    let portals_count = if layer.stats.portals == 0u64 && layer.profile.medium.is_walk() && !layer.spans.is_empty() {
+        portals_view.len()
+    } else {
+        layer.stats.portals
+    }
+    let profile_names = mesh.config.profiles.keys_cloned()
+    let active_traversals = if layer.hops.len() >= layer.spare_hops.len() {
+        layer.hops.len() - layer.spare_hops.len()
+    } else {
+        0u64
+    }
+    let links_json = fmt_inspect_links_json(mesh, layer, terrain, physics, prof_name, actor, nav_rev)?
     let src_part = if want_source {
-        let cb = mesh.config.bounds
-        ",\"source\":{\"bounds\":[${pe_codec.fmt_f32_shortest(cb[0u64])},${pe_codec.fmt_f32_shortest(cb[1u64])},${pe_codec.fmt_f32_shortest(cb[2u64])},${pe_codec.fmt_f32_shortest(cb[3u64])}],\"cell\":${pe_codec.fmt_f32_shortest(mesh.config.cell)},\"expansionsPerTick\":${mesh.config.expansions_per_tick},\"rebakePerTick\":${mesh.config.rebake_per_tick}}"
+        ",\"source\":${fmt_walk_config_json(mesh.config)}"
     } else { "" }
 
-    "{\"configured\":true,\"revision\":${rev_j},\"level\":${lvl_j},\"tick\":${tick},\"meshRevision\":${mrev_j},\"navigationRevision\":${nrev_j},\"profile\":${prof_j},\"polygons\":${layer.polygons.len()},\"portals\":${layer.portals.len()},\"cells\":${layer.spans.len()},\"connections\":${layer.stats.connections},\"traversals\":${layer.hops.len()},\"links\":${mesh.config.links.len()},\"walkable\":${ov.walkable},\"blocked\":${ov.blocked},\"avoidance\":{\"enabled\":${if mesh.config.avoidance.enabled { "true" } else { "false" }},\"horizon\":${pe_codec.fmt_f32_shortest(mesh.config.avoidance.horizon)},\"range\":${pe_codec.fmt_f32_shortest(mesh.config.avoidance.range)},\"neighbors\":${mesh.config.avoidance.neighbors}},\"rebakePerTick\":${mesh.config.rebake_per_tick}${src_part}}"
+    "{\"configured\":true,\"revision\":${rev_j},\"level\":${lvl_j},\"tick\":${tick},\"meshRevision\":${mrev_j},\"navigationRevision\":${nrev_j},\"profile\":${prof_j},\"agent\":${fmt_profile_json(layer.profile)},\"actor\":${fmt_opt_str(actor)},\"grid\":${fmt_grid_json(layer.grid)},\"profiles\":${fmt_strs_json(profile_names.view_of())},\"stats\":${fmt_stats_json(layer.stats, portals_count)},\"polygons\":${polygons_view.len()},\"staticBodies\":${mesh.fixed.len()},\"blockerCount\":${shared.count},\"links\":${links_json},\"medium\":\"${layer.profile.medium.name()}\",\"traversals\":${active_traversals},\"avoidance\":${fmt_avoidance_json(mesh.config.avoidance)},\"limits\":{\"expansionsPerTick\":${mesh.config.expansions_per_tick},\"maxExpansions\":${pe_walk.MAX_EXPANSIONS},\"followers\":${std.u64.MAX},\"followerSearch\":${pe_walk.MAX_SEARCH},\"routeCells\":${pe_walk.MAX_ROUTE},\"rebakePerTick\":${mesh.config.rebake_per_tick}}${src_part}}"
 }
 
 priv fn read_route_request(args: std.json.Value, default_profile: str) -> pe_walk.RouteRequest fails { pe_plugin.PluginError } {

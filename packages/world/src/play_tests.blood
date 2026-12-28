@@ -109,6 +109,33 @@ game.play.audio.graphs.g.continuous: this version cannot play it yet
 "
 }
 
+test "play.audio.cues rejects unknown fields on graph aliases with exact Rust parity" {
+    // Unknown field 'loop' on play.audio.cues.air rejected with exact Rust message & path
+    assert faults("{\"audio\":{\"cues\":{\"air\":{\"graph\":\"air\",\"bus\":\"ambient\",\"loop\":true}}}}")
+        == "game.play: audio.cues.air: unknown field 'loop', expected one of 'graph', 'bus', 'gain', 'pitch', 'range', 'priority', 'duck', 'caption', 'captionMs', 'rise', 'spatial'\n"
+    // Also rejected by playable reader (no legacy advisories)
+    let bad_game = r#"{"schema":1,"id":"t","name":"T","scene":"main","seed":7,"tickLimit":600,"rules":"game","environment":{},"terrain":{},"play":{"audio":{"cues":{"air":{"graph":"air","loop":true}}}}}"#
+    let texts = ProjectTexts.new(bad_game)
+    let _ = texts.scenes.insert("main", r#"{"schema":1,"scene":"main","entities":[]}"#)
+    let _ = texts.scripts.insert("game", "")
+    let invalid = read_project_playable(texts)
+    assert invalid.issues.len() == 1u64
+    assert invalid.issues[0u64].path == "game.play"
+    assert invalid.issues[0u64].message == "audio.cues.air: unknown field 'loop', expected one of 'graph', 'bus', 'gain', 'pitch', 'range', 'priority', 'duck', 'caption', 'captionMs', 'rise', 'spatial'"
+
+    // All valid graph cue alias fields pass cleanly
+    assert faults("{\"audio\":{\"cues\":{\"bell\":{\"graph\":\"bell\",\"bus\":\"effects\",\"gain\":0.8,\"pitch\":1.1,\"range\":25,\"priority\":2,\"duck\":false,\"caption\":\"Bell\",\"captionMs\":1200,\"spatial\":{}}}}}") == ""
+    // Legacy non-graph cues (file/preset/layers) are unaffected
+    assert faults("{\"audio\":{\"cues\":{\"tap\":{\"preset\":\"click\",\"loop\":true},\"rec\":{\"file\":\"clang\",\"gain\":0.8}}}}") == ""
+    // Ambient and music beds reject unknown fields when using graph
+    assert faults("{\"audio\":{\"music\":{\"graph\":\"theme\",\"loop\":true}}}")
+        == "game.play: audio.music: unknown field 'loop', expected one of 'graph', 'bus', 'gain', 'pitch', 'range', 'priority', 'duck', 'caption', 'captionMs', 'rise', 'spatial'\n"
+    // Cue with non-bed 'rise' rejected, ambient bed with 'rise' accepted
+    assert faults("{\"audio\":{\"ambient\":{\"graph\":\"wind\",\"rise\":0.5}}}") == ""
+    assert faults("{\"audio\":{\"cues\":{\"bell\":{\"graph\":\"bell\",\"rise\":0.5}}}}")
+        == "game.play: invalid gain, pitch, range, priority, caption or loop options for bell\n"
+}
+
 test "a changed start state is a changed game" {
     let a = Game.default("t", "T")
     a.play = .Some(Play { state_json: "{\"n\":0}", physics: PhysicsConfig.default(), levels: .None, controls: ControlPlan.none() })

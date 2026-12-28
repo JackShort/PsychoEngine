@@ -24,8 +24,8 @@ pub const DEFAULT_STAGE_CACHE_CAPACITY: u64 = 8u64
 priv const HOLMGREN_P: f64 = 1.2
 priv const HORIZON_MARCH_STEPS: u64 = 12u64
 priv const TWI_MIN_TAN_SLOPE: f32 = 0.03f32
-priv const EROSION_PAR_ROW_THRESHOLD: u64 = 16u64
-priv const EROSION_PAR_ROWS_PER_CHUNK: u64 = 4u64
+priv const EROSION_PAR_ROW_THRESHOLD: u64 = 128u64
+priv const EROSION_PAR_ROWS_PER_CHUNK: u64 = 16u64
 
 priv const COMPASS_8_DX: [i64; 8] = [-1i64, 1i64, 0i64, 0i64, -1i64, 1i64, -1i64, 1i64]
 priv const COMPASS_8_DZ: [i64; 8] = [0i64, 0i64, -1i64, 1i64, -1i64, -1i64, 1i64, 1i64]
@@ -182,6 +182,17 @@ pub fn apply_erosion_cpu(
     } else {
         Vec.new<ThermalCellOut>()
     }
+    // Hoist parallel scratch buffers outside the iteration loop (avoids 2*iterations alloc+zero-fill).
+    let w_step_out = if hyd.enabled && use_par {
+        Vec.filled<[f32; 4]>(len, [0.0f32; 4])
+    } else {
+        Vec.new<[f32; 4]>()
+    }
+    let adv_out = if hyd.enabled && use_par {
+        Vec.filled<[f32; 2]>(len, [0.0f32; 2])
+    } else {
+        Vec.new<[f32; 2]>()
+    }
 
     for iter in 0u32..modifier.iterations {
         if hyd.enabled {
@@ -258,7 +269,6 @@ pub fn apply_erosion_cpu(
             // Step 3: Update water depth from net inflow - outflow, compute 2D velocity, accumulate flux.
             let flux_ro = flux.view_of()
             if use_par {
-                let w_step_out = Vec.filled<[f32; 4]>(len, [0.0f32; 4])
                 let w_old_ro = water.view_of()
                 std.sync.SimPool.par_chunks_mut<[f32; 4]>(mut w_step_out.items.slice_mut(0u64, len), chunk_cells, |ci, mut dst| {
                     let z0 = ci * EROSION_PAR_ROWS_PER_CHUNK
@@ -467,7 +477,6 @@ pub fn apply_erosion_cpu(
             let vel_ro5 = vel.view_of()
             if use_par {
                 let w_ro5 = water.view_of()
-                let adv_out = Vec.filled<[f32; 2]>(len, [0.0f32; 2])
                 std.sync.SimPool.par_chunks_mut<[f32; 2]>(mut adv_out.items.slice_mut(0u64, len), chunk_cells, |ci, mut dst| {
                     let z0 = ci * EROSION_PAR_ROWS_PER_CHUNK
                     let rcnt = dst.len() / cols
@@ -841,9 +850,8 @@ pub fn normalize_mask_percentile(mut values: [f32]) {
         for i in 0u64..n { values[i] = 0.0f32 }
         return
     }
-    sort_f32_total(mut active)
     let pos = std.f64.floor((active.len() - 1u64).to_f64() * 0.98).to_u64()
-    let p98 = active[min_u64(pos, active.len() - 1u64)]
+    let p98 = select_nth_f32_total(mut active, min_u64(pos, active.len() - 1u64))
     if p98 <= 1.0e-7f32 {
         for i in 0u64..n { values[i] = 0.0f32 }
         return
@@ -945,7 +953,8 @@ priv fn compute_horizon_sky_occlusion(mut field: TerrainField) {
                         let d_step = dir_step[k]
                         let dx = COMPASS_8_DX[k]
                         let dz_k = COMPASS_8_DZ[k]
-                        let max_sin: f32 = 0.0f32
+                        let best_dh: f32 = 0.0f32
+                        let best_step: f32 = 0.0f32
                         for step_n in 1u64..(HORIZON_MARCH_STEPS + 1u64) {
                             let s_i = step_n.to_i64()
                             let nx = ix_i + dx * s_i
@@ -953,12 +962,17 @@ priv fn compute_horizon_sky_occlusion(mut field: TerrainField) {
                             if nx < 0i64 || nx >= cols_i || nz < 0i64 || nz >= rows_i { break }
                             let dh = h_ro[nz.to_u64() * cols + nx.to_u64()] - h0
                             if dh > 0.0f32 {
-                                let dist = d_step * step_n.to_f32()
-                                let sin_theta = dh / std.f32.sqrt(dh * dh + dist * dist)
-                                if sin_theta > max_sin { max_sin = sin_theta }
+                                let sf = step_n.to_f32()
+                                if best_step == 0.0f32 || dh * best_step > best_dh * sf {
+                                    best_dh = dh
+                                    best_step = sf
+                                }
                             }
                         }
-                        sum_sin += max_sin
+                        if best_step > 0.0f32 {
+                            let dist = d_step * best_step
+                            sum_sin += best_dh / std.f32.sqrt(best_dh * best_dh + dist * dist)
+                        }
                     }
                     dst[dz * cols + ix] = pe_math.f32_clamp(1.0f32 - sum_sin * 0.125f32, 0.0f32, 1.0f32)
                 }
@@ -979,7 +993,8 @@ priv fn compute_horizon_sky_occlusion(mut field: TerrainField) {
                 let d_step = dir_step[k]
                 let dx = COMPASS_8_DX[k]
                 let dz_k = COMPASS_8_DZ[k]
-                let max_sin: f32 = 0.0f32
+                let best_dh: f32 = 0.0f32
+                let best_step: f32 = 0.0f32
                 for step_n in 1u64..(HORIZON_MARCH_STEPS + 1u64) {
                     let s_i = step_n.to_i64()
                     let nx = ix_i + dx * s_i
@@ -987,12 +1002,17 @@ priv fn compute_horizon_sky_occlusion(mut field: TerrainField) {
                     if nx < 0i64 || nx >= cols_i || nz < 0i64 || nz >= rows_i { break }
                     let dh = h_ro[nz.to_u64() * cols + nx.to_u64()] - h0
                     if dh > 0.0f32 {
-                        let dist = d_step * step_n.to_f32()
-                        let sin_theta = dh / std.f32.sqrt(dh * dh + dist * dist)
-                        if sin_theta > max_sin { max_sin = sin_theta }
+                        let sf = step_n.to_f32()
+                        if best_step == 0.0f32 || dh * best_step > best_dh * sf {
+                            best_dh = dh
+                            best_step = sf
+                        }
                     }
                 }
-                sum_sin += max_sin
+                if best_step > 0.0f32 {
+                    let dist = d_step * best_step
+                    sum_sin += best_dh / std.f32.sqrt(best_dh * best_dh + dist * dist)
+                }
             }
             field.sky_occlusion[idx] = pe_math.f32_clamp(1.0f32 - sum_sin * 0.125f32, 0.0f32, 1.0f32)
         }
@@ -1032,23 +1052,21 @@ priv fn percentile_positive(values: [f32], q: f64) -> f32 {
         if std.f32.is_finite(v) && v > noise_floor { active.push(v) }
     }
     if active.is_empty() { return 0.0f32 }
-    sort_f32_total(mut active)
     let pos = std.f64.floor((active.len() - 1u64).to_f64() * pe_math.f64_clamp(q, 0.0, 1.0)).to_u64()
-    active[min_u64(pos, active.len() - 1u64)]
+    select_nth_f32_total(mut active, min_u64(pos, active.len() - 1u64))
 }
 
 @deterministic
 priv fn percentile_range(values: [f32], q_lo: f64, q_hi: f64) -> (f32, f32) {
-    let sorted = Vec.new<f32>()
+    let sorted = Vec.with_capacity<f32>(values.len())
     for i in 0u64..values.len() {
         if std.f32.is_finite(values[i]) { sorted.push(values[i]) }
     }
     if sorted.is_empty() { return (0.0f32, 0.0f32) }
-    sort_f32_total(mut sorted)
     let last = (sorted.len() - 1u64).to_f64()
     let i_lo = std.f64.floor(last * pe_math.f64_clamp(q_lo, 0.0, 1.0)).to_u64()
     let i_hi = std.f64.floor(last * pe_math.f64_clamp(q_hi, 0.0, 1.0)).to_u64()
-    (sorted[min_u64(i_lo, sorted.len() - 1u64)], sorted[min_u64(i_hi, sorted.len() - 1u64)])
+    select_two_f32_total(mut sorted, min_u64(i_lo, sorted.len() - 1u64), min_u64(i_hi, sorted.len() - 1u64))
 }
 
 // ---------------------------------------------------------------------------

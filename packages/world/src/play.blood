@@ -85,7 +85,7 @@ fn read_play_mode(move f: Fields, legacy_advisories: bool, mut issues: Vec<Issue
         let jb = JsonBuf.with_capacity(256u64)
         push_value(mut jb, v, path, mut f.found)
         p.audio_json = jb.into_str()
-        check_audio(v, path, legacy_advisories, mut f.found)
+        check_audio(v, f.path, path, legacy_advisories, mut f.found)
     }
     if f.object("levels") is .Some(l) {
         // Always parse `levels` (including `cells` & `stream` config)
@@ -226,10 +226,70 @@ priv fn check_sequence_lines(sequence: std.json.Value, declared: ParamStore) -> 
     declared.check_sequence_triggers(triggers.view_of())
 }
 
-priv fn check_audio(audio: std.json.Value, path: str, legacy_advisories: bool, mut issues: Vec<Issue>) {
+priv fn is_audio_alias_field(k: str) -> bool {
+    k == "graph" || k == "bus" || k == "gain" || k == "pitch" || k == "range"
+        || k == "priority" || k == "duck" || k == "caption" || k == "captionMs"
+        || k == "rise" || k == "spatial"
+}
+
+priv fn check_audio_alias(
+    entry: std.json.Value,
+    play_path: str,
+    alias_label: str,
+    is_bed: bool,
+    mut issues: Vec<Issue>,
+) {
+    let .Object { keys, values } = entry else { return }
+    let has_graph = false
+    let graph_name = ""
+    for i in 0u64..keys.len() {
+        if keys[i] == "graph" {
+            has_graph = true
+            if values[i] is .Str { value } { graph_name = value.clone() }
+        }
+    }
+    if !has_graph { return }
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        if !is_audio_alias_field(k) {
+            issues.push(Issue {
+                path: play_path.clone()
+                message: "${alias_label}: unknown field '${k}', expected one of 'graph', 'bus', 'gain', 'pitch', 'range', 'priority', 'duck', 'caption', 'captionMs', 'rise', 'spatial'"
+            })
+            return
+        }
+    }
+    if !is_bed {
+        if entry.get_view("rise") is .Some(rv) && !(rv is .Null) {
+            issues.push(Issue {
+                path: play_path.clone()
+                message: "invalid gain, pitch, range, priority, caption or loop options for ${graph_name}"
+            })
+        }
+    }
+}
+
+priv fn check_audio(audio: std.json.Value, play_path: str, path: str, legacy_advisories: bool, mut issues: Vec<Issue>) {
     if !audio.is_object() {
         issues.push(Issue { path: path.clone(), message: "needs an object" })
         return
+    }
+    if audio.get_view("cues") is .Some(.Object { keys, values }) {
+        for i in 0u64..keys.len() {
+            check_audio_alias(values[i], play_path, "audio.cues.${keys[i]}", false, mut issues)
+        }
+    }
+    if audio.get_view("ambient") is .Some(amb) {
+        if amb is .List { items } {
+            for i in 0u64..items.len() {
+                check_audio_alias(items[i], play_path, "audio.ambient-${i}", true, mut issues)
+            }
+        } else {
+            check_audio_alias(amb, play_path, "audio.ambient-0", true, mut issues)
+        }
+    }
+    if audio.get_view("music") is .Some(mus) {
+        check_audio_alias(mus, play_path, "audio.music", true, mut issues)
     }
     if audio.get_view("voiceLimits") is .Some(limits) {
         if limits is .Object { keys, values } {

@@ -2,34 +2,33 @@
 /// plus UTF-8 byte-order string comparison/sorting and insertion-ordered map helpers.
 namespace pe_codec
 
-/// Compares two UTF-8 strings lexicographically by raw byte value (matching Rust `str::cmp`).
+/// Compares two UTF-8 strings lexicographically by raw unsigned byte value (matching Rust `str::cmp`),
+/// delegating to `std.bytes.cmp` (word-wide / SIMD128 `@pe_memcmp` on Wasm, fast `memcmp` natively).
+@inline
 pub fn cmp_str_bytes(a: str, b: str) -> Ordering {
     let ab: [u8] = a
     let bb: [u8] = b
-    let na: u64 = ab.len()
-    let nb: u64 = bb.len()
-    let n: u64 = if na < nb { na } else { nb }
-    for i in 0u64..n {
-        if ab[i] < bb[i] { return .Less }
-        if ab[i] > bb[i] { return .Greater }
-    }
-    if na < nb { .Less } else if na > nb { .Greater } else { .Equal }
+    std.bytes.cmp(ab, bb)
 }
 
 /// Sorts `xs` in-place in deterministic lexicographical UTF-8 byte order.
 pub fn sort_strings(mut xs: Vec<str>) {
     let n: u64 = xs.len()
     if n <= 1u64 { return }
-    // Deterministic insertion sort (stable, zero extra allocation, fast for registries/JSON objects)
-    let i: u64 = 1u64
-    while i < n {
-        let j: u64 = i
-        while j > 0u64 && cmp_str_bytes(xs[j - 1u64], xs[j]) is .Greater {
-            xs.swap(j - 1u64, j)
-            j -= 1u64
+    if n <= 16u64 {
+        // Deterministic insertion sort (stable, zero extra allocation, fast for small registries/JSON objects)
+        let i: u64 = 1u64
+        while i < n {
+            let j: u64 = i
+            while j > 0u64 && cmp_str_bytes(xs[j - 1u64], xs[j]) is .Greater {
+                xs.swap(j - 1u64, j)
+                j -= 1u64
+            }
+            i += 1u64
         }
-        i += 1u64
+        return
     }
+    xs.sort_by(|a: str, b: str| -> Ordering { cmp_str_bytes(a, b) })
 }
 
 /// Deterministic string-keyed map keeping keys in strict lexicographical UTF-8 byte order
@@ -185,6 +184,19 @@ pub fn SortedMap.into_parts<V>(move m: SortedMap<V>) -> (Vec<str>, Vec<V>) {
 pub fn SortedMap.from_sorted<V>(move keys: Vec<str>, move vals: Vec<V>) -> SortedMap<V>
     requires keys.len() == vals.len()
 {
+    SortedMap { keys_vec: move keys, vals_vec: move vals }
+}
+
+/// Builds a `SortedMap<V>` in O(N) directly from pre-sorted unique `(key, value)` pairs
+/// without O(N log N) or O(N^2) re-insertion.
+pub fn SortedMap.from_sorted_entries<V>(move entries: Vec<(str, V)>) -> SortedMap<V> {
+    let n: u64 = entries.len()
+    let keys = Vec.with_capacity<str>(n)
+    let vals = Vec.with_capacity<V>(n)
+    for (k, v) in move entries {
+        keys.push(move k)
+        vals.push(move v)
+    }
     SortedMap { keys_vec: move keys, vals_vec: move vals }
 }
 

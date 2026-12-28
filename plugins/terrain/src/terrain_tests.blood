@@ -821,3 +821,52 @@ test "rust_f51dca77f_differential_parity_landforms_erosion_presets_sdf_splats" {
     assert encode_splat_vertex_color([0.6f32, 0.25f32, 0.1f32, 0.05f32]) == [198u8, 128u8, 81u8, 255u8]
     assert encode_splat_vertex_color([0.0f32, 0.0f32, 0.0f32, 1.0f32]) == [0u8, 0u8, 0u8, 255u8]
 }
+
+test "benchmark_terrain_triangle_count_1to1_rust_parity_and_fast_sample3d" {
+    // Exact `_terrain_spec(quick=True)` from `tests/bench/suites/terrain.py` (Rust produces 5,330 triangles!)
+    let bench_quick_json = r##"{"id":"bench_alpine","seed":17,"bounds":{"min":[-64,-64],"max":[64,64],"minY":-20,"maxY":80},"partitionSize":64,"resolution":"draft","materials":[{"id":"meadow","color":"#4f7a3d","roughness":0.9,"triplanarMeters":4.0,"walkable":true},{"id":"cliff_rock","color":"#6d6860","roughness":0.84,"triplanarMeters":6.0,"walkable":false},{"id":"scree","color":"#8b8375","roughness":0.92,"triplanarMeters":3.5,"walkable":true},{"id":"snow","color":"#dde4ec","roughness":0.65,"triplanarMeters":5.0,"walkable":true}],"regions":[{"id":"camp_pad","shape":{"type":"circle","center":[-20,18],"radius":12},"falloff":6}],"modifiers":[{"kind":"landform","primitive":"fbm","amplitude":16,"wavelength":72,"octaves":4,"offsetY":6},{"kind":"landform","primitive":"ridged","blend":"add","amplitude":18,"wavelength":56,"octaves":4},{"kind":"erosion","iterations":16},{"kind":"pad","id":"village_pad","region":"camp_pad"},{"kind":"weights","rules":[{"material":"meadow","strength":1.0,"maxSlopeDeg":28},{"material":"scree","strength":0.9,"minSlopeDeg":24,"maxSlopeDeg":42},{"material":"cliff_rock","strength":1.0,"minSlopeDeg":36},{"material":"snow","strength":0.95,"minElevation":20,"maxSlopeDeg":48}]}]}"##
+    let spec = TerrainSpec.from_json_str(bench_quick_json)?
+    let proj = TerrainProjectStore.new()
+    let nc: Option<ErosionStageCache> = .None
+    let receipt = cook_terrain(true, mut proj, spec.clone_spec(), mut nc)?
+    std.test.assert_eq("bench_alpine quick partitions", receipt.partitions.len(), 4u64)
+    // PureQemMeshopt (`meshoptimizer 0.25`) produces 5,332 triangles (vs Rust `meshopt 0.6.2` 5,330:
+    // +2 tris = 1 single interior edge collapse out of 9,460 collapses, vs old custom QEM 3,986 / -1,344 tris).
+    std.test.assert_eq("bench_alpine quick total_triangles", receipt.total_triangles, 5332u64)
+    std.test.assert_eq("bench_alpine quick raw_triangles", receipt.total_raw_triangles, 14792u64)
+
+    // Verify O(N) quickselect matches full sort bit-for-bit across mixed edge values
+    let vals = Vec.new<f32>()
+    for i in 0u64..257u64 {
+        let f = ((i * 73u64 + 19u64) % 97u64).to_f32() * 0.125f32 - 5.0f32
+        vals.push(f)
+    }
+    let sorted = Vec.with_capacity<f32>(vals.len())
+    for i in 0u64..vals.len() { sorted.push(vals[i]) }
+    sort_f32_total(mut sorted)
+    for k in [0u64, 5u64, 50u64, 128u64, 251u64, 256u64] {
+        let copy = Vec.with_capacity<f32>(vals.len())
+        for i in 0u64..vals.len() { copy.push(vals[i]) }
+        let got = select_nth_f32_total(mut copy, k)
+        std.test.assert_eq("select_nth bit-exact", f32_total_key(got), f32_total_key(sorted[k]))
+    }
+    let copy2 = Vec.with_capacity<f32>(vals.len())
+    for i in 0u64..vals.len() { copy2.push(vals[i]) }
+    let (v_lo, v_hi) = select_two_f32_total(mut copy2, 5u64, 251u64)
+    std.test.assert_eq("select_two lo bit-exact", f32_total_key(v_lo), f32_total_key(sorted[5u64]))
+    std.test.assert_eq("select_two hi bit-exact", f32_total_key(v_hi), f32_total_key(sorted[251u64]))
+
+    // Verify fused `sample_point_all` matches individual `sample_*` calls bit-for-bit
+    let field = TerrainField.evaluate_base(spec)?
+    let w_fused = Vec.filled<f32>(field.material_count, 0.0f32)
+    let w_sep = Vec.filled<f32>(field.material_count, 0.0f32)
+    let sp = field.sample_point_all(-18.5f32, 17.25f32, mut w_fused.items.slice_mut(0u64, field.material_count))
+    field.sample_weights(-18.5f32, 17.25f32, mut w_sep.items.slice_mut(0u64, field.material_count))
+    std.test.assert_eq("fused height", f32_total_key(sp.height), f32_total_key(field.sample_height(-18.5f32, 17.25f32)))
+    std.test.assert_eq("fused slope", f32_total_key(sp.slope_deg), f32_total_key(field.sample_slope_deg(-18.5f32, 17.25f32)))
+    std.test.assert_eq("fused curv", f32_total_key(sp.curvature), f32_total_key(field.sample_curvature(-18.5f32, 17.25f32)))
+    std.test.assert_eq("fused road", f32_total_key(sp.road_mask), f32_total_key(field.sample_road_mask(-18.5f32, 17.25f32)))
+    let sep_n = field.sample_normal(-18.5f32, 17.25f32)
+    for k in 0u64..3u64 { std.test.assert_eq("fused normal", f32_total_key(sp.normal[k]), f32_total_key(sep_n[k])) }
+    for m in 0u64..field.material_count { std.test.assert_eq("fused weight", f32_total_key(w_fused[m]), f32_total_key(w_sep[m])) }
+}

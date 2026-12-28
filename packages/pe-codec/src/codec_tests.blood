@@ -160,3 +160,68 @@ test "canonical_json_fingerprint_and_sorted_map_order_independence" {
     let fp = fingerprint(st)
     assert fp == digest_str("{\"tick\":42,\"score\":-7,\"tag\":\"demo\"}")
 }
+
+test "cmp_str_bytes_unsigned_lexicographic_edge_cases_and_sorted_map_linear_builders" {
+    // Empty & prefix ordering
+    assert cmp_str_bytes("", "") == .Equal
+    assert cmp_str_bytes("", "a") == .Less
+    assert cmp_str_bytes("a", "") == .Greater
+    assert cmp_str_bytes("a", "a") == .Equal
+    assert cmp_str_bytes("a", "ab") == .Less
+    assert cmp_str_bytes("ab", "a") == .Greater
+    assert cmp_str_bytes("abc", "abd") == .Less
+    assert cmp_str_bytes("abd", "abc") == .Greater
+
+    // High UTF-8 bytes (0x80..0xFF) MUST compare unsigned (0x7F < 0xC2 < 0xE2 < 0xF0), never signed i8!
+    assert cmp_str_bytes("\u{7f}", "\u{80}") == .Less
+    assert cmp_str_bytes("\u{80}", "\u{7f}") == .Greater
+    assert cmp_str_bytes("z", "\u{80}") == .Less
+    assert cmp_str_bytes("\u{80}", "\u{ff}") == .Less
+    assert cmp_str_bytes("\u{ff}", "\u{100}") == .Less
+    assert cmp_str_bytes("prefix_\u{7f}_tail", "prefix_\u{80}_tail") == .Less
+    assert cmp_str_bytes("prefix_\u{ff}_tail", "prefix_\u{fe}_tail") == .Greater
+
+    // Long strings (>32 & >64 bytes) exercising SIMD128 / word-wide memcmp paths
+    let long_a = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef_a"
+    let long_b = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef_b"
+    let long_prefix = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef_"
+    let long_hi = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef_\u{80}"
+    assert cmp_str_bytes(long_a, long_a) == .Equal
+    assert cmp_str_bytes(long_a, long_b) == .Less
+    assert cmp_str_bytes(long_b, long_a) == .Greater
+    assert cmp_str_bytes(long_prefix, long_a) == .Less
+    assert cmp_str_bytes(long_a, long_prefix) == .Greater
+    assert cmp_str_bytes(long_b, long_hi) == .Less
+    assert cmp_str_bytes(long_hi, long_b) == .Greater
+
+    // O(N) SortedMap.from_sorted_entries & clone_map preserve exact lookup and order
+    let pairs = Vec.new<(str, u32)>()
+    pairs.push(("a", 1u32))
+    pairs.push(("b", 2u32))
+    pairs.push(("c", 3u32))
+    pairs.push(("\u{80}", 4u32))
+    let m = SortedMap.from_sorted_entries(move pairs)
+    assert m.len() == 4u64
+    assert m.get_cloned("a") == .Some(1u32)
+    assert m.get_cloned("b") == .Some(2u32)
+    assert m.get_cloned("c") == .Some(3u32)
+    assert m.get_cloned("\u{80}") == .Some(4u32)
+    assert m.get_cloned("missing") is .None
+    let cloned = m.clone_map()
+    assert cloned == m
+
+    // sort_strings handles >16 entries in strict unsigned byte order
+    let many = Vec.new<str>()
+    for i in 0u64..24u64 {
+        let rev = 23u64 - i
+        let tag = if rev < 10u64 { "k0${rev}" } else { "k${rev}" }
+        many.push(move tag)
+    }
+    many.push("\u{80}hi")
+    many.push("a_first")
+    sort_strings(mut many)
+    assert many[0u64] == "a_first"
+    assert many[1u64] == "k00"
+    assert many[24u64] == "k23"
+    assert many[25u64] == "\u{80}hi"
+}
