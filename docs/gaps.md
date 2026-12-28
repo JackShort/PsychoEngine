@@ -4,7 +4,7 @@ Open work on the engine: requests from the games, follow-ups from finished work,
 
 - **Taking an item.** Write who has it in its first line. Delete it when the change is on `main`.
 - **Adding an item.** Say what happens, how to see it, where it is in the code, and how to check a fix.
-- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-174. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
+- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-177. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
 - **Paths.** `forest/…` is in the game project (Stillwater and Dreadnaught), not in this repository. Its `work/` folder holds generated evidence that may exist on one machine only, so each item says how to see the problem again.
 - **Size.** Small is about one file, medium is one subsystem with tests, large needs a design first.
 
@@ -18,6 +18,24 @@ Items marked *optional* have a workaround or an accepted limit.
 
 ## Rendering
 
+### ER-176 · Codex (Heralds of Destruction) · Imported terrain lacks spatial pieces and local snow reflectance
+
+On 0.2.0-venom through 39c2312a2, import the 112 original single-primitive terrain GLBs and compare the report with the equal-resolution Rust cook. Rust splits 88 tiles for a total of 2,311 pieces after welding. Venom produces 112. The resulting distance reduction loses local features and whole tiles would share one proxy color instead of using a local reflectance survey.
+
+In `plugins/importers/src`, connect chunk planning and distributed budgets to the post-weld path using the same ordering as Rust's `model/pipeline.rs` and `model/optimize.rs`. Check boundary cases, actual piece order, local color lookup, triangle counts and rendered indirect lighting. Keep the original geometry and survey.
+
+### ER-175 · Codex (Heralds of Destruction) · Venom menu handlers run in a different language in the browser
+
+Through 39c2312a2 the 0.2.0-venom web host in `web/player.mjs` dynamically constructs a function to evaluate interface code. A native game built with a menu still depends on JavaScript for authored UI behavior even though the desktop player has a Venom evaluator. In the flight menu, test right-button down and inspect fields added to the event. The original native path also loses mutations to local event properties.
+
+Use the same native interface package for the two players, expose pure Venom menu rendering and event handling to linked games, and keep platform imports confined to presentation, browser API calls and transport. Check that an exported project with no authored JavaScript can load, start, set preferences, move the camera, pause and restore through both players. Include replayed mouse, keyboard, resize and focus changes.
+
+### ER-174 · Codex (Heralds of Destruction) · Baked level maps point to the preceding emission layer
+
+On 0.2.0-venom through 39c2312a2 import a GLB with a base surface and a separate emissive map, then run `model.levels` with two additional mapped levels. The workshop writes six streams correctly but the piece binds layers 0/1, 1/2 and 3/4 where the reference binds 0/1, 2/3 and 4/5. Reproduced on all five mapped Darous vehicles. The first reduced level uses glow as paint and the last glow layer goes unused. The independent stream check alone missed this.
+
+Investigate preserved-map counting and reindexing in `plugins/modeler/src`. Validate all level material handles, repeated authoring, base maps and switched model appearance. Keep the six independent streams and restore the reference thresholds.
+
 ### ER-173 · Codex (Heralds of Destruction) · Goal options are lost between the Venom world and navigation
 
 On 0.2.0-venom through 48417a924 use the typed world navigation API for a squad with priority steering, with avoidance disabled and partial routes allowed. The lower-level goal supports both flags but the world adapter in `packages/world/src/walk_ground.blood` omits them, applying default avoidance and rejecting partial routes. Active routes also need a floating-origin shift through the adapter.
@@ -29,18 +47,6 @@ Forward both flags with current defaults and the shift operation. Exercise a rou
 The 0.2.0-venom builds through 48417a924 invoke Cargo through `scripts/wgpu.sh` for the command processor and shader compiler in `ffi/wgpu/native`. `scripts/native.sh` and `scripts/build.sh` cannot build a standalone Venom toolchain without it. The player interprets render commands outside Venom. The editor also consumes a Naga-specific serialization to obtain diagnostics and shader costs. This conflicts with the requirement for a fully independent native toolchain.
 
 Implement the command processor in Venom on top of a platform graphics API, keep GPU object lifetimes explicit, and replace the Naga-specific authoring boundary with native validation and reflection. A WebGPU C driver probe reached Metal on Apple M3 Max. It establishes device availability only. Validate both runtime and authoring, all required formats and features, existing diagnostics, actual game output and frame costs before claiming independence.
-
-### ER-170 · Codex (Heralds of Destruction) · Venom strips disconnected geometry at distance
-
-On 0.2.0-venom (0f3e6abe4), use `asset.import` on the original ground-1-2, fixed-2-7 and defender-rifle GLBs with their distance levels. Their low meshes contain 64, 490 and 193 triangles against 248, 1,160 and 3,390 in the Rust cook. Of the 347 non-building assets, 183 have at least one triangle count more than 10% away. This comparison includes authored overrides and is not a count of confirmed defects.
-
-The port in `plugins/importers/src/import_levels.blood` omits the disconnected shell recovery and failed reduction fallback from `model/pipeline.rs`. Port the shell constraints, retain explicit targets and check protected geometry, level thresholds and actual in-game switches. No quality reduction accepted.
-
-### ER-169 · Codex (Heralds of Destruction) · Compressed recordings import but the player rejects them
-
-On 0.2.0-venom 0f3e6abe4, import a streamed FLAC, bind a cue and load it via `Conductor.load_file`. Both The Capital sources pass graph decoding but the native mixer reports `Expected RIFF/WAVE`. See `packages/sound/src/{decode,conductor}.blood`. The direct browser game path in `targets/player-web/src/sound_session.blood` drops the error and lacks asset binding. This does not establish failure of the separate browser worklet path.
-
-Heralds owns native streamed block decoding and graph binding, explicit errors and browser mixer binding. Check actual decoded frames, seek/loop behavior, all project graphs, unsupported input, and native and browser playback. Use the engine's FLAC index and reader in Venom.
 
 ### ER-165 · Codex (Heralds of Destruction) · Venom drops high surface slots, streamed audio and high-output lights
 
