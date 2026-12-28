@@ -558,7 +558,6 @@ function createDeviceCache() {
     renderPipelines: new Map(),
     computePipelines: new Map(),
     inFlight: new Map(),
-    cachedObjects: new WeakSet(),
     stats: {
       shaderHits: 0, shaderMisses: 0,
       bglHits: 0, bglMisses: 0,
@@ -815,6 +814,22 @@ function applyGpuTimings(report, latest, row, shadows) {
   }
 }
 
+// Static ABI shared with the Rust browser player. Device objects stay in
+// JavaScript. Recovery and startup decisions use the compiled engine.
+export class GpuPolicy {
+  static delay() { return requireWasm().exports.pe_gpu_loss_delay() }
+  static connection(age, lossAge, opened, report) {
+    return requireWasm().exports.pe_gpu_connection(age, lossAge, opened, report)
+  }
+  static recover(reason, terminal, unavailable, opened, attempts, since) {
+    const e = requireWasm().exports
+    return withU8(e, reason, (p,n) => e.pe_gpu_recover(p,n,terminal,unavailable,opened,attempts,since))
+  }
+  static second(unavailable, seen) { return !!requireWasm().exports.pe_gpu_second(unavailable, seen) }
+  static later(frame) { return !!requireWasm().exports.pe_gpu_later(frame) }
+  static hold(known, found, elapsed, prior) { return requireWasm().exports.pe_gpu_hold(known,found,elapsed,prior) }
+}
+
 export function createGpuDriver(device, options = {}) {
   const wasm = requireWasm()
   const e = wasm.exports
@@ -837,12 +852,8 @@ export function createGpuDriver(device, options = {}) {
     typeof device?.createQuerySet === 'function' &&
     typeof device?.createBuffer === 'function'
   )
-  const TS_SLOTS = 8
-  const TS_MAX_QUERIES = 512
-  const TS_QUERY_RESOLVE = globalThis.GPUBufferUsage?.QUERY_RESOLVE ?? 0x200
-  const TS_COPY_SRC = globalThis.GPUBufferUsage?.COPY_SRC ?? 0x04
-  const TS_COPY_DST = globalThis.GPUBufferUsage?.COPY_DST ?? 0x08
-  const TS_MAP_READ = globalThis.GPUBufferUsage?.MAP_READ ?? 0x01
+  const [slotCount, queryCount, queryBytes, resolveUsage, readUsage, timestampBytes] =
+    gpuLayout(e, 'pe_gpu_query_layout', [hasTimestamps], 6)
   const TS_READ_MODE = globalThis.GPUMapMode?.READ ?? 1
   let tsSlots = null
   let activeTiming = null
@@ -853,18 +864,24 @@ export function createGpuDriver(device, options = {}) {
   let lastTimedFrame = 0, lastTimedEnd = 0n
   let latestPresent = null
 
+  function releaseQuerySlot(slot) {
+    for (const handle of [slot.querySet, slot.resolveBuf, slot.readBuf]) {
+      try { handle?.destroy() } catch {}
+    }
+  }
+
   function ensureTsSlots() {
     if (tsSlots || !hasTimestamps) return tsSlots
     tsSlots = []
-    for (let i = 0; i < TS_SLOTS; i++) {
+    for (let i = 0; i < slotCount; i++) {
+      const slot = { busy: false }
       try {
-        tsSlots.push({
-          querySet: device.createQuerySet({ type: 'timestamp', count: TS_MAX_QUERIES }),
-          resolveBuf: device.createBuffer({ size: TS_MAX_QUERIES * 8, usage: TS_QUERY_RESOLVE | TS_COPY_SRC }),
-          readBuf: device.createBuffer({ size: TS_MAX_QUERIES * 8, usage: TS_COPY_DST | TS_MAP_READ }),
-          busy: false,
-        })
+        slot.querySet = device.createQuerySet({ type: 'timestamp', count: queryCount })
+        slot.resolveBuf = device.createBuffer({ size: queryBytes, usage: resolveUsage })
+        slot.readBuf = device.createBuffer({ size: queryBytes, usage: readUsage })
+        tsSlots.push(slot)
       } catch {
+        releaseQuerySlot(slot)
         break
       }
     }
@@ -873,7 +890,7 @@ export function createGpuDriver(device, options = {}) {
 
   function attachPassTiming(desc) {
     if (!activeTiming || desc.timestampWrites) return
-    if (activeTiming.used + 2 > TS_MAX_QUERIES) return
+    if (activeTiming.used + 2 > queryCount) return
     const begin = activeTiming.used
     const end = begin + 1
     activeTiming.used += 2
@@ -887,6 +904,21 @@ export function createGpuDriver(device, options = {}) {
 
   const cache = getDeviceCache(device)
   const resources = new Map()
+  // GpuDevice emits retirement only after every referencing fence completes.
+  // Keep the live opaque handles for a final release on session teardown.
+  const destroyable = new Set()
+  function bindResource(kind, id, handle) {
+    resources.set(id, handle)
+    if (e.pe_gpu_owned(kind)) destroyable.add(id)
+  }
+  function releaseResource(id) {
+    pendingPipelines.delete(id)
+    if (destroyable.delete(id)) resources.get(id)?.destroy()
+    resources.delete(id)
+    shaderKeyById.delete(id)
+    bglKeyById.delete(id)
+    plKeyById.delete(id)
+  }
   const shaderKeyById = new Map()
   // The pure Wasm player cannot read a wall clock. Measure custom programs
   // here, where the browser actually compiles the emitted GPU commands.
@@ -937,12 +969,6 @@ export function createGpuDriver(device, options = {}) {
   const payScratch = { ptr: 0, cap: 0 }
   let closed = false
 
-  function markCached(obj) {
-    if (obj && (typeof obj === 'object' || typeof obj === 'function')) {
-      cache.cachedObjects.add(obj)
-    }
-  }
-
   function getOrCreateShader(id, code, label, resMap, sKeyMap) {
     let entry = cache.shaders.get(code)
     if (entry) {
@@ -950,7 +976,6 @@ export function createGpuDriver(device, options = {}) {
     } else {
       cache.stats.shaderMisses++
       const obj = device.createShaderModule({ label, code })
-      markCached(obj)
       entry = { obj, keyId: cache.nextId++ }
       cache.shaders.set(code, entry)
     }
@@ -968,7 +993,6 @@ export function createGpuDriver(device, options = {}) {
     } else {
       cache.stats.bglMisses++
       const obj = device.createBindGroupLayout({ entries })
-      markCached(obj)
       entry = { obj, keyId: cache.nextId++ }
       cache.bindGroupLayouts.set(key, entry)
     }
@@ -987,7 +1011,6 @@ export function createGpuDriver(device, options = {}) {
         const bindGroupLayouts = new Array(bglIds.length)
         for (let j = 0; j < bglIds.length; j++) bindGroupLayouts[j] = resMap.get(bglIds[j])
         const obj = device.createPipelineLayout({ bindGroupLayouts })
-        markCached(obj)
         entry = { obj, keyId: cache.nextId++ }
         cache.pipelineLayouts.set(key, entry)
       }
@@ -1131,7 +1154,7 @@ export function createGpuDriver(device, options = {}) {
         const id = u(), extent = size(), mipLevelCount = u() || 1, sampleCount = u() || 1, own = format(u()), usage = u()
         // The highest bit: views may also take it with or without sRGB, whichever its format is not.
         const other = own.endsWith('-srgb') ? own.slice(0, -5) : `${own}-srgb`
-        resources.set(id, device.createTexture({
+        bindResource(OP.CREATE_TEXTURE, id, device.createTexture({
           size: extent, mipLevelCount, sampleCount, format: own, usage: usage & 0x7fffffff,
           viewFormats: usage >>> 31 ? [other] : [], dimension: name(W.dimension, u()), label: text(),
         }))
@@ -1283,13 +1306,14 @@ export function createGpuDriver(device, options = {}) {
         if (made !== undefined && made !== null) {
           if (key !== null && key !== undefined) {
             pipeMap.set(key, made)
-            if (cache.inFlight.get(key) === p) cache.inFlight.delete(key)
           }
-          markCached(made)
-          resources.set(id, made)
+          // A submitted job may outlive retirement and ID reuse.
+          if (!closed && pendingPipelines.get(id) === p) resources.set(id, made)
         }
-        pendingPipelines.delete(id)
         return made
+      }).finally(() => {
+        if (pendingPipelines.get(id) === p) pendingPipelines.delete(id)
+        if (cache.inFlight.get(key) === p) cache.inFlight.delete(key)
       })
       if (key !== null && key !== undefined && !existing) cache.inFlight.set(key, p)
       pendingPipelines.set(id, p)
@@ -1302,7 +1326,6 @@ export function createGpuDriver(device, options = {}) {
       pipeMap.set(key, made)
       cache.inFlight.delete(key)
     }
-    markCached(made)
     resources.set(id, made)
   }
 
@@ -1331,7 +1354,6 @@ export function createGpuDriver(device, options = {}) {
       finishCustom(measurement)
       if (made !== undefined && made !== null) {
         pipeMap.set(key, made)
-        markCached(made)
         cache.stats.prewarmReady++
       }
       return made
@@ -1430,14 +1452,14 @@ export function createGpuDriver(device, options = {}) {
         case OP.CREATE_BUFFER: {
           const id = cmds[ip + 1], size = cmds[ip + 2], usage = cmds[ip + 3]
           const label = readStr(buf, payBase, cmds[ip + 4], cmds[ip + 5])
-          resources.set(id, device.createBuffer({ label, size, usage }))
+          bindResource(OP.CREATE_BUFFER, id, device.createBuffer({ label, size, usage }))
           break
         }
         case OP.CREATE_TEXTURE: {
           const id = cmds[ip + 1], width = cmds[ip + 2], height = cmds[ip + 3]
           const depthOrArrayLayers = cmds[ip + 4], mipLevelCount = cmds[ip + 5]
           const sampleCount = cmds[ip + 6], format = fmtName(cmds[ip + 7]), usage = cmds[ip + 8]
-          resources.set(id, device.createTexture({
+          bindResource(OP.CREATE_TEXTURE, id, device.createTexture({
             size: { width, height, depthOrArrayLayers },
             mipLevelCount,
             sampleCount,
@@ -1518,17 +1540,11 @@ export function createGpuDriver(device, options = {}) {
         }
         case OP.CREATE_QUERY_SET: {
           const id = cmds[ip + 1], type = QUERY_TYPES[cmds[ip + 2]] ?? 'timestamp', count = cmds[ip + 3]
-          resources.set(id, device.createQuerySet({ type, count }))
+          bindResource(OP.CREATE_QUERY_SET, id, device.createQuerySet({ type, count }))
           break
         }
         case OP.DESTROY_RESOURCE: {
-          const id = cmds[ip + 2]
-          const obj = resources.get(id)
-          if (obj && !cache.cachedObjects.has(obj) && typeof obj.destroy === 'function') obj.destroy()
-          resources.delete(id)
-          shaderKeyById.delete(id)
-          bglKeyById.delete(id)
-          plKeyById.delete(id)
+          releaseResource(cmds[ip + 2])
           break
         }
         case OP.CONFIGURE_SURFACE: {
@@ -1772,7 +1788,8 @@ export function createGpuDriver(device, options = {}) {
     if (frameOpts?.timingFrame && hasTimestamps) {
       const slots = ensureTsSlots()
       if (slots) {
-        const free = slots.find((s) => !s.busy)
+        const busy = slots.reduce((mask, s, i) => s.busy ? mask | (1 << i) : mask, 0)
+        const free = slots[e.pe_gpu_query_slot(busy, slots.length)]
         if (free) {
           free.busy = true
           activeTiming = { frame: frameOpts.timingFrame, generation: timingGeneration, slot: free, used: 0, records: [],
@@ -1806,7 +1823,7 @@ export function createGpuDriver(device, options = {}) {
         const timing = activeTiming
         activeTiming = null
         if (timing.used > 0) {
-          const byteLen = timing.used * 8
+          const byteLen = timing.used * timestampBytes
           const tsEnc = device.createCommandEncoder()
           tsEnc.resolveQuerySet(timing.slot.querySet, 0, timing.used, timing.slot.resolveBuf, 0)
           tsEnc.copyBufferToBuffer(timing.slot.resolveBuf, 0, timing.slot.readBuf, 0, byteLen)
@@ -2020,16 +2037,16 @@ export function createGpuDriver(device, options = {}) {
     if (closed) return
     closed = true
     if (tsSlots) {
-      for (const s of tsSlots) {
-        try { s.querySet.destroy() } catch {}
-        try { s.resolveBuf.destroy() } catch {}
-        try { s.readBuf.destroy() } catch {}
-      }
+      for (const slot of tsSlots) releaseQuerySlot(slot)
       tsSlots = null
     }
     freeBytes(e, headerSlot.ptr, headerSlot.cap)
     freeBytes(e, cmdScratch.ptr, cmdScratch.cap)
     freeBytes(e, payScratch.ptr, payScratch.cap)
+    for (const id of destroyable) {
+      try { releaseResource(id) } catch {}
+    }
+    pendingPipelines.clear()
     resources.clear()
     shaderKeyById.clear()
     bglKeyById.clear()
@@ -2194,17 +2211,58 @@ function safeJsonParse(text, fallback = null) {
   try { return JSON.parse(String(text)) } catch { return fallback }
 }
 
-// Mirror art.ScenePage.room(false). Older manifests lack visualBlocks, so
-// include the header in each 1024-vertex group, then round to 64-word blocks.
-function webModelBytes(pages) {
-  const packed = n => n ? Math.ceil((16 + Math.ceil(n * 282 / 32)) / 64) : 0
-  let blocks = 0, words = 0
-  for (const page of pages ?? []) {
-    const vertices = page.visualVertices >>> 0
-    blocks += (page.visualBlocks >>> 0) || Math.floor(vertices / 1024) * packed(1024) + packed(vertices % 1024)
-    words += page.visualIndices >>> 0
+function gpuLayout(e, call, args, words) {
+  const slot = allocBytes(e, words * 4, 16)
+  try {
+    if (!e[call](...args, slot.ptr, words)) throw Error('unsupported GPU layout: ' + call)
+    return new Uint32Array(e.memory.buffer, slot.ptr, words).slice()
+  } finally {
+    freeBytes(e, slot.ptr, slot.cap)
   }
-  return Math.max(blocks * 256, words * 4)
+}
+
+// Copy browser WebIDL properties explicitly. WebGPU interfaces expose them
+// on their prototypes, so JSON.stringify(device.limits) usually yields {}.
+function gpuDevicePlan(device, options, compact, preferredFormat, context, pages) {
+  const e = requireWasm().exports
+  const l = device.limits ?? {}
+  const caps = {
+    textures: options.textures, output: options.output, displayRange: options.displayRange,
+    headroom: options.headroom, tier: options.tier, compact, preferredFormat,
+    configurable: typeof context?.configure === 'function',
+    asyncRender: typeof device.createRenderPipelineAsync === 'function',
+    asyncCompute: typeof device.createComputePipelineAsync === 'function',
+    maxTextureDimension2D: l.maxTextureDimension2D, maxTextureArrayLayers: l.maxTextureArrayLayers,
+    maxStorageBuffersPerShaderStage: l.maxStorageBuffersPerShaderStage,
+    maxSampledTexturesPerShaderStage: l.maxSampledTexturesPerShaderStage,
+    maxColorAttachments: l.maxColorAttachments, maxBindGroups: l.maxBindGroups,
+    maxComputeWorkgroupStorageSize: l.maxComputeWorkgroupStorageSize,
+    maxBufferSize: l.maxBufferSize, maxStorageBufferBindingSize: l.maxStorageBufferBindingSize,
+  }
+  for (const f of ['shader-f16','texture-compression-bc','texture-compression-astc','texture-compression-etc2','timestamp-query']) {
+    caps[f] = Boolean(device.features?.has?.(f))
+  }
+  const rows = new Uint32Array((pages?.length ?? 0) * 3)
+  let i = 0
+  for (const page of pages ?? []) {
+    rows[i++] = page.visualVertices
+    rows[i++] = page.visualIndices
+    rows[i++] = page.visualBlocks
+  }
+  const plan = withU8(e, JSON.stringify(caps), (ptr, len) => withU8(e, rows, rp => {
+    const args = [ptr, len, rp, rows.length]
+    const cap = e.pe_gpu_device_plan(...args, 0, 0) >>> 0
+    const out = allocBytes(e, cap, 16)
+    try {
+      const size = e.pe_gpu_device_plan(...args, out.ptr, cap) >>> 0
+      if (!size || size > cap) throw Error('bad WebGPU descriptor length')
+      return JSON.parse(decodePlayerText(new Uint8Array(e.memory.buffer, out.ptr, size)))
+    } finally {
+      freeBytes(e, out.ptr, out.cap)
+    }
+  }))
+  if (plan.error) throw Error(plan.error)
+  return plan
 }
 
 function describeWebGpuDevice(adapter, device, surface, format) {
@@ -2238,15 +2296,6 @@ function describeWebGpuDevice(adapter, device, surface, format) {
       maxUniformBufferBindingSize: limits.maxUniformBufferBindingSize,
     },
   }
-}
-
-function detectVirtualFormat(device) {
-  const feats = device?.features
-  if (!feats || typeof feats.has !== 'function') return 0
-  if (feats.has('texture-compression-bc')) return 1
-  if (feats.has('texture-compression-astc')) return 2
-  if (feats.has('texture-compression-etc2')) return 3
-  return 0
 }
 
 function identityMatrix4() {
@@ -2456,43 +2505,6 @@ function wgpuFormatToPascal(fmt) {
     case 'rgba8unorm-srgb': return 'Rgba8UnormSrgb'
     default: return 'Bgra8Unorm'
   }
-}
-
-function chooseOutputMode(requested, extended, displayRange) {
-  if (requested === 'sdr') return { hdr: false, reason: 'requested' }
-  if (!extended) return { hdr: false, reason: 'the surface has no extended-range format' }
-  if (requested === 'hdr') return { hdr: true, reason: 'requested' }
-  if (displayRange === 'high') return { hdr: true, reason: 'the display reports a high dynamic range' }
-  if (displayRange === 'standard') return { hdr: false, reason: 'the display reports a standard range' }
-  return { hdr: false, reason: "the display's range is unknown" }
-}
-
-function parseOutputOptions(options) {
-  let requested = 'sdr'
-  if (options && options.output !== undefined && options.output !== null) {
-    const s = String(options.output)
-    if (s !== 'auto' && s !== 'sdr' && s !== 'hdr') {
-      throw new Error(`unknown output ${s}: expected auto, sdr or hdr`)
-    }
-    requested = s
-  }
-  let displayRange = 'unknown'
-  if (options && options.displayRange !== undefined && options.displayRange !== null) {
-    const s = String(options.displayRange)
-    if (s !== 'high' && s !== 'standard' && s !== 'unknown') {
-      throw new Error(`unknown display range ${s}: expected high or standard`)
-    }
-    displayRange = s
-  }
-  let headroom = null
-  if (options && options.headroom !== undefined && options.headroom !== null) {
-    const h = Number(options.headroom)
-    if (!Number.isFinite(h) || h < 1 || h > 64) {
-      throw new Error('headroom must be in [1,64]')
-    }
-    headroom = h
-  }
-  return { requested, displayRange, headroom }
 }
 
 // Exact 1:1 port of `origin/main:crates/render/src/quality.rs` + `render.rs::shading_report`
@@ -2736,7 +2748,7 @@ export class Renderer {
     this._uiApart = false
     this._uiLayerDrawn = false
     this._tilesFound = true
-    this._vFormat = info.blockFormat ?? detectVirtualFormat(device)
+    this._vFormat = info.blockFormat ?? 0
     this._spanRows = null
     if (this._scenePainter) bindProfileClock(activeWasm?.exports)
     this._readbackQueue = Promise.resolve()
@@ -2804,129 +2816,34 @@ export class Renderer {
 
     const { exports: e } = requireWasm()
     let adapter = null
-    const wantTex = options.textures ?? null
-    if (wantTex !== null && !['bc7', 'astc', 'etc2', 'rgba8'].includes(wantTex)) {
-      throw new Error('unknown texture format ' + wantTex)
-    }
-    const device = options.device ?? await (async () => {
+    const context = canvas && typeof canvas.getContext === 'function' ? canvas.getContext('webgpu') : options.context
+    const preferredFormat = options.preferredFormat ?? globalThis.navigator?.gpu?.getPreferredCanvasFormat?.()
+    let device = options.device
+    if (device == null) {
       if (!globalThis.navigator?.gpu) throw new Error('WebGPU is unavailable in this browser.')
       adapter = await globalThis.navigator.gpu.requestAdapter()
       if (!adapter) throw new Error('No WebGPU adapter available.')
-      const lim = adapter.limits || {}
-      const requiredLimits = {}
-      const clampLim = (k, target) => {
-        if (typeof lim[k] === 'number' && lim[k] > 0) requiredLimits[k] = Math.min(lim[k], target)
-      }
-      clampLim('maxTextureArrayLayers', 2016)
-      clampLim('maxStorageBuffersPerShaderStage', 8)
-      clampLim('maxSampledTexturesPerShaderStage', 16)
-      clampLim('maxColorAttachments', 8)
-      clampLim('maxBindGroups', 4)
-      clampLim('maxComputeWorkgroupStorageSize', 16384)
-      const modelBytes = webModelBytes(scenery?.pages)
-      const wantBuf = Math.max(268435456, modelBytes)
-      if (typeof lim.maxBufferSize === 'number') {
-        requiredLimits.maxBufferSize = Math.min(wantBuf, lim.maxBufferSize)
-      }
-      if (typeof lim.maxStorageBufferBindingSize === 'number') {
-        const cap = requiredLimits.maxBufferSize ?? lim.maxStorageBufferBindingSize
-        requiredLimits.maxStorageBufferBindingSize = Math.min(Math.max(134217728, modelBytes), lim.maxStorageBufferBindingSize, cap)
-      }
-      const requiredFeatures = []
-      const feats = adapter.features
-      if (feats && typeof feats.has === 'function') {
-        if (feats.has('shader-f16')) requiredFeatures.push('shader-f16')
-        if (wantTex !== 'rgba8') {
-          if ((!wantTex || wantTex === 'bc7') && feats.has('texture-compression-bc')) {
-            requiredFeatures.push('texture-compression-bc')
-          } else if ((!wantTex || wantTex === 'astc') && feats.has('texture-compression-astc')) {
-            requiredFeatures.push('texture-compression-astc')
-          } else if ((!wantTex || wantTex === 'etc2') && feats.has('texture-compression-etc2')) {
-            requiredFeatures.push('texture-compression-etc2')
-          }
-        }
-        if (feats.has('timestamp-query')) {
-          requiredFeatures.push('timestamp-query')
-        }
-      }
-      const desc = {}
-      if (Object.keys(requiredLimits).length) desc.requiredLimits = requiredLimits
-      if (requiredFeatures.length) desc.requiredFeatures = requiredFeatures
-      return adapter.requestDevice(desc)
-    })()
-
-    const outOpts = parseOutputOptions(options)
-    const context = canvas && typeof canvas.getContext === 'function' ? canvas.getContext('webgpu') : options.context
-    const sdrFormat = options.preferredFormat ?? globalThis.navigator?.gpu?.getPreferredCanvasFormat?.() ?? 'bgra8unorm'
-    const RENDER_ATTACHMENT = globalThis.GPUTextureUsage?.RENDER_ATTACHMENT ?? 0x10
-    const COPY_SRC = globalThis.GPUTextureUsage?.COPY_SRC ?? 0x01
-    let extendedSurface = true
-    let copySrc = false
-    let surfaceFormat = sdrFormat
-    let outputChoice = chooseOutputMode(outOpts.requested, true, outOpts.displayRange)
-
-    if (context && typeof context.configure === 'function') {
-      const tryConfigure = (cfg) => {
-        try {
-          context.configure(cfg)
-          return true
-        } catch {
-          return false
-        }
-      }
-      if (outputChoice.hdr) {
-        if (tryConfigure({
-          device,
-          format: 'rgba16float',
-          alphaMode: 'opaque',
-          usage: RENDER_ATTACHMENT | COPY_SRC,
-          toneMapping: { mode: 'extended' },
-        })) {
-          surfaceFormat = 'rgba16float'
-          copySrc = true
-        } else if (tryConfigure({
-          device,
-          format: 'rgba16float',
-          alphaMode: 'opaque',
-          usage: RENDER_ATTACHMENT,
-          toneMapping: { mode: 'extended' },
-        })) {
-          surfaceFormat = 'rgba16float'
-          copySrc = false
-        } else {
-          extendedSurface = false
-          outputChoice = chooseOutputMode(outOpts.requested, false, outOpts.displayRange)
-        }
-      }
-      if (!outputChoice.hdr) {
-        surfaceFormat = sdrFormat
-        if (tryConfigure({
-          device,
-          format: sdrFormat,
-          alphaMode: 'opaque',
-          usage: RENDER_ATTACHMENT | COPY_SRC,
-          toneMapping: { mode: 'standard' },
-        })) {
-          copySrc = true
-        } else if (tryConfigure({
-          device,
-          format: sdrFormat,
-          alphaMode: 'opaque',
-          usage: RENDER_ATTACHMENT | COPY_SRC,
-        })) {
-          copySrc = true
-        } else if (tryConfigure({
-          device,
-          format: sdrFormat,
-          alphaMode: 'opaque',
-          usage: RENDER_ATTACHMENT,
-        })) {
-          copySrc = false
-        }
-      }
-    } else if (outputChoice.hdr) {
-      surfaceFormat = 'rgba16float'
+      const request = gpuDevicePlan(adapter, options, compact, preferredFormat, context, scenery?.pages)
+      device = await adapter.requestDevice(request.descriptor)
     }
+    // The opened device can expose a subset of the adapter's capabilities.
+    const plan = gpuDevicePlan(device, options, compact, preferredFormat, context)
+    let surface
+    let failure
+    for (const candidate of plan.surfaces) {
+      try {
+        context?.configure?.({ device, ...candidate.descriptor })
+        surface = candidate
+        break
+      } catch (error) {
+        failure = error
+      }
+    }
+    if (!surface) {
+      if (adapter) device.destroy?.()
+      throw failure ?? Error('No WebGPU surface available.')
+    }
+    const { descriptor: { format: surfaceFormat }, copySrc, extendedSurface } = surface
 
     const driver = createGpuDriver(device, {
       context,
@@ -2936,24 +2853,21 @@ export class Renderer {
     })
 
     const hasSurface = Boolean(context || options.getSwapchainView)
-    const forcedCode = wantTex === null ? null : blockFormatCode(wantTex)
-    const blockFormat = forcedCode === null ? detectVirtualFormat(device)
-      : forcedCode && device.features?.has?.(['', 'texture-compression-bc', 'texture-compression-astc', 'texture-compression-etc2'][forcedCode]) ? forcedCode : 0
+    const { blockFormat } = plan
     const deviceReport = describeWebGpuDevice(adapter, device, hasSurface, blockFormat)
-    const bindingLimit = BigInt(Math.max(16 * 1024 * 1024, Number(device?.limits?.maxStorageBufferBindingSize ?? 134217728)))
+    const bindingLimit = BigInt(plan.bindingLimit)
     const openPayload = {
       ...options,
       shaderF16: deviceReport.f16Enabled,
-      tier: options.tier ?? (compact ? 'compact' : 'standard'),
+      tier: plan.tier,
       scale,
-      output: outOpts.requested,
-      displayRange: outOpts.displayRange,
+      output: plan.requested,
+      displayRange: plan.displayRange,
       extendedSurface,
       preferredFormat: surfaceFormat,
-      maxTextureDimension2D: Number(device?.limits?.maxTextureDimension2D ?? 8192),
-      maxTextureArrayLayers: Number(device?.limits?.maxTextureArrayLayers ?? 256),
+      maxTextureDimension2D: plan.maxTextureDimension2D,
+      maxTextureArrayLayers: plan.maxTextureArrayLayers,
     }
-    if (outOpts.headroom !== null) openPayload.headroom = outOpts.headroom
     const optsJson = JSON.stringify(openPayload)
 
     let handle = 0n
@@ -2985,8 +2899,14 @@ export class Renderer {
         driver.close()
         throw new Error(detail ? `Failed to open Wasm pe_render.Painter scene: ${detail}` : 'Failed to open Wasm pe_render.Painter scene')
       }
-      driver.replaySessionHeader(handle)
-      scenePainter = true
+      try {
+        if (plan.prewarm) await Promise.allSettled(driver.scanAndPrewarmSessionHeader(handle))
+        driver.replaySessionHeader(handle)
+        scenePainter = true
+      } catch (error) {
+        try { e.pe_gpu_close(handle) } finally { driver.close() }
+        throw error
+      }
     } else if (attachedGame?._handle && typeof e.pe_gpu_open_for_game === 'function') {
       handle = guardWasmCall(() => e.pe_gpu_open_for_game(width >>> 0, height >>> 0, attachedGame._handle))
     } else {
@@ -3007,14 +2927,14 @@ export class Renderer {
       surfaceFormat,
       copySrc,
       extendedSurface,
-      tier: options.tier ?? (compact ? 'compact' : 'standard'),
-      output: outputChoice.hdr ? 'hdr' : 'sdr',
-      outputRequested: outOpts.requested,
-      outputReason: outputChoice.reason,
-      outputHdr: outputChoice.hdr,
-      outputHeadroom: outOpts.headroom ?? WEB_HDR_HEADROOM,
-      outputHeadroomSource: outOpts.headroom !== null ? 'setting' : 'assumed',
-      displayRange: outOpts.displayRange,
+      tier: plan.tier,
+      output: surface.output,
+      outputRequested: plan.requested,
+      outputReason: surface.reason,
+      outputHdr: surface.hdr,
+      outputHeadroom: plan.headroom,
+      outputHeadroomSource: plan.headroomSource,
+      displayRange: plan.displayRange,
       hasSurface,
       deviceReport,
       blockFormat,
@@ -3140,20 +3060,23 @@ export class Renderer {
         const w = Math.max(1, (tex.width ?? this._info.width) >>> 0)
         const h = Math.max(1, (tex.height ?? this._info.height) >>> 0)
         const fmt = this._info.surfaceFormat || this._info.preferredFormat || 'bgra8unorm'
-        const bpp = fmt === 'rgba16float' ? 8 : 4
-        const pitch = ((w * bpp + 255) >>> 8) << 8
-        const size = pitch * h
-        const COPY_DST = globalThis.GPUBufferUsage?.COPY_DST ?? 0x08
-        const MAP_READ = globalThis.GPUBufferUsage?.MAP_READ ?? 0x01
-        const buf = this._device.createBuffer({ label: 'presented readback', size, usage: COPY_DST | MAP_READ })
-        const enc = this._device.createCommandEncoder()
-        enc.copyTextureToBuffer(
-          { texture: tex, mipLevel: 0, origin: { x: 0, y: 0, z: 0 } },
-          { buffer: buf, offset: 0, bytesPerRow: pitch, rowsPerImage: h },
-          { width: w, height: h, depthOrArrayLayers: 1 },
-        )
-        this._device.queue.submit([enc.finish()])
-        this._presentedCopy = { buffer: buf, width: w, height: h, pitch, size, format: fmt }
+        const limit = BigInt(this._device.limits?.maxBufferSize ?? 0xffffffff)
+        const [mode, pitch, size, usage, elements] = withU8(e, fmt, (p,n) =>
+          gpuLayout(e, 'pe_gpu_capture_layout', [w, h, p, n, limit], 5))
+        const buffer = this._device.createBuffer({ label: 'presented readback', size, usage })
+        try {
+          const enc = this._device.createCommandEncoder()
+          enc.copyTextureToBuffer(
+            { texture: tex, mipLevel: 0, origin: { x: 0, y: 0, z: 0 } },
+            { buffer, offset: 0, bytesPerRow: pitch, rowsPerImage: h },
+            { width: w, height: h, depthOrArrayLayers: 1 },
+          )
+          this._device.queue.submit([enc.finish()])
+          this._presentedCopy = { buffer, width: w, height: h, pitch, size, mode, elements }
+        } catch (error) {
+          buffer.destroy()
+          throw error
+        }
       } : null,
     }
     let res
@@ -3373,33 +3296,18 @@ export class Renderer {
         await copy.buffer.mapAsync(readMode, 0, copy.size)
         const bytes = new Uint8Array(copy.buffer.getMappedRange(0, copy.size)).slice()
         copy.buffer.unmap()
-        const out = new Float32Array(copy.width * copy.height * 3)
-        if (copy.format === 'rgba16float') {
-          const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
-          for (let y = 0; y < copy.height; y++) {
-            const rowOff = y * copy.pitch
-            for (let x = 0; x < copy.width; x++) {
-              const pOff = rowOff + x * 8
-              const di = (y * copy.width + x) * 3
-              out[di] = f16BitsToF32(dv.getUint16(pOff, true))
-              out[di + 1] = f16BitsToF32(dv.getUint16(pOff + 2, true))
-              out[di + 2] = f16BitsToF32(dv.getUint16(pOff + 4, true))
+        const e = requireWasm().exports
+        return withU8(e, bytes, (p,n) => {
+          const slot = allocBytes(e, copy.elements * 4, 16)
+          try {
+            if (!e.pe_gpu_capture_rgb(copy.width, copy.height, copy.mode, copy.pitch, p, n, slot.ptr, copy.elements)) {
+              throw Error('invalid presented readback')
             }
+            return new Float32Array(e.memory.buffer, slot.ptr, copy.elements).slice()
+          } finally {
+            freeBytes(e, slot.ptr, slot.cap)
           }
-        } else {
-          const swap = copy.format === 'bgra8unorm' || copy.format === 'bgra8unorm-srgb'
-          for (let y = 0; y < copy.height; y++) {
-            const rowOff = y * copy.pitch
-            for (let x = 0; x < copy.width; x++) {
-              const pOff = rowOff + x * 4
-              const di = (y * copy.width + x) * 3
-              out[di] = (swap ? bytes[pOff + 2] : bytes[pOff]) / 255
-              out[di + 1] = bytes[pOff + 1] / 255
-              out[di + 2] = (swap ? bytes[pOff] : bytes[pOff + 2]) / 255
-            }
-          }
-        }
-        return out
+        })
       } finally {
         try { copy.buffer.destroy() } catch {}
       }

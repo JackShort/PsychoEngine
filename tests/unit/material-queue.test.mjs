@@ -1,4 +1,4 @@
-import {StreamPolicy} from '../runtime/display-player.mjs'
+import {GpuPolicy,StreamPolicy} from '../runtime/display-player.mjs'
 const streamPolicy=new StreamPolicy()
 import test from 'node:test'
 import assert from 'node:assert/strict'
@@ -109,7 +109,7 @@ test('connection and device recovery query the new coarse map before dispatch',a
     const low=quality==='compact'||quality==='mobile'
     const context={
       streamPolicy,
-      self:{},pipelineBatch:()=>undefined,quality,rendererOptions:undefined,manifest:{renderer:'spatial'},scenery:{materials},materialRequests:[],mustRefresh:false,
+      GpuPolicy,self:{},pipelineBatch:()=>undefined,quality,rendererOptions:undefined,manifest:{renderer:'spatial'},scenery:{materials},materialRequests:[],mustRefresh:false,
       nextGeneration:()=>1,loadGeneration:1,held:new Set(),failed:new Set(),complete:[],
       output:{},g:{},base:null,coarseMaterials:{19:64,81:256,7:64},
       width:640,height:360,resolveWidth:undefined,resolveHeight:undefined,scale:1,renderer:null,interfacePack:null,skyMap:null,
@@ -225,7 +225,7 @@ test('a renderer that loses its device ends its own attempt before another start
   const make=connect=>{
     const context={
       streamPolicy,
-      self:{},pipelineBatch:()=>undefined,quality:'standard',rendererOptions:undefined,manifest:{},scenery:{},opened:false,output:{},g:{},now:()=>clock,
+      GpuPolicy,self:{},pipelineBatch:()=>undefined,quality:'standard',rendererOptions:undefined,manifest:{},scenery:{},opened:false,output:{},g:{},now:()=>clock,
       send:(type,data)=>sent.push({type,...data}),console:{warn:text=>warned.push(text)},message:e=>String(e?.message||e),
       setTimeout,setInterval:f=>{tick=f;return 1},clearInterval(){stopped++},Renderer:{connect},
       base:0,width:1,height:1,scale:1,fixedProducts:true,resolveWidth:0,resolveHeight:0,reduced:()=>false,connectOptions:()=>undefined
@@ -289,7 +289,7 @@ test('two failed starts blame the graphics settings only where no adapter was of
     const context={
       streamPolicy,
       self:{navigator:{gpu:{requestAdapter:async()=>{if(offered instanceof Error)throw offered;return offered??null}}}},
-      performance,g:{tick:()=>0},opened,adapterSeen:seen,recoveryCount:0,lastLoss:-Infinity,suspended:false,quality:'standard',lossDelay:0,pause:async()=>{},
+      GpuPolicy,performance,g:{tick:()=>0},opened,adapterSeen:seen,recoveryCount:0,lastLoss:-Infinity,suspended:false,quality:'standard',pause:async()=>{},
       message:e=>String(e?.message||e),console:{warn(){}},progress(){},checkpoint(){},saveOpening:{leave(){}},
       send:(type,data)=>{if(type==='error')reason=data.reason},connect:async()=>{throw errors[1]}
     }
@@ -347,4 +347,20 @@ test('startup counts a layer as ready once it holds all a small pool lets it',()
   assert.deepEqual({...w.early()},{ready:1,total:2})
   w.resident[3]=256
   assert.deepEqual({...w.early()},{ready:0,total:2})
+})
+
+test('compiled graphics policy bounds device recovery and the wait for first tiles',()=>{
+  assert.equal(GpuPolicy.delay(),1000)
+  assert.equal(GpuPolicy.connection(120000,-1,false,120000),240000)
+  assert.equal(GpuPolicy.connection(120000,5000,true,0),-2)
+  assert.equal(GpuPolicy.recover('device_lost',false,false,true,2,59999),0)
+  assert.equal(GpuPolicy.recover('Device was lost',false,false,true,2,60000),2)
+  assert.equal(GpuPolicy.recover('adapter',true,true,false,0,0),0)
+  assert.equal(GpuPolicy.later(2),false)
+  assert.equal(GpuPolicy.later(3),true)
+  assert.equal(GpuPolicy.hold(false,false,2001,-2),-1)
+  const deadline=GpuPolicy.hold(true,false,1800,-2)
+  assert.equal(deadline,2200)
+  assert.equal(GpuPolicy.hold(true,false,2000,deadline),deadline)
+  assert.equal(GpuPolicy.hold(true,true,2000,deadline),-1)
 })

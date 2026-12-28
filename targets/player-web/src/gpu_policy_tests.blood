@@ -1,0 +1,92 @@
+namespace pe_player_web
+
+test "GPU recovery distinguishes slow compilation, a startup retry and repeated losses" {
+    assert pe_gpu_connection(59999.0, -1.0, false, 0.0) == -1.0
+    assert pe_gpu_connection(60000.0, -1.0, false, 0.0) == 120000.0
+    assert pe_gpu_connection(60001.0, -1.0, false, 120000.0) == 0.0
+    assert pe_gpu_connection(1000.0, 5000.0, true, 0.0) == -2.0
+    assert pe_gpu_connection(120000.0, 4999.0, true, 0.0) == -1.0
+    assert !pe_gpu_later(2u32) && pe_gpu_later(3u32)
+    assert pe_gpu_recover("Device was lost", false, false, false, 0u32, 0.0) == 1u32
+    assert pe_gpu_recover("device_lost", false, false, false, 1u32, 0.0) == 0u32
+    assert pe_gpu_recover("adapter", false, true, false, 0u32, 0.0) == 1u32
+    assert pe_gpu_recover("adapter", true, true, false, 0u32, 0.0) == 0u32
+    assert pe_gpu_recover("device_lost", true, false, true, 0u32, 0.0) == 0u32
+    assert pe_gpu_recover("device_lost", false, false, true, 1u32, 1.0) == 3u32
+    assert pe_gpu_recover("device_lost", false, false, true, 2u32, 59999.0) == 0u32
+    assert pe_gpu_recover("device_lost", false, false, true, 2u32, 60000.0) == 2u32
+    assert pe_gpu_recover("validation", false, false, true, 0u32, 0.0) == 0u32
+    assert pe_gpu_second(true, true) && !pe_gpu_second(true, false)
+}
+
+test "GPU hold releases after compilation or the first tile deadline" {
+    assert pe_gpu_hold(false, false, 2001.0, -2.0) == -1.0
+    let until = pe_gpu_hold(true, false, 1990.0, -2.0)
+    assert until == 2390.0
+    assert pe_gpu_hold(true, false, 2100.0, until) == until
+    assert pe_gpu_hold(true, false, 2391.0, until) == -1.0
+    assert pe_gpu_hold(true, true, 2100.0, until) == -1.0
+}
+
+test "GPU device sizes a packed scene and caps the adapter request" {
+    let scene = [1024u32, 24u32, 0u32, 1u32, 21u32, 12u32]
+    assert gpu_model_bytes(scene) == (art.pack_most_blocks(1024u64) + 12u64) * 256u64
+    let big = [1u32, 3u32, 2000000u32]
+    let plan = match (gpu_device_plan(r#"{"maxTextureArrayLayers":9000,"maxStorageBufferBindingSize":660000000,"maxBufferSize":307200000,"shader-f16":true,"texture-compression-bc":true,"texture-compression-etc2":true,"timestamp-query":true,"asyncCompute":true,"asyncRender":true}"#, big)) { .Ok(s) => s, .Err(_) => "" }
+    assert plan.contains(r#""maxTextureArrayLayers":2016"#)
+    assert plan.contains(r#""maxStorageBufferBindingSize":307200000"#)
+    assert plan.contains(r#""maxBufferSize":307200000"#)
+    assert plan.contains(r#""requiredFeatures":["shader-f16","texture-compression-bc","timestamp-query"]"#)
+    assert plan.contains(r#""blockFormat":1"#)
+    assert plan.contains(r#""prewarm":true"#)
+    let forced = match (gpu_device_plan(r#"{"textures":"astc","texture-compression-bc":true,"maxTextureArrayLayers":96}"#, big)) { .Ok(s) => s, .Err(_) => "" }
+    assert forced.contains(r#""blockFormat":0"#)
+    assert forced.contains(r#""maxTextureArrayLayers":96"#)
+    assert forced.contains(r#""prewarm":false"#)
+}
+
+test "GPU device requests HDR with a readable surface and degrades to SDR" {
+    let empty: Vec<u32> = []
+    let plan = match (gpu_device_plan(r#"{"configurable":true,"output":"auto","displayRange":"high","preferredFormat":"rgba8unorm"}"#, empty.view_of())) { .Ok(s) => s, .Err(_) => "" }
+    assert plan.contains(r#""surfaces":[{"hdr":true"#)
+    assert plan.contains(r#""format":"rgba16float","alphaMode":"opaque","usage":17"#)
+    assert plan.contains(r#""format":"rgba16float","alphaMode":"opaque","usage":16"#)
+    assert plan.contains(r#""reason":"the surface has no extended-range format""#)
+    assert plan.contains(r#""format":"rgba8unorm","alphaMode":"opaque","usage":16"#)
+    let invalid = gpu_device_plan(r#"{"headroom":0}"#, empty.view_of())
+    assert invalid is .Err(_)
+    let bad = gpu_device_plan(r#"{"textures":"unknown"}"#, empty.view_of())
+    assert bad is .Err(_)
+}
+
+test "GPU lifetime owns only destroyable resources and bounds timestamp reuse" {
+    assert pe_gpu_owned(pe_gpu_abi.RES_BUFFER)
+    assert pe_gpu_owned(pe_gpu_abi.RES_QUERY_SET)
+    assert pe_gpu_owned(pe_gpu_abi.RES_TEXTURE)
+    assert !pe_gpu_owned(pe_gpu_abi.RES_RENDER_PIPELINE)
+    assert !pe_gpu_owned(pe_gpu_abi.RES_TEXTURE_VIEW)
+    let q = [0u32; 6]
+    assert pe_gpu_query_layout(false, mut q) && q[0] == 0u32
+    assert pe_gpu_query_layout(true, mut q) && q[0] == 8u32
+    assert q[1] == 512u32 && q[2] == 4096u32
+    assert q[3] == 516u32 && q[4] == 9u32
+    assert pe_gpu_query_slot(5u32, 4u32) == 1i32
+    assert pe_gpu_query_slot(255u32, 99u32) == -1i32
+    assert pe_gpu_query_slot(0u32, 0u32) == -1i32
+}
+
+test "GPU lifetime capture strips padding and converts linear and extended colors" {
+    let layout = [0u32; 5]
+    assert pe_gpu_capture_layout(65u32, 2u32, "bgra8unorm", 1024u64, mut layout)
+    assert layout == [1u32, 512u32, 1024u32, 9u32, 390u32]
+    assert !pe_gpu_capture_layout(65u32, 2u32, "rgba16float", 1024u64, mut layout)
+    assert !pe_gpu_capture_layout(65u32, 2u32, "other", 1024u64, mut layout)
+    let raw = [0u8, 0u8, 255u8, 255u8, 1u8, 2u8, 3u8, 4u8, 255u8, 0u8, 0u8, 255u8, 9u8, 8u8, 7u8, 6u8]
+    let colors = [0.0f32; 6]
+    assert pe_gpu_capture_rgb(1u32, 2u32, 1u32, 8u32, raw, mut colors)
+    assert colors == [1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32]
+    let half = [0u8, 60u8, 0u8, 56u8, 0u8, 64u8, 0u8, 0u8]
+    assert pe_gpu_capture_rgb(1u32, 1u32, 2u32, 8u32, half, mut colors)
+    assert colors[0] == 1.0f32 && colors[1] == 0.5f32 && colors[2] == 2.0f32
+    assert !pe_gpu_capture_rgb(1u32, 2u32, 2u32, 8u32, half, mut colors)
+}

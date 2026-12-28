@@ -449,20 +449,13 @@ async function navigate(mutate,beforeCommit){
 }
 // The device of the newest connection: `lost` says why it stopped, and `since`
 // when. Null until there is a device.
+let GpuPolicy
 let graphics=null
 // Whether this page has been offered an adapter.
 let adapterSeen=false
-// How long a device's loss may take to be reported after a call that failed
-// because of it, and a connection may take to give up after that report.
-const lossDelay=1000,giveUp=5000
-// Longer than a first visit takes. The loading screen then says what it waits
-// for, as the desktop player's title does. A driver may also never return.
-const slowConnect=60000
+// The engine decides whether a loss is recoverable, when a delayed device
+// has failed and how long the last complete image should remain on screen.
 const pause=ms=>new Promise(resolve=>setTimeout(resolve,ms))
-// After a restore the picture before it stays on screen until the texture tiles
-// of the new view are here, at most `holdMs`. In a game just opened, up to
-// `compileMs` go first to the pipelines that ask for them. Play stands still.
-const holdMs=400,compileMs=2000
 let hold=null,restored=null
 // Chrome throws from createBuffer when the GPU process has died and the buffer
 // should start out mapped. The renderer cannot catch that, and it would stop
@@ -486,7 +479,7 @@ function watchDevices(adapter=self.GPUAdapter?.prototype,device=self.GPUDevice?.
       buffer.unmap=()=>{}
       if(graphics?.device===this)graphics.failed=true
       // Out of memory on a device that works is still the end.
-      Promise.race([this.lost,pause(lossDelay)]).then(info=>{if(!info)setTimeout(()=>{throw e})})
+      Promise.race([this.lost,pause(GpuPolicy.delay())]).then(info=>{if(!info)setTimeout(()=>{throw e})})
       return buffer
     }
   }
@@ -497,34 +490,35 @@ function watchDevices(adapter=self.GPUAdapter?.prototype,device=self.GPUDevice?.
 async function createRenderer(){
   graphics=null
   const batch=pipelineBatch(),begin=now()
-  let watch,report=slowConnect,said
+  let watch,report=0,said
   const stuck=new Promise((_,reject)=>{
     watch=setInterval(()=>{
-      if(graphics?.lost&&now()-graphics.since>=giveUp)reject(Object.assign(Error('device_lost: '+graphics.lost),{final:true}))
-      const age=now()-begin
-      if(age<slowConnect||opened)return
+      const time=now(),age=time-begin
+      const action=GpuPolicy.connection(age,graphics?.lost?time-graphics.since:-1,opened,report)
+      if(action===-2)return reject(Object.assign(Error('device_lost: '+graphics.lost),{final:true}))
+      if(action<0)return
       const {ready,total,waiting}=batch?.progress()??{ready:0,total:0,waiting:[]}
       const caption=waiting.length?`Still compiling shaders (${ready} of ${total}). A first visit can take several minutes.`:
         total?'Still preparing the graphics.':'Still waiting for the graphics processor.'
       if(caption!==said)send('load',{amount:.66,caption:said=caption,slow:true})
-      if(age>=report){
-        report=age*2
+      if(action>0){
+        report=action
         console.warn(`${caption} ${Math.round(age/1000)} s so far.${waiting.length?' Not compiled: '+waiting.join(', '):''}`)
       }
-    },1000)
+    },GpuPolicy.delay())
   })
   try{
     const next=await Promise.race([stuck,manifest.renderer==='planar'?
       PlanarRenderer.connect(output,reduced(),width,height):
       Renderer.connect(output,g,JSON.stringify(scenery),base,reduced(),width,height,scale,fixedProducts,resolveWidth,resolveHeight,connectOptions(),batch)])
-    if(graphics?.failed&&!graphics.lost)await Promise.race([graphics.device.lost,pause(lossDelay)])
+    if(graphics?.failed&&!graphics.lost)await Promise.race([graphics.device.lost,pause(GpuPolicy.delay())])
     if(!graphics?.lost)return next
     next.free()
     throw Error('device_lost: '+graphics.lost)
   }catch(e){
     // Without a device the GPU process may have died before it could give one.
     if(!graphics)throw Object.assign(Error(message(e)),{unavailable:true})
-    if(!graphics.lost)await Promise.race([graphics.device.lost,pause(lossDelay)])
+    if(!graphics.lost)await Promise.race([graphics.device.lost,pause(GpuPolicy.delay())])
     if(!graphics.lost||e?.final)throw e
     throw Error('device_lost: '+graphics.lost)
   }finally{
@@ -638,6 +632,7 @@ async function start(data) {
     import('./keep.mjs').then(({openKept})=>openKept(data.keep,import.meta.url))
   ])
   const {default:init,initSync,Game}=bindings
+  GpuPolicy=bindings.GpuPolicy
   Renderer=bindings.Renderer
   PlanarRenderer=bindings.PlanarRenderer
   ;({pipelineBatch,compileLater}=pipelines)
@@ -1047,7 +1042,7 @@ function configureTarget(data) {
 // The first frame waited only for the pipelines this world draws with, and a
 // new level can need more.
 function completeLater(){
-  if(completing===renderer||renderer.frame_number()<3||renderer.laterPipeline?.()===undefined)return
+  if(completing===renderer||!GpuPolicy.later(renderer.frame_number())||renderer.laterPipeline?.()===undefined)return
   const owner=completing=renderer
   compileLater(owner,()=>owner===renderer,turn).then(()=>{if(completing===owner)completing=null},e=>console.warn('Later pipelines:',e))
 }
@@ -1160,8 +1155,8 @@ async function render(data) {
     hold.draws++
     completeLater()
     const found=renderer.tilesFound(),ms=now()-hold.since
-    if(found!==undefined)hold.until??=ms+holdMs
-    if(found||ms>(hold.until??compileMs)){restored={found:!!found,draws:hold.draws,ms:Math.round(ms)};hold=null}
+    hold.until=GpuPolicy.hold(found!==undefined,!!found,ms,hold.until??-2)
+    if(hold.until===-1){restored={found:!!found,draws:hold.draws,ms:Math.round(ms)};hold=null}
     send('skip',{sequence:data.sequence,tick:g.tick(),...(inputTick&&{inputTick})});return
   }
   shownTick=g.tick()
@@ -1342,11 +1337,12 @@ async function handle(data) {
 // A page whose graphics crashed twice is refused an adapter until it reloads,
 // which reads like a computer without a graphics processor. Only the latter is
 // told to look at its settings. `device_lost` leads to the advice to reload.
-const secondFailure=e=>(e?.unavailable&&adapterSeen?'device_lost: ':'')+message(e)
+const secondFailure=e=>(GpuPolicy.second(!!e?.unavailable,adapterSeen)?'device_lost: ':'')+message(e)
 async function recover(e,request){
    const reason = message(e)
-   const lost = !e?.final && (reason.includes('device_lost') || reason.includes('Device was lost'))
-   if (g && !opened && (lost || e?.unavailable) && recoveryCount<1){
+   const at=performance.now()
+   const action=g?GpuPolicy.recover(reason,!!e?.final,!!e?.unavailable,opened,recoveryCount,at-lastLoss):0
+   if(action===1){
        // Nothing was playable yet, so nothing needs saving or restoring. One
        // new start tells a crash from a device that cannot run the game. The
        // browser first needs a moment to replace its GPU process.
@@ -1354,7 +1350,7 @@ async function recover(e,request){
        console.warn('Starting the graphics again. '+reason)
        progress(.66,'Restarting the graphics')
        try{
-           await pause(lossDelay)
+           await pause(GpuPolicy.delay())
            // After one crash the browser offers an adapter again. Look now,
            // because a second crash would hide it.
            adapterSeen||=!!await self.navigator.gpu.requestAdapter().catch(()=>null)
@@ -1362,11 +1358,9 @@ async function recover(e,request){
            return true
        }catch(second){return fatal(secondFailure(second))}
    }
-   // Losses a minute apart, such as one for each sleep, never add up.
-   if (opened && performance.now()-lastLoss>=60000) recoveryCount=0
-   if (g && opened && lost && recoveryCount<2){
-       recoveryCount++
-       lastLoss=performance.now()
+   if(action>=2){
+       recoveryCount=action-1
+       lastLoss=at
        suspended=true
        checkpoint('recovery')
        send('recovering',{reason,tick:g.tick()})

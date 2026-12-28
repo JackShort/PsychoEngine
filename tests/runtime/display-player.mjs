@@ -7,3 +7,4 @@ bindings.initSync({module: readFileSync(new URL('../../target/client/player_bg.w
 connectDisplay(bindings)
 export const FrameClock = bindings.FrameClock
 export const StreamPolicy = bindings.StreamPolicy
+export const GpuPolicy = bindings.GpuPolicy
