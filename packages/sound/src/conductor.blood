@@ -165,7 +165,7 @@ pub struct Conductor {
     sample_clips: Vec<Clip>
     /// Next clip slot index assigned by `Conductor.load_file` / graph baking.
     next_clip_slot: u64
-    /// Cooked IMA-ADPCM streams installed in `Mixer.adpcm_streams` (indexed by `Recording.clip` when `is_stream`).
+    /// Metadata for cooked FLAC and IMA-ADPCM streams installed in `Mixer.adpcm_streams` (indexed by `Recording.clip` when `is_stream`).
     stream_infos: Vec<StreamInfo>
     next_stream_slot: u64
     /// Loaded streamed recordings `(id, StreamInfo)` for `audio["streams"]` telemetry.
@@ -297,79 +297,91 @@ priv fn Conductor.bake_ready_graphs(mut c: Conductor) {
     }
 }
 
-/// Decodes a project audio file (PCM16 WAV, Float32 WAV, or cooked IMA-ADPCM), installs it
-/// into the `Mixer` via `Orders`, binds it for `sample`/`ir.file` graph nodes, and bakes any
-/// finite graphs that were waiting for it.
-///
-/// Cooked IMA-ADPCM (`0x11`) files remain block-streamed via `Mixer.adpcm_streams` + `StreamPlayhead`
-/// without decoding the full PCM waveform into memory.
-pub fn Conductor.load_file(mut c: Conductor, name: str, bytes: [u8]) -> Result<Recording, str> {
-    if parse_adpcm_stream(bytes)? is .Some(info) {
-        let slot = c.next_stream_slot
-        c.next_stream_slot += 1u64
-        let rec = Recording { clip: slot, rate: info.rate, frames: info.frames, is_stream: true }
-        let for_store = info.clone_info()
-        let for_meta = info.clone_info()
-        c.stream_infos.push(move for_store)
-        let seen_meta = false
-        for i in 0u64..c.loaded_streams.len() {
-            if c.loaded_streams[i].0 == name {
-                c.loaded_streams[i].1 = info.clone_info()
-                seen_meta = true
-                break
-            }
+/// Only finite graphs require an additional source on the conductor side to bake
+/// non-spatial clips. Positioned one-shots also run through the live DSP graph.
+priv fn Conductor.bind_graph_sample(mut c: Conductor, name: str, move clip: Clip) {
+    let finite = false
+    let live = false
+    for i in 0u64..c.plan.graph_plans.len() {
+        let plan = c.plan.graph_plans[i]
+        let need = plan.sample_ids()
+        for j in 0u64..need.len() {
+            if need[j] != name { continue }
+            if !plan.continuous { finite = true }
+            if plan.continuous || c.plan.graph_mix.spatial { live = true }
         }
-        if !seen_meta {
-            c.loaded_streams.push((name.clone(), move for_meta))
-        }
-        c.orders.add_stream(move info)
-        for i in 0u64..c.plan.files.len() {
-            if c.plan.files[i] == name {
-                c.file_ready(i, rec)
-            }
-        }
-        return .Ok(rec)
     }
-    let clip = decode_audio_file(bytes, 0u64, 0u64)?
-    let slot = c.next_clip_slot
-    c.next_clip_slot += 1u64
-    let rec = Recording { clip: slot, rate: clip.rate, frames: clip.frames, is_stream: false }
-
-    // Copy for `sample_clips` (finite graph baking) and `Mixer.stream` (continuous graphs).
-    let copy1 = Vec.with_capacity<f32>(clip.data.len())
-    let copy2 = Vec.with_capacity<f32>(clip.data.len())
-    for i in 0u64..clip.data.len() {
-        copy1.push(clip.data[i])
-        copy2.push(clip.data[i])
+    if !finite {
+        if live { c.orders.stream_op(StreamOp.BindSample { name: name.clone(), clip: move clip }) }
+        return
     }
-    let sample_clip = Clip { channels: clip.channels, rate: clip.rate, frames: clip.frames, data: move copy1 }
-    let stream_clip = Clip { channels: clip.channels, rate: clip.rate, frames: clip.frames, data: move copy2 }
-    c.orders.add_clip(move clip)
-
-    if !c.plan.graph_plans.is_empty() {
-        c.orders.stream_op(StreamOp.BindSample { name: name.clone(), clip: move stream_clip })
-    }
-    let found_s: Option<u64> = .None
+    if live { c.orders.stream_op(StreamOp.BindSample { name: name.clone(), clip: clip.clone_sample() }) }
     for i in 0u64..c.sample_names.len() {
         if c.sample_names[i] == name {
-            found_s = .Some(i)
-            break
+            c.sample_clips[i] = move clip
+            c.bake_ready_graphs()
+            return
         }
     }
-    if found_s is .Some(i) {
-        c.sample_clips[i] = move sample_clip
-    } else {
-        c.sample_names.push(name.clone())
-        c.sample_clips.push(move sample_clip)
-    }
-
-    for i in 0u64..c.plan.files.len() {
-        if c.plan.files[i] == name {
-            c.file_ready(i, rec)
-        }
-    }
+    c.sample_names.push(name.clone())
+    c.sample_clips.push(move clip)
     c.bake_ready_graphs()
-    .Ok(rec)
+}
+
+/// Installs PCM, cooked IMA-ADPCM or FLAC for direct and sampled graph cues.
+/// Compressed recordings stay indexed. Graphs only decode the blocks they visit.
+pub fn Conductor.load_file(mut c: Conductor, name: str, bytes: [u8]) -> Result<Recording, str> {
+    let clip = match move parse_recording_stream(bytes)? {
+        .Some(info) => Clip.from_stream(move info)
+        .None => decode_pcm(bytes, 0u64, 0u64)?
+    }
+    .Ok(c.install_recording(name, move clip))
+}
+
+/// A WebSoundBank has already checked budgets, ranges and file integrity. Reuse
+/// that validated sample, including on a scene reset without another file fetch.
+pub fn Conductor.load_bank_sample(mut c: Conductor, name: str, sample: PcmAsset) -> Recording {
+    c.install_recording(name, sample.mixer_clip())
+}
+
+priv fn Conductor.install_recording(mut c: Conductor, name: str, move clip: Clip) -> Recording {
+    let graph_sample: Option<Clip> = .None
+    for i in 0u64..c.plan.sample_files.len() {
+        if c.plan.sample_files[i] == name { graph_sample = .Some(clip.clone_sample()); break }
+    }
+    let indexed = std.mem.replace(mut clip.stream, .None)
+    let rec = match move indexed {
+        .Some(info) => {
+            let slot = c.next_stream_slot
+            c.next_stream_slot += 1u64
+            let rec = Recording { clip: slot, rate: info.rate, frames: info.frames, is_stream: true }
+            c.stream_infos.push(info.description())
+            let seen = false
+            for i in 0u64..c.loaded_streams.len() {
+                if c.loaded_streams[i].0 == name {
+                    c.loaded_streams[i].1 = info.description()
+                    seen = true
+                    break
+                }
+            }
+            if !seen { c.loaded_streams.push((name.clone(), info.description())) }
+            c.orders.add_stream(move info)
+            rec
+        }
+        .None => {
+            let slot = c.next_clip_slot
+            c.next_clip_slot += 1u64
+            let rec = Recording { clip: slot, rate: clip.rate, frames: clip.frames }
+            c.orders.add_clip(move clip)
+            rec
+        }
+    }
+    // Direct recording slots precede any finite clips baked from the same file.
+    if graph_sample is .Some(sample) { c.bind_graph_sample(name, move sample) }
+    for i in 0u64..c.plan.files.len() {
+        if c.plan.files[i] == name { c.file_ready(i, rec) }
+    }
+    rec
 }
 
 /// Hears from the mix: the frame that it has reached, the one that it reaches next without waiting for

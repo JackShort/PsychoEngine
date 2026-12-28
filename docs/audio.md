@@ -164,3 +164,9 @@ For embedded clients, instantiate `world::audio::Bank` in Rust or `new SoundBank
 
 Run `cargo test --locked -p world --features compiler --lib audio` and `cargo test --locked -p engine --lib audio`. The first includes the spatial models, a determinism check and a measured two-room scene under `audio::acoustics`. With a built engine, trace example and web client, `python3 -B tests/plugins/audio.py --client target/client --browser` authors this example through public commands. It checks graph rejection and transaction rollback, sample capture, replay isolation, native/Wasm parity, worker playback, a local WAV and a live reply in the exported page. The browser runs muted.
 
+
+### Indexed audio in the Venom players
+
+The Venom player uses the `wav` asset type and the sealed file name `audio/<id>.wav` for PCM and indexed streams. It reads the codec from the contents. The live mixer keeps the source sample rate and channels. FLAC and IMA-ADPCM use a two-block cache per sample node, so several effects and a looping bed can read different parts of one file. On desktop, `audio.streams` reports the codec, channels, frame count, rate, encoded size and budgeted window for each stream.
+
+The standard web player binds sealed samples through `SoundBank.bindSample(id, bytes)`. For an embedded host driving the game session’s stereo output directly, call the WebAssembly export `pe_game_audio_bind_sample(handle, idPtr, idLen, dataPtr, dataLen)` for each referenced graph sample before the first game tick. The ID is UTF-8. The data is the sealed recording. Success returns 1. A rejected binding returns -1 and leaves the mixer unchanged. The session checks project limits, retains the sample across resets and renders interleaved stereo at 48 kHz through `pe_game_audio_render`.

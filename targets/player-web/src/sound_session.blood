@@ -77,6 +77,8 @@ pub struct WebSoundBank {
     /// Last completed offline `mix()` report JSON (cleared on every new `mix()` call).
     pub last_mix_report: Option<str>
     /// Live `packages/sound.Conductor` + `Mixer` for `WebGameSession` `feed_tick` / `render_stereo`.
+    // Standalone graph banks only need BankStream. Game sessions also mix live game events.
+    live_samples: bool = false
     pub conductor: sound.Conductor
     pub mixer: sound.Mixer
     pub frames_rendered: u64
@@ -164,9 +166,19 @@ pub fn WebSoundBank.limit_samples(mut b: WebSoundBank, budgets_json: str) -> Res
 /// Decodes and binds a project WAV (PCM16 / IMA-ADPCM) or RFC 9639 FLAC asset via `GraphBank.bind_sample`
 /// and immediately synchronizes file-backed zone IRs into the already-created `BankStream`.
 pub fn WebSoundBank.bind_sample(mut b: WebSoundBank, id: str, bytes: [u8]) -> Result<(), str> {
-    if b.conductor.load_file(id, bytes) is .Ok(_) {
-        let _ = b.mixer.obey(mut b.conductor.orders)
-    }
+    b.bind_graph_sample(id, bytes)?
+    // GraphBank has checked the codec, sample budgets and all graph intervals.
+    // Use precisely the validated asset. A rejected binding must not affect the mixer.
+    let i = b.bank.sample_assets.len() - 1u64
+    let _ = b.conductor.load_bank_sample(id, b.bank.sample_assets[i])
+    let _ = b.mixer.obey(mut b.conductor.orders)
+    b.live_samples = true
+    .Ok(())
+}
+
+/// The standalone Wasm SoundBank renders through BankStream alone. Avoid duplicating
+/// recordings and baking the same finite effects inside an unused game mixer.
+pub fn WebSoundBank.bind_graph_sample(mut b: WebSoundBank, id: str, bytes: [u8]) -> Result<(), str> {
     match b.bank.bind_sample(id, bytes) {
         .Ok(()) => {
             b.stream.sync_zones(b.bank)
@@ -340,6 +352,11 @@ pub fn WebSoundBank.reset_stream(mut b: WebSoundBank) {
     }
     b.conductor = sound.Conductor.new(move plan, sound.SoundPrefs.new(), WEB_AUDIO_RATE)
     b.mixer = sound.Mixer.new(WEB_AUDIO_RATE, b.plan_reverb)
+    if b.live_samples {
+        for i in 0u64..b.bank.sample_names.len() {
+            let _ = b.conductor.load_bank_sample(b.bank.sample_names[i], b.bank.sample_assets[i])
+        }
+    }
     b.conductor.scene(.Playing, 0u32)
     let _ = b.mixer.obey(mut b.conductor.orders)
 }

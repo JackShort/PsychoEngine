@@ -854,6 +854,7 @@ test "WebSoundBank delegates 1:1 to packages/sound with all 11 DSP ops, endless 
     assert b_lim.inspect_json().contains("\"ready\":false")
     assert b_lim.limit_samples("{\"assets\":{\"maxAudioDecodedBytes\":100}}") is .Ok(_)
     assert b_lim.bind_sample("tone", wav.view_of()) is .Err(_)
+    assert b_lim.mixer.clips.is_empty()
     assert b_lim.inspect_json().contains("\"ready\":false")
 
     // 6. Live `soundEvents` + `parameters` inside a `WebGameSession` loaded via `read_project_playable`
@@ -875,6 +876,7 @@ test "WebSoundBank delegates 1:1 to packages/sound with all 11 DSP ops, endless 
             "parameters": { "speed": { "default": 0, "min": 0, "max": 1, "smoothMs": 10 } },
             "cues": { "heel": { "preset": "click", "bus": "effects" } },
             "graphs": {
+              "bed": { "continuous": true, "nodes": [{ "id": "loop", "type": "sample", "file": "cooked", "loop": true }] },
               "step_l": { "duration": 0.12, "nodes": [{ "id": "tone", "type": "oscillator", "hz": 320 }] },
               "step_r": { "duration": 0.12, "nodes": [{ "id": "tone", "type": "oscillator", "hz": 470 }] }
             },
@@ -916,6 +918,19 @@ test "WebSoundBank delegates 1:1 to packages/sound with all 11 DSP ops, endless 
     let _ = se_sess.trigger("audio", "{\"event\":\"walk\",\"id\":\"w1\"}")
     assert se_sess.render_audio(4800u64) == 9600u64
     assert pcm_has_signal(se_sess.last_pcm.view_of())
+
+    // Supplied assets survive game resets and are shared by the event and PCM paths.
+    assert se_sess.bind_audio_sample("cooked", adpcm_bytes.view_of()) is .Ok(_)
+    assert se_sess.bind_audio_sample("cooked", adpcm_bytes.view_of()) is .Err(_)
+    assert se_sess.sound_bank.mixer.adpcm_streams.len() == 1u64
+    for _ in 0u64..2u64 {
+        assert se_sess.reset(.None, .None) is .Ok(_)
+        assert se_sess.advance(1u32) == .Ok(1u32)
+        let _ = se_sess.trigger("audio", "{\"cue\":\"bed\",\"instance\":\"air\"}")
+        assert se_sess.render_audio(9600u64) == 19200u64
+        assert pcm_has_signal(se_sess.last_pcm.view_of())
+        assert se_sess.sound_bank.mixer.stream.active_count() == 1u64
+    }
 }
 
 test "chunked Wasm replay handle & multi-part replay_parts reproduce first-game tick-60 digest" {

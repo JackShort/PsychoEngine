@@ -2,12 +2,25 @@
 /// recording. Its level and its place can change while it plays.
 namespace sound
 
-/// A recording in memory at its own rate. `data` holds its frames one after the other.
+/// Interleaved PCM at its own rate, or an indexed sample for streamed graph nodes.
+/// Mixed clips in `Mixer.clips` are always PCM. Direct streamed cues use `Origin.Streamed`.
 pub struct Clip {
     pub channels: u64
     pub rate: f64
     pub frames: u64
     pub data: Vec<f32>
+    pub stream: Option<StreamInfo> = .None
+}
+
+pub fn Clip.from_stream(move info: StreamInfo) -> Clip {
+    Clip { channels: info.channels, rate: info.rate, frames: info.frames, data: Vec.new<f32>(), stream: .Some(move info) }
+}
+
+pub fn Clip.clone_sample(c: Clip) -> Clip {
+    if c.stream is .Some(info) { return Clip.from_stream(info.clone_info()) }
+    let data = Vec.with_capacity<f32>(c.data.len())
+    for i in 0u64..c.data.len() { data.push(c.data[i]) }
+    Clip { channels: c.channels, rate: c.rate, frames: c.frames, data: move data }
 }
 
 @derive(Copy)
@@ -15,7 +28,7 @@ pub enum Origin {
     Tone { wave: Wave }
     /// A recording, by its place in the mixer's list.
     Recorded { clip: u64 }
-    /// A cooked IMA-ADPCM stream, by its place in `Mixer.adpcm_streams`.
+    /// A cooked FLAC or IMA-ADPCM stream, by its place in `Mixer.adpcm_streams`.
     Streamed { stream: u64 }
 }
 
@@ -63,7 +76,7 @@ pub fn Source.new(origin: Origin, start: u64) -> Source {
     }
 }
 
-/// Creates a zero-allocation streaming source for a cooked IMA-ADPCM stream.
+/// Creates a zero-allocation streaming source for a cooked FLAC or IMA-ADPCM stream.
 pub fn Source.of_stream(stream_id: u64, info: StreamInfo, start: u64) -> Source {
     let s = Source.new(Origin.Streamed { stream: stream_id }, start)
     s.playhead = .Some(StreamPlayhead.new(stream_id, info))
