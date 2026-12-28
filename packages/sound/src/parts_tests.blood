@@ -209,3 +209,38 @@ test "the limiter tames a loud sound and lifts a quiet one" {
     }
     assert quiet > 0.1f32 && quiet < 0.25f32
 }
+
+/// The Rust scalar transform casts the uniform state to f32 before scaling.
+@overflow(wrap)
+priv fn TestNoise.room_sample(mut n: TestNoise) -> f32 {
+    n.seed = n.seed * 1664525u32 + 1013904223u32
+    n.seed.to_f32() / 2147483648.0f32 - 1.0f32
+}
+
+test "the room matches all Rust samples through pauses and its final tail" {
+    // Rust desktop audio/dsp.rs a_fast_room_returns_every_bit_of_a_slow_one.
+    // Hash both channels in full, left then right, in little-endian order.
+    let noise = TestNoise { seed: 7u32 }
+    for channels in [2u64, 4u64] {
+        let impulse = Vec.filled<f32>((5u64 * ROOM_BLOCK + 100u64) * channels, 0.0f32)
+        for i in 0u64..impulse.len() { impulse[i] = noise.room_sample() * 0.1f32 }
+        let l = Vec.filled<f32>(24u64 * ROOM_BLOCK, 0.0f32)
+        let r = Vec.filled<f32>(l.len(), 0.0f32)
+        for i in 0u64..l.len() {
+            let b = i / ROOM_BLOCK
+            if b < 3u64 || (b >= 6u64 && b < 8u64) {
+                l[i] = noise.room_sample()
+                r[i] = noise.room_sample()
+            } else if b >= 10u64 && b < 13u64 {
+                r[i] = noise.room_sample()
+            }
+        }
+        let room = Room.new(impulse.view_of(), channels, 1.0f32)
+        through(mut room, mut l, mut r, 100u64)
+        let channels_out: Vec<Vec<f32>> = []
+        channels_out.push(move l)
+        channels_out.push(move r)
+        let expected = if channels == 2u64 { "7e6b4caab12282ed" } else { "19e0f9d84dc61151" }
+        std.test.assert_eq("${channels} responses", fnv1a_f32_chunks(channels_out.view_of()), expected)
+    }
+}
