@@ -27,6 +27,29 @@ pub fn f32_clamp(x: f32, lo: f32, hi: f32) -> f32 {
     f32_min(f32_max(x, lo), hi)
 }
 
+/// Return x * y + z with one rounding to binary32, including in strict
+/// floating-point builds where hardware FMA intrinsics are disallowed.
+/// The product of two binary32 values fits exactly in binary64. If the
+/// sum lands on a binary32 midpoint, recover the residual with TwoSum
+/// and nudge the intermediate toward the exact result before converting.
+/// All subnormal results take the residual path to cover their midpoints.
+@inline
+pub fn f32_mul_add(x: f32, y: f32, z: f32) -> f32 {
+    let product = x.to_f64() * y.to_f64()
+    let addend = z.to_f64()
+    let sum = product + addend
+    let bits = std.f64.to_bits(sum)
+    let magnitude = bits & 0x7fff_ffff_ffff_ffffu64
+    if magnitude >= 0x3810_0000_0000_0000u64 && (bits & 0x1fff_ffffu64) != 0x1000_0000u64 {
+        return sum.to_f32()
+    }
+    let part = sum - product
+    let residual = (product - (sum - part)) + (addend - part)
+    if residual == 0.0f64 || sum == 0.0f64 || !std.f64.is_finite(sum) { return sum.to_f32() }
+    let toward = if (residual > 0.0f64) == (sum > 0.0f64) { bits + 1u64 } else { bits - 1u64 }
+    std.f64.from_bits(toward).to_f32()
+}
+
 @inline(always)
 pub fn f64_min(a: f64, b: f64) -> f64 {
     if a < b { a } else { b }
