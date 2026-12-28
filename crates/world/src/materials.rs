@@ -432,6 +432,26 @@ pub struct MaterialAsset {
 }
 
 impl MaterialAsset {
+    /// Coatings use the underlying surface's lighting and shading. Check the
+    /// same rule for a standalone preview as for a material in a project.
+    pub fn validate_surface_layer(&self, label: &str) -> Result<()> {
+        if !self.on_surface {
+            return Ok(());
+        }
+        let reason = if self.blend != BlendMode::Translucent {
+            "needs blend \"translucent\""
+        } else if self.surface.is_none() {
+            "needs a surface hook that gives its opacity"
+        } else if self.unlit {
+            "takes the light of the surface under it, so it cannot be unlit"
+        } else if self.shading.is_some() {
+            "takes the shading of the surface under it, so it cannot have its own"
+        } else {
+            return Ok(());
+        };
+        Err(format!("{label}: onSurface {reason}"))
+    }
+
     /// Returns `true` when this material defines a custom WGSL `vertex` (WPO) hook.
     pub fn has_vertex(&self) -> bool {
         self.vertex.is_some()
@@ -1132,21 +1152,8 @@ pub fn validate_structure(project: &Project) -> Result<()> {
             mat.max_displacement_m,
             &surface_assets,
         )?;
+        mat.validate_surface_layer(&label)?;
         if mat.on_surface {
-            let reason = if mat.blend != BlendMode::Translucent {
-                Some("needs blend \"translucent\"")
-            } else if mat.surface.is_none() {
-                Some("needs a surface hook that gives its opacity")
-            } else if mat.unlit {
-                Some("takes the light of the surface under it, so it cannot be unlit")
-            } else if mat.shading.is_some() {
-                Some("takes the shading of the surface under it, so it cannot have its own")
-            } else {
-                None
-            };
-            if let Some(reason) = reason {
-                return Err(format!("{label}: onSurface {reason}"));
-            }
             if let Some((name, _)) = project.material_instances.iter().find(|(_, inst)| {
                 inst.parent == *id
                     && (inst.blend.is_some_and(|b| b != BlendMode::Translucent) || inst.unlit == Some(true) || inst.shading.is_some())

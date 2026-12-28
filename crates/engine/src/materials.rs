@@ -207,6 +207,7 @@ pub fn presets(a: &Value) -> Result<Value> {
 
 fn validate_standalone_material_fields(name: &str, mat: &MaterialAsset) -> Result<()> {
     ensure!(world::valid_id(name), "materials.{name}: invalid material ID");
+    mat.validate_surface_layer(&format!("materials.{name}")).map_err(anyhow::Error::msg)?;
     if let Some(v) = mat.cutoff {
         ensure!((0.0..=1.0).contains(&v), "materials.{name}: cutoff must be in [0, 1]");
     }
@@ -1327,6 +1328,28 @@ mod tests {
     use image::Rgba;
     use std::fs;
     use tempfile_dir::TempDir;
+
+    #[test]
+    fn standalone_coatings_obey_project_lighting_rules() {
+        let valid = json!({
+            "blend":"translucent", "onSurface":true,
+            "surface":"var o = oe_surface(p); o.opacity = 0.5; return o;"
+        });
+        let check = |m: &Value| validate(None, &json!({"id":"slush","material":m}));
+        assert_eq!(check(&valid).unwrap()["valid"], true);
+        for (field, value, why) in [
+            ("blend", json!("opaque"), "translucent"),
+            ("blend", json!("masked"), "translucent"),
+            ("surface", Value::Null, "surface hook"),
+            ("unlit", json!(true), "unlit"),
+            ("shading", json!({"family":"clearcoat"}), "shading"),
+        ] {
+            let mut m = valid.clone();
+            m[field] = value;
+            let message = check(&m).unwrap_err().to_string();
+            assert!(message.contains("onSurface") && message.contains(why), "{message}");
+        }
+    }
 
     mod tempfile_dir {
         use std::{
