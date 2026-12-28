@@ -4016,17 +4016,6 @@ export class PlanarRenderer extends Renderer {
 // PlanarRenderer draws a single orthographic camera; `web/runtime.mjs` checks `renderer.viewLayout`.
 PlanarRenderer.prototype.viewLayout = undefined
 
-function fnv1aHex64(str) {
-  let h1 = 0x811c9dc5 >>> 0
-  let h2 = 0x01000193 >>> 0
-  for (let i = 0; i < str.length; i++) {
-    const c = str.charCodeAt(i)
-    h1 = Math.imul(h1 ^ (c & 0xff), 0x01000193) >>> 0
-    h2 = Math.imul(h2 ^ ((c >>> 8) & 0xff) ^ i, 0x01000193) >>> 0
-  }
-  return h1.toString(16).padStart(8, '0') + h2.toString(16).padStart(8, '0')
-}
-
 /**
  * Asynchronously compiles and instantiates a freestanding 0-import `scripts/game.wasm` module
  * produced by `packages/pe-script/src/game_scripts.blood::compile_game_wasm` (`pe.Frame` ABI).
@@ -4141,6 +4130,11 @@ export class Game {
     this._world = safeJsonParse(this._worldText, { game: {}, scene: { entities: [] } }) || { game: {}, scene: { entities: [] } }
     this._code = codeBytes instanceof Uint8Array ? codeBytes : new Uint8Array(codeBytes ?? 0)
     this._navTiles = navTiles instanceof Uint8Array ? navTiles : navTiles ? new Uint8Array(navTiles) : null
+    const e = requireWasm().exports
+    if (typeof e.pe_game_open !== 'function' || typeof e.pe_game_tick !== 'function') {
+      throw new Error('This player does not include the game runtime')
+    }
+    this._exports = e
     this._handle = 0n
     this._gameWasm = null
     this._gameWasmLive = 0n
@@ -4149,8 +4143,7 @@ export class Game {
 
     if (existingHandle) {
       this._handle = existingHandle
-    } else if (activeWasm?.exports?.pe_game_open) {
-      const e = activeWasm.exports
+    } else {
       this._handle = withU8(e, this._worldText, (wPtr, wLen) =>
         withU8(e, this._code, (cPtr, cLen) =>
           guardWasmCall(() => e.pe_game_open(wPtr, wLen, cPtr, cLen))
@@ -4161,18 +4154,7 @@ export class Game {
 
     this._installNavigation()
 
-    // Fallback state used only if `Game` is instantiated before `initSync` in standalone JS tests
-    this._tick = 0
-    this._ended = false
-    this._seed = this._world.game?.seed ?? 1
-    this._seat = 0
-    this._controls = {}
-    this._events = []
-    this._receipts = []
-    this._params = { ...(this._world.game?.params ?? {}) }
-    this._paramPreviews = {}
     this._sequence = null
-    this._progress = null
     this._edition = ''
     this._instrumented = false
     this._durations = []
@@ -4181,8 +4163,6 @@ export class Game {
     // Match Arc identity in the streamed catalog. A separately opened world
     // may use the same names and still refer to completely different bytes.
     this._streamKey = this._world.game?.play?.levels?.cells?.stream ? {} : null
-    this._levelId = this._world.game?.scene ?? this._world.scene?.scene ?? 'default'
-    this._levelSerial = 0
   }
 
   _installNavigation() {
@@ -4197,40 +4177,34 @@ export class Game {
   }
 
   _wasm() {
-    if (!this._handle) return null
-    const e = activeWasm?.exports
-    return e && typeof e.pe_game_tick === 'function' ? e : null
+    if (!this._handle) throw new Error('Game has been freed')
+    if (this._exports !== requireWasm().exports) throw new Error('Game belongs to a previous Wasm instance')
+    return this._exports
   }
 
   tick() {
     const e = this._wasm()
-    if (e) return guardWasmCall(() => e.pe_game_tick(this._handle) >>> 0)
-    return this._tick
+    return guardWasmCall(() => e.pe_game_tick(this._handle) >>> 0)
   }
   ended() {
     const e = this._wasm()
-    if (e) return (guardWasmCall(() => e.pe_game_ended(this._handle) >>> 0)) !== 0
-    return this._ended
+    return (guardWasmCall(() => e.pe_game_ended(this._handle) >>> 0)) !== 0
   }
   seat() {
     const e = this._wasm()
-    if (e) return guardWasmCall(() => e.pe_game_seat(this._handle) >>> 0)
-    return this._seat
+    return guardWasmCall(() => e.pe_game_seat(this._handle) >>> 0)
   }
   edition() {
     const e = this._wasm()
-    if (e) return callOutString(e, 'pe_game_edition', 'pe_game_edition', null, this._handle, [], 128, false)
-    return this._edition
+    return callOutString(e, 'pe_game_edition', 'pe_game_edition', null, this._handle, [], 128, false)
   }
   horizon() {
     const e = this._wasm()
-    if (e) return guardWasmCall(() => e.pe_game_horizon(this._handle) >>> 0)
-    return this._tick
+    return guardWasmCall(() => e.pe_game_horizon(this._handle) >>> 0)
   }
   nearest(tick) {
     const e = this._wasm()
-    if (e) return guardWasmCall(() => e.pe_game_nearest(this._handle, Math.max(0, tick | 0) >>> 0) >>> 0)
-    return Math.max(0, Math.min(this._tick, tick | 0))
+    return guardWasmCall(() => e.pe_game_nearest(this._handle, Math.max(0, tick | 0) >>> 0) >>> 0)
   }
   instrument(enabled) {
     this._collectTicks()
@@ -4350,61 +4324,49 @@ export class Game {
 
   wasmInfo() {
     const e = this._wasm()
-    if (e && typeof e.pe_game_wasm_info === 'function') {
-      return callOutString(e, 'pe_game_wasm_info', 'pe_game_read_out', null, this._handle, [], 4096, false)
-    }
-    return JSON.stringify({
-      attached: Boolean(this._gameWasm),
-      shape: this._gameWasm ? String(this._gameWasm.shape) : '0',
-      abiVersion: this._gameWasm?.abiVersion ?? 0,
-      behaviorCount: this._gameWasm?.behaviorCount ?? 0,
-    })
+    return callOutString(e, 'pe_game_wasm_info', 'pe_game_read_out', null, this._handle, [], 4096, false)
   }
 
   advance(ticks = 1) {
     const n = Math.max(0, ticks | 0)
     const e = this._wasm()
-    if (e) {
-      if (this._gameWasm && this._gameWasmLive && this._gameWasm.stepJson &&
-          typeof e.pe_game_wasm_prepare_step === 'function' && typeof e.pe_game_wasm_commit_step === 'function') {
-        if (this._gameWasm.abiVersion === 2) {
-          const target = this.tick() + n
-          while (this.tick() < target && !this.ended()) {
-            const before = this.tick()
-            // A tick may contain multiple guest hooks and queries. Only a
-            // completed packet sequence commits the simulation on the host.
-            for (;;) {
-              const request = callOutString(e, 'pe_game_wasm_prepare_step', 'pe_game_read_out', 'pe_game_last_error', this._handle, [1], 8192, true)
-              if (request === '{}') break
-              const reply = this._callGuestStep(request)
-              const result = withU8(e, reply, (ptr, len) =>
-                Number(guardWasmCall(() => e.pe_game_wasm_commit_step(this._handle, ptr, len))))
-              if (result < 0) throw new Error(readSessionError(e, 'pe_game_last_error', this._handle, 'compiled game.wasm step failed'))
-            }
-            this._setProgramAt(this.tick())
-            if (this.tick() <= before && !this.ended()) throw new Error('Script tick made no progress')
+    if (this._gameWasm && this._gameWasmLive && this._gameWasm.stepJson &&
+        typeof e.pe_game_wasm_prepare_step === 'function' && typeof e.pe_game_wasm_commit_step === 'function') {
+      if (this._gameWasm.abiVersion === 2) {
+        const target = this.tick() + n
+        while (this.tick() < target && !this.ended()) {
+          const before = this.tick()
+          // A tick may contain multiple guest hooks and queries. Only a
+          // completed packet sequence commits the simulation on the host.
+          for (;;) {
+            const request = callOutString(e, 'pe_game_wasm_prepare_step', 'pe_game_read_out', 'pe_game_last_error', this._handle, [1], 8192, true)
+            if (request === '{}') break
+            const reply = this._callGuestStep(request)
+            const result = withU8(e, reply, (ptr, len) =>
+              Number(guardWasmCall(() => e.pe_game_wasm_commit_step(this._handle, ptr, len))))
+            if (result < 0) throw new Error(readSessionError(e, 'pe_game_last_error', this._handle, 'compiled game.wasm step failed'))
           }
-          return this.tick()
+          this._setProgramAt(this.tick())
+          if (this.tick() <= before && !this.ended()) throw new Error('Script tick made no progress')
         }
-        const reqJson = callOutString(e, 'pe_game_wasm_prepare_step', 'pe_game_read_out', 'pe_game_last_error', this._handle, [n >>> 0], 8192, true)
-        const replyJson = this._callGuestStep(reqJson)
-        const ret = withU8(e, replyJson, (rp, rl) => Number(guardWasmCall(() => e.pe_game_wasm_commit_step(this._handle, rp, rl))))
-        if (ret < 0) throw new Error(readSessionError(e, 'pe_game_last_error', this._handle, 'compiled game.wasm step failed'))
-        return ret >>> 0
+        return this.tick()
       }
-      const ret = Number(guardWasmCall(() => e.pe_game_advance(this._handle, n >>> 0)))
-      if (ret < 0) throw new Error(readSessionError(e, 'pe_game_last_error', this._handle, 'advance failed'))
-      this._setProgramAt(ret)
-      if (this._gameWasm && this._gameWasmLive && typeof e.pe_game_wasm_sync_state === 'function') {
-        const stateJson = this._gameWasm.saveWorld(this._gameWasmLive)
-        if (stateJson) {
-          withU8(e, stateJson, (sp, sl) => guardWasmCall(() => e.pe_game_wasm_sync_state(this._handle, sp, sl)))
-        }
-      }
+      const reqJson = callOutString(e, 'pe_game_wasm_prepare_step', 'pe_game_read_out', 'pe_game_last_error', this._handle, [n >>> 0], 8192, true)
+      const replyJson = this._callGuestStep(reqJson)
+      const ret = withU8(e, replyJson, (rp, rl) => Number(guardWasmCall(() => e.pe_game_wasm_commit_step(this._handle, rp, rl))))
+      if (ret < 0) throw new Error(readSessionError(e, 'pe_game_last_error', this._handle, 'compiled game.wasm step failed'))
       return ret >>> 0
     }
-    if (!this._ended) this._tick += n
-    return this._tick
+    const ret = Number(guardWasmCall(() => e.pe_game_advance(this._handle, n >>> 0)))
+    if (ret < 0) throw new Error(readSessionError(e, 'pe_game_last_error', this._handle, 'advance failed'))
+    this._setProgramAt(ret)
+    if (this._gameWasm && this._gameWasmLive && typeof e.pe_game_wasm_sync_state === 'function') {
+      const stateJson = this._gameWasm.saveWorld(this._gameWasmLive)
+      if (stateJson) {
+        withU8(e, stateJson, (sp, sl) => guardWasmCall(() => e.pe_game_wasm_sync_state(this._handle, sp, sl)))
+      }
+    }
+    return ret >>> 0
   }
 
   advance_profiled(n = 1) {
@@ -4439,28 +4401,19 @@ export class Game {
   controls(text) {
     const str = typeof text === 'string' ? text : JSON.stringify(text ?? {})
     const e = this._wasm()
-    if (e) {
-      const ret = withU8(e, str, (ptr, len) => Number(guardWasmCall(() => e.pe_game_controls(this._handle, ptr, len))))
-      if (ret < 0) throw new Error(readSessionError(e, 'pe_game_last_error', this._handle, 'controls failed'))
-      this._dropAbandonedPrograms()
-      return ret >>> 0
-    }
-    this._controls = safeJsonParse(str, {}) || {}
-    return this._tick + 1
+    const ret = withU8(e, str, (ptr, len) => Number(guardWasmCall(() => e.pe_game_controls(this._handle, ptr, len))))
+    if (ret < 0) throw new Error(readSessionError(e, 'pe_game_last_error', this._handle, 'controls failed'))
+    this._dropAbandonedPrograms()
+    return ret >>> 0
   }
 
   command(text) {
     const str = typeof text === 'string' ? text : JSON.stringify(text ?? {})
     const e = this._wasm()
-    if (e) {
-      const ret = withU8(e, str, (ptr, len) => Number(guardWasmCall(() => e.pe_game_command(this._handle, ptr, len))))
-      if (ret < 0) throw new Error(readSessionError(e, 'pe_game_last_error', this._handle, 'command failed'))
-      this._dropAbandonedPrograms()
-      return ret >>> 0
-    }
-    const cmd = safeJsonParse(str, null)
-    if (cmd) this._events.push({ tick: this._tick, kind: 'command', detail: JSON.stringify(cmd) })
-    return this._tick + 1
+    const ret = withU8(e, str, (ptr, len) => Number(guardWasmCall(() => e.pe_game_command(this._handle, ptr, len))))
+    if (ret < 0) throw new Error(readSessionError(e, 'pe_game_last_error', this._handle, 'command failed'))
+    this._dropAbandonedPrograms()
+    return ret >>> 0
   }
 
   predictMove(requestJSON) {
@@ -4473,23 +4426,12 @@ export class Game {
 
   digest() {
     const e = this._wasm()
-    if (e) return callOutString(e, 'pe_game_digest', 'pe_game_read_out', null, this._handle, [], 128, false)
-    const payload = `${this._seed}:${this._seat}:${this._tick}:${this._levelId}:${JSON.stringify(this._controls)}:${JSON.stringify(this._params)}`
-    if (activeWasm?.exports?.pe_codec_blake3_hex) return blake3Hex(payload).slice(0, 16)
-    return fnv1aHex64(payload)
+    return callOutString(e, 'pe_game_digest', 'pe_game_read_out', null, this._handle, [], 128, false)
   }
 
   status() {
     const e = this._wasm()
-    if (e) return callOutString(e, 'pe_game_status', 'pe_game_read_out', null, this._handle, [], 1024, false)
-    return JSON.stringify({
-      tick: this._tick,
-      ended: this._ended,
-      seed: this._seed,
-      seat: this._seat,
-      digest: this.digest(),
-      simulation: { runtime: 'venom-wasm32', tickRate: 60, plugins: COMPILED_PLUGIN_COUNT },
-    })
+    return callOutString(e, 'pe_game_status', 'pe_game_read_out', null, this._handle, [], 1024, false)
   }
 
   _uiModel() {
@@ -4502,48 +4444,31 @@ export class Game {
 
   hud(includeDigest = true) {
     const e = this._wasm()
-    if (e) {
-      const name = !includeDigest && e.pe_game_frame_hud ? 'pe_game_frame_hud' : 'pe_game_hud'
-      return callOutString(e, name, 'pe_game_read_out', null, this._handle, [], 8192, false)
-    }
-    const cam = this._defaultCamera()
-    return JSON.stringify({
-      tick: this._tick,
-      ended: this._ended,
-      digest: this.digest(),
-      play: { camera: cam, controls: this._controls },
-    })
+    const name = !includeDigest && e.pe_game_frame_hud ? 'pe_game_frame_hud' : 'pe_game_hud'
+    return callOutString(e, name, 'pe_game_read_out', null, this._handle, [], 8192, false)
   }
 
   events(from = 0) {
     const idx = Math.max(0, from | 0)
     const e = this._wasm()
-    if (e) return callOutString(e, 'pe_game_events', 'pe_game_read_out', null, this._handle, [idx >>> 0], 4096, false)
-    return JSON.stringify(this._events.slice(idx))
+    return callOutString(e, 'pe_game_events', 'pe_game_read_out', null, this._handle, [idx >>> 0], 4096, false)
   }
 
   receipts() {
     const e = this._wasm()
-    if (e) return callOutString(e, 'pe_game_receipts', 'pe_game_read_out', null, this._handle, [], 2048, false)
-    return JSON.stringify(this._receipts)
+    return callOutString(e, 'pe_game_receipts', 'pe_game_read_out', null, this._handle, [], 2048, false)
   }
   ledger() {
     const e = this._wasm()
-    if (e) return callOutString(e, 'pe_game_ledger', 'pe_game_read_out', null, this._handle, [], 16384, false)
-    return JSON.stringify({ tick: this._tick, inputs: [] })
+    return callOutString(e, 'pe_game_ledger', 'pe_game_read_out', null, this._handle, [], 16384, false)
   }
   playState() {
     const e = this._wasm()
-    if (e && typeof e.pe_game_play_state === 'function') {
-      return callOutString(e, 'pe_game_play_state', 'pe_game_read_out', null, this._handle, [], 4096, false)
-    }
-    const led = safeJsonParse(this.ledger(), null)
-    return JSON.stringify(led?.play?.state ?? {})
+    return callOutString(e, 'pe_game_play_state', 'pe_game_read_out', null, this._handle, [], 4096, false)
   }
   terrain() {
     const e = this._wasm()
-    if (e) return callOutF32(e, 'pe_game_terrain', 'pe_game_terrain_read', this._handle, [], 66049)
-    return new Float32Array(0)
+    return callOutF32(e, 'pe_game_terrain', 'pe_game_terrain_read', this._handle, [], 66049)
   }
   last_tick() {
     this._collectTicks()
@@ -4590,268 +4515,166 @@ export class Game {
   }
   budgetTelemetry() {
     const e = this._wasm()
-    if (e) return callOutString(e, 'pe_game_budget_telemetry', 'pe_game_read_out', null, this._handle, [], 2048, false)
-    return JSON.stringify({ tick: this._tick, entities: this._world.scene?.entities?.length ?? 0 })
+    return callOutString(e, 'pe_game_budget_telemetry', 'pe_game_read_out', null, this._handle, [], 2048, false)
   }
 
   /** Renders `frames` of 48 kHz interleaved stereo Float32 PCM from the game's live `packages/sound` mixer. */
   renderAudio(frames = 800) {
     const n = Math.max(0, frames | 0)
     const e = this._wasm()
-    if (e && typeof e.pe_game_audio_render === 'function') {
-      return callOutF32(e, 'pe_game_audio_render', 'pe_game_audio_read', this._handle, [n >>> 0], Math.max(64, n * 2))
-    }
-    return new Float32Array(n * 2)
+    return callOutF32(e, 'pe_game_audio_render', 'pe_game_audio_read', this._handle, [n >>> 0], Math.max(64, n * 2))
   }
 
-  _defaultCamera() {
-    const entities = this._world.scene?.entities ?? []
-    const cam = entities.find((ent) => ent?.components?.Camera)
-    if (cam) {
-      return {
-        eye: cam.components.Transform?.translation ?? [0, 4, 10],
-        target: cam.components.Camera.target ?? [0, 0, 0],
-        fov: cam.components.Camera.fov ?? 60,
-        roll: 0,
-        cut: false,
-      }
-    }
-    return { eye: [0, 4, 10], target: [0, 0, 0], fov: 60, roll: 0, cut: false }
-  }
 
   game_camera(alpha = 1) {
     const e = this._wasm()
-    if (e) return callOutString(e, 'pe_game_camera', 'pe_game_read_out', null, this._handle, [Number(alpha) || 0], 1024, false)
-    return JSON.stringify(this._defaultCamera())
+    return callOutString(e, 'pe_game_camera', 'pe_game_read_out', null, this._handle, [Number(alpha) || 0], 1024, false)
   }
   game_views(alpha = 1, width = 320, height = 180) {
     const e = this._wasm()
-    if (!e?.pe_game_views || this._sequence) return '[]'
+    if (this._sequence) return '[]'
     return callOutString(e, 'pe_game_views', 'pe_game_read_out', null, this._handle,
       [Number(alpha) || 0, width >>> 0, height >>> 0], 1024)
   }
   game_render_targets(alpha = 1) {
     const e = this._wasm()
-    if (!e?.pe_game_render_targets) return '{}'
     return callOutString(e, 'pe_game_render_targets', 'pe_game_read_out', null, this._handle, [Number(alpha) || 0])
   }
   missed_cuts(shownTick = -1) {
     const e = this._wasm()
-    if (!e?.pe_game_missed_cuts || this._sequence) return ''
+    if (this._sequence) return ''
     return callOutString(e, 'pe_game_missed_cuts', 'pe_game_read_out', null, this._handle, [Math.max(0, shownTick) >>> 0], 128)
   }
   motion_sample(ids = '[]', alpha = 1) {
     const text = typeof ids === 'string' ? ids : JSON.stringify(ids ?? [])
     const e = this._wasm()
-    if (e) {
-      return withU8(e, text, (ptr, len) =>
-        callOutString(e, 'pe_game_motion_sample', 'pe_game_read_out', 'pe_game_last_error', this._handle, [ptr, len, Number(alpha) || 0], 4096, true)
-      )
-    }
-    return JSON.stringify({ tick: this._tick, actors: {} })
+    return withU8(e, text, (ptr, len) =>
+      callOutString(e, 'pe_game_motion_sample', 'pe_game_read_out', 'pe_game_last_error', this._handle, [ptr, len, Number(alpha) || 0], 4096, true)
+    )
   }
 
   bindings(layoutJson = '{}', overridesJson = '{}') {
     const e = this._wasm()
-    if (e) {
-      return withU8(e, String(layoutJson ?? '{}'), (lPtr, lLen) =>
-        withU8(e, String(overridesJson ?? '{}'), (rPtr, rLen) =>
-          callOutString(e, 'pe_game_bindings', 'pe_game_read_out', 'pe_game_last_error', this._handle, [lPtr, lLen, rPtr, rLen], 4096, true)
-        )
+    return withU8(e, String(layoutJson ?? '{}'), (lPtr, lLen) =>
+      withU8(e, String(overridesJson ?? '{}'), (rPtr, rLen) =>
+        callOutString(e, 'pe_game_bindings', 'pe_game_read_out', 'pe_game_last_error', this._handle, [lPtr, lLen, rPtr, rLen], 4096, true)
       )
-    }
-    const layout = safeJsonParse(layoutJson, {}) || {}
-    const remap = safeJsonParse(overridesJson, {}) || {}
-    return JSON.stringify({ layout, remap, bindings: [] })
+    )
   }
 
   takeProgress() {
     const e = this._wasm()
-    if (e) {
-      const cap = 4096
-      const slot = allocBytes(e, cap, 16)
-      let ret
-      try {
-        ret = Number(guardWasmCall(() => e.pe_game_take_progress(this._handle, slot.ptr, cap)))
-        if (ret < 0) return null
-        if (ret <= cap) return decodePlayerText(new Uint8Array(e.memory.buffer, slot.ptr, ret))
-      } finally {
-        freeBytes(e, slot.ptr, slot.cap)
-      }
-      return readCachedString(e, 'pe_game_read_out', this._handle, ret)
+    const cap = 4096
+    const slot = allocBytes(e, cap, 16)
+    let ret
+    try {
+      ret = Number(guardWasmCall(() => e.pe_game_take_progress(this._handle, slot.ptr, cap)))
+      if (ret < 0) return null
+      if (ret <= cap) return decodePlayerText(new Uint8Array(e.memory.buffer, slot.ptr, ret))
+    } finally {
+      freeBytes(e, slot.ptr, slot.cap)
     }
-    const p = this._progress
-    this._progress = null
-    return p
+    return readCachedString(e, 'pe_game_read_out', this._handle, ret)
   }
 
   offerProgress(docJson) {
     const text = typeof docJson === 'string' ? docJson : JSON.stringify(docJson ?? null)
     const e = this._wasm()
-    if (e) {
-      const ok = withU8(e, text, (ptr, len) => Number(guardWasmCall(() => e.pe_game_offer_progress(this._handle, ptr, len))))
-      if (ok < 0) throw new Error(readSessionError(e, 'pe_game_last_error', this._handle, 'Invalid progress document'))
-      return
-    }
-    const doc = safeJsonParse(text, null)
-    if (!doc || typeof doc !== 'object') throw new Error('Invalid progress document')
-    this._progress = JSON.stringify(doc)
+    const ok = withU8(e, text, (ptr, len) => Number(guardWasmCall(() => e.pe_game_offer_progress(this._handle, ptr, len))))
+    if (ok < 0) throw new Error(readSessionError(e, 'pe_game_last_error', this._handle, 'Invalid progress document'))
   }
 
   levelHeader() {
     const e = this._wasm()
-    if (e) return callOutString(e, 'pe_game_level_header', 'pe_game_read_out', null, this._handle, [], 2048, false)
-    const entities = this._world.scene?.entities ?? []
-    return JSON.stringify({
-      scene: this._levelId,
-      ids: entities.map((ent) => ent.id),
-      environment: this._world.game?.environment ?? {},
-    })
+    return callOutString(e, 'pe_game_level_header', 'pe_game_read_out', null, this._handle, [], 2048, false)
   }
 
   levelStatus() {
     const e = this._wasm()
-    if (e) return callOutString(e, 'pe_game_level_status', 'pe_game_read_out', null, this._handle, [], 512, false)
-    return JSON.stringify({
-      id: this._levelId,
-      serial: this._levelSerial,
-      pending: null,
-      cancelling: false,
-      last: null,
-      cell: null,
-    })
+    return callOutString(e, 'pe_game_level_status', 'pe_game_read_out', null, this._handle, [], 512, false)
   }
 
   levelFlags() {
     const e = this._wasm()
-    if (e && typeof e.pe_game_level_flags === 'function') {
-      return guardWasmCall(() => e.pe_game_level_flags(this._handle) >>> 0)
-    }
-    return this._ended ? 4 : 0
+    return guardWasmCall(() => e.pe_game_level_flags(this._handle) >>> 0)
   }
   prepareLevel() {
     const e = this._wasm()
-    if (e && typeof e.pe_game_prepare_level === 'function') {
-      guardWasmCall(() => e.pe_game_prepare_level(this._handle))
-    }
+    guardWasmCall(() => e.pe_game_prepare_level(this._handle))
   }
 
   navigationCopy() {
     const e = this._wasm()
-    if (e && typeof e.pe_game_clone === 'function') {
-      const cloned = guardWasmCall(() => e.pe_game_clone(this._handle))
-      if (cloned) {
-        const copy = new Game(this._worldText, this._code, this._navTiles, cloned)
-        copy._streamKey = this._streamKey
-        if (this._gameWasm && this._gameWasmLive) {
-          const liveCopy = this._gameWasm.copy(this._gameWasmLive)
-          if (liveCopy) {
-            copy._gameWasm = this._gameWasm
-            copy._gameWasmLive = liveCopy
-          }
+    const cloned = guardWasmCall(() => e.pe_game_clone(this._handle))
+    if (cloned) {
+      const copy = new Game(this._worldText, this._code, this._navTiles, cloned)
+      copy._streamKey = this._streamKey
+      if (this._gameWasm && this._gameWasmLive) {
+        const liveCopy = this._gameWasm.copy(this._gameWasmLive)
+        if (!liveCopy) {
+          copy.free()
+          throw new Error('Compiled game copy failed')
         }
-        copy._programIndex = this._programIndex
-        copy._edition = this._edition
-        copy._programs = this._programs.map((p, index) => ({
-          ...p, live: index === this._programIndex ? copy._gameWasmLive : p.guest ? p.guest.copy(p.live) : 0n,
-        }))
-        return copy
+        copy._gameWasm = this._gameWasm
+        copy._gameWasmLive = liveCopy
       }
+      copy._programIndex = this._programIndex
+      copy._edition = this._edition
+      copy._programs = this._programs.map((p, index) => ({
+        ...p, live: index === this._programIndex ? copy._gameWasmLive : p.guest ? p.guest.copy(p.live) : 0n,
+      }))
+      return copy
     }
-    const copy = new Game(this._worldText, this._code, this._navTiles)
-    copy._streamKey = this._streamKey
-    copy._tick = this._tick
-    copy._ended = this._ended
-    copy._seed = this._seed
-    copy._seat = this._seat
-    copy._controls = { ...this._controls }
-    copy._params = { ...this._params }
-    copy._paramPreviews = { ...this._paramPreviews }
-    copy._levelId = this._levelId
-    copy._levelSerial = this._levelSerial
-    copy._edition = this._edition
-    return copy
+    throw new Error(readSessionError(e, 'pe_game_last_error', this._handle, 'Game copy failed'))
   }
 
   reset(seed, seat) {
     const e = this._wasm()
-    if (e) {
-      const hasSeed = Number.isInteger(seed) ? 1 : 0
-      const hasSeat = Number.isInteger(seat) ? 1 : 0
-      const ok = Number(guardWasmCall(() => e.pe_game_reset(this._handle, hasSeed, hasSeed ? (seed >>> 0) : 0, hasSeat, hasSeat ? (seat & 255) : 0)))
-      if (ok < 0) throw new Error(readSessionError(e, 'pe_game_last_error', this._handle, 'reset failed'))
-      this._installNavigation()
-      this._forgetPrograms()
-      if (this._gameWasm) {
-        if (this._gameWasmLive) this._gameWasm.drop(this._gameWasmLive)
-        const nextLive = this._gameWasm.make()
-        if (nextLive) {
-          this._gameWasm.makeWorld(nextLive)
-          this._gameWasmLive = nextLive
-          if (typeof e.pe_game_wasm_sync_state === 'function') {
-            const stateJson = this._gameWasm.saveWorld(nextLive)
-            if (stateJson) {
-              withU8(e, stateJson, (sp, sl) => guardWasmCall(() => e.pe_game_wasm_sync_state(this._handle, sp, sl)))
-            }
+    const hasSeed = Number.isInteger(seed) ? 1 : 0
+    const hasSeat = Number.isInteger(seat) ? 1 : 0
+    const ok = Number(guardWasmCall(() => e.pe_game_reset(this._handle, hasSeed, hasSeed ? (seed >>> 0) : 0, hasSeat, hasSeat ? (seat & 255) : 0)))
+    if (ok < 0) throw new Error(readSessionError(e, 'pe_game_last_error', this._handle, 'reset failed'))
+    this._installNavigation()
+    this._forgetPrograms()
+    if (this._gameWasm) {
+      if (this._gameWasmLive) this._gameWasm.drop(this._gameWasmLive)
+      const nextLive = this._gameWasm.make()
+      if (nextLive) {
+        this._gameWasm.makeWorld(nextLive)
+        this._gameWasmLive = nextLive
+        if (typeof e.pe_game_wasm_sync_state === 'function') {
+          const stateJson = this._gameWasm.saveWorld(nextLive)
+          if (stateJson) {
+            withU8(e, stateJson, (sp, sl) => guardWasmCall(() => e.pe_game_wasm_sync_state(this._handle, sp, sl)))
           }
         }
       }
-      return
     }
-    if (Number.isInteger(seed)) this._seed = seed
-    if (Number.isInteger(seat)) this._seat = seat
-    this._tick = 0
-    this._ended = false
-    this._controls = {}
-    this._events = []
   }
 
   seek(tick) {
     const t = Math.max(0, tick | 0)
     const e = this._wasm()
-    if (e) {
-      const at = this._gameWasm?.abiVersion === 2 ? this.nearest(t) : t
-      const ret = Number(guardWasmCall(() => e.pe_game_seek(this._handle, at >>> 0)))
-      if (ret < 0) throw new Error(readSessionError(e, 'pe_game_last_error', this._handle, 'seek failed'))
-      this._setProgramAt(ret)
-      if (this._gameWasm?.abiVersion === 2 && t > ret) return this.advance(t - ret)
-      return ret >>> 0
-    }
-    this._tick = t
-    return t
+    const at = this._gameWasm?.abiVersion === 2 ? this.nearest(t) : t
+    const ret = Number(guardWasmCall(() => e.pe_game_seek(this._handle, at >>> 0)))
+    if (ret < 0) throw new Error(readSessionError(e, 'pe_game_last_error', this._handle, 'seek failed'))
+    this._setProgramAt(ret)
+    if (this._gameWasm?.abiVersion === 2 && t > ret) return this.advance(t - ret)
+    return ret >>> 0
   }
 
   save() {
     const e = this._wasm()
-    if (e) return callOutString(e, 'pe_game_save', 'pe_game_read_out', null, this._handle, [], 8192, false)
-    return JSON.stringify({
-      version: 1,
-      seed: this._seed,
-      seat: this._seat,
-      ticks: this._tick,
-      level: this._levelId,
-      params: this._params,
-      inputs: [],
-    })
+    return callOutString(e, 'pe_game_save', 'pe_game_read_out', null, this._handle, [], 8192, false)
   }
 
   restore(text) {
     const str = typeof text === 'string' ? text : JSON.stringify(text ?? null)
     const e = this._wasm()
-    if (e) {
-      if (this._gameWasm?.abiVersion === 2) return this._restoreTyped(str, false)
-      const ok = withU8(e, str, (ptr, len) => Number(guardWasmCall(() => e.pe_game_restore(this._handle, ptr, len))))
-      if (ok < 0) throw new Error(readSessionError(e, 'pe_game_last_error', this._handle, 'Invalid save record'))
-      if (this._programs.length) this._restoredProgram(this._epochCount(str))
-      return
-    }
-    const rec = safeJsonParse(str, null)
-    if (!rec || typeof rec !== 'object') throw new Error('Invalid save record')
-    if (Number.isInteger(rec.seed)) this._seed = rec.seed
-    if (Number.isInteger(rec.seat)) this._seat = rec.seat
-    if (Number.isInteger(rec.ticks ?? rec.tick)) this._tick = Math.max(0, rec.ticks ?? rec.tick)
-    if (typeof rec.level === 'string') this._levelId = rec.level
-    if (rec.params && typeof rec.params === 'object') this._params = { ...rec.params }
+    if (this._gameWasm?.abiVersion === 2) return this._restoreTyped(str, false)
+    const ok = withU8(e, str, (ptr, len) => Number(guardWasmCall(() => e.pe_game_restore(this._handle, ptr, len))))
+    if (ok < 0) throw new Error(readSessionError(e, 'pe_game_last_error', this._handle, 'Invalid save record'))
+    if (this._programs.length) this._restoredProgram(this._epochCount(str))
   }
 
   resume(saved) {
@@ -4875,16 +4698,10 @@ export class Game {
   restoreParts(partsJson) {
     const str = typeof partsJson === 'string' ? partsJson : JSON.stringify(partsJson ?? [])
     const e = this._wasm()
-    if (e && typeof e.pe_game_restore_parts === 'function') {
-      if (this._gameWasm?.abiVersion === 2) return this._restoreTyped(str, true)
-      const ok = withU8(e, str, (ptr, len) => Number(guardWasmCall(() => e.pe_game_restore_parts(this._handle, ptr, len))))
-      if (ok < 0) throw new Error(readSessionError(e, 'pe_game_last_error', this._handle, 'Invalid recording parts'))
-      if (this._programs.length) this._restoredProgram(this._epochCount(str))
-      return
-    }
-    const list = safeJsonParse(str, null)
-    if (!Array.isArray(list) || list.length === 0) throw new Error('Invalid recording parts')
-    this.restore(list[list.length - 1])
+    if (this._gameWasm?.abiVersion === 2) return this._restoreTyped(str, true)
+    const ok = withU8(e, str, (ptr, len) => Number(guardWasmCall(() => e.pe_game_restore_parts(this._handle, ptr, len))))
+    if (ok < 0) throw new Error(readSessionError(e, 'pe_game_last_error', this._handle, 'Invalid recording parts'))
+    if (this._programs.length) this._restoredProgram(this._epochCount(str))
   }
 
   _restoreTyped(str, parts) {
@@ -4900,160 +4717,122 @@ export class Game {
   beginSave(recordText, _stateBytes, _build, parts = false) {
     const str = typeof recordText === 'string' ? recordText : JSON.stringify(recordText ?? null)
     const e = this._wasm()
-    if (e && typeof e.pe_game_replay_open === 'function') {
-      const openReplay = parts ? e.pe_game_replay_open_parts : e.pe_game_replay_open
-      const rHandle = withU8(e, str, (ptr, len) => guardWasmCall(() => openReplay(this._handle, ptr, len)))
-      const game = this
-      if (!rHandle) throw new Error(readSessionError(e, 'pe_game_last_error', this._handle, 'Invalid save record'))
-      let open = true
-      const readProgress = () => {
-        if (!open) return [0, 0]
-        const slot = allocBytes(e, 8, 16)
-        try {
-          guardWasmCall(() => e.pe_game_replay_progress(rHandle, slot.ptr, 2))
-          const u = new Uint32Array(e.memory.buffer, slot.ptr, 2)
-          return [u[0], u[1]]
-        } finally {
-          freeBytes(e, slot.ptr, slot.cap)
-        }
-      }
-      return {
-        _replayHandle: rHandle,
-        _epochCount: this._programs.length ? this._epochCount(str) : 0,
-        _recordText: str,
-        _consumed: false,
-        advance(maxTicksOrMs = 120) {
-          if (!open) return true
-          const budget = Math.max(1, Number.isFinite(maxTicksOrMs) ? (maxTicksOrMs | 0) : 120)
-          if (game._gameWasm?.abiVersion === 2) {
-            for (let tick = 0; tick < budget; tick++) {
-              let reply = ''
-              for (;;) {
-                const request = withU8(e, reply, (ptr, len) =>
-                  callOutString(e, 'pe_game_wasm_replay', 'pe_game_read_out', 'pe_game_last_error',
-                    game._handle, [rHandle, ptr, len], 8192, true))
-                if (request === 'null') return true
-                if (request === '{}') break
-                if (game._programs.length) {
-                  const at = Math.max(0, (JSON.parse(request).call.tick >>> 0) - 1)
-                  const program = game._programs[game._programAt(at, this._epochCount)]
-                  reply = program.guest.stepJson(program.live, request)
-                } else {
-                  reply = game._callGuestStep(request)
-                }
-              }
-            }
-            return false
-          }
-          const done = Number(guardWasmCall(() => e.pe_game_replay_advance(rHandle, budget >>> 0)))
-          if (done < 0) throw new Error('Replay advance failed')
-          return done === 1
-        },
-        tick: () => readProgress()[0],
-        ticks: () => readProgress()[1],
-        free() {
-          if (!open) return
-          open = false
-          if (!this._consumed) guardWasmCall(() => e.pe_game_replay_close(rHandle))
-        },
+    const openReplay = parts ? e.pe_game_replay_open_parts : e.pe_game_replay_open
+    const rHandle = withU8(e, str, (ptr, len) => guardWasmCall(() => openReplay(this._handle, ptr, len)))
+    const game = this
+    if (!rHandle) throw new Error(readSessionError(e, 'pe_game_last_error', this._handle, 'Invalid save record'))
+    let open = true
+    const readProgress = () => {
+      if (!open) return [0, 0]
+      const slot = allocBytes(e, 8, 16)
+      try {
+        guardWasmCall(() => e.pe_game_replay_progress(rHandle, slot.ptr, 2))
+        const u = new Uint32Array(e.memory.buffer, slot.ptr, 2)
+        return [u[0], u[1]]
+      } finally {
+        freeBytes(e, slot.ptr, slot.cap)
       }
     }
-    const rec = safeJsonParse(str, null)
-    if (!rec || typeof rec !== 'object') throw new Error('Invalid save record')
-    const targetTick = Math.max(0, (rec.ticks ?? rec.tick) | 0)
-    let curTick = 0
     return {
-      _recordText: str,
-      advance: (_ms) => { curTick = targetTick; return true },
-      tick: () => curTick,
-      ticks: () => targetTick,
-      free() {},
+      _replayHandle: rHandle,
+      _epochCount: this._programs.length ? this._epochCount(str) : 0,
+      _exports: e,
+      _consumed: false,
+      advance(maxTicksOrMs = 120) {
+        if (!open || this._consumed) throw new Error('Replay is closed')
+        if (this._exports !== requireWasm().exports) throw new Error('Replay belongs to a previous Wasm instance')
+        const budget = Math.max(1, Number.isFinite(maxTicksOrMs) ? (maxTicksOrMs | 0) : 120)
+        if (game._gameWasm?.abiVersion === 2) {
+          for (let tick = 0; tick < budget; tick++) {
+            let reply = ''
+            for (;;) {
+              const request = withU8(e, reply, (ptr, len) =>
+                callOutString(e, 'pe_game_wasm_replay', 'pe_game_read_out', 'pe_game_last_error',
+                  game._handle, [rHandle, ptr, len], 8192, true))
+              if (request === 'null') return true
+              if (request === '{}') break
+              if (game._programs.length) {
+                const at = Math.max(0, (JSON.parse(request).call.tick >>> 0) - 1)
+                const program = game._programs[game._programAt(at, this._epochCount)]
+                reply = program.guest.stepJson(program.live, request)
+              } else {
+                reply = game._callGuestStep(request)
+              }
+            }
+          }
+          return false
+        }
+        const done = Number(guardWasmCall(() => e.pe_game_replay_advance(rHandle, budget >>> 0)))
+        if (done < 0) throw new Error('Replay advance failed')
+        return done === 1
+      },
+      tick: () => readProgress()[0],
+      ticks: () => readProgress()[1],
+      free() {
+        if (!open) return
+        open = false
+        this._replayHandle = 0n
+        this._exports = null
+        if (!this._consumed && e === activeWasm?.exports && !poisoned) guardWasmCall(() => e.pe_game_replay_close(rHandle))
+      },
     }
   }
 
   finishSave(replay) {
     const e = this._wasm()
-    if (replay?._replayHandle && !replay._consumed && e && typeof e.pe_game_replay_finish === 'function') {
-      replay._consumed = true
-      const ok = Number(guardWasmCall(() => e.pe_game_replay_finish(this._handle, replay._replayHandle)))
-      if (ok < 0) throw new Error(readSessionError(e, 'pe_game_last_error', this._handle, 'Replay verification failed'))
-      this._restoredProgram(replay._epochCount)
-      return
-    }
-    if (replay?._recordText) this.restore(replay._recordText)
-    replay?.free?.()
+    if (!replay?._replayHandle || replay._consumed) throw new Error('Replay is closed')
+    if (replay._exports !== e) throw new Error('Replay belongs to a previous Wasm instance')
+    replay._consumed = true
+    const ok = Number(guardWasmCall(() => e.pe_game_replay_finish(this._handle, replay._replayHandle)))
+    if (ok < 0) throw new Error(readSessionError(e, 'pe_game_last_error', this._handle, 'Replay verification failed'))
+    this._restoredProgram(replay._epochCount)
   }
 
   params() {
     const e = this._wasm()
-    if (e) return callOutString(e, 'pe_game_params', 'pe_game_read_out', null, this._handle, [], 1024, false)
-    return JSON.stringify(this._params)
+    return callOutString(e, 'pe_game_params', 'pe_game_read_out', null, this._handle, [], 1024, false)
   }
 
   describe_params() {
     const e = this._wasm()
-    if (e) return callOutString(e, 'pe_game_describe_params', 'pe_game_read_out', null, this._handle, [], 2048, false)
-    const entries = {}
-    for (const [k, v] of Object.entries(this._params)) {
-      entries[k] = k in this._paramPreviews
-        ? { value: this._paramPreviews[k], source: 'preview' }
-        : { value: v, source: 'default' }
-    }
-    return JSON.stringify({ params: entries })
+    return callOutString(e, 'pe_game_describe_params', 'pe_game_read_out', null, this._handle, [], 2048, false)
   }
 
   set_param(name, valueJson) {
     const e = this._wasm()
-    if (e) {
-      const ret = withU8(e, String(name), (nPtr, nLen) =>
-        withU8(e, String(valueJson), (vPtr, vLen) =>
-          Number(guardWasmCall(() => e.pe_game_set_param(this._handle, nPtr, nLen, vPtr, vLen)))
-        )
+    const ret = withU8(e, String(name), (nPtr, nLen) =>
+      withU8(e, String(valueJson), (vPtr, vLen) =>
+        Number(guardWasmCall(() => e.pe_game_set_param(this._handle, nPtr, nLen, vPtr, vLen)))
       )
-      if (ret < 0) throw new Error(readSessionError(e, 'pe_game_last_error', this._handle, 'set_param failed'))
-      return ret >>> 0
-    }
-    this._params[name] = JSON.parse(valueJson)
-    return this._tick
+    )
+    if (ret < 0) throw new Error(readSessionError(e, 'pe_game_last_error', this._handle, 'set_param failed'))
+    return ret >>> 0
   }
 
   set_param_preview(name, valueJson) {
     const e = this._wasm()
-    if (e) {
-      const ret = withU8(e, String(name), (nPtr, nLen) =>
-        withU8(e, String(valueJson), (vPtr, vLen) =>
-          Number(guardWasmCall(() => e.pe_game_set_param_preview(this._handle, nPtr, nLen, vPtr, vLen)))
-        )
+    const ret = withU8(e, String(name), (nPtr, nLen) =>
+      withU8(e, String(valueJson), (vPtr, vLen) =>
+        Number(guardWasmCall(() => e.pe_game_set_param_preview(this._handle, nPtr, nLen, vPtr, vLen)))
       )
-      if (ret < 0) throw new Error(readSessionError(e, 'pe_game_last_error', this._handle, 'set_param_preview failed'))
-      return
-    }
-    this._paramPreviews[name] = JSON.parse(valueJson)
+    )
+    if (ret < 0) throw new Error(readSessionError(e, 'pe_game_last_error', this._handle, 'set_param_preview failed'))
   }
 
   clear_param_preview(name = '') {
     const e = this._wasm()
-    if (e) {
-      withU8(e, String(name ?? ''), (ptr, len) => guardWasmCall(() => e.pe_game_clear_param_preview(this._handle, ptr, len)))
-      return
-    }
-    if (!name) this._paramPreviews = {}
-    else delete this._paramPreviews[name]
+    withU8(e, String(name ?? ''), (ptr, len) => guardWasmCall(() => e.pe_game_clear_param_preview(this._handle, ptr, len)))
   }
 
   trigger(name, detailJson = 'null') {
     const e = this._wasm()
-    if (e) {
-      const ret = withU8(e, String(name), (nPtr, nLen) =>
-        withU8(e, String(detailJson ?? 'null'), (dPtr, dLen) =>
-          Number(guardWasmCall(() => e.pe_game_trigger(this._handle, nPtr, nLen, dPtr, dLen)))
-        )
+    const ret = withU8(e, String(name), (nPtr, nLen) =>
+      withU8(e, String(detailJson ?? 'null'), (dPtr, dLen) =>
+        Number(guardWasmCall(() => e.pe_game_trigger(this._handle, nPtr, nLen, dPtr, dLen)))
       )
-      if (ret < 0) throw new Error(readSessionError(e, 'pe_game_last_error', this._handle, 'trigger failed'))
-      return ret >>> 0
-    }
-    this._events.push({ tick: this._tick, kind: name, detail: String(detailJson) })
-    return this._tick
+    )
+    if (ret < 0) throw new Error(readSessionError(e, 'pe_game_last_error', this._handle, 'trigger failed'))
+    return ret >>> 0
   }
 
   load_sequence(text) {
@@ -5261,8 +5040,8 @@ export class Game {
     const from = String(fromRev ?? '')
     if (typed) return this._reloadTyped(next, from)
     const e = this._wasm()
-    if (e && !e.pe_game_reload_program) throw new Error('This player cannot reload game scripts')
-    const out = e ? withU8(e, text, (wp, wl) =>
+    if (!e.pe_game_reload_program) throw new Error('This player cannot reload game scripts')
+    const out = withU8(e, text, (wp, wl) =>
       withU8(e, bytes, (cp, cl) =>
         withU8(e, next.revision, (rp, rl) =>
           withU8(e, from, (fp, fl) => {
@@ -5273,7 +5052,7 @@ export class Game {
           })
         )
       )
-    ) : JSON.stringify({ ok: true, tick: this._tick, epoch: 1 })
+    )
     this._rememberProgram(next, this.tick())
     return out
   }
@@ -5282,29 +5061,22 @@ export class Game {
   swapScene(projectJson, _fromRev, toRev = '', poseMode = 'preserve') {
     const nextText = String(projectJson ?? this._worldText)
     const e = this._wasm()
-    if (e) {
-      const out = withU8(e, nextText, (pPtr, pLen) =>
-        withU8(e, String(toRev ?? ''), (rPtr, rLen) =>
-          withU8(e, String(poseMode ?? 'preserve'), (mPtr, mLen) =>
-            callOutString(e, 'pe_game_swap_scene', 'pe_game_read_out', 'pe_game_last_error', this._handle, [pPtr, pLen, rPtr, rLen, mPtr, mLen], 4096, true)
-          )
+    const out = withU8(e, nextText, (pPtr, pLen) =>
+      withU8(e, String(toRev ?? ''), (rPtr, rLen) =>
+        withU8(e, String(poseMode ?? 'preserve'), (mPtr, mLen) =>
+          callOutString(e, 'pe_game_swap_scene', 'pe_game_read_out', 'pe_game_last_error', this._handle, [pPtr, pLen, rPtr, rLen, mPtr, mLen], 4096, true)
         )
       )
-      this._worldText = nextText
-      this._world = safeJsonParse(nextText, this._world) || this._world
-      if (toRev !== undefined) this._edition = String(toRev)
-      return out
-    }
+    )
     this._worldText = nextText
     this._world = safeJsonParse(nextText, this._world) || this._world
     if (toRev !== undefined) this._edition = String(toRev)
-    return JSON.stringify({ ok: true, tick: this._tick })
+    return out
   }
 
   settledPoseOps() {
     const e = this._wasm()
-    if (e) return callOutString(e, 'pe_game_settled_pose_ops', 'pe_game_read_out', null, this._handle, [], 4096, false)
-    return JSON.stringify([])
+    return callOutString(e, 'pe_game_settled_pose_ops', 'pe_game_read_out', null, this._handle, [], 4096, false)
   }
 
   free() {
@@ -5315,8 +5087,9 @@ export class Game {
     }
     this._gameWasm = null
     if (!this._handle) return
-    const e = activeWasm?.exports
-    if (e && typeof e.pe_game_close === 'function') {
+    const e = this._exports
+    this._exports = null
+    if (e === activeWasm?.exports && !poisoned) {
       guardWasmCall(() => e.pe_game_close(this._handle))
     }
     this._handle = 0n
