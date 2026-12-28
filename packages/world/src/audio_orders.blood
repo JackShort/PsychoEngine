@@ -1,0 +1,984 @@
+/// Deterministic sound events, parameter ramps, weighted variant selection with `noRepeat`,
+/// conditional layers, and sample-accurate future-tick scheduling (`crates/world/src/audio/events.rs`
+/// and `crates/world/src/audio/events/selection.rs`).
+///
+/// Supports `play.audio.soundEvents`, `play.audio.parameters`, delayed future ticks up to 30 s
+/// (`1_440_000` samples), sub-tick `offsetSamples` (`0..799`), `id` deduplication, snapshot/restore,
+/// and streamed-world origin shifts.
+namespace sound
+
+pub const TIMELINE_WINDOW: u64 = 48000u64 * 30u64
+pub const TIMELINE_STRIDE: u64 = 800u64
+pub const TIMELINE_MAX_RECENT: u64 = 128u64
+pub const TIMELINE_MAX_TICK_SOUNDS: u64 = 32u64
+
+/// Parameter range condition on a sound event layer or variant.
+pub struct ParamCondition {
+    pub parameter: str
+    pub min: Option<f32>
+    pub max: Option<f32>
+}
+
+pub fn ParamCondition.clone_cond(c: ParamCondition) -> ParamCondition {
+    ParamCondition { parameter: c.parameter.clone(), min: c.min, max: c.max }
+}
+
+/// One weighted cue variant inside a `SoundEventLayer`.
+pub struct EventVariant {
+    pub cue: str
+    pub weight: u32
+    pub gain: f32
+    pub pitch: f32
+    pub gain_spread: f32
+    pub pitch_spread: f32
+    pub bus: Option<Bus>
+    pub priority: Option<u8>
+    pub when: Option<ParamCondition>
+}
+
+pub fn EventVariant.clone_variant(v: EventVariant) -> EventVariant {
+    let w: Option<ParamCondition> = match v.when { .Some(c) => .Some(c.clone_cond()), .None => .None }
+    EventVariant {
+        cue: v.cue.clone(), weight: v.weight, gain: v.gain, pitch: v.pitch
+        gain_spread: v.gain_spread, pitch_spread: v.pitch_spread, bus: v.bus, priority: v.priority, when: move w
+    }
+}
+
+/// One scheduled layer inside a `SoundEventDef`.
+pub struct EventLayer {
+    pub after_samples: u32
+    pub no_repeat: bool
+    pub when: Option<ParamCondition>
+    pub variants: Vec<EventVariant>
+}
+
+pub fn EventLayer.clone_layer(l: EventLayer) -> EventLayer {
+    let w: Option<ParamCondition> = match l.when { .Some(c) => .Some(c.clone_cond()), .None => .None }
+    let vs = Vec.with_capacity<EventVariant>(l.variants.len())
+    for i in 0u64..l.variants.len() { vs.push(l.variants[i].clone_variant()) }
+    EventLayer { after_samples: l.after_samples, no_repeat: l.no_repeat, when: move w, variants: move vs }
+}
+
+/// Authored sound event (`play.audio.soundEvents.<id>`).
+pub struct SoundEventDef {
+    pub id: str
+    pub layers: Vec<EventLayer>
+}
+
+pub fn SoundEventDef.clone_def(d: SoundEventDef) -> SoundEventDef {
+    let ls = Vec.with_capacity<EventLayer>(d.layers.len())
+    for i in 0u64..d.layers.len() { ls.push(d.layers[i].clone_layer()) }
+    SoundEventDef { id: d.id.clone(), layers: move ls }
+}
+
+/// Validated catalog of `soundEvents`, `parameters`, and continuous graph cue names.
+pub struct SoundEventBank {
+    pub events: Vec<SoundEventDef>
+    pub parameters: Vec<AudioParameter>
+    pub continuous: Vec<str>
+}
+
+pub fn SoundEventBank.new() -> SoundEventBank {
+    SoundEventBank { events: Vec.new<SoundEventDef>(), parameters: Vec.new<AudioParameter>(), continuous: Vec.new<str>() }
+}
+
+pub fn SoundEventBank.clone_bank(b: SoundEventBank) -> SoundEventBank {
+    let evs = Vec.with_capacity<SoundEventDef>(b.events.len())
+    for i in 0u64..b.events.len() { evs.push(b.events[i].clone_def()) }
+    let ps = Vec.with_capacity<AudioParameter>(b.parameters.len())
+    for i in 0u64..b.parameters.len() { ps.push(b.parameters[i].clone_param()) }
+    let cont = Vec.with_capacity<str>(b.continuous.len())
+    for i in 0u64..b.continuous.len() { cont.push(b.continuous[i].clone()) }
+    SoundEventBank { events: move evs, parameters: move ps, continuous: move cont }
+}
+
+pub fn SoundEventBank.find_event(b: SoundEventBank, name: str) -> Option<u64> {
+    for i in 0u64..b.events.len() { if b.events[i].id == name { return .Some(i) } }
+    .None
+}
+
+pub fn SoundEventBank.is_continuous(b: SoundEventBank, name: str) -> bool {
+    for i in 0u64..b.continuous.len() { if b.continuous[i] == name { return true } }
+    false
+}
+
+priv fn parse_condition(v: std.json.Value, params: [AudioParameter]) -> Result<Option<ParamCondition>, str> {
+    if v is .Null { return .Ok(.None) }
+    if !(v is .Object { .. }) { return .Err("when condition must be an object") }
+    let .Some(pname) = sound_text(v, "parameter") else { return .Err("when condition missing parameter") }
+    let .Some(slot) = find_parameter(params, pname) else { return .Err("unknown parameter ${pname}") }
+    let spec = params[slot]
+    let lo: Option<f32> = match sound_number(v, "min") { .Some(x) => .Some(x.to_f32()), .None => .None }
+    let hi: Option<f32> = match sound_number(v, "max") { .Some(x) => .Some(x.to_f32()), .None => .None }
+    if lo is .None && hi is .None { return .Err("invalid range on ${pname}") }
+    let eff_lo = lo ?? spec.min
+    let eff_hi = hi ?? spec.max
+    if !spec.accepts(eff_lo) || !spec.accepts(eff_hi) || eff_lo > eff_hi {
+        return .Err("invalid range on ${pname}")
+    }
+    .Ok(.Some(ParamCondition { parameter: pname, min: lo, max: hi }))
+}
+
+priv fn has_declared_cue_or_graph(audio: std.json.Value, id: str) -> bool {
+    if sound_part(audio, "graphs") is .Object { keys, .. } {
+        for i in 0u64..keys.len() { if keys[i] == id { return true } }
+    }
+    if sound_part(audio, "cues") is .Object { keys, .. } {
+        for i in 0u64..keys.len() { if keys[i] == id { return true } }
+    }
+    !preset(id).is_empty()
+}
+
+/// Compiles `soundEvents` and `parameters` from a `play.audio` JSON value.
+pub fn SoundEventBank.compile(audio: std.json.Value) -> Result<SoundEventBank, str> {
+    let params = parse_parameters(audio)?
+    let continuous = Vec.new<str>()
+    let graphs = sound_part(audio, "graphs")
+    if graphs is .Object { keys, values } {
+        for i in 0u64..keys.len() {
+            if sound_part(values[i], "continuous") is .Bool { value: true } {
+                continuous.push(keys[i].clone())
+            }
+        }
+    }
+    let cues = sound_part(audio, "cues")
+    if cues is .Object { keys, values } {
+        for i in 0u64..keys.len() {
+            if sound_text(values[i], "graph") is .Some(gname) {
+                for c in 0u64..continuous.len() {
+                    if continuous[c] == gname {
+                        let dup = false
+                        for k in 0u64..continuous.len() { if continuous[k] == keys[i] { dup = true } }
+                        if !dup { continuous.push(keys[i].clone()) }
+                        break
+                    }
+                }
+            }
+        }
+    }
+
+    let events = Vec.new<SoundEventDef>()
+    let raw = sound_part(audio, "soundEvents")
+    if !(raw is .Null) {
+        if !(raw is .Object { .. }) { return .Err("soundEvents must be a named object") }
+        if raw is .Object { keys, values } {
+            for i in 0u64..keys.len() {
+                let ev_id = keys[i]
+                if !is_sound_name(ev_id) { return .Err("invalid sound event ${ev_id}") }
+                let layers_val = sound_part(values[i], "layers")
+                let layers = Vec.new<EventLayer>()
+                if layers_val is .List { items: litems } {
+                    for li in 0u64..litems.len() {
+                        let lv = litems[li]
+                        let after = (sound_number(lv, "afterSamples") ?? 0.0f64).to_u32()
+                        if after.to_u64() > TIMELINE_WINDOW {
+                            return .Err("soundEvents.${ev_id}.layers[${li}]: delay exceeds 30 seconds")
+                        }
+                        let no_repeat = match sound_part(lv, "noRepeat") { .Bool { value } => value, _ => false }
+                        let lwhen = parse_condition(sound_part(lv, "when"), params.view_of())?
+                        let vars_val = sound_part(lv, "variants")
+                        let variants = Vec.new<EventVariant>()
+                        if vars_val is .List { items: vitems } {
+                            if vitems.len() == 0u64 || vitems.len() > 256u64 {
+                                return .Err("soundEvents.${ev_id}.layers[${li}]: expected 1..256 variants")
+                            }
+                            for vi in 0u64..vitems.len() {
+                                let vv = vitems[vi]
+                                let .Some(cid) = sound_text(vv, "cue") else {
+                                    return .Err("soundEvents.${ev_id}.layers[${li}]: variant missing cue")
+                                }
+                                let is_cont = false
+                                for c in 0u64..continuous.len() { if continuous[c] == cid { is_cont = true } }
+                                if !is_sound_name(cid) || is_cont || !has_declared_cue_or_graph(audio, cid) {
+                                    return .Err("soundEvents.${ev_id}.layers[${li}]: expected a declared finite graph or cue, got ${cid}")
+                                }
+                                let weight = (sound_number(vv, "weight") ?? 1.0f64).to_u32()
+                                let gain = (sound_number(vv, "gain") ?? 1.0f64).to_f32()
+                                let pitch = (sound_number(vv, "pitch") ?? 1.0f64).to_f32()
+                                let gain_spread = (sound_number(vv, "gainSpread") ?? 0.0f64).to_f32()
+                                let pitch_spread = (sound_number(vv, "pitchSpread") ?? 0.0f64).to_f32()
+                                let bus = sound_bus(vv)
+                                let priority: Option<u8> = match sound_number(vv, "priority") {
+                                    .Some(p) => {
+                                        if p < 0.0f64 || p > 5.0f64 { return .Err("invalid priority on ${cid}") }
+                                        .Some(p.to_u8())
+                                    }
+                                    .None => .None
+                                }
+                                if weight < 1u32 || weight > 1000000u32
+                                    || gain_spread < 0.0f32 || pitch_spread < 0.0f32
+                                    || gain - gain_spread < 0.0f32 || gain + gain_spread > 3.0f32
+                                    || pitch - pitch_spread < 0.22f32 || pitch + pitch_spread > 4.0f32
+                                {
+                                    return .Err("invalid weight, priority, pitch or gain range on ${cid}")
+                                }
+                                let vwhen = parse_condition(sound_part(vv, "when"), params.view_of())?
+                                variants.push(EventVariant {
+                                    cue: cid, weight, gain, pitch, gain_spread, pitch_spread, bus, priority, when: move vwhen
+                                })
+                            }
+                        } else {
+                            return .Err("soundEvents.${ev_id}.layers[${li}]: missing variants")
+                        }
+                        layers.push(EventLayer { after_samples: after, no_repeat, when: move lwhen, variants: move variants })
+                    }
+                }
+                if layers.is_empty() { return .Err("invalid sound event ${ev_id}, expected at least 1 layer") }
+                events.push(SoundEventDef { id: ev_id.clone(), layers: move layers })
+            }
+        }
+    }
+    .Ok(SoundEventBank { events: move events, parameters: move params, continuous: move continuous })
+}
+
+/// Linear sample-accurate parameter ramp (`crates/world/src/audio/events.rs::Ramp`).
+@derive(Copy, Eq, Show)
+pub struct ParamRamp {
+    pub start: u64
+    pub from: f32
+    pub to: f32
+    pub frames: u32
+}
+
+pub fn ParamRamp.value(r: ParamRamp, sample: u64) -> f32 {
+    // At a nonzero ramp's first sample we still hear its previous value.
+    let elapsed = if sample > r.start { sample - r.start } else { 0u64 }
+    if elapsed >= r.frames.to_u64() { return r.to }
+    r.from + (r.to - r.from) * (elapsed.to_f32() / r.frames.to_f32())
+}
+
+/// Per-layer deterministic selection history (`crates/world/src/audio/events/selection.rs`).
+pub struct LayerChoice {
+    pub key: str
+    pub draws: u32
+    pub previous: str
+}
+
+/// Call parameters for a scheduled `soundEvent` layer selection.
+pub struct EventCall {
+    pub event: str
+    pub id: Option<str>
+    pub gain: f32
+    pub pitch: f32
+    pub bus: Option<Bus>
+    pub priority: Option<u8>
+    pub at: Option<[f64; 3]>
+    pub range: Option<f32>
+}
+
+pub fn EventCall.clone_call(c: EventCall) -> EventCall {
+    let cid: Option<str> = match c.id { .Some(s) => .Some(s.clone()), .None => .None }
+    EventCall { event: c.event.clone(), id: move cid, gain: c.gain, pitch: c.pitch, bus: c.bus, priority: c.priority, at: c.at, range: c.range }
+}
+
+priv enum ScheduledAction {
+    Packet { json: str }
+    Select { call: EventCall, layer_idx: u64 }
+    SetParam { name: str, value: f32 }
+    StopStream { instance: str }
+}
+
+priv struct ScheduledItem {
+    sample: u64
+    seq: u64
+    action: ScheduledAction
+}
+
+priv struct NamedRamp {
+    name: str
+    ramp: ParamRamp
+}
+
+priv struct ActiveStreamEntry {
+    instance: str
+    cue: str
+}
+
+/// Deterministic, snapshot-able sample-accurate audio timeline supporting `soundEvents`,
+/// `parameters` with `smoothMs` ramps, endless/continuous stream instances, and future-tick scheduling.
+pub struct SoundTimeline {
+    pending: Vec<ScheduledItem>
+    next_seq: u64
+    ramps: Vec<NamedRamp>
+    history: Vec<LayerChoice>
+    streams: Vec<ActiveStreamEntry>
+    recent: Vec<str>
+}
+
+pub fn SoundTimeline.new() -> SoundTimeline {
+    SoundTimeline {
+        pending: Vec.new<ScheduledItem>(), next_seq: 0u64, ramps: Vec.new<NamedRamp>()
+        history: Vec.new<LayerChoice>(), streams: Vec.new<ActiveStreamEntry>(), recent: Vec.new<str>()
+    }
+}
+
+pub fn SoundTimeline.is_empty(t: SoundTimeline) -> bool {
+    t.pending.is_empty() && t.ramps.is_empty() && t.history.is_empty() && t.streams.is_empty() && t.recent.is_empty()
+}
+
+pub fn SoundTimeline.pending_count(t: SoundTimeline) -> u64 { t.pending.len() }
+
+pub fn SoundTimeline.next_sample(t: SoundTimeline) -> Option<u64> {
+    if t.pending.is_empty() { return .None }
+    let best = t.pending[0u64].sample
+    for i in 1u64..t.pending.len() { if t.pending[i].sample < best { best = t.pending[i].sample } }
+    .Some(best)
+}
+
+pub fn SoundTimeline.clone_timeline(t: SoundTimeline) -> SoundTimeline {
+    let pend = Vec.with_capacity<ScheduledItem>(t.pending.len())
+    for i in 0u64..t.pending.len() {
+        let act = match t.pending[i].action {
+            .Packet { json } => ScheduledAction.Packet { json: json.clone() }
+            .Select { call, layer_idx } => ScheduledAction.Select { call: call.clone_call(), layer_idx }
+            .SetParam { name, value } => ScheduledAction.SetParam { name: name.clone(), value }
+            .StopStream { instance } => ScheduledAction.StopStream { instance: instance.clone() }
+        }
+        pend.push(ScheduledItem { sample: t.pending[i].sample, seq: t.pending[i].seq, action: move act })
+    }
+    let ramps = Vec.with_capacity<NamedRamp>(t.ramps.len())
+    for i in 0u64..t.ramps.len() { ramps.push(NamedRamp { name: t.ramps[i].name.clone(), ramp: t.ramps[i].ramp }) }
+    let hist = Vec.with_capacity<LayerChoice>(t.history.len())
+    for i in 0u64..t.history.len() { hist.push(LayerChoice { key: t.history[i].key.clone(), draws: t.history[i].draws, previous: t.history[i].previous.clone() }) }
+    let streams = Vec.with_capacity<ActiveStreamEntry>(t.streams.len())
+    for i in 0u64..t.streams.len() { streams.push(ActiveStreamEntry { instance: t.streams[i].instance.clone(), cue: t.streams[i].cue.clone() }) }
+    let rec = Vec.with_capacity<str>(t.recent.len())
+    for i in 0u64..t.recent.len() { rec.push(t.recent[i].clone()) }
+    SoundTimeline { pending: move pend, next_seq: t.next_seq, ramps: move ramps, history: move hist, streams: move streams, recent: move rec }
+}
+
+/// Evaluates the smoothed parameter value at `sample`, or `.None` if undeclared.
+pub fn SoundTimeline.parameter_value(t: SoundTimeline, bank: SoundEventBank, name: str, sample: u64) -> Option<f32> {
+    let .Some(slot) = find_parameter(bank.parameters.view_of(), name) else { return .None }
+    for i in 0u64..t.ramps.len() {
+        if t.ramps[i].name == name { return .Some(t.ramps[i].ramp.value(sample)) }
+    }
+    .Some(bank.parameters[slot].default)
+}
+
+priv fn SoundTimeline.matches_cond(t: SoundTimeline, bank: SoundEventBank, cond: Option<ParamCondition>, sample: u64) -> bool {
+    let .Some(c) = cond else { return true }
+    let .Some(v) = t.parameter_value(bank, c.parameter, sample) else { return false }
+    if c.min is .Some(lo) && v < lo { return false }
+    if c.max is .Some(hi) && v > hi { return false }
+    true
+}
+
+priv fn SoundTimeline.set_ramp(mut t: SoundTimeline, name: str, ramp: ParamRamp) {
+    for i in 0u64..t.ramps.len() {
+        if t.ramps[i].name == name {
+            t.ramps[i].ramp = ramp
+            return
+        }
+    }
+    t.ramps.push(NamedRamp { name: name.clone(), ramp })
+}
+
+priv fn SoundTimeline.has_stream(t: SoundTimeline, id: str) -> bool {
+    for i in 0u64..t.streams.len() { if t.streams[i].instance == id { return true } }
+    false
+}
+
+priv fn SoundTimeline.remove_stream(mut t: SoundTimeline, id: str) -> bool {
+    for i in 0u64..t.streams.len() {
+        if t.streams[i].instance == id {
+            let last = t.streams.len() - 1u64
+            if i != last { t.streams.swap(i, last) }
+            t.streams.truncate(last)
+            return true
+        }
+    }
+    false
+}
+
+priv fn SoundTimeline.push_action(mut t: SoundTimeline, sample: u64, move action: ScheduledAction) {
+    let seq = t.next_seq
+    t.next_seq += 1u64
+    t.pending.push(ScheduledItem { sample, seq, action: move action })
+}
+
+priv fn extract_start_sample(v: std.json.Value, base: u64) -> Result<u64, str> {
+    let has_sample = !(sound_part(v, "sample") is .Null)
+    let has_offset = !(sound_part(v, "offsetSamples") is .Null)
+    if has_sample {
+        if has_offset { return .Err("choose sample or offsetSamples") }
+        let .Some(n) = sound_number(v, "sample") else { return .Err("sample must be an integer") }
+        if !std.f64.is_finite(n) || n != std.f64.floor(n) || n < base.to_f64() || n > (base + TIMELINE_WINDOW).to_f64() {
+            return .Err("sample must be within 30 seconds of this tick")
+        }
+        return .Ok(n.to_u64())
+    }
+    if has_offset {
+        let .Some(n) = sound_number(v, "offsetSamples") else { return .Err("offsetSamples must be an integer in 0..799") }
+        if !std.f64.is_finite(n) || n != std.f64.floor(n) || n < 0.0f64 || n >= TIMELINE_STRIDE.to_f64() {
+            return .Err("offsetSamples must be an integer in 0..799")
+        }
+        return .Ok(base + n.to_u64())
+    }
+    .Ok(base)
+}
+
+/// Enqueues a raw JSON sound command (`event`, `parameter`, `stop`, `move`, continuous `instance`,
+/// or regular cue — at current OR future ticks up to +30 s).
+pub fn SoundTimeline.enqueue(mut t: SoundTimeline, bank: SoundEventBank, base: u64, command_json: str) -> Result<(), str> {
+    let v = std.json.Value.parse(command_json) catch { std.json.Bad { .. } => return .Err("invalid sound command JSON") }
+    if v is .Str { value } {
+        if !is_sound_name(value) { return .Err("invalid sound cue") }
+        t.push_action(base, ScheduledAction.Packet { json: "{\"cue\":${std.json.encode<str>(value)}}" })
+        return .Ok(())
+    }
+    if !(v is .Object { .. }) { return .Err("expected sound command") }
+    if command_json.len() > 512u64 || v.get_view("cursor") is .Some(_) { return .Err("invalid sound cue") }
+    let sample = extract_start_sample(v, base)?
+
+    // 1. `soundEvents` invocation
+    if sound_text(v, "event") is .Some(ev_name) {
+        let .Some(ei) = bank.find_event(ev_name) else { return .Err("unknown sound event ${ev_name}") }
+        let gain = (sound_number(v, "gain") ?? 1.0f64).to_f32()
+        let pitch = (sound_number(v, "pitch") ?? 1.0f64).to_f32()
+        let bus = sound_bus(v)
+        let priority: Option<u8> = match sound_number(v, "priority") {
+            .Some(p) => {
+                if p < 0.0f64 || p > 5.0f64 { return .Err("invalid sound event priority") }
+                .Some(p.to_u8())
+            }
+            .None => .None
+        }
+        let at = sound_place(v)
+        let range: Option<f32> = match sound_number(v, "range") {
+            .Some(r) => {
+                if r < 0.1f64 || r > 10000.0f64 { return .Err("invalid sound event range") }
+                .Some(r.to_f32())
+            }
+            .None => .None
+        }
+        if gain < 0.0f32 || gain > 3.0f32 || pitch < 0.22f32 || pitch > 4.0f32 {
+            return .Err("invalid sound event gain or pitch")
+        }
+        let id = sound_text(v, "id")
+        if id is .Some(id_str) {
+            if !is_sound_name(id_str) { return .Err("sound event requires a stable ID") }
+            for i in 0u64..t.recent.len() { if t.recent[i] == id_str { return .Ok(()) } }
+            if t.recent.len() >= TIMELINE_MAX_RECENT {
+                for i in 1u64..t.recent.len() { t.recent.swap(i - 1u64, i) }
+                t.recent.truncate(t.recent.len() - 1u64)
+            }
+            t.recent.push(id_str.clone())
+        }
+        let call = EventCall { event: ev_name, id: move id, gain, pitch, bus, priority, at, range }
+        let def = bank.events[ei]
+        for li in 0u64..def.layers.len() {
+            let due = sample + def.layers[li].after_samples.to_u64()
+            if due > base + TIMELINE_WINDOW { return .Err("sound sequence exceeds 30 seconds") }
+            t.push_action(due, ScheduledAction.Select { call: call.clone_call(), layer_idx: li })
+        }
+        return .Ok(())
+    }
+
+    // 2. `parameter` update
+    if sound_text(v, "parameter") is .Some(pname) {
+        let .Some(slot) = find_parameter(bank.parameters.view_of(), pname) else {
+            return .Err("unknown audio parameter ${pname}")
+        }
+        let .Some(val) = sound_number(v, "value") else { return .Err("expected audio parameter number") }
+        let vf = val.to_f32()
+        if !bank.parameters[slot].accepts(vf) { return .Err("invalid parameter change ${pname}") }
+        t.push_action(sample, ScheduledAction.SetParam { name: pname, value: vf })
+        return .Ok(())
+    }
+
+    // 3. `stop` continuous stream instance
+    if sound_text(v, "stop") is .Some(inst) {
+        if !is_sound_name(inst) { return .Err("invalid stream ID") }
+        t.push_action(sample, ScheduledAction.StopStream { instance: inst })
+        return .Ok(())
+    }
+
+    // 4. `move` spatial/continuous stream instance
+    if sound_text(v, "move") is .Some(inst) {
+        if !is_sound_name(inst) { return .Err("invalid move instance ID") }
+        t.push_action(sample, ScheduledAction.Packet { json: command_json.clone() })
+        return .Ok(())
+    }
+
+    // 5. Direct cue (continuous or finite/preset/file)
+    let cue = sound_text(v, "cue") ?? ""
+    if bank.is_continuous(cue) {
+        let .Some(inst) = sound_text(v, "instance") else { return .Err("continuous graph requires a named instance") }
+        if !is_sound_name(inst) || inst == "constructor" || inst == "prototype" || v.get_view("action") is .Some(_) {
+            return .Err("invalid continuous graph instance")
+        }
+    } else if v.get_view("instance") is .Some(_) {
+        if sample != base { return .Err("tracked cursor commands use whole ticks") }
+    } else if !is_sound_name(cue) {
+        return .Err("invalid sound cue")
+    }
+    t.push_action(sample, ScheduledAction.Packet { json: command_json.clone() })
+    .Ok(())
+}
+
+/// Deterministic weighted variant selection with `noRepeat`, exact FNV-1a + `audio_mix_u32` PRNG
+/// matching `crates/world/src/audio/events/selection.rs` bit-for-bit!
+@overflow(wrap)
+priv fn SoundTimeline.select_layer(
+    mut t: SoundTimeline,
+    bank: SoundEventBank,
+    call: EventCall,
+    layer_idx: u64,
+    seed: u32,
+    sample: u64,
+) -> Result<Option<str>, str> {
+    let .Some(ei) = bank.find_event(call.event) else { return .Err("missing scheduled event ${call.event}") }
+    if layer_idx >= bank.events[ei].layers.len() { return .Err("missing scheduled layer") }
+    let layer = bank.events[ei].layers[layer_idx]
+    if !t.matches_cond(bank, layer.when, sample) { return .Ok(.None) }
+
+    let avail = Vec.new<u64>()
+    for vi in 0u64..layer.variants.len() {
+        if t.matches_cond(bank, layer.variants[vi].when, sample) { avail.push(vi) }
+    }
+    if avail.is_empty() { return .Ok(.None) }
+
+    let key = "${call.event}:${layer_idx}"
+    let hist_idx: Option<u64> = .None
+    for i in 0u64..t.history.len() { if t.history[i].key == key { hist_idx = .Some(i) } }
+    if hist_idx is .None {
+        t.history.push(LayerChoice { key: key.clone(), draws: 0u32, previous: "" })
+        hist_idx = .Some(t.history.len() - 1u64)
+    }
+    let hi = hist_idx ?? 0u64
+    let prev = t.history[hi].previous.clone()
+    if layer.no_repeat {
+        let has_other = false
+        for i in 0u64..avail.len() { if layer.variants[avail[i]].cue != prev { has_other = true } }
+        if has_other {
+            let kept = 0u64
+            for i in 0u64..avail.len() {
+                if layer.variants[avail[i]].cue != prev {
+                    avail[kept] = avail[i]
+                    kept += 1u64
+                }
+            }
+            avail.truncate(kept)
+        }
+    }
+
+    // FNV-1a 32-bit hash of `key` seeded by `seed ^ 2166136261`
+    let kb: [u8] = key
+    let base: u32 = seed ^ 2166136261u32
+    for i in 0u64..kb.len() { base = (base ^ kb[i].to_u32()) * 16777619u32 }
+    let draws = t.history[hi].draws
+    let x = audio_mix_u32(base ^ audio_mix_u32(draws))
+    t.history[hi].draws = draws + 1u32
+
+    let sum = 0u64
+    for i in 0u64..avail.len() { sum += layer.variants[avail[i]].weight.to_u64() }
+    let pick = ((x.to_u64() * sum) >> 32u64).to_u32()
+    let chosen_vi = avail[0u64]
+    let rem = pick
+    for i in 0u64..avail.len() {
+        let w = layer.variants[avail[i]].weight
+        if rem < w { chosen_vi = avail[i]; break }
+        rem -= w
+    }
+    let v = layer.variants[chosen_vi]
+    t.history[hi].previous = v.cue.clone()
+
+    let g_rand = ((audio_mix_u32(x ^ 0x1678efe1u32) >> 8u32).to_f32() / 8388608.0f32) - 1.0f32
+    let p_rand = ((audio_mix_u32(x ^ 0x6b5a3a18u32) >> 8u32).to_f32() / 8388608.0f32) - 1.0f32
+    let gain = std.f32.clamp(call.gain * (v.gain + v.gain_spread * g_rand), 0.0f32, 3.0f32)
+    let pitch = std.f32.clamp(call.pitch * (v.pitch + v.pitch_spread * p_rand), 0.22f32, 4.0f32)
+    let bus: Option<Bus> = match call.bus { .Some(b) => .Some(b), .None => v.bus }
+    let prio: Option<u8> = match call.priority { .Some(pr) => .Some(pr), .None => v.priority }
+
+    let out = "{\"cue\":${std.json.encode<str>(v.cue)},\"pitch\":${pitch},\"gain\":${gain}"
+    if call.at is .Some(pt) {
+        out = "${out},\"at\":[${pt[0u64]},${pt[1u64]},${pt[2u64]}]"
+    }
+    if call.range is .Some(rg) { out = "${out},\"range\":${rg}" }
+    if prio is .Some(pr) { out = "${out},\"priority\":${pr}" }
+    if bus is .Some(b) {
+        let bname = match b { .Music => "music", .Ambient => "ambient", .Effects => "effects", .Dialogue => "dialogue", .Ui => "ui" }
+        out = "${out},\"bus\":\"${bname}\""
+    }
+    if call.id is .Some(id_str) {
+        out = "${out},\"id\":${std.json.encode<str>("${id_str}/${layer_idx}")}"
+    }
+    out = "${out}}"
+    .Ok(.Some(move out))
+}
+
+priv fn inject_offset_samples(packet_json: str, offset: u64) -> str {
+    if offset == 0u64 { return packet_json.clone() }
+    let v = std.json.Value.parse(packet_json) catch { std.json.Bad { .. } => return packet_json.clone() }
+    if v is .Object { keys, values } {
+        let out = "{"
+        let first = true
+        for i in 0u64..keys.len() {
+            if keys[i] == "sample" || keys[i] == "offsetSamples" { continue }
+            if !first { out = "${out}," }
+            first = false
+            out = "${out}${std.json.encode<str>(keys[i])}:${std.json.encode<std.json.Value>(values[i])}"
+        }
+        if !first { out = "${out}," }
+        out = "${out}\"offsetSamples\":${offset}}"
+        return out
+    }
+    packet_json.clone()
+}
+
+priv fn strip_sample_field(packet_json: str) -> str {
+    let v = std.json.Value.parse(packet_json) catch { std.json.Bad { .. } => return packet_json.clone() }
+    if v is .Object { keys, values } {
+        let has_sample = false
+        for i in 0u64..keys.len() { if keys[i] == "sample" { has_sample = true } }
+        if !has_sample { return packet_json.clone() }
+        let out = "{"
+        let first = true
+        for i in 0u64..keys.len() {
+            if keys[i] == "sample" { continue }
+            if !first { out = "${out}," }
+            first = false
+            out = "${out}${std.json.encode<str>(keys[i])}:${std.json.encode<std.json.Value>(values[i])}"
+        }
+        return "${out}}"
+    }
+    packet_json.clone()
+}
+
+/// Advances the sound timeline for simulation `tick`, draining all actions due in
+/// `[tick * 800, (tick + 1) * 800)` in deterministic `(sample, issuance_order)` order.
+pub fn SoundTimeline.step(
+    mut t: SoundTimeline,
+    bank: SoundEventBank,
+    tick: u32,
+    seed: u32,
+    locked: bool,
+    commands: [str],
+) -> Result<Vec<str>, str> {
+    let cursors = world.SoundTransport.new()
+    t.step_with_transport(bank, tick, seed, locked, commands, world.SoundSources.none(), mut cursors)
+}
+
+/// A tracked finite cursor and a continuous graph share one namespace.
+/// Resolve their commands at the scheduled sample in issuance order.
+fn SoundTimeline.step_with_transport(
+    mut t: SoundTimeline, bank: SoundEventBank, tick: u32, seed: u32, locked: bool,
+    commands: [str], sources: world.SoundSources, mut cursors: world.SoundTransport,
+) -> Result<Vec<str>, str> {
+    if locked {
+        for i in 0u64..t.pending.len() { t.pending[i].sample += TIMELINE_STRIDE }
+        for i in 0u64..t.ramps.len() { t.ramps[i].ramp.start += TIMELINE_STRIDE }
+        return .Ok(Vec.new<str>())
+    }
+    if commands.is_empty() && t.pending.is_empty() { return .Ok(Vec.new<str>()) }
+    let base = tick.to_u64() * TIMELINE_STRIDE
+    for i in 0u64..commands.len() {
+        t.enqueue(bank, base, commands[i])?
+    }
+    // Stable sort by (sample, seq) via insertion sort (small pending queue).
+    for i in 1u64..t.pending.len() {
+        let k = i
+        while k > 0u64 {
+            let a = t.pending[k - 1u64]
+            let b = t.pending[k]
+            if a.sample < b.sample || (a.sample == b.sample && a.seq <= b.seq) { break }
+            t.pending.swap(k - 1u64, k)
+            k -= 1u64
+        }
+    }
+    let end_sample = base + TIMELINE_STRIDE
+    let due_count = 0u64
+    while due_count < t.pending.len() && t.pending[due_count].sample < end_sample { due_count += 1u64 }
+    if due_count > TIMELINE_MAX_TICK_SOUNDS {
+        return .Err("over 32 scheduled sounds in one tick")
+    }
+    let result = Vec.with_capacity<str>(due_count)
+    for idx in 0u64..due_count {
+        let sample = t.pending[idx].sample
+        let offset = if sample > base { sample - base } else { 0u64 }
+        let emitted: Option<str> = match t.pending[idx].action {
+            .SetParam { name, value } => {
+                let .Some(slot) = find_parameter(bank.parameters.view_of(), name) else {
+                    return .Err("scheduled parameter ${name} was removed")
+                }
+                let p = bank.parameters[slot]
+                if !p.accepts(value) { return .Err("scheduled parameter out of range") }
+                let from = t.parameter_value(bank, name, sample) ?? p.default
+                let frames = std.f32.round(p.smooth_ms * 48.0f32).to_u32()
+                t.set_ramp(name, ParamRamp { start: sample, from, to: value, frames })
+                .Some("{\"parameter\":${std.json.encode<str>(name)},\"value\":${value}}")
+            }
+            .StopStream { instance } => {
+                if !t.remove_stream(instance) {
+                    return .Err("unknown continuous sound instance ${instance}")
+                }
+                .Some("{\"stop\":${std.json.encode<str>(instance)}}")
+            }
+            .Select { call, layer_idx } => {
+                t.select_layer(bank, call.clone_call(), layer_idx, seed, sample)?
+            }
+            .Packet { json } => {
+                let pv = std.json.Value.parse(json) catch { std.json.Bad { .. } => std.json.Value.Null }
+                if sound_text(pv, "move") is .Some(mv_id) {
+                    if !t.has_stream(mv_id) { return .Err("unknown continuous sound instance ${mv_id}") }
+                }
+                if sound_text(pv, "instance") is .Some(inst) {
+                    if t.has_stream(inst) { return .Err("stream ${inst} is already playing") }
+                    if sound_text(pv, "cue") is .Some(cue) && bank.is_continuous(cue) {
+                        if t.streams.len() >= 4096u64 || cursors.contains_instance(inst) {
+                            return .Err("stream conflicts with cursor or exceeds voice limit")
+                        }
+                        t.streams.push(ActiveStreamEntry { instance: inst, cue })
+                    } else {
+                        result.push(cursors.command(sources, tick, move pv)?)
+                        continue
+                    }
+                }
+                .Some(strip_sample_field(json))
+            }
+        }
+        if emitted is .Some(pkt) {
+            result.push(inject_offset_samples(pkt, offset))
+        }
+    }
+    // Remove processed prefix from pending queue in place.
+    let rem = t.pending.len() - due_count
+    for i in 0u64..rem { t.pending.swap(i, i + due_count) }
+    t.pending.truncate(rem)
+    .Ok(move result)
+}
+
+/// Shifts spatial positions of pending sounds when a streamed level shifts its origin.
+pub fn SoundTimeline.shift(mut t: SoundTimeline, delta: [f64; 3]) {
+    if delta[0u64] == 0.0f64 && delta[1u64] == 0.0f64 && delta[2u64] == 0.0f64 { return }
+    for i in 0u64..t.pending.len() {
+        let act = std.mem.replace(mut t.pending[i].action, ScheduledAction.Packet { json: "" })
+        let updated = match move act {
+            .Select { call, layer_idx } => {
+                let c = move call
+                if c.at is .Some(pt) {
+                    c.at = .Some([pt[0u64] + delta[0u64], pt[1u64] + delta[1u64], pt[2u64] + delta[2u64]])
+                }
+                ScheduledAction.Select { call: move c, layer_idx }
+            }
+            .Packet { json } => {
+                let packet = std.json.Value.parse(json) catch { _ => std.json.Value.Null }
+                if packet.get_view("at") is .Some(_) {
+                    ScheduledAction.Packet { json: world.carry_sound(packet, delta).encode() }
+                } else {
+                    ScheduledAction.Packet { json: move json }
+                }
+            }
+            other => move other
+        }
+        t.pending[i].action = move updated
+    }
+}
+
+/// Evaluates all declared parameters at the start of `tick` (`tick * 800`), returning a JSON object.
+pub fn SoundTimeline.parameters_json(t: SoundTimeline, bank: SoundEventBank, tick: u32) -> str {
+    let sample = tick.to_u64() * TIMELINE_STRIDE
+    let j = SoundJson.with_capacity(64u64 + bank.parameters.len() * 24u64)
+    j.byte(123u8)
+    for i in 0u64..bank.parameters.len() {
+        if i > 0u64 { j.byte(44u8) }
+        let name = bank.parameters[i].name
+        let val = t.parameter_value(bank, name, sample) ?? bank.parameters[i].default
+        j.key(name)
+        j.f32_val(val)
+    }
+    j.byte(125u8)
+    j.into_str()
+}
+
+/// Inspects live `SoundTimeline` state after `tick`, matching `origin/main:crates/world/src/audio/events.rs::inspect`.
+pub fn SoundTimeline.inspect_json(t: SoundTimeline, bank: SoundEventBank, tick: u32) -> str {
+    let start = tick.to_u64() * TIMELINE_STRIDE
+    let j = SoundJson.with_capacity(384u64)
+    j.raw("{\"rate\":48000,\"samplesPerTick\":800,\"tick\":"); j.u32_val(tick)
+    j.raw(",\"committedRange\":["); j.u64_val(start); j.byte(44u8); j.u64_val(start + TIMELINE_STRIDE); j.byte(93u8)
+    j.raw(",\"parameters\":"); j.raw(t.parameters_json(bank, tick + 1u32))
+    j.raw(",\"ramps\":{")
+    for i in 0u64..t.ramps.len() {
+        if i > 0u64 { j.byte(44u8) }
+        j.key(t.ramps[i].name)
+        j.raw("{\"start\":"); j.u64_val(t.ramps[i].ramp.start)
+        j.raw(",\"from\":"); j.f32_val(t.ramps[i].ramp.from)
+        j.raw(",\"to\":"); j.f32_val(t.ramps[i].ramp.to)
+        j.raw(",\"frames\":"); j.u32_val(t.ramps[i].ramp.frames)
+        j.byte(125u8)
+    }
+    j.raw("},\"streams\":{")
+    for i in 0u64..t.streams.len() {
+        if i > 0u64 { j.byte(44u8) }
+        j.key(t.streams[i].instance)
+        j.str_val(t.streams[i].cue)
+    }
+    j.raw("},\"pending\":"); j.u64_val(t.pending.len())
+    j.raw(",\"nextSample\":")
+    match t.next_sample() {
+        .Some(ns) => j.u64_val(ns)
+        .None => j.raw("null")
+    }
+    j.raw(",\"history\":{")
+    for i in 0u64..t.history.len() {
+        if i > 0u64 { j.byte(44u8) }
+        j.key(t.history[i].key)
+        j.raw("{\"draws\":"); j.u32_val(t.history[i].draws)
+        j.raw(",\"previous\":"); j.str_val(t.history[i].previous)
+        j.byte(125u8)
+    }
+    j.raw("},\"recent\":"); j.u64_val(t.recent.len())
+    j.byte(125u8)
+    j.into_str()
+}
+
+/// Lossless canonical JSON snapshot of `SoundTimeline` for `run.snapshot` / `run.restore` and digests.
+pub fn SoundTimeline.snapshot_json(t: SoundTimeline) -> str {
+    let j = SoundJson.with_capacity(512u64)
+    j.raw("{\"nextSeq\":"); j.u64_val(t.next_seq)
+    j.raw(",\"pending\":[")
+    for i in 0u64..t.pending.len() {
+        if i > 0u64 { j.byte(44u8) }
+        let it = t.pending[i]
+        j.raw("{\"sample\":"); j.u64_val(it.sample)
+        j.raw(",\"seq\":"); j.u64_val(it.seq)
+        match it.action {
+            .Packet { json } => {
+                j.raw(",\"kind\":\"packet\",\"json\":"); j.str_val(json)
+            }
+            .SetParam { name, value } => {
+                j.raw(",\"kind\":\"param\",\"name\":"); j.str_val(name)
+                j.raw(",\"value\":"); j.f32_val(value)
+            }
+            .StopStream { instance } => {
+                j.raw(",\"kind\":\"stop\",\"instance\":"); j.str_val(instance)
+            }
+            .Select { call, layer_idx } => {
+                j.raw(",\"kind\":\"select\",\"layer\":"); j.u64_val(layer_idx)
+                j.raw(",\"event\":"); j.str_val(call.event)
+                if call.id is .Some(cid) { j.raw(",\"id\":"); j.str_val(cid) }
+                j.raw(",\"gain\":"); j.f32_val(call.gain)
+                j.raw(",\"pitch\":"); j.f32_val(call.pitch)
+                if call.bus is .Some(b) { j.raw(",\"bus\":"); j.str_val(bank_bus_str(b)) }
+                if call.priority is .Some(pr) { j.raw(",\"priority\":"); j.u32_val(pr.to_u32()) }
+                if call.at is .Some(pt) {
+                    j.raw(",\"at\":["); j.f64_val(pt[0u64]); j.byte(44u8); j.f64_val(pt[1u64]); j.byte(44u8); j.f64_val(pt[2u64]); j.byte(93u8)
+                }
+                if call.range is .Some(rg) { j.raw(",\"range\":"); j.f32_val(rg) }
+            }
+        }
+        j.byte(125u8)
+    }
+    j.raw("],\"ramps\":[")
+    for i in 0u64..t.ramps.len() {
+        if i > 0u64 { j.byte(44u8) }
+        j.raw("{\"name\":"); j.str_val(t.ramps[i].name)
+        j.raw(",\"start\":"); j.u64_val(t.ramps[i].ramp.start)
+        j.raw(",\"from\":"); j.f32_val(t.ramps[i].ramp.from)
+        j.raw(",\"to\":"); j.f32_val(t.ramps[i].ramp.to)
+        j.raw(",\"frames\":"); j.u32_val(t.ramps[i].ramp.frames)
+        j.byte(125u8)
+    }
+    j.raw("],\"history\":[")
+    for i in 0u64..t.history.len() {
+        if i > 0u64 { j.byte(44u8) }
+        j.raw("{\"key\":"); j.str_val(t.history[i].key)
+        j.raw(",\"draws\":"); j.u32_val(t.history[i].draws)
+        j.raw(",\"previous\":"); j.str_val(t.history[i].previous)
+        j.byte(125u8)
+    }
+    j.raw("],\"streams\":[")
+    for i in 0u64..t.streams.len() {
+        if i > 0u64 { j.byte(44u8) }
+        j.raw("{\"instance\":"); j.str_val(t.streams[i].instance)
+        j.raw(",\"cue\":"); j.str_val(t.streams[i].cue)
+        j.byte(125u8)
+    }
+    j.raw("],\"recent\":[")
+    for i in 0u64..t.recent.len() {
+        if i > 0u64 { j.byte(44u8) }
+        j.str_val(t.recent[i])
+    }
+    j.raw("]}")
+    j.into_str()
+}
+
+/// Restores a `SoundTimeline` from `snapshot_json` (empty input returns a fresh empty timeline).
+pub fn SoundTimeline.from_snapshot_json(raw: str) -> Result<SoundTimeline, str> {
+    if raw.trim().is_empty() { return .Ok(SoundTimeline.new()) }
+    let v = std.json.Value.parse(raw) catch { std.json.Bad { .. } => return .Err("invalid sound timeline snapshot") }
+    let tl = SoundTimeline.new()
+    tl.next_seq = (sound_number(v, "nextSeq") ?? 0.0f64).to_u64()
+    if sound_part(v, "pending") is .List { items } {
+        for i in 0u64..items.len() {
+            let it = items[i]
+            let sample = (sound_number(it, "sample") ?? 0.0f64).to_u64()
+            let seq = (sound_number(it, "seq") ?? i.to_f64()).to_u64()
+            let kind = sound_text(it, "kind") ?? ""
+            let act: ScheduledAction = if kind == "packet" {
+                ScheduledAction.Packet { json: sound_text(it, "json") ?? "{}" }
+            } else if kind == "param" {
+                ScheduledAction.SetParam {
+                    name: sound_text(it, "name") ?? ""
+                    value: (sound_number(it, "value") ?? 0.0f64).to_f32()
+                }
+            } else if kind == "stop" {
+                ScheduledAction.StopStream { instance: sound_text(it, "instance") ?? "" }
+            } else {
+                let layer_idx = (sound_number(it, "layer") ?? 0.0f64).to_u64()
+                let call = EventCall {
+                    event: sound_text(it, "event") ?? ""
+                    id: sound_text(it, "id")
+                    gain: (sound_number(it, "gain") ?? 1.0f64).to_f32()
+                    pitch: (sound_number(it, "pitch") ?? 1.0f64).to_f32()
+                    bus: sound_bus(it)
+                    priority: match sound_number(it, "priority") { .Some(p) => .Some(p.to_u8()), .None => .None }
+                    at: sound_place(it)
+                    range: match sound_number(it, "range") { .Some(r) => .Some(r.to_f32()), .None => .None }
+                }
+                ScheduledAction.Select { call: move call, layer_idx }
+            }
+            tl.pending.push(ScheduledItem { sample, seq, action: move act })
+        }
+    }
+    if sound_part(v, "ramps") is .List { items } {
+        for i in 0u64..items.len() {
+            let it = items[i]
+            let name = sound_text(it, "name") ?? ""
+            let ramp = ParamRamp {
+                start: (sound_number(it, "start") ?? 0.0f64).to_u64()
+                from: (sound_number(it, "from") ?? 0.0f64).to_f32()
+                to: (sound_number(it, "to") ?? 0.0f64).to_f32()
+                frames: (sound_number(it, "frames") ?? 0.0f64).to_u32()
+            }
+            tl.ramps.push(NamedRamp { name, ramp })
+        }
+    }
+    if sound_part(v, "history") is .List { items } {
+        for i in 0u64..items.len() {
+            let it = items[i]
+            tl.history.push(LayerChoice {
+                key: sound_text(it, "key") ?? ""
+                draws: (sound_number(it, "draws") ?? 0.0f64).to_u32()
+                previous: sound_text(it, "previous") ?? ""
+            })
+        }
+    }
+    if sound_part(v, "streams") is .List { items } {
+        for i in 0u64..items.len() {
+            let it = items[i]
+            tl.streams.push(ActiveStreamEntry {
+                instance: sound_text(it, "instance") ?? ""
+                cue: sound_text(it, "cue") ?? ""
+            })
+        }
+    }
+    if sound_part(v, "recent") is .List { items } {
+        for i in 0u64..items.len() {
+            if items[i].as_str() is .Some(s) { tl.recent.push(s) }
+        }
+    }
+    .Ok(move tl)
+}

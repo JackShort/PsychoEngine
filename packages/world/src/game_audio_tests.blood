@@ -1,0 +1,60 @@
+namespace world
+
+priv const TEST_STREAM_BANK: str = r#"{"parameters":{"gain":{"min":0,"max":1,"default":0,"smoothMs":50}},"graphs":{"motor":{"continuous":true,"nodes":[{"type":"oscillator","id":"hum","hz":450}]},"ping":{"duration":0.1,"nodes":[{"type":"oscillator","id":"tone","hz":220}]}},"soundEvents":{"feet":{"layers":[{"variants":[{"cue":"ping"}],"afterSamples":805}]}}}"#
+
+test "the game sound clock keeps ramps, placement, and delayed layers across a pause and a checkpoint" {
+    let rt = SoundRuntime.from_audio_json(TEST_STREAM_BANK, 7u32)
+    assert rt.scheduled is .Some(_)
+    let sources = SoundSources.none()
+    let cursors = SoundTransport.new()
+    let effects = StepEffects.new()
+    let events = Vec.new<SimEvent>()
+    effects.order(r#"{"cue":"motor","instance":"craft","at":[12,2,3]}"#)
+    effects.order(r#"{"parameter":"gain","value":1}"#)
+    effects.order(r#"{"event":"feet","at":[10,2,3],"id":"a"}"#)
+    effects.order(r#"{"event":"feet","at":[10,2,3],"id":"a"}"#)
+    effects.order(r#"{"move":"craft","at":[18,2,3],"sample":1609}"#)
+    assert rt.step_clock(1u32, 7u32, false, mut events, mut effects, sources, mut cursors) is .Ok(_)
+    assert events.len() == 2u64 && effects.sounds.is_empty()
+    assert rt.active_positions.get_cloned("craft") == .Some([12.0f32,2.0f32,3.0f32])
+    assert rt.parameters.get_cloned("gain") == .Some(0.0f32)
+    rt.shift_waiting([-8.0f64,0.0f64,0.0f64])
+    assert rt.step_clock(2u32, 7u32, true, mut events, mut effects, sources, mut cursors) is .Ok(_)
+    assert events.len() == 2u64 && rt.parameters.get_cloned("gain") == .Some(0.0f32)
+    let copy = rt.clone_runtime()
+    let from_copy = Vec.new<SimEvent>()
+    assert copy.clock_checkpoint() == rt.clock_checkpoint()
+    assert rt.step_clock(3u32, 7u32, false, mut events, mut effects, sources, mut cursors) is .Ok(_)
+    assert rt.clock_checkpoint() != copy.clock_checkpoint()
+    assert events.len() == 4u64
+    let .Ok(foot) = json_parse(events[2u64].detail) else { assert false; return }
+    assert arcade_json_vec3(foot, "at") == .Some([2.0f32,2.0f32,3.0f32])
+    assert events[2u64].detail.contains("\"offsetSamples\":5")
+    assert events[3u64].detail.contains("\"offsetSamples\":9")
+    assert rt.active_positions.get_cloned("craft") == .Some([10.0f32,2.0f32,3.0f32])
+    assert std.f32.abs((rt.parameters.get_cloned("gain") ?? 0.0f32) - 1.0f32/3.0f32) < 0.00001f32
+    assert copy.step_clock(3u32, 7u32, false, mut from_copy, mut effects, sources, mut cursors) is .Ok(_)
+    assert from_copy.len() == 2u64 && copy.clock_checkpoint() == rt.clock_checkpoint()
+    assert from_copy[0u64].detail == events[2u64].detail && from_copy[1u64].detail == events[3u64].detail
+    effects.order(r#"{"stop":"craft"}"#)
+    assert rt.step_clock(4u32, 7u32, false, mut events, mut effects, sources, mut cursors) is .Ok(_)
+    assert rt.active_positions.get_cloned("craft") is .None
+}
+
+test "the game sound clock orders file cursors and streams in one instance namespace" {
+    let sources = SoundSources.read(TEST_STREAM_BANK, pe_codec.SortedMap.new<Asset>())
+    let cursors = SoundTransport.new()
+    let rt = SoundRuntime.from_audio_json(TEST_STREAM_BANK, 10u32)
+    let effects = StepEffects.new()
+    let events = Vec.new<SimEvent>()
+    effects.order(r#"{"cue":"ping","instance":"file"}"#)
+    effects.order(r#"{"cue":"motor","instance":"engine"}"#)
+    effects.order(r#"{"instance":"file","action":"pause"}"#)
+    assert rt.step_clock(1u32, 10u32, false, mut events, mut effects, sources, mut cursors) is .Ok(_)
+    assert events.len() == 3u64 && cursors.cursors().len() == 1u64
+    assert events[0u64].detail.contains("\"action\":\"play\"")
+    assert events[1u64].detail.contains("\"cue\":\"motor\"")
+    assert events[2u64].detail.contains("\"action\":\"pause\"")
+    effects.order(r#"{"cue":"motor","instance":"file"}"#)
+    assert rt.step_clock(2u32, 10u32, false, mut events, mut effects, sources, mut cursors) is .Err(_)
+}

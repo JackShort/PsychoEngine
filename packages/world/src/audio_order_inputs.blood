@@ -1,0 +1,219 @@
+/// Audio command data shared by simulation, replay and the mixer. No sample
+/// decoding, device state or platform clocks enter the simulation.
+namespace sound
+
+@derive(Copy, Eq, Show)
+pub enum Bus {
+    Music
+    Ambient
+    Effects
+    Dialogue
+    Ui
+}
+
+pub fn Bus.index(b: Bus) -> u64 {
+    match b { .Music => 0u64, .Ambient => 1u64, .Effects => 2u64, .Dialogue => 3u64, .Ui => 4u64 }
+}
+
+pub fn Bus.named(name: str) -> Option<Bus> {
+    if name == "music" { return .Some(.Music) }
+    if name == "ambient" { return .Some(.Ambient) }
+    if name == "effects" { return .Some(.Effects) }
+    if name == "dialogue" { return .Some(.Dialogue) }
+    if name == "ui" { return .Some(.Ui) }
+    .None
+}
+
+pub fn sound_part(v: std.json.Value, key: str) -> std.json.Value {
+    match v.get_view(key) { .Some(inner) => inner.to_owned(), .None => std.json.Value.Null }
+}
+
+pub fn sound_number(v: std.json.Value, key: str) -> Option<f64> {
+    match v.get_view(key) { .Some(inner) => inner.as_f64(), .None => .None }
+}
+
+pub fn sound_text(v: std.json.Value, key: str) -> Option<str> {
+    match v.get_view(key) { .Some(inner) => inner.as_str(), .None => .None }
+}
+
+/// Whether something is there that means yes.
+pub fn sound_says(v: std.json.Value, key: str) -> bool {
+    match sound_part(v, key) {
+        .Null => false
+        .Bool { value } => value
+        .Str { value } => value.len() > 0u64
+        .Number { .. } => (sound_number(v, key) ?? 0.0f64) != 0.0f64
+        _ => true
+    }
+}
+
+pub fn sound_bus(v: std.json.Value) -> Option<Bus> {
+    let .Some(name) = sound_text(v, "bus") else { return .None }
+    Bus.named(name)
+}
+
+pub fn sound_place(v: std.json.Value) -> Option<[f64; 3]> {
+    let list = sound_part(v, "at")
+    if list is .List { items } {
+        if items.len() != 3u64 { return .None }
+        let out: [f64; 3] = [0.0f64; 3]
+        for i in 0u64..3u64 {
+            match items[i].as_f64() {
+                .Some(x) => { out[i] = x }
+                .None => return .None
+            }
+        }
+        return .Some(out)
+    }
+    .None
+}
+
+/// The name of a cue or of a recording: up to 96 letters, digits, `_`, `.` and `-`, the first a letter or a digit.
+pub fn is_sound_name(name: str) -> bool {
+    let b: [u8] = name
+    if b.len() == 0u64 || b.len() > 96u64 { return false }
+    for i in 0u64..b.len() {
+        let c = b[i]
+        let plain = (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8)
+        if !plain && (i == 0u64 || (c != 95u8 && c != 46u8 && c != 45u8)) { return false }
+    }
+    true
+}
+
+/// Declared continuous audio parameter (`play.audio.parameters.<name>`).
+pub struct AudioParameter {
+    pub name: str
+    pub default: f32
+    pub min: f32
+    pub max: f32
+    pub smooth_ms: f32
+}
+
+pub fn AudioParameter.clone_param(p: AudioParameter) -> AudioParameter {
+    AudioParameter { name: p.name.clone(), default: p.default, min: p.min, max: p.max, smooth_ms: p.smooth_ms }
+}
+
+pub fn AudioParameter.accepts(p: AudioParameter, value: f32) -> bool {
+    std.f32.is_finite(value) && value >= p.min && value <= p.max
+}
+
+pub fn AudioParameter.validate(p: AudioParameter) -> Result<(), str> {
+    if !p.accepts(p.default)
+        || !std.f32.is_finite(p.max - p.min)
+        || !std.f32.is_finite(p.smooth_ms)
+        || p.smooth_ms < 0.0f32
+        || p.smooth_ms > 10000.0f32
+    {
+        return .Err("expected finite min <= default <= max and smoothMs in 0..10000")
+    }
+    .Ok(())
+}
+
+/// Parses and validates `play.audio.parameters` in canonical sorted name order.
+pub fn parse_parameters(audio: std.json.Value) -> Result<Vec<AudioParameter>, str> {
+    let out = Vec.new<AudioParameter>()
+    let raw = sound_part(audio, "parameters")
+    if raw is .Null { return .Ok(move out) }
+    if !(raw is .Object { .. }) { return .Err("audio.parameters must be a named object") }
+    if raw is .Object { keys, values } {
+        for i in 0u64..keys.len() {
+            let name = keys[i]
+            if !is_sound_name(name) { return .Err("invalid audio parameter ID ${name}") }
+            let spec = values[i]
+            let .Some(def) = sound_number(spec, "default") else { return .Err("audio.parameters.${name}: missing default") }
+            let .Some(lo) = sound_number(spec, "min") else { return .Err("audio.parameters.${name}: missing min") }
+            let .Some(hi) = sound_number(spec, "max") else { return .Err("audio.parameters.${name}: missing max") }
+            let sm = sound_number(spec, "smoothMs") ?? 0.0f64
+            let p = AudioParameter { name: name.clone(), default: def.to_f32(), min: lo.to_f32(), max: hi.to_f32(), smooth_ms: sm.to_f32() }
+            p.validate()?
+            // Insert sorted by parameter name so slot indices match Rust BTreeMap order.
+            out.push(move p)
+            let k = out.len() - 1u64
+            while k > 0u64 && out[k - 1u64].name > out[k].name {
+                out.swap(k - 1u64, k)
+                k -= 1u64
+            }
+        }
+    }
+    .Ok(move out)
+}
+
+pub fn find_parameter(params: [AudioParameter], name: str) -> Option<u64> {
+    for i in 0u64..params.len() { if params[i].name == name { return .Some(i) } }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Minimal JSON builder helper (zero external dependencies)
+// ---------------------------------------------------------------------------
+
+pub struct SoundJson {
+    buf: Vec<u8>
+}
+
+pub fn SoundJson.with_capacity(cap: u64) -> SoundJson {
+    SoundJson { buf: Vec.with_capacity<u8>(cap) }
+}
+
+pub fn SoundJson.raw(mut j: SoundJson, s: str) {
+    let b: [u8] = s
+    j.buf.push_bytes(b)
+}
+
+pub fn SoundJson.byte(mut j: SoundJson, c: u8) {
+    j.buf.push(c)
+}
+
+pub fn SoundJson.str_val(mut j: SoundJson, s: str) {
+    j.buf.push(34u8)
+    let b: [u8] = s
+    for i in 0u64..b.len() {
+        let c = b[i]
+        if c == 34u8 { j.buf.push(92u8); j.buf.push(34u8) }
+        else if c == 92u8 { j.buf.push(92u8); j.buf.push(92u8) }
+        else if c == 10u8 { j.buf.push(92u8); j.buf.push(110u8) }
+        else if c == 13u8 { j.buf.push(92u8); j.buf.push(114u8) }
+        else if c == 9u8 { j.buf.push(92u8); j.buf.push(116u8) }
+        else { j.buf.push(c) }
+    }
+    j.buf.push(34u8)
+}
+
+pub fn SoundJson.key(mut j: SoundJson, k: str) {
+    j.str_val(k)
+    j.buf.push(58u8)
+}
+
+pub fn SoundJson.bool_val(mut j: SoundJson, v: bool) {
+    j.raw(if v { "true" } else { "false" })
+}
+
+pub fn SoundJson.u64_val(mut j: SoundJson, v: u64) {
+    j.raw("${v}")
+}
+
+pub fn SoundJson.u32_val(mut j: SoundJson, v: u32) {
+    j.raw("${v}")
+}
+
+pub fn SoundJson.f32_val(mut j: SoundJson, v: f32) {
+    if !std.f32.is_finite(v) { j.raw("0") } else { j.raw("${v}") }
+}
+
+pub fn SoundJson.f64_val(mut j: SoundJson, v: f64) {
+    if !std.f64.is_finite(v) { j.raw("0") } else { j.raw("${v}") }
+}
+
+pub fn SoundJson.into_str(move j: SoundJson) -> str {
+    std.text.from_utf8_lossy(j.buf.view_of())
+}
+
+pub fn bank_bus_str(b: Bus) -> str {
+    match b {
+        .Music => "music"
+        .Ambient => "ambient"
+        .Effects => "effects"
+        .Dialogue => "dialogue"
+        .Ui => "ui"
+    }
+}

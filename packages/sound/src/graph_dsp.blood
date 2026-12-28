@@ -71,69 +71,6 @@ priv fn sin_turns(turns: f32) -> f32 {
     std.f32.sin(t * TWO_PI)
 }
 
-/// Declared continuous audio parameter (`play.audio.parameters.<name>`).
-pub struct AudioParameter {
-    pub name: str
-    pub default: f32
-    pub min: f32
-    pub max: f32
-    pub smooth_ms: f32
-}
-
-pub fn AudioParameter.clone_param(p: AudioParameter) -> AudioParameter {
-    AudioParameter { name: p.name.clone(), default: p.default, min: p.min, max: p.max, smooth_ms: p.smooth_ms }
-}
-
-pub fn AudioParameter.accepts(p: AudioParameter, value: f32) -> bool {
-    std.f32.is_finite(value) && value >= p.min && value <= p.max
-}
-
-pub fn AudioParameter.validate(p: AudioParameter) -> Result<(), str> {
-    if !p.accepts(p.default)
-        || !std.f32.is_finite(p.max - p.min)
-        || !std.f32.is_finite(p.smooth_ms)
-        || p.smooth_ms < 0.0f32
-        || p.smooth_ms > 10000.0f32
-    {
-        return .Err("expected finite min <= default <= max and smoothMs in 0..10000")
-    }
-    .Ok(())
-}
-
-/// Parses and validates `play.audio.parameters` in canonical sorted name order.
-pub fn parse_parameters(audio: std.json.Value) -> Result<Vec<AudioParameter>, str> {
-    let out = Vec.new<AudioParameter>()
-    let raw = sound_part(audio, "parameters")
-    if raw is .Null { return .Ok(move out) }
-    if !(raw is .Object { .. }) { return .Err("audio.parameters must be a named object") }
-    if raw is .Object { keys, values } {
-        for i in 0u64..keys.len() {
-            let name = keys[i]
-            if !is_sound_name(name) { return .Err("invalid audio parameter ID ${name}") }
-            let spec = values[i]
-            let .Some(def) = sound_number(spec, "default") else { return .Err("audio.parameters.${name}: missing default") }
-            let .Some(lo) = sound_number(spec, "min") else { return .Err("audio.parameters.${name}: missing min") }
-            let .Some(hi) = sound_number(spec, "max") else { return .Err("audio.parameters.${name}: missing max") }
-            let sm = sound_number(spec, "smoothMs") ?? 0.0f64
-            let p = AudioParameter { name: name.clone(), default: def.to_f32(), min: lo.to_f32(), max: hi.to_f32(), smooth_ms: sm.to_f32() }
-            p.validate()?
-            // Insert sorted by parameter name so slot indices match Rust BTreeMap order.
-            out.push(move p)
-            let k = out.len() - 1u64
-            while k > 0u64 && out[k - 1u64].name > out[k].name {
-                out.swap(k - 1u64, k)
-                k -= 1u64
-            }
-        }
-    }
-    .Ok(move out)
-}
-
-pub fn find_parameter(params: [AudioParameter], name: str) -> Option<u64> {
-    for i in 0u64..params.len() { if params[i].name == name { return .Some(i) } }
-    .None
-}
-
 /// Control lane specification (constant, piecewise-linear curve, or live parameter).
 pub enum Control {
     Fixed { value: f32 }

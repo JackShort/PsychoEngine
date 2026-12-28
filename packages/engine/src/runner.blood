@@ -955,42 +955,6 @@ pub fn EngineCompiledSession.step_tick<P: world.PluginSet + std.Storable>(
 priv const WORLD_PLUGIN_STATE_OWNER: str = "__pe_world_plugin__"
 priv const WORLD_PLUGIN_STATES_KEY: str = "states"
 priv const WORLD_PLUGIN_COMPILED_KEY: str = "compiled_save"
-pub const WORLD_SOUND_TIMELINE_KEY: str = "sound_timeline"
-
-/// Compiles `SoundEventBank` for a project when `play.audio` declares `soundEvents`, `parameters`,
-/// or `continuous` graphs so `EngineStepModule` drives deterministic sample-accurate audio scheduling.
-fn project_sound_event_bank(proj: world.Project) -> Option<sound.SoundEventBank> {
-    let .Some(pl) = proj.game.play else { return .None }
-    if pl.audio_json.is_empty() { return .None }
-    let audio_v = std.json.Value.parse(pl.audio_json) catch { _ => return .None }
-    match sound.SoundEventBank.compile(audio_v) {
-        .Ok(sb) => if !sb.events.is_empty() || !sb.parameters.is_empty() || !sb.continuous.is_empty() {
-            .Some(move sb)
-        } else {
-            .None
-        }
-        .Err(_) => .None
-    }
-}
-
-/// Returns true if a script `SoundOrder` JSON targets a tracked file/finite cursor (`world.SoundTransport`)
-/// rather than a `SoundTimeline` event, parameter ramp, stream stop/move, or continuous graph instance.
-priv fn sound_order_is_tracked_cursor(order_json: str, sb: sound.SoundEventBank) -> bool {
-    let v = std.json.Value.parse(order_json) catch { _ => return false }
-    if !v.is_object() { return false }
-    if !(v.get_view("event") is .None) || !(v.get_view("parameter") is .None)
-        || !(v.get_view("stop") is .None) || !(v.get_view("move") is .None)
-    {
-        return false
-    }
-    if v.get_view("instance") is .Some(.Str { value: inst }) && !inst.is_empty() {
-        if j_opt_str(v, "cue") is .Some(cue) && sb.is_continuous(cue) {
-            return false
-        }
-        return true
-    }
-    false
-}
 
 /// Reads an internal engine state string (`"states"` or `"compiled_save"`) from `play.plugin_answers`.
 fn get_play_internal_state(play: world.Arcade, key: str) -> str {
@@ -1452,9 +1416,6 @@ priv struct EngineStepModule {
     skip_script: bool
     captured_npc_changes: str
     captured_queries: str
-    sound_bank: Option<sound.SoundEventBank>
-    sound_timeline_json: str
-    prev_sound_timeline_json: str
 }
 
 impl world.GameplayModule for EngineStepModule {
@@ -1473,9 +1434,6 @@ impl world.GameplayModule for EngineStepModule {
             skip_script: m.skip_script
             captured_npc_changes: m.captured_npc_changes.clone()
             captured_queries: m.captured_queries.clone()
-            sound_bank: match m.sound_bank { .Some(b) => .Some(b.clone_bank()), .None => .None }
-            sound_timeline_json: m.sound_timeline_json.clone()
-            prev_sound_timeline_json: m.prev_sound_timeline_json.clone()
         }
     }
     fn snapshot_state_json(m: EngineStepModule) -> str {
@@ -1527,7 +1485,6 @@ impl world.GameplayModule for EngineStepModule {
         mut finish_out: Option<world.MatchEnd>,
     ) -> Result<bool, str> {
         m.prev_state_json = m.inner.state_json.clone()
-        m.prev_sound_timeline_json = m.sound_timeline_json.clone()
         m.captured_npc_changes = ""
         m.captured_queries = ""
         if m.skip_script {
@@ -1540,27 +1497,12 @@ impl world.GameplayModule for EngineStepModule {
             return .Ok(true)
         }
         let view = a.make_world_view(tick, seat, seed, .None)
-        let tl_opt: Option<sound.SoundTimeline> = match m.sound_bank {
-            .Some(sb) => {
-                let tl = match sound.SoundTimeline.from_snapshot_json(m.sound_timeline_json) {
-                    .Ok(t) => move t
-                    .Err(_) => sound.SoundTimeline.new()
-                }
-                let clock_json = "{\"tick\":${tick},\"sample\":${tick.to_u64() * 800u64},\"samplesPerTick\":800,\"rate\":48000}"
-                let params_json = tl.parameters_json(sb, tick)
-                let _ = view.controls.input_params.insert("soundClock", move clock_json)
-                let _ = view.controls.input_params.insert("soundParameters", move params_json)
-                .Some(move tl)
-            }
-            .None => .None
-        }
         let me = world.ActorRef { world_id: a.sdk.world_id.clone(), id: "world", generation: 0u32 }
         let budget = world.StepBudget.new(world.DEFAULT_GAMEPLAY_MAX_STEPS)
         let ctx = world.HookCtx.new(move view, "", "", move me, budget)
         let started = a.metrics.now_ns()
         if world.GameplayModule.step(mut m.inner, mut ctx) is .Err(e) {
             m.inner.state_json = m.prev_state_json.clone()
-            m.sound_timeline_json = m.prev_sound_timeline_json.clone()
             return .Err(e.message())
         }
         if a.metrics.enabled {
@@ -1570,44 +1512,7 @@ impl world.GameplayModule for EngineStepModule {
         }
         a.runtime.npc_world_json = ""
         a.runtime.queries_json = ""
-        if m.sound_bank is .Some(sb) && tl_opt is .Some(tl) {
-            let tl_cmds = Vec.new<str>()
-            let write = 0u64
-            for ii in 0u64..ctx.intents.len() {
-                let take_for_tl = match ctx.intents[ii] {
-                    .SoundOrder { owner: _, order_json } => {
-                        if sound_order_is_tracked_cursor(order_json, sb) {
-                            false
-                        } else {
-                            tl_cmds.push(order_json.clone())
-                            true
-                        }
-                    }
-                    _ => false
-                }
-                if !take_for_tl {
-                    if write != ii { ctx.intents.swap(write, ii) }
-                    write += 1u64
-                }
-            }
-            ctx.intents.truncate(write)
-            a.apply_intents(ctx.intents.view_of(), tick, mut finish_out)?
-            match tl.step(sb, tick, seed, a.runtime.frozen("audio"), tl_cmds.view_of()) {
-                .Ok(emitted) => {
-                    for ei in 0u64..emitted.len() {
-                        events.push(world.SimEvent.new(tick, "audio", emitted[ei].clone()))
-                    }
-                    m.sound_timeline_json = tl.snapshot_json()
-                }
-                .Err(why) => {
-                    m.inner.state_json = m.prev_state_json.clone()
-                    m.sound_timeline_json = m.prev_sound_timeline_json.clone()
-                    return .Err(why)
-                }
-            }
-        } else {
-            a.apply_intents(ctx.intents.view_of(), tick, mut finish_out)?
-        }
+        a.apply_intents(ctx.intents.view_of(), tick, mut finish_out)?
         m.captured_npc_changes = a.runtime.npc_world_json.clone()
         m.captured_queries = a.runtime.queries_json.clone()
         if a.runtime.npc_frame_json.is_empty() { a.runtime.npc_world_json = "" }
@@ -1681,9 +1586,6 @@ fn step_project_run_one_impl<M: world.GameplayModule>(
     }
     run.state.play.external_native_states_json = ""
     let cur_compiled_save = take_play_internal_state(mut run.state.play, WORLD_PLUGIN_COMPILED_KEY)
-    let cur_sound_timeline = take_play_internal_state(mut run.state.play, WORLD_SOUND_TIMELINE_KEY)
-    let sound_bank_opt = project_sound_event_bank(proj)
-    let next_sound_timeline = cur_sound_timeline.clone()
 
     let has_plugins = if plugin_handle != 0u64 {
         true
@@ -1948,9 +1850,6 @@ fn step_project_run_one_impl<M: world.GameplayModule>(
             skip_script: false
             captured_npc_changes: ""
             captured_queries: ""
-            sound_bank: match sound_bank_opt { .Some(b) => .Some(b.clone_bank()), .None => .None }
-            sound_timeline_json: cur_sound_timeline.clone()
-            prev_sound_timeline_json: cur_sound_timeline.clone()
         }
         run.lend_walk(mut walk)
         let script_tick = run.state.step(cmds.view_of(), mut step_mod, mut hooked_plugins, mut walk, run.step_budget)
@@ -1965,7 +1864,6 @@ fn step_project_run_one_impl<M: world.GameplayModule>(
                 }
                 script_npc_changes = move step_mod.captured_npc_changes
                 script_queries = move step_mod.captured_queries
-                next_sound_timeline = move step_mod.sound_timeline_json
                 step_events = move step_out.events
                 step_receipts = move step_out.receipts
             }
@@ -2125,9 +2023,6 @@ fn step_project_run_one_impl<M: world.GameplayModule>(
 
     if is_compiled {
         put_play_internal_state(mut run.state.play, WORLD_PLUGIN_COMPILED_KEY, next_compiled_save)
-    }
-    if sound_bank_opt is .Some(_) && !next_sound_timeline.is_empty() {
-        put_play_internal_state(mut run.state.play, WORLD_SOUND_TIMELINE_KEY, next_sound_timeline)
     }
 
     if finish_out is .Some(me) {

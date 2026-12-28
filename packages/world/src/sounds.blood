@@ -51,6 +51,10 @@ fn Arcade.carry_sound_events(a: Arcade, tick: u32, mut events: Vec<SimEvent>) {
 
 /// A delayed action remains in the local frame until its due tick.
 fn SoundRuntime.shift_waiting(mut rt: SoundRuntime, by: [f64; 3]) {
+    if rt.scheduled.take() is .Some(s) {
+        s.clock.shift(by)
+        rt.scheduled = .Some(move s)
+    }
     for i in 0u64..rt.delayed.len() {
         let packet = carried_packet(rt.delayed[i].packet, by)
         rt.delayed[i].packet = move packet
@@ -108,7 +112,7 @@ priv fn push_script_number(mut jb: JsonBuf, x: f32) {
     }
 }
 
-priv fn SoundCall.is_valid(c: SoundCall) -> bool {
+fn SoundCall.is_valid(c: SoundCall) -> bool {
     if !valid_id(c.cue) { return false }
     if c.at is .Some(p) {
         for i in 0u64..3u64 { if !std.f32.is_finite(p[i]) { return false } }
@@ -270,6 +274,7 @@ pub struct SoundEventSpec {
 /// supports delayed future-tick sounds, `soundEvents`, `parameters`, continuous graph instances,
 /// and spatial/stop commands.
 pub struct SoundRuntime {
+    scheduled: Option<SoundSchedule> = .None
     pub delayed: Vec<DelayedSound>
     pub events: pe_codec.SortedMap<SoundEventSpec>
     pub event_counts: pe_codec.SortedMap<u64>
@@ -352,12 +357,14 @@ pub fn SoundRuntime.clone_runtime(rt: SoundRuntime) -> SoundRuntime {
     let cont = Vec.with_capacity<str>(rt.continuous.len())
     for i in 0u64..rt.continuous.len() { cont.push(rt.continuous[i].clone()) }
     SoundRuntime {
+        scheduled: match rt.scheduled { .Some(s) => .Some(s.clone_schedule()), .None => .None }
         delayed: move del, events: move evs, event_counts: move cnts, param_specs: move pspecs
         parameters: move params, continuous: move cont, active_positions: move pos, active_velocities: move vel, seed: rt.seed
     }
 }
 
 pub fn SoundRuntime.is_empty(rt: SoundRuntime) -> bool {
+    if rt.scheduled is .Some(s) && !s.clock.is_empty() { return false }
     rt.delayed.is_empty() && rt.parameters.is_empty() && rt.event_counts.is_empty()
 }
 
@@ -366,6 +373,7 @@ pub fn SoundRuntime.from_audio_json(audio_json: str, seed: u32) -> SoundRuntime 
     let rt = SoundRuntime.new()
     rt.seed = seed
     let .Ok(v) = json_parse(audio_json) else { return rt }
+    rt.scheduled = SoundSchedule.open(v)
     if v.get_view("parameters") is .Some(.Object { keys, values }) {
         for i in 0u64..keys.len() {
             let pv = values[i]

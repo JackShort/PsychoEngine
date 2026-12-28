@@ -949,7 +949,7 @@ pub fn Arcade.append_snapshot_json(a: Arcade, rules: str, plugins: pe_plugin.Plu
     }
     if a.history is .Some(history) { history.write_trails(mut jb) }
     a.runtime.append_decals(mut jb)
-    push_plugin_answers(mut jb, a.plugin_answers, checkpoint)
+    push_plugin_answers(mut jb, a.plugin_answers, checkpoint, a.runtime.sound_rt.clock_checkpoint())
     jb.push_byte(125u8)
 }
 
@@ -1243,6 +1243,7 @@ pub fn Arcade.make_world_view(
         .Some(c) => c.clone_controls()
         .None => arcade_mask_controls_for_cutscene(a.controls, a.runtime.sequences.skip_isolation, seat.to_u32())
     }
+    a.runtime.sound_rt.show_clock(mut controls, tick)
     let level_json = match a.runtime.levels {
         .Some(lv) => a.level_view_json()
         .None => ""
@@ -1297,7 +1298,7 @@ priv fn arcade_apply_actor_translation(mut a: Arcade, id: str, tr: [f32; 3]) {
     }
 }
 
-priv fn arcade_json_vec3(v: std.json.Value, key: str) -> Option<[f32; 3]> {
+fn arcade_json_vec3(v: std.json.Value, key: str) -> Option<[f32; 3]> {
     if v.get_view(key) is .Some(.List { items }) && items.len() == 3u64 {
         .Some([
             (items[0u64].as_f64() ?? 0.0).to_f32(),
@@ -1585,6 +1586,7 @@ fn arcade_normalize_sequence_json(text: str) -> str {
 }
 
 fn arcade_enqueue_sound_order(mut a: Arcade, order_json: str) {
+    if a.runtime.sound_rt.scheduled is .Some(_) { a.effects.order(order_json); return }
     let .Ok(v) = json_parse(order_json) else {
         a.effects.order(order_json)
         return
@@ -2503,6 +2505,7 @@ fn Arcade.step_pre_scripts_compiled(
     }
     if a.metrics.moments[2u64] == 0u64 { a.metrics.cut("cpu.prepareInputs") }
     a.named_sounds.advance(tick, a.runtime.frozen("audio"), mut events)?
+    a.runtime.sound_rt.clock_parameters(tick)
     a.runtime.step_pre_tick(tick, a.controls, mut a.weather, mut a.params, mut events)
     if a.metrics.phases.len() <= 2u64 { a.metrics.cut("cpu.perception") }
     .Ok(a.advance_sequence_staged(tick))
@@ -2520,6 +2523,8 @@ fn Arcade.step_post_scripts<P: PluginSet>(
     run_queries: bool,
     mut events: Vec<SimEvent>,
 ) -> Result<(), str> {
+    let audio_held = a.runtime.frozen("audio")
+    a.runtime.sound_rt.step_clock(tick, seed, audio_held, mut events, mut a.effects, a.sound_sources, mut a.named_sounds)?
     a.runtime.haptic_events(tick, mut events)
     a.runtime.rumble.clear()
     let physics_locked = a.runtime.frozen("physics")

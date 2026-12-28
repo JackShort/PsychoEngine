@@ -1,0 +1,100 @@
+/// The deterministic part of sound is owned by the game. A mixer receives
+/// emitted packets only. Checkpoints keep pending layers, ramps, no-repeat
+/// choices, stream IDs and the sequence used to break ties.
+namespace world
+
+struct SoundSchedule {
+    bank: sound.SoundEventBank
+    clock: sound.SoundTimeline
+    started: bool = false
+}
+
+fn SoundSchedule.open(audio: std.json.Value) -> Option<SoundSchedule> {
+    let .Ok(bank) = sound.SoundEventBank.compile(audio) else { return .None }
+    if bank.events.is_empty() && bank.parameters.is_empty() && bank.continuous.is_empty() { return .None }
+    .Some(SoundSchedule { bank: move bank, clock: sound.SoundTimeline.new() })
+}
+
+fn SoundSchedule.clone_schedule(s: SoundSchedule) -> SoundSchedule {
+    SoundSchedule {
+        bank: s.bank.clone_bank(), clock: s.clock.clone_timeline(),
+        started: s.started
+    }
+}
+
+fn SoundRuntime.show_clock(rt: SoundRuntime, mut controls: ControlsState, tick: u32) {
+    if rt.scheduled is .Some(s) {
+        let clock = "{\"tick\":${tick},\"sample\":${tick.to_u64() * 800u64},\"samplesPerTick\":800,\"rate\":48000}"
+        let _ = controls.input_params.insert("soundClock", move clock)
+        let _ = controls.input_params.insert("soundParameters", s.clock.parameters_json(s.bank, tick))
+    }
+}
+
+fn SoundRuntime.clock_parameters(mut rt: SoundRuntime, tick: u32) {
+    if rt.scheduled is .Some(s) {
+        for i in 0u64..s.bank.parameters.len() {
+            let p = s.bank.parameters[i]
+            let v = s.clock.parameter_value(s.bank, p.name, tick.to_u64() * sound.TIMELINE_STRIDE) ?? p.default
+            let _ = rt.parameters.insert(p.name.clone(), v)
+        }
+    }
+}
+
+fn SoundRuntime.step_clock(
+    mut rt: SoundRuntime, tick: u32, seed: u32, held: bool, mut events: Vec<SimEvent>,
+    mut effects: StepEffects, sources: SoundSources, mut cursors: SoundTransport,
+) -> Result<(), str> {
+    let .Some(s) = rt.scheduled.take() else { return .Ok(()) }
+    // Carry all commands in issuance order. A move that comes before its
+    // start must fail even if both commands share a simulation tick.
+    let commands = Vec.with_capacity<str>(effects.sounds.len())
+    for call in effects.sounds.view_of() {
+        match call.given {
+            .Some(text) => commands.push(text.clone())
+            .None => {
+                if !call.is_valid() {
+                    rt.scheduled = .Some(move s)
+                    return .Err("invalid sound cue")
+                }
+                commands.push(call.packet())
+            }
+        }
+    }
+    effects.sounds.clear()
+    let output = s.clock.step_with_transport(s.bank, tick, seed, held, commands.view_of(), sources, mut cursors)
+    s.started = true
+    rt.scheduled = .Some(move s)
+    let packets = output?
+    for packet in packets.view_of() {
+        if json_parse(packet) is .Ok(v) {
+            if v.get_view("stop") is .Some(.Str { value: id }) {
+                let _ = rt.active_positions.remove(id)
+                let _ = rt.active_velocities.remove(id)
+            } else if v.get_view("move") is .Some(.Str { value: id }) {
+                rt.remember_sound(id, v)
+            } else if v.get_view("instance") is .Some(.Str { value: id }) {
+                rt.remember_sound(id, v)
+            }
+        }
+        events.push(SimEvent.new(tick, "audio", packet.clone()))
+    }
+    rt.clock_parameters(tick)
+    .Ok(())
+}
+
+fn SoundRuntime.remember_sound(mut rt: SoundRuntime, id: str, packet: std.json.Value) {
+    if arcade_json_vec3(packet, "at") is .Some(p) { let _ = rt.active_positions.insert(id.clone(), p) }
+    if arcade_json_vec3(packet, "velocity") is .Some(v) { let _ = rt.active_velocities.insert(id.clone(), v) }
+}
+
+pub fn SoundRuntime.inspect_clock(rt: SoundRuntime, tick: u32) -> str {
+    if rt.scheduled is .Some(s) { return s.clock.inspect_json(s.bank, tick) }
+    sound.SoundTimeline.new().inspect_json(sound.SoundEventBank.new(), tick)
+}
+
+/// Preserve the established recording key and JSON encoding. In-memory
+/// checkpoints copy the typed clock without round-tripping its JSON.
+fn SoundRuntime.clock_checkpoint(rt: SoundRuntime) -> str {
+    if rt.scheduled is .Some(s) && s.started { return s.clock.snapshot_json() }
+    ""
+}
