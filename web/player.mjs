@@ -6689,9 +6689,13 @@ export class InputRules {
     this._handle = guardWasmCall(() => this._e.pe_input_rules_open())
     this._pads = []
   }
-  _page(op, fields) {
+  queueAction(length, motion, samePointer) {
+    return this._e.pe_input_queue_action(length, +motion, +samePointer)
+  }
+  _page(op, fields) { return this.surfaceIntent(JSON.stringify({ op, ...fields })) }
+  surfaceIntent(payload) {
     const e = this._e
-    return withU8(e, JSON.stringify({ op, ...fields }), (ptr, len) =>
+    return withU8(e, payload, (ptr, len) =>
       callOutString(e, 'pe_input_rules_page', 'pe_input_rules_read_out', 'pe_input_rules_last_error',
         this._handle, [ptr, len], 512, true))
   }
