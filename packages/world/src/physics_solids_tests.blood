@@ -190,3 +190,40 @@ test "collision trees of unchanged solids survive replacement and later section 
         assert w.shape_version("row") == step + 1u64
     }
 }
+
+test "a staged physics tick retains its tree and an aborted reshape restores the committed wall" {
+    let w = Physics.default()
+    assert w.insert("row", brick_row(59u64, [], 1.0f32), HOUSE_PLACE, HOUSE_TURN) is .Ok(_)
+    let original = w.clone_physics()
+    let before = w.snapshot_json()
+    let ask: PhysicsQuery = .Ray {
+        origin: [6.4f32, 5.0f32, 0.3f32], direction: [0.0f32, -1.0f32, 0.0f32], distance: 9.0f32, filter: QueryFilter.default()
+    }
+    let a = Arcade.bare(move w, Terrain.flat(-20.0f32), -1000.0f32, SdkStore.new("main"))
+    let pending = a.stage_tick()
+    assert a.physics.entries[0u64].built is .None
+    assert pending.physics.entries[0u64].built is .Tree { .. }
+    assert pending.physics.replace_own_solids(row_remains("row", brick_row(59u64, [3u64], 1.0f32))) is .Ok(_)
+    let .Ok(open) = pending.physics.query(pending.terrain, ask) else { assert false; return }
+    assert open.is_empty()
+    a.reject_tick(mut pending)
+    assert a.physics.snapshot_json() == before
+    let .Tree { tree: old } = original.entries[0u64].built else { assert false; return }
+    let .Tree { tree: after } = a.physics.entries[0u64].built else { assert false; return }
+    assert tree_difference(after, old) == ""
+    let .Ok(back) = a.physics.query(a.terrain, ask) else { assert false; return }
+    assert back.len() == 1u64 && back[0u64].section == .Some(30u32)
+
+    let state = SimState.new(move a, 19u32, 60u32, 0u8)
+    let module = NoopModule.new()
+    let plugins = NoPlugins {}
+    let walk = WalkGround.none()
+    let prior = state.clone_state()
+    assert state.step([], mut module, mut plugins, mut walk, 0u64) is .Err(_)
+    assert state.tick == 0u32 && state.play.physics.snapshot_json() == before
+    let .Ok(rejected) = state.play.physics.query(state.play.terrain, ask) else { assert false; return }
+    assert rejected.len() == 1u64 && rejected[0u64].section == .Some(30u32)
+    assert state.step([], mut module, mut plugins, mut walk, 1000u64) is .Ok(_)
+    assert prior.step([], mut module, mut plugins, mut walk, 1000u64) is .Ok(_)
+    assert state.tick == 1u32 && state.play.physics.snapshot_json() == prior.play.physics.snapshot_json()
+}
