@@ -1,7 +1,23 @@
 import assert from 'node:assert/strict'
 import {createHash} from 'node:crypto'
 import {readFileSync} from 'node:fs'
-import {LevelStream, foundationFiles, readFoundation, CellFeed, extractBundleCellSlices, finishCellFrame} from '../../web/levels.mjs'
+import {LevelStream as Stream, foundationFiles, readFoundation, CellFeed as Feed, extractBundleCellSlices, finishCellFrame} from '../../web/levels.mjs'
+
+import {pathToFileURL} from 'node:url'
+
+// Exercise the same compiled player used by web/runtime.mjs. The default
+// release lives at target/client. A threaded build can be supplied by path.
+const app=process.env.PE_LEVEL_PLAYER?pathToFileURL(process.env.PE_LEVEL_PLAYER+'/'):new URL('../../target/client/',import.meta.url)
+const bindings=await import(new URL('player.js',app))
+bindings.initSync({module:new WebAssembly.Module(readFileSync(new URL('player_bg.wasm',app)))})
+const policy=bindings.levelPolicy()
+assert.equal(typeof policy.pe_level_observe,'function','build the current player with scripts/wasm.sh release')
+class LevelStream extends Stream {
+  constructor(index,files,options){super(index,files,{...options,policy})}
+}
+class CellFeed extends Feed {
+  constructor(files,asset,options){super(files,asset,{...options,policy})}
+}
 
 const index = {
   version: 1,

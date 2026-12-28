@@ -1,0 +1,101 @@
+/// Recorded simulation ticks authorize game transitions. The browser owns
+/// requests and GPU handles, while this planner owns admission, cancellation,
+/// retries and page selection. All elapsed times are monotonic milliseconds.
+namespace pe_player_web
+
+/// 0 unchanged, 1 discard, 2 consider speculative loading, 3 promote,
+/// 4 prepare current level, 5 prepare and request a different level.
+@export("pe_level_observe")
+pub fn pe_level_observe(ended: bool, pending: bool, same: bool, candidate: bool,
+                        loading: bool, failed: bool, self_level: bool) -> u32 {
+    if ended { return 1 }
+    if !pending { return 2 }
+    if same { return 0 }
+    if candidate && loading && !failed { return 3 }
+    if self_level { 4 } else { 5 }
+}
+
+/// 0 evict, 1 keep, 2 remember a declined request, 3 admit and prepare.
+@export("pe_level_prefetch")
+pub fn pe_level_prefetch(known: bool, distinct: bool, same: bool,
+                         limit: f64, complete: bool, bytes: f64, estimate: f64) -> u32 {
+    if !known || !distinct { return 0 }
+    if same { return 1 }
+    if complete && limit >= 1024.0 && limit <= 536870912.0 &&
+        limit == limit.to_u32().to_f64() && bytes > 0.0 && bytes == estimate && bytes <= limit {
+        return 3
+    }
+    2
+}
+
+@export("pe_level_retry")
+pub fn pe_level_retry(attempt: u32) -> u32 {
+    if attempt > 8 { 8000 } else { attempt * 1000 }
+}
+
+/// A pulse always gets an isolated recorded tick.
+@export("pe_level_batch")
+pub fn pe_level_batch(job: bool, warm: bool, flags: u32, remaining: u32, pulse: bool) -> u32 {
+    if job || warm || flags != 0 { return 0 }
+    if pulse && remaining > 0 { 1 } else { remaining }
+}
+
+/// Actions are bit flags. 1 boundary, 2 retry, 4 hold, 8 stage the prepared
+/// level. Cancellation wins over a retry at the due tick. A request without
+/// a pipeline ticket can always proceed once its bytes are resident.
+@export("pe_level_tick")
+pub fn pe_level_tick(at: f64, tick: f64, cancel: f64, retry: bool, retry_ms: f64,
+                     distinct: bool, ready: bool, compiling: bool, waited: f64) -> u32 {
+    let due = at == tick + 1.0
+    if due && cancel >= 0.0005 { return 1 }
+    let begin: u32 = if retry && retry_ms >= 0.0 { 2 } else { 0 }
+    if !due { return begin }
+    if !distinct { return begin + 1 }
+    if !ready || (compiling && waited < 60000.0) { return begin + 5 }
+    begin + 9
+}
+
+/// 0 stay, 1 discard cancelled job, 2 commit, 3 reject boundary.
+@export("pe_level_result")
+pub fn pe_level_result(changed: bool, job: bool, due: bool, matches: bool, pending: bool) -> u32 {
+    if changed {
+        if !due || !matches { return 3 }
+        return 2
+    }
+    if job && (due || !pending) { 1 } else { 0 }
+}
+
+/// 0 skip, 1 stop the direct queue, 2 start a read.
+@export("pe_level_page")
+pub fn pe_level_page(busy: bool, failures: u32, full: bool, present: bool, pending: bool) -> u32 {
+    if full { return 1 }
+    if busy || failures >= 3 || !present || pending { 0 } else { 2 }
+}
+
+/// Additional actions for cells are 3 read manifest, 4 read bundle, 5 use
+/// the resident bundle. A full queue can still consume cached paged cells.
+@export("pe_level_cell")
+pub fn pe_level_cell(busy: bool, failures: u32, full: bool, direct: bool, reading: bool,
+                     page: bool, paged: bool, manifest: bool, metadata: bool,
+                     fetching: bool, meta_errors: u32, bundle: bool, resident: bool,
+                     loading: bool, bundle_errors: u32) -> u32 {
+    if busy || failures >= 3 { return 0 }
+    if !page || (!paged && (direct || !bundle)) {
+        return pe_level_page(false, failures, full, direct, reading)
+    }
+    if metadata && resident { return 5 }
+    if full { return 0 }
+    if !metadata {
+        if !manifest || fetching || meta_errors >= 3 { return 0 }
+        return 3
+    }
+    if !bundle || loading || bundle_errors >= 3 { 0 } else { 4 }
+}
+
+@export("pe_level_defaults")
+pub fn pe_level_defaults(which: u32) -> u32 {
+    if which == 0 { return 10000 }
+    if which == 1 { return 16 }
+    if which == 2 { return 8 }
+    32
+}

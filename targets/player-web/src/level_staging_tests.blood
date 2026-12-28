@@ -1,0 +1,49 @@
+namespace pe_player_web
+
+priv const LEVEL_STAGE_WORLD: str = """
+{
+  "game":{"schema":1,"id":"staging","name":"Staging","scene":"main","seed":4,
+    "rules":"game","terrain":{"form":"flat","water":"dry"},"environment":{},
+    "play":{"state":{},"controls":{"move":false,"actions":[]}}},
+  "scene":{"schema":1,"scene":"main","entities":[
+    {"id":"eye","name":"Eye","components":{"Transform":{"translation":[0,3,8]},"Camera":{"target":[0,1,0],"fov":50}}}
+  ]},"scripts":{},"assets":{}
+}
+"""
+
+test "Level staging validates the committed level, stream identity and dimensions at publication" {
+    let .Ok(g) = WebGameSession.open(LEVEL_STAGE_WORLD, []) else { assert false; return }
+    let window = [960u32,540u32,1280u32,720u32]
+    assert g.stage_level("hall", window, false) is .Err(_)
+    let loader = world.LevelLoaderMachine.new("hall")
+    let req = world.LevelLoadRequest {
+        target_level:"plaza", directive:.Activate, due_tick:80u32, seed:1u32, arrival:.None
+    }
+    assert loader.request(move req, 0u32) is .Ok(_)
+    g.run.state.play.runtime.levels = .Some(world.LevelRuntime {
+        active_level:"hall", entered_tick:0u32, loader:move loader,
+        pending_carry:[],grid:.None,stream:.None,frame_shift:[0.0f64,0.0f64,0.0f64],transitions:0u32
+    })
+    assert g.stage_level("field", window, false) is .Err(_)
+    let .Ok(future) = g.stage_level("plaza",window,false) else { assert false; return }
+    assert !future.matches(g,window,false)
+    let .Ok(current) = g.stage_level("hall",window,true) else { assert false; return }
+    assert current.matches(g,window,true)
+    assert !current.matches(g,window,false)
+    assert !current.matches(g,[960u32,540u32,1280u32,721u32],true)
+    assert g.preview_level("hall",0u32,0u32) == 0
+    assert g.preview_level("plaza",0u32,0u32) == 64
+    assert g.preview_level("plaza",63u32,64u32) == 64
+    assert g.preview_level("plaza",64u32,64u32) == 0
+    g.run.state.tick = 78u32
+    assert g.preview_level("plaza",0u32,0u32) == 2
+    let handle = std.hot.box_new<std.Box<WebGameSession>>(std.Box.new(move g))
+    defer { let _ = pe_game_close(handle) }
+    let name: [u8] = "hall"
+    let ticket = pe_level_stage(handle,name,true,960u32,540u32,1280u32,720u32)
+    assert ticket != 0u64
+    assert pe_level_streamed(ticket)
+    assert pe_level_matches(handle,ticket,true,960u32,540u32,1280u32,720u32)
+    pe_level_drop(ticket)
+    assert !pe_level_matches(handle,ticket,true,960u32,540u32,1280u32,720u32)
+}
