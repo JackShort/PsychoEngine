@@ -141,3 +141,32 @@ test "a missing gameplay script fails before opening or replacing a running web 
     assert g.digest() == before
     assert g.run.step() is .Ok(_)
 }
+
+test "game HUD keeps authored UI fields and reports only current sound state" {
+    let .Ok(g) = WebGameSession.open(WORKER_WORLD, []) else { assert false; return }
+    let authored = "{\"controls\":{\"help\":true},\"level\":\"badge\",\"soundFrame\":\"game\",\"soundCursors\":{\"stale\":1},\"camera\":\"game\"}"
+    g.run.state.play.ui_json = authored.clone()
+    let opening = g.frame_hud_json()
+    let .Ok(hud) = try std.json.Value.parse(opening) else { assert false; return }
+    let .Some(play) = hud.get_view("play") else { assert false; return }
+    assert (play.get_view("soundCursors") is .None)
+    assert play.get_view("camera") is .Some(.Object { .. })
+    assert play.get_view("controls") is .Some(.Object { .. })
+    assert play.get_view("level") is .Some(v) && v.as_str() == .Some("badge")
+    assert play.get_view("soundFrame") is .Some(v) && v.as_str() == .Some("game")
+    assert g.advance(1u32) == .Ok(1u32)
+    g.run.state.play.ui_json = authored
+    let .Ok(next) = try std.json.Value.parse(g.frame_hud_json()) else { assert false; return }
+    let .Some(first) = next.get_view("play") else { assert false; return }
+    assert first.get_view("soundFrame") is .Some(.Object { .. })
+    assert first.get_view("soundCursors") is .Some(.Null)
+    assert first.get_view("controls") is .Some(.Object { .. })
+    let before = g.status_json()
+    assert before.contains("\"limit\":") && before.contains("\"error\":null")
+    assert g.reset(.Some(2u32), .Some(1u8)) == .Err("invalid seat")
+    assert g.status_json() == before
+    g.run.paused_error = .Some("game \"paused\"")
+    assert g.status_json().contains("\"error\":\"game \\\"paused\\\"\"")
+    assert g.reset(.Some(2u32), .Some(world.PLAYER_NONE)) is .Ok(_)
+    assert g.frame_hud_json().contains("\"seat\":0") && g.status_json().contains("\"seat\":0")
+}

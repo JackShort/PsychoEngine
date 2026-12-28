@@ -57,11 +57,22 @@ function compare(actors, falling) {
   const check = tick => {
     const expected = reference.ledger()
     const digest = reference.digest()
+    const hud = JSON.parse(reference.hud())
+    const status = JSON.parse(reference.status())
     for (const game of [serial, detached]) {
       const label = [actors, falling, tick, game === serial ? 'serial' : 'detached'].join('/')
       assert.equal(game.tick(), tick, label)
       assert.equal(game.ledger(), expected, label + ' ledger')
       assert.equal(game.digest(), digest, label + ' digest')
+      const actualHud = JSON.parse(game.hud(false))
+      for (const [key, value] of Object.entries(hud))
+        assert.deepEqual(actualHud[key], value, label + ' HUD ' + key)
+      const actualStatus = JSON.parse(game.status())
+      for (const [key, value] of Object.entries(status)) {
+        // The source and script runtime differ between the two players.
+        if (key === 'simulation' || key === 'script') continue
+        assert.deepEqual(actualStatus[key], value, label + ' status ' + key)
+      }
     }
     states++
   }
@@ -89,6 +100,15 @@ function compare(actors, falling) {
       check(tick)
     }
     assert.deepEqual(JSON.parse(detached.save()), JSON.parse(serial.save()))
+    while (pending.length) e.pe_tick_drop(pending.shift())
+    e.pe_tick_close(job)
+    job = null
+    for (const g of [reference, serial, detached]) {
+      assert.throws(() => g.reset(2, 1), /invalid seat/)
+      assert.equal(g.tick(), 64)
+      g.reset(2, 255)
+    }
+    check(0)
   } finally {
     for (const row of pending) e.pe_tick_drop(row)
     if (job) e.pe_tick_close(job)

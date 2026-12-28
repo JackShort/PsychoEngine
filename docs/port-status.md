@@ -67,7 +67,7 @@ All forward hashes and seeks matched. Across both clock modes, the median time f
 
 ## Simulation worker measurements
 
-The city replay pass also sends four ticks ahead at a time. It checks the Rust ledger and digest against both serial and detached Venom at 260 states, including 31 and 32 actors, sparse motion and every body moving. In each scene an input invalidates a completed tick and the owner drops all its successors.
+The city replay pass also sends four ticks ahead at a time. It checks the Rust ledger, digest, HUD fields and common game status against both serial and detached Venom at 264 states, including 31 and 32 actors, sparse motion, every body moving and a reset using the no-seat sentinel. The source fingerprint differs across languages. Script runtime measurements are checked separately. In each scene an input invalidates a completed tick and the owner drops all its successors.
 
 Use the exported blank city for a separate timing run. The output file must be new.
 

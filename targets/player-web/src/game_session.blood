@@ -241,17 +241,12 @@ priv fn build_run_for_project(
     project: world.Project,
     script_source: str,
     seed: u32,
-    seat: u8,
 ) -> Result<(world.Run<WebGameplayModule, WebPluginSet>, bool), str> {
     let rules_id = project.game.rules.clone()
     let module = WebGameplayModule.for_script(script_source, rules_id)
     // A game must either start with its actual bodies, scripts and plugins
     // or report the failure. Only an unplayed editor scene can skip the game.
     let run = world.Run.preview_with(project, script_source, move module, WebPluginSet.new(), seed)?
-    if seat != 0u8 {
-        run.state.player = seat
-        run.initial.player = seat
-    }
     .Ok((move run, project.game.play is .Some(_)))
 }
 
@@ -499,7 +494,7 @@ pub fn WebGameSession.open(world_text: str, code_bytes: [u8]) -> Result<WebGameS
     }
 
     let seed = project.game.seed
-    let (run, started_as_game) = build_run_for_project(project, script_src, seed, 0u8)?
+    let (run, started_as_game) = build_run_for_project(project, script_src, seed)?
     let linked = linked_for_play(project, script_src, started_as_game, mut run)?
     let audio_json = match project.game.play {
         .Some(pl) => pl.audio_json.clone()
@@ -704,7 +699,10 @@ pub fn WebGameSession.reset(mut g: WebGameSession, seed_opt: Option<u32>, seat_o
     let .Some(authored) = g.run.template else { return .Err("web session has no authored project") }
     let seed = match seed_opt { .Some(s) => s, .None => g.run.state.seed }
     let seat = match seat_opt { .Some(s) => s, .None => g.run.state.player }
-    let (new_run, started) = build_run_for_project(authored, g.script_source, seed, seat)?
+    if seat != 0u8 && seat != world.PLAYER_NONE { return .Err("invalid seat") }
+    // PLAYER_NONE is accepted at the boundary. As in State::start, every
+    // single-seat game records player zero in the initial and live state.
+    let (new_run, started) = build_run_for_project(authored, g.script_source, seed)?
     let linked = linked_for_play(authored, g.script_source, started, mut new_run)?
     g.linked = move linked
     g.run = move new_run
@@ -942,24 +940,21 @@ pub fn WebGameSession.status_json(mut g: WebGameSession) -> str {
     jb.push_str(digest)
     jb.push_raw(",\"orders\":")
     jb.push_u32(g.run.state.orders)
-    jb.push_raw(",\"play\":{\"actors\":")
-    jb.push_u64(g.run.state.play.poses.len())
-    jb.push_raw(",\"bodies\":")
-    jb.push_u64(g.run.state.play.physics.entries.len())
-    jb.push_raw(",\"state\":")
-    jb.push_raw(state_json)
-    jb.push_raw(",\"camera\":")
-    jb.push_raw(g.run.state.play.camera_json())
-    jb.push_raw(",\"ui\":")
-    jb.push_raw(ui_raw)
-    if g.run.state.play.runtime.levels is .Some(_) {
-        let lv_json = g.level_status_json()
-        if lv_json != "null" {
-            jb.push_raw(",\"level\":")
-            jb.push_raw(lv_json)
+    jb.push_raw(",\"limit\":")
+    jb.push_u32(g.run.state.limit)
+    jb.push_raw(",\"error\":")
+    if g.run.paused_error is .Some(why) { jb.push_str(why) } else { jb.push_raw("null") }
+    if !g.run.program_epochs.is_empty() {
+        jb.push_raw(",\"epochs\":[")
+        for i in 0u64..g.run.program_epochs.len() {
+            if i != 0u64 { jb.push_byte(44u8) }
+            jb.push_raw(g.run.program_epochs[i].stamp.text())
         }
+        jb.push_raw("],\"epoch\":")
+        jb.push_u64(g.run.applied_programs)
     }
-    jb.push_raw("},\"events\":")
+    if g.started_as_game { g.write_play_status(mut jb, state_json, ui_raw) }
+    jb.push_raw(",\"events\":")
     jb.push_u64(g.run.events.len())
     jb.push_raw(",\"receipts\":")
     jb.push_u64(g.run.receipts.len())
@@ -978,6 +973,24 @@ pub fn WebGameSession.status_json(mut g: WebGameSession) -> str {
     let out = jb.into_str()
     g.last_out = out.clone()
     out
+}
+
+priv fn WebGameSession.write_play_status(g: WebGameSession, mut jb: world.JsonBuf, state_json: str, ui_raw: str) {
+    jb.push_raw(",\"play\":{\"actors\":")
+    jb.push_u64(g.run.state.play.poses.len())
+    jb.push_raw(",\"bodies\":")
+    jb.push_u64(g.run.state.play.physics.entries.len())
+    jb.push_raw(",\"state\":")
+    jb.push_raw(state_json)
+    jb.push_raw(",\"camera\":")
+    jb.push_raw(g.run.state.play.camera_json())
+    jb.push_raw(",\"ui\":")
+    jb.push_raw(ui_raw)
+    if g.run.state.play.runtime.levels is .Some(_) {
+        jb.push_raw(",\"level\":")
+        jb.push_raw(g.run.state.play.level_view_json())
+    }
+    jb.push_byte(125u8)
 }
 
 /// Existing voices and the listener count metres from where the level
@@ -1037,7 +1050,7 @@ priv fn WebGameSession.build_hud(mut g: WebGameSession, include_digest: bool) ->
     jb.push_raw(",\"seed\":")
     jb.push_u32(g.run.state.seed)
     jb.push_raw(",\"seat\":")
-    jb.push_u8(g.run.state.player)
+    jb.push_u8(0u8)
     jb.push_raw(",\"horizon\":")
     jb.push_u32(g.run.horizon)
     jb.push_raw(",\"ended\":")
@@ -1065,25 +1078,36 @@ priv fn WebGameSession.build_hud(mut g: WebGameSession, include_digest: bool) ->
     }
     jb.push_raw(",\"groups\":[],\"ui\":")
     jb.push_raw(ui_raw)
-    // Match `origin/main:crates/world/src/arcade.rs::Arcade::hud`: merge `play.ui_json` fields
-    // directly into `hud.play` alongside `camera`, `controls`, `soundCursors`, and `level`.
-    jb.push_raw(",\"play\":{")
+    jb.push_raw(",\"play\":")
+    if g.started_as_game { g.write_play_hud(mut jb, ui_raw) } else { jb.push_raw("null") }
+    jb.push_byte(125u8)
+    let out = jb.into_str()
+    g.last_out = out.clone()
+    out
+}
+
+priv fn WebGameSession.write_play_hud(g: WebGameSession, mut jb: world.JsonBuf, ui_raw: str) {
+    let by = if g.run.state.play.runtime.levels is .Some(lv) { lv.frame_shift } else { [0.0f64;3] }
+    let tick = g.run.state.tick
+    let carried = g.run.state.play.listener_carried(tick)
+    let has_frame = by != [0.0f64;3] || carried || tick == 1u32
+    let has_level = g.run.state.play.runtime.levels is .Some(_)
+    // The game owns its UI keys, including "controls". Only replace the
+    // engine fields actually emitted on this tick. Cursors always expire.
+    jb.push_byte(123u8)
     let first_play = true
     if (try std.json.Value.parse(ui_raw)) is .Ok(.Object { keys, values }) {
         let n = if keys.len() < values.len() { keys.len() } else { values.len() }
         for i in 0u64..n {
             let k = keys[i]
-            if k == "camera" || k == "controls" || k == "soundCursors" || k == "soundFrame" || k == "level" { continue }
+            if k == "camera" || k == "soundCursors" || (has_frame && k == "soundFrame") || (has_level && k == "level") { continue }
             if !first_play { jb.push_byte(44u8) }
             first_play = false
             jb.push_key(k)
             jb.push_raw(std.json.Value.encode(values[i]))
         }
     }
-    let by = if g.run.state.play.runtime.levels is .Some(lv) { lv.frame_shift } else { [0.0f64;3] }
-    let tick = g.run.state.tick
-    let carried = g.run.state.play.listener_carried(tick)
-    if by != [0.0f64;3] || carried || tick == 1u32 {
+    if has_frame {
         if !first_play { jb.push_byte(44u8) }
         first_play = false
         jb.push_raw("\"soundFrame\":{\"offset\":[")
@@ -1104,25 +1128,19 @@ priv fn WebGameSession.build_hud(mut g: WebGameSession, include_digest: bool) ->
         first_play = false
         jb.push_raw("\"soundCursors\":")
         write_mixer_cursors(mut jb,g.run.state.play.named_sounds,by)
+    } else if has_frame {
+        jb.push_raw(",\"soundCursors\":null")
     }
-    if g.run.state.play.runtime.levels is .Some(_) {
-        let lv_json = g.level_status_json()
-        if lv_json != "null" {
-            if !first_play { jb.push_byte(44u8) }
-            first_play = false
-            jb.push_raw("\"level\":")
-            jb.push_raw(lv_json)
-        }
+    if g.run.state.play.runtime.levels is .Some(lv) {
+        if !first_play { jb.push_byte(44u8) }
+        first_play = false
+        jb.push_raw("\"level\":")
+        jb.push_raw(lv.summary_json())
     }
     if !first_play { jb.push_byte(44u8) }
     jb.push_raw("\"camera\":")
     jb.push_raw(g.run.state.play.camera_json())
-    jb.push_raw(",\"controls\":")
-    jb.push_raw(g.run.state.play.controls_json())
-    jb.push_raw("}}")
-    let out = jb.into_str()
-    g.last_out = out.clone()
-    out
+    jb.push_byte(125u8)
 }
 
 pub fn WebGameSession.events_json(mut g: WebGameSession, from: u64) -> str {
