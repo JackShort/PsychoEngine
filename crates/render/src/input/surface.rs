@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 #[derive(Default)]
 pub(super) struct Surface {
     presses: interaction::Presses,
+    tracked: super::tracked::Tracked,
 }
 
 fn text(v: &Value) -> &str {
@@ -130,6 +131,7 @@ fn camera(v: &Value) -> Option<Value> {
 impl Surface {
     pub(super) fn request(&mut self, input: &mut PlayerInput, v: &Value) -> Value {
         match text(&v["kind"]) {
+            "tracked" => self.tracked.request(v),
             "key" => key_down(input, v),
             "capture" => capture(input, v, flag(&v["down"])),
             "entry" => match text(&v["inputType"]) {

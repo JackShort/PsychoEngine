@@ -18,6 +18,8 @@ mod page;
 mod queue;
 #[cfg(any(test, target_arch = "wasm32"))]
 mod surface;
+#[cfg(any(test, target_arch = "wasm32"))]
+mod tracked;
 pub use family::Family;
 pub use haptics::{Cue, Haptics};
 pub use world::controls::Modifiers;
