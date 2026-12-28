@@ -159,7 +159,8 @@ priv struct SceneKitchen {
     next_page: u32
     detail_page_limit: u64
     cluster_budget: ClusterBudget
-    placements: pe_codec.SortedMap<u64>
+    usage: pe_codec.SortedMap<ClusterUse>
+    dense: u64
     max_vertices: u64
     max_indices: u64
     shares: Vec<FoundationShare>
@@ -230,12 +231,13 @@ fn cook_scene_core<W: LandscapeWater>(
     let (files, faults) = (pe_codec.SortedMap.new<Vec<u8>>(), Vec.new<world.Issue>())
     let models = scene_models(p, sources, native)
     let layers = scene_maps(p, sources, mut models, mut files, mut faults)?
-    let placements = scene_placement_counts(p)
+    let ClusterPlan { uses, dense, budget } = plan_clusters(p, library, models, limits)
     let k = SceneKitchen {
         models: move models, catalogue: Catalogue.new(), base: VisualStream.new()
         pages: [], next_page: SCENE_FIRST_DETAIL, detail_page_limit: limits.detail_pages
-        cluster_budget: ClusterBudget.with_limits(limits)
-        placements: move placements, max_vertices: geom_limit.vertices, max_indices: geom_limit.indices
+        cluster_budget: budget, usage: move uses, dense
+        max_vertices: min_u64(geom_limit.vertices, std.u32.MAX.to_u64())
+        max_indices: min_u64(geom_limit.indices, std.u32.MAX.to_u64())
         shares: [], sources: [], known: pe_codec.SortedMap.new<u32>(), faults: move faults
     }
     let room = k.reserve_light(p,sources,library)?
@@ -340,26 +342,9 @@ priv fn empty_json_object() -> std.json.Value {
     std.json.Value.Object { keys: move ks.items, values: move vs.items }
 }
 
-priv fn parse_settings_json(text: str) -> std.json.Value {
+fn parse_settings_json(text: str) -> std.json.Value {
     if text.is_empty() { return empty_json_object() }
     std.json.Value.parse(text) catch { std.json.Bad { .. } => empty_json_object() }
-}
-
-priv fn scene_placement_counts(p: world.Project) -> pe_codec.SortedMap<u64> {
-    let counts = pe_codec.SortedMap.new<u64>()
-    for i in 0u64..p.scene.entities.len() {
-        if p.scene.entities[i].visual is .Some(v) { scene_count_visual(v, mut counts) }
-    }
-    counts
-}
-
-priv fn scene_count_visual(v: world.VisualSpec, mut counts: pe_codec.SortedMap<u64>) {
-    if v.kind != "group" {
-        let key = scene_mesh_key(v)
-        let cur = counts.get_cloned(key) ?? 0u64
-        let _ = counts.insert(move key, cur + 1u64)
-    }
-    for i in 0u64..v.parts.len() { scene_count_visual(v.parts[i], mut counts) }
 }
 
 // ---------------------------------------------------------------------------
@@ -1088,16 +1073,18 @@ fn SceneKitchen.add(mut k: SceneKitchen, move key: str, move made: SceneModel, f
     let SceneModel { model, stream, detail, single, settings, .. } = move made
     let slot = k.catalogue.models.len().to_u32()
     let clustered = false
+    let usage = if from_file { k.usage.get_cloned(model.source) ?? ClusterUse {} } else { ClusterUse {} }
     if from_file {
         let settings_val = parse_settings_json(settings)
         if !(settings_val.get_view("clustered") is .None) {
-            let count = k.placements.get_cloned(key) ?? 1u64
+            let count = usage.placements
             let page_start = k.next_page
             let staged = std.Map.new<u32, VisualStream>()
             let mf = ModelFile { model: move model, stream: move stream, detail: move detail, maps: [] }
             let res = cook_model_clusters(
                 PureQemMeshopt {}, settings_val, slot, count, k.base.indices.len().to_u32(), page_start,
                 k.max_vertices, k.max_indices, mut k.cluster_budget, mut mf, mut k.catalogue.groups, mut staged,
+                usage, k.dense,
             )
             let ModelFile { model: m2, stream: s2, detail: d2, .. } = move mf
             model = move m2; stream = move s2; detail = move d2
@@ -1135,16 +1122,9 @@ fn SceneKitchen.add(mut k: SceneKitchen, move key: str, move made: SceneModel, f
         && stream.deltas.is_empty()
         && detail.deltas.is_empty()
         && k.pages.len() + 2u64 <= k.detail_page_limit
-    if !clustered {
-        if own {
-            let pv = max_u64(stream.vertices.len(), detail.vertices.len())
-            let pi = max_u64(stream.indices.len(), detail.indices.len())
-            k.cluster_budget.max_page_vertices = max_u64(k.cluster_budget.max_page_vertices, pv)
-            k.cluster_budget.max_page_indices = max_u64(k.cluster_budget.max_page_indices, pi)
-        } else {
-            k.cluster_budget.vertices += stream.vertices.len() + detail.vertices.len()
-            k.cluster_budget.indices += stream.indices.len() + detail.indices.len()
-        }
+    if !clustered && usage.candidate {
+        k.cluster_budget.vertices += stream.vertices.len() + detail.vertices.len()
+        k.cluster_budget.indices += stream.indices.len() + detail.indices.len()
     }
 
     let (first_key, first_packed) = (k.base.keys.len(), k.base.packed.len().to_u32())

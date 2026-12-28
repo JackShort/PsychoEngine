@@ -1,0 +1,73 @@
+namespace art
+
+priv fn plan_visual(name: str) -> world.VisualSpec {
+    let v = world.VisualSpec.default()
+    v.kind = "model"
+    v.asset = .Some(name.clone())
+    v
+}
+
+test "cluster placements inherit opacity and form, and inspect every material override" {
+    let lib = world.MaterialLibrary {}
+    let _ = lib.masters.insert("veil", world.MasterMaterial { blend: .Translucent })
+    let _ = lib.masters.insert("sway", world.MasterMaterial { vertex: .Some("return position;") })
+    let uses = pe_codec.SortedMap.new<ClusterUse>()
+    let parent = world.VisualSpec.default()
+    parent.kind = "group"
+    parent.opacity = 0.75f32
+    parent.form = .Some(.Broken)
+    parent.parts.push(plan_visual("window"))
+    parent.parts.push(plan_visual("window"))
+    cluster_visit(parent, lib, true, .None, mut uses)
+    assert uses.get_cloned("window") == .Some(ClusterUse { placements: 1u64, blend: true })
+    let flags = plan_visual("flags")
+    let _ = flags.materials.insert("*", "sway")
+    cluster_visit(flags, lib, true, .None, mut uses)
+    assert uses.get_cloned("flags") == .Some(ClusterUse { placements: 1u64, displaced: true })
+    flags.material = .Some("veil")
+    cluster_visit(flags, lib, true, .None, mut uses)
+    assert uses.get_cloned("flags") == .Some(ClusterUse { placements: 2u64, displaced: true, blend: true })
+    let glass = world.Shading.default()
+    glass.family = .Glass
+    glass.weight = 1.0f32
+    let screen = plan_visual("screen")
+    screen.shading = .Some(glass)
+    cluster_visit(screen, lib, true, .None, mut uses)
+    assert uses.get_cloned("screen") == .Some(ClusterUse { placements: 1u64, blend: true })
+    let model = Model.none()
+    model.pieces.push(Piece { first: 0u32, count: 3u32, min: [0.0f32; 3], max: [1.0f32; 3] })
+    assert cluster_obstacle(model, ClusterUse { displaced: true }) == .Some("displaced")
+    model.pieces[0u64].material.shading = .Some(glass)
+    assert cluster_obstacle(model, ClusterUse {}) == .Some("transparent")
+}
+
+test "cluster plans count dense copies, reserve ordinary models first and apply both auto thresholds" {
+    let p = world.Project.new(world.Game.default("plan", "Plan"), world.SceneData.new("main"))
+    let models = pe_codec.SortedMap.new<Result<SceneModel, str>>()
+    let auto = parse_settings_json("{\"clustered\":\"auto\"}")
+    for name in ["large", "small"] {
+        let indices = if name == "large" { CLUSTER_ADVICE_MODEL * 3u64 } else { 300u64 }
+        let stream = VisualStream.new()
+        stream.indices = Vec.filled<u32>(indices, 0u32)
+        let settings = if name == "large" { "{\"clustered\":\"auto\"}" } else { "{}" }
+        let _ = models.insert(name.clone(), .Ok(SceneModel {
+            model: Model.none(), stream: move stream, detail: VisualStream.new(), maps: [], single: [], settings
+        }))
+        let count = if name == "large" { 4u64 } else { 1u64 }
+        for i in 0u64..count {
+            let e = world.Entity.new("${name}${i}", "")
+            e.visual = .Some(plan_visual(name))
+            p.scene.entities.push(move e)
+        }
+    }
+    let a = plan_clusters(p, world.MaterialLibrary {}, models, CLUSTER_PORTABLE)
+    assert a.dense == CLUSTER_ADVICE_SCENE
+    assert a.budget.indices == 300u64
+    assert a.uses.get_cloned("large") == .Some(ClusterUse { placements: 4u64, candidate: true })
+    let .Some(.Ok(t)) = models.get_view("large") else { assert false; return }
+    assert !cluster_below(auto, t.model, t.stream, a.dense)
+    assert cluster_below(auto, t.model, t.stream, a.dense - 1u64)
+    let .Some(.Ok(s)) = models.get_view("small") else { assert false; return }
+    assert cluster_below(auto, s.model, s.stream, a.dense)
+    assert !cluster_below(parse_settings_json("{\"clustered\":true}"), s.model, s.stream, 0u64)
+}

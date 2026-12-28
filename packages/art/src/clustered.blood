@@ -5,8 +5,7 @@
 /// is finer lies in pages, and all children of a node in one of them, so pages may arrive in any
 /// order.
 ///
-/// Port of the reading side of `crates/art/src/refinement.rs`. What cooks the trees is left out:
-/// `refinement/{builder,drafts,foliage,outer,pages,support}.rs`.
+/// Includes construction, packing and the checks shared by the cooker and renderer.
 namespace art
 
 /// Nodes of all placed copies: 64 bytes each, so that they fit into one binding of 128 MiB.
@@ -3223,20 +3222,15 @@ pub fn cook_model_clusters<O: MeshoptSeam>(
     mut data: ModelFile,
     mut groups: Vec<ClusterGroup>,
     mut pages: std.Map<u32, VisualStream>,
+    usage: ClusterUse = ClusterUse {},
+    dense: u64 = std.u64.MAX,
 ) -> Result<str, ArtError> {
     if settings_json.get_view("clustered") is .None { return .Ok("not requested") }
     let resolved = ClusterSettings.resolve(settings_json) catch { e => return .Err(e) }
     let .Some(settings_value) = resolved else { return .Ok("disabled") }
     if placements == 0u64 { return .Ok("unplaced") }
-    // Check transparency / morph deformation eligibility
-    if !data.model.rig.morphs.is_empty() { return .Ok("deformed") }
-    for pi in 0u64..data.model.pieces.len() {
-        let pc = data.model.pieces[pi]
-        if !(pc.morph is .None) { return .Ok("deformed") }
-        if pc.material.blend || (pc.material.color[3u64] < 0.9999f32 && pc.material.cutoff == 0.0f32) {
-            return .Ok("transparent")
-        }
-    }
+    if cluster_obstacle(data.model, usage) is .Some(why) { return .Ok(why) }
+    if cluster_below(settings_json, data.model, data.stream, dense) { return .Ok("below cluster threshold") }
     let has_detail = !(data.model.detail is .None)
     let src_verts = if has_detail { data.detail.vertices.view_of() } else { data.stream.vertices.view_of() }
     let src_inds = if has_detail { data.detail.indices.view_of() } else { data.stream.indices.view_of() }
