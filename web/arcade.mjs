@@ -36,7 +36,6 @@ let mode='loading',ready=false,frameJob,operation,replay,recovery,sequence=0
 let stamp=0,deadline=0,tick=0,cut=true,lastAuto=0,capture,noticeTimeout,run=0,neutral=false
 const records=new Map()
 const metrics={shell:now(),frames:0,skips:0,visibility:0,resizes:0,recoveries:0,intervals:[],input:[],phases:[],levels:[]}
-const inWorld=()=>mode==='playing'||mode==='replay'
 const playing=()=>mode==='playing'||mode==='replay'&&!replay.paused
 const s=(id,fallback)=>typeof ui.strings?.[id]==='string'?ui.strings[id]:fallback
 const bounded=(list,item,capacity=72)=>{if(list.length===capacity)list.shift();list.push(item)}
@@ -265,7 +264,7 @@ async function readForeign(){
       if(key.startsWith(family))add(key,storage.read(key))
     }
   }catch{}
-  foreign=[...items.values()].sort((a,b)=>b.date-a.date)
+  foreign=[...items.values()]
   updateSlots();tellForeign()
 }
 async function readSlots(){
@@ -371,7 +370,7 @@ function turnBack(e){
   comeBack(left)
 }
 function comeBack({previous}){
-  if(previous==='paused'){phase('playing');pause()}
+  if(plan('return',{phase:previous})==='paused'){phase('playing');pause()}
   else menu()
 }
 function opened(id){
@@ -414,9 +413,11 @@ function replayTime(){
   if(time.done&&!replay.paused)replayPaused(true)
 }
 function seeked({id}){
-  if(!replay||id!==replay.seek)return
+  if(!replay)return
+  const action=plan('seeked',{id,pending:replay.seek,desired:replay.desired,tick:hud.tick})
+  if(!action)return
   replay.seek=null
-  if(replay.desired!==hud.tick)return seek(replay.desired)
+  if(action==='again')return seek(replay.desired)
   tick=hud.tick
   run++;cut=true;stamp=deadline=0
   display.reset();display.update(hud.play)
@@ -700,32 +701,36 @@ function changed(data){
 }
 function receivedFrame(data){
   const job=frameJob
-  if(!job||job.sequence!==data.sequence)return
+  if(!job)return
+  const previous=metrics.input.at(-1)
+  const action=plan('receipt',{
+    expected:job.sequence,sequence:data.sequence,run,owner:job.run,busy:!!(operation||replay?.seek),
+    phase:mode,input:!!job.input,elapsed:job.elapsed,tick:data.tick,last:job.tick,
+    neutral:job.neutral,changed:job.changed,held:!!(previous&&Object.keys(previous.values).length),
+  })
+  if(!action)return
   frameJob=null
   metrics.frames++
   metrics.workerMs=data.worker
   metrics.memory=data.memory
-  if(job.run!==run||operation||replay?.seek)return
+  if(!action.current)return
   cameraArm=data.cameraArm
-  if(job.input&&job.elapsed>0&&mode==='playing'&&data.tick>job.tick){
-    if(job.neutral)neutral=false
-    else input.commit()
-    const previous=metrics.input.at(-1)
-    if(job.changed||previous&&Object.keys(previous.values).length){
-      if(!metrics.firstAcknowledged)metrics.firstAcknowledged=now()
-      const receipt=hud.receipt?.tick===job.tick+1?hud.receipt:null
-      if(receipt?.accepted&&!metrics.firstAccepted)metrics.firstAccepted=now()
-      if(!previous||previous.run!==run||JSON.stringify(previous.values)!==JSON.stringify(job.input)){
-        bounded(metrics.input,{run,tick:job.tick+1,values:job.input,device:job.device,accepted:receipt?.accepted})
-      }
+  if(action.release)neutral=false
+  else if(action.commit)input.commit()
+  if(action.trace){
+    if(!metrics.firstAcknowledged)metrics.firstAcknowledged=now()
+    const receipt=hud.receipt?.tick===job.tick+1?hud.receipt:null
+    if(receipt?.accepted&&!metrics.firstAccepted)metrics.firstAccepted=now()
+    if(!previous||previous.run!==run||JSON.stringify(previous.values)!==JSON.stringify(job.input)){
+      bounded(metrics.input,{run,tick:job.tick+1,values:job.input,device:job.device,accepted:receipt?.accepted})
     }
   }
   tick=data.tick
-  if(mode==='loading'){
+  if(action.first){
     metrics.firstFrame=now()
     menu()
   }
-  if(inWorld()){
+  if(action.draw){
     display.draw(data.matrix)
     replayTime()
   }
