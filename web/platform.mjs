@@ -57,6 +57,9 @@ function openDevices(){
     device({source,kind:down?'down':'up',binding:binding.ref,action:binding.id,value,owner:'game'})
   })
   rules=input.rules;pads=new PadHub(input);haptics=new Haptics(pads)
+  const headset=intent('lifecycle',{mode:'headset'})
+  xrDiegeticConfig=headset.panel
+  xrComfort=headset.comfort
   haptics.enabled=preference('game.input.haptics')!=='off'
 }
 // A finger that lands on an interactive part of the game's interface does not
@@ -65,10 +68,10 @@ const onControl=(x,y)=>intent('actions',{mode:'hit',x,y,nodes:semantics})
 let bindingState={mode:'default'},focused=true
 // A WebXR session, while one is open. Its frames replace the page's.
 let stereo=null,stereoWait=null,xr={supported:false,active:false}
-let xrDiegeticConfig={mode:'auto',distance:1.5,width:1.5,curvatureRadius:2.0,segments:8,depth:'always',twoSided:true,follow:'anchor'}
+let xrDiegeticConfig={}
 let xrDiegeticAnchor=null
 let xrHandActors=[]
-let xrComfort={snapTurn:false,snapAngleDeg:30,snapDeadzone:0.65,snapCooldownMs:250}
+let xrComfort={}
 let xrPendingGesture=null,xrClearPending=false
 const xrTriggerNodes=new Set()
 function diegeticActive(){
@@ -233,7 +236,13 @@ function resetInput(){
   rules?.reset();xrInput.reset();sentControls=''
 }
 function bind(mapping){
-   controls=mapping;axes=controls.bindings;if(rules.bind(JSON.stringify(mapping)))haptics.stop();input.report();resetInput()
+   controls=mapping;axes=controls.bindings
+   if(rules.bind(JSON.stringify(mapping)))haptics.stop()
+   input.report();resetInput()
+   const saved=intent('lifecycle',{mode:'bind',cursor:controls.cursor,stored:preference(storageKey('cursor-v1'))})
+   cursorDefault=saved.normal
+   cursorPreference=saved.preference
+   cursor.set(cursorPreference??cursorDefault)
 }
 // Keep the trusted DOM gesture on the main thread. A command returned by the
 // worker can use that activation only in the frame that routed the gesture.
@@ -248,19 +257,18 @@ function windowDisplay(){
           windowPending,windowError}
 }
 async function setWindowMode(mode,list){
-  if(windowPending)return
   const {windowMode,windowModes}=windowDisplay()
-  if(!windowModes.includes(mode)){windowError='Window mode unavailable';return}
-  windowError=null
-  if(mode===windowMode)return
-  if(!list?.some(event=>windowGestures.delete(event))||navigator.userActivation?.isActive===false||document.hidden||!focused){
-    windowError='Use a click or key press'
-    return
-  }
+  const gesture=list?.find(event=>windowGestures.has(event))
+  const action=intent('lifecycle',{mode:'window',target:mode,current:windowMode,choices:windowModes,
+    pending:windowPending,trusted:!!gesture,active:navigator.userActivation?.isActive,hidden:document.hidden,focused})
+  if(action.ignore)return
+  if(action.consume)windowGestures.delete(gesture)
+  windowError=action.error??null
+  if(!action.target)return
   windowPending=true
   try{
     // Request the whole game, including the accessibility mirror and editor.
-    if(mode==='fullscreen')await document.documentElement.requestFullscreen()
+    if(action.target==='fullscreen')await document.documentElement.requestFullscreen()
     else await document.exitFullscreen()
   }catch{
     windowError='Fullscreen request denied'
@@ -283,15 +291,17 @@ function route(event,gesture){
   events.push(routed)
 }
 function change(next){
-  if(phase!==next){if(next!=='playing'){cursor.release();haptics?.stop()}
+  const action=intent('lifecycle',{mode:'transition',phase,next})
+  if(action.apply){
+    if(action.release){cursor.release();haptics?.stop()}
     // Keep any open WebXR session alive across pause, menu and result phases;
     // re-anchor the diegetic 3D headset panel when entering an interactive UI phase.
     if(stereo)xrDiegeticAnchor=null
-    resetPresentation();bindingState.listening=null;if(next==='paused')previousMode=phase;phase=next;audio?.scene(phase,tick)
+    resetPresentation();bindingState.listening=null;if(action.remember)previousMode=phase;phase=next;audio?.scene(phase,tick)
     // Start clears the old run before posting its asynchronous reset. Keep
     // data sent after that command, or by a paused menu, until a tick commits.
     // Held controls, one-shot actions and look deltas always reset.
-    if(next!=='playing')rules.clearMenu()
+    if(action.release)rules.clearMenu()
     resetInput()
     cut=true;previous=0
   }
@@ -474,13 +484,14 @@ function restore(item,mode,external=false,slot=''){
   if(!load)return
   // A load initiated in the menu may still carry its trusted click. An
   // active surface must relinquish ownership before replacing the world.
-  if(mode!=='load'||cursor.active)cursor.release()
+  const plan=intent('lifecycle',{mode:'restore',operation:mode,captured:cursor.active,local:item.build===build})
+  if(plan.release)cursor.release()
   persistence.error=null
-  const restoredView={nextId:item.nextId,camera:mode==='load'?item.camera:undefined,external}
+  const restoredView={nextId:item.nextId,camera:plan.camera?item.camera:undefined,external}
   const open=state=>{
     if(loads.now!==load)return
-    send('restore',{id:mode,request:load.request,record:item.record,state,rewind:mode==='replay',restoredView,
-      interface:mode==='load'&&item.build===build?item.interface:undefined})
+    send('restore',{id:mode,request:load.request,record:item.record,state,rewind:plan.replay,restoredView,
+      interface:plan.interface?item.interface:undefined})
   }
   if(external)open()
   else states.read(slot,item).then(open)
@@ -498,19 +509,15 @@ function importRecording(replay){
     const file=picker.files[0]
     if(!file)return
     try{
-       if(file.size>128*1024*1024)throw Error('Recording must be under 128 MiB.')
+       if(!intent('lifecycle',{mode:'recording',size:file.size}))throw Error('Recording must be under 128 MiB.')
        restore(saves.importRecording(await file.text()),replay?'replay':'load',true)
     }catch(e){persistence={...persistence,error:e.message}}
   }
   picker.click()
 }
-// Keep the host's choice outside fixed-step code. Saves and replays carry
-// the same numeric seed as an explicit start, even after a page reload.
+// Only a session launch asks the host for entropy. Keep the same draw for
+// every restart and pass the resolved numeric seed to the worker.
 let launchSeed
-function startSeed(value){
-  if(value!=='session')return value??game.seed
-  return launchSeed??=Math.max(1,crypto.getRandomValues(new Uint32Array(1))[0])
-}
 // Browser handles stay on the page. The player consumes device data and
 // returns the UI and game actions to dispatch in this same user gesture.
 function intent(kind,fields){
@@ -522,11 +529,19 @@ function command(c,list){
   if(c.kind!=='platform')return
   const d=c.data||{}
   switch(c.name){
-    case 'start':case 'restart':
+    case 'start':case 'restart':{
+      const launch=()=>intent('lifecycle',{mode:'launch',request:d,seed:game.seed,seat:hud.seat,
+        restart:c.name==='restart',session:launchSeed})
+      let action=launch()
+      if(action.draw){launchSeed=crypto.getRandomValues(new Uint32Array(1))[0];action=launch()}
       leaveSave()
-      cursor.set(cursorPreference||cursorDefault)
-      rules.clearMenu();resetInput();events.length=0;camera=d.camera?cameras[d.camera]:baseCamera;speed=1;nextId=1
-      send('reset',{id:'start',seed:startSeed(d.seed),seat:d.seat??(c.name==='restart'?hud.seat:0)});progress.start();break
+      cursor.set(cursorPreference??cursorDefault)
+      rules.clearMenu();resetInput();events.length=0
+      camera=action.camera?cameras[action.camera]:baseCamera
+      speed=action.speed;nextId=action.nextId
+      send('reset',{id:'start',seed:action.seed,seat:action.seat})
+      progress.start();break
+    }
     case 'pause':case 'resume':{
       const next=intent('phase',{command:c.name,phase,previous:previousMode,tick,until:replayUntil})
       if(next.phase)change(next.phase)
@@ -822,17 +837,16 @@ function receive({data:d}){
       game=d.game;hud=d.initial
       presentation=d.presentation||{}
       bind(d.mapping)
-      cursorDefault=controls.cursor||'visible'
-      cursorPreference=preference(storageKey('cursor-v1'))
-      if(!cursor.set(cursorPreference||cursorDefault))cursor.set(cursorDefault)
       const stored=preference(storageKey('bindings-v1'))
       if(stored){
         try{send('rebind',{remap:JSON.parse(stored),loading:true})}
         catch{bindingState={mode:'default',error:'Saved controls could not be read'}}
       }
       for(const {id,components:c} of d.landmarks)if(c.Camera)cameras[id]={eye:c.Transform.translation,...c.Camera}
-      menuCamera=cameras[presentation.openingCamera]||Object.values(cameras)[0]
-      camera=baseCamera=cameras[presentation.camera]
+      const chosen=intent('lifecycle',{mode:'cameras',opening:presentation.openingCamera,
+        camera:presentation.camera,names:Object.keys(cameras)})
+      menuCamera=cameras[chosen.opening]
+      camera=baseCamera=cameras[chosen.camera]
       saves=new Saves(game.id,build,d.simulation)
       states=new States(saves)
       progress=new Keeper(new Progress(game.id,build),document=>send('progress',{document}))
@@ -852,9 +866,6 @@ function receive({data:d}){
    }
    case 'bindings':{
       bind(d.mapping)
-      cursorDefault=controls.cursor||'visible'
-      cursorPreference=preference(storageKey('cursor-v1'))
-      if(!cursor.set(cursorPreference||cursorDefault))cursor.set(cursorDefault)
       try{
         if(!d.loading)localStorage.setItem(storageKey('bindings-v1'),JSON.stringify(d.remap))
         bindingState={mode:'persistent',remap:d.remap}
@@ -923,15 +934,17 @@ function receive({data:d}){
       if(d.restoredView)progress.start(true,d.restoredView.external)
       progress.begun()
       sentControls='';actionTrace.length=0;deviceTrace.length=0
+      const plan=intent('lifecycle',{mode:'restored',id:d.id,restored:!!d.restoredView,camera:!!d.restoredView?.camera,
+        savedId:d.restoredView?.nextId,workerId:d.nextId,priorId:nextId})
       if(d.restoredView){
         replayUntil=d.restoredView.until
-        camera=d.restoredView.camera||baseCamera
-        nextId=d.restoredView.nextId||d.nextId||nextId
-        speed=1
+        camera=plan.view?d.restoredView.camera:baseCamera
+        nextId=plan.nextId
+        speed=plan.speed
         rules.clearMenu();resetInput()
       }
       tick=hud.tick;previous=0;cut=true
-      change(d.id==='menu'?'menu':d.id==='replay'?'replay':'playing')
+      change(plan.phase)
       for(const message of load?.after??[])send(...message)
       break
    }

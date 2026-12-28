@@ -289,3 +289,27 @@ test('platform host accepts all five quality tiers, lifted speed, Reverse-Z clip
     assert.equal(api.camera,accepted,'invalid requests must preserve the active camera')
   }
 })
+
+test('session launches, camera selection and restoration use the compiled page rules',()=>{
+  const rules=new InputRules()
+  const ask=(mode,fields)=>JSON.parse(rules.surfaceIntent(JSON.stringify({op:'surface',kind:'lifecycle',mode,...fields})))
+  const restart={request:{seed:'session'},restart:true,seed:93,seat:2}
+  assert.deepEqual(ask('launch',restart),{draw:true})
+  assert.deepEqual(ask('launch',{...restart,session:0}),{seed:1,seat:2,camera:null,speed:1,nextId:1})
+  assert.deepEqual(ask('launch',{...restart,request:{seed:0,seat:0,camera:'tower'}}),
+    {seed:0,seat:0,camera:'tower',speed:1,nextId:1})
+  assert.deepEqual(ask('cameras',{names:['foyer','tower'],opening:'missing',camera:'tower'}),
+    {opening:'foyer',camera:'tower'})
+  assert.deepEqual(ask('bind',{cursor:'captured',stored:'unsupported'}),{normal:'captured',preference:null})
+  assert.deepEqual(ask('restore',{operation:'replay',local:true}),
+    {release:true,camera:false,replay:true,interface:false})
+  assert.deepEqual(ask('restore',{operation:'load',local:false}),
+    {release:false,camera:true,replay:false,interface:false})
+  assert.deepEqual(ask('restored',{id:'replay',restored:true,camera:true,savedId:9,workerId:7,priorId:6}),
+    {phase:'replay',nextId:9,speed:1,view:true})
+  assert.equal(ask('recording',{size:128*1024*1024}),true)
+  assert.equal(ask('recording',{size:128*1024*1024+1}),false)
+  assert.equal(ask('transition',{phase:'playing',next:'paused'}).remember,true)
+  assert.equal(ask('headset').comfort.snapAngleDeg,30)
+  rules.free()
+})
