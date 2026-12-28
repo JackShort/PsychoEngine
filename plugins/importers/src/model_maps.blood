@@ -69,51 +69,40 @@ pub fn decode_embedded_image(img: EmbeddedImage) -> DecodedModelImage fails { Im
     fail .Unsupported { reason: "unsupported embedded image format for '${img.name}' (${img.mime})" }
 }
 
-/// Fast deterministic 2x box halving step for power-of-two downsampling.
-priv fn mo_halve_rgba(src: [u8], src_w: u32, src_h: u32) -> Vec<u8> {
-    let dw = (src_w / 2u32).to_u64()
-    let dh = (src_h / 2u32).to_u64()
-    let sw = src_w.to_u64()
-    let out = Vec.with_capacity<u8>(dw * dh * 4u64)
-    for y in 0u64..dh {
-        let y0 = y * 2u64 * sw
-        let y1 = y0 + sw
-        for x in 0u64..dw {
-            let x0 = x * 2u64
-            let a = (y0 + x0) * 4u64
-            let b = (y0 + x0 + 1u64) * 4u64
-            let c = (y1 + x0) * 4u64
-            let d = (y1 + x0 + 1u64) * 4u64
-            for ch in 0u64..4u64 {
-                let s = src[a + ch].to_u32() + src[b + ch].to_u32() + src[c + ch].to_u32() + src[d + ch].to_u32() + 2u32
-                out.push((s >> 2u32).to_u8())
+/// Match named surface filtering, including wide footprints on distant objects.
+pub fn mo_resize_rgba(src: [u8], src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> Vec<u8> {
+    if dst_w == dst_h { return art.resize_surface_rgba(src, src_w, src_h, dst_w) }
+    art.vt_resize_rgba_triangle(src, src_w, src_h, dst_w, dst_h)
+}
+
+/// Transform a channel at the resolution of its source stack. A full
+/// resolution source with no edits can be borrowed by all its levels.
+fn mo_prepare_map(
+    src: Option<view DecodedModelImage>, edge: u32, usage: CutoutUsage,
+    normal_scale: f32, occlusion_strength: f32,
+) -> Option<DecodedModelImage> {
+    let .Some(source) = src else { return .None }
+    if source.width <= edge && source.height <= edge && usage.triangles.is_empty()
+        && normal_scale == 1.0f32 && occlusion_strength == 1.0f32 { return .None }
+    let map = mo_shrink_to_edge(source, edge)
+    if normal_scale != 1.0f32 {
+        for i in 0u64..(map.rgba.len() / 4u64) {
+            for c in 0u64..2u64 {
+                let k = 4u64 * i + c
+                let value = (map.rgba[k].to_f32() - 128.0f32) * normal_scale + 128.0f32
+                map.rgba[k] = pe_math.f32_clamp(std.f32.round(value), 0.0f32, 255.0f32).to_u8()
             }
         }
     }
-    out
-}
-
-/// Resizes an RGBA8 image to `dst_w x dst_h`: uses iterative 2x box halving while both
-/// dimensions are at least 2x the target and even, finishing with `art.vt_resize_rgba_triangle`.
-pub fn mo_resize_rgba(src: [u8], src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> Vec<u8> {
-    if src_w == dst_w && src_h == dst_h {
-        let copy = Vec.with_capacity<u8>(src.len())
-        push_bytes(mut copy, src)
-        return copy
-    }
-    if src_w >= dst_w * 2u32 && src_h >= dst_h * 2u32 && (src_w % 2u32) == 0u32 && (src_h % 2u32) == 0u32 {
-        let cur = mo_halve_rgba(src, src_w, src_h)
-        let cw = src_w / 2u32
-        let ch = src_h / 2u32
-        while cw >= dst_w * 2u32 && ch >= dst_h * 2u32 && (cw % 2u32) == 0u32 && (ch % 2u32) == 0u32 {
-            cur = mo_halve_rgba(cur.view_of(), cw, ch)
-            cw = cw / 2u32
-            ch = ch / 2u32
+    if occlusion_strength != 1.0f32 {
+        for i in 0u64..(map.rgba.len() / 4u64) {
+            let k = 4u64 * i
+            let value = 255.0f32 - (255.0f32 - map.rgba[k].to_f32()) * occlusion_strength
+            map.rgba[k] = pe_math.f32_clamp(std.f32.round(value), 0.0f32, 255.0f32).to_u8()
         }
-        if cw == dst_w && ch == dst_h { return cur }
-        return art.vt_resize_rgba_triangle(cur.view_of(), cw, ch, dst_w, dst_h)
     }
-    art.vt_resize_rgba_triangle(src, src_w, src_h, dst_w, dst_h)
+    usage.carry(mut map)
+    .Some(move map)
 }
 
 /// Shrinks a decoded image to `edge x edge` if its widest side exceeds `edge`.
@@ -348,7 +337,8 @@ pub fn GroomSetting.parse(val: std.json.Value) -> Option<GroomSetting> fails { I
 // ============================================================================
 
 /// Builds `(color_rgba, response_rgba)` planes at `n x n` matching
-/// `origin/main:crates/engine/src/surfaces.rs::Maps::planes` with `roughness=1.0, metallic=1.0`.
+/// the map response of the material. Emissive maps carry the ordinary
+/// surface defaults. Their colour is independent of material response.
 priv fn mo_build_pbr_planes(
     n: u32,
     color_opt: Option<view DecodedModelImage>,
@@ -358,6 +348,7 @@ priv fn mo_build_pbr_planes(
     has_alpha: bool,
     flip_green: bool,
     gain: f32,
+    emissive: bool,
 ) -> (Vec<u8>, Vec<u8>) {
     let px = n.to_u64() * n.to_u64()
     let base_buf = match color_opt {
@@ -386,11 +377,11 @@ priv fn mo_build_pbr_planes(
         }
         let rough: u8 = match orm_buf {
             .Some(ob) => ob[o + 1u64]
-            .None => 255u8
+            .None => if emissive { 188u8 } else { 255u8 }
         }
         let metal: u8 = match orm_buf {
             .Some(ob) => ob[o + 2u64]
-            .None => 255u8
+            .None => if emissive { 0u8 } else { 255u8 }
         }
         let nx: u8 = 128u8
         let ny: u8 = 128u8
@@ -399,11 +390,11 @@ priv fn mo_build_pbr_planes(
             ny = nb[o + 1u64]
         }
         let ny_out = if flip_green { 255u8 - ny } else { ny }
-        let shade = std.f32.sqrt(0.37f32 + 0.63f32 * (occ.to_f32() / 255.0f32)) * gain
+        let shade = std.f32.sqrt(0.37f32 + 0.63f32 * occ.to_f32() / 255.0f32) * gain
         let cr = pe_math.f32_clamp(std.f32.round(base_buf[o].to_f32() * shade), 0.0f32, 255.0f32).to_u8()
         let cg = pe_math.f32_clamp(std.f32.round(base_buf[o + 1u64].to_f32() * shade), 0.0f32, 255.0f32).to_u8()
         let cb = pe_math.f32_clamp(std.f32.round(base_buf[o + 2u64].to_f32() * shade), 0.0f32, 255.0f32).to_u8()
-        let ca: u8 = if has_alpha { base_buf[o + 3u64] } else { 255u8 }
+        let ca: u8 = if has_alpha || emissive { base_buf[o + 3u64] } else { 255u8 }
         col.push(cr); col.push(cg); col.push(cb); col.push(ca)
         resp.push(nx); resp.push(ny_out); resp.push(rough); resp.push(metal)
     }
@@ -463,7 +454,7 @@ priv fn mo_build_relief_planes(
 }
 
 /// Encodes base `MAT1` `[64, 256, 512]` packets plus optional detail `MAT1` (`1024`/`2048`)
-/// or `MVP1` virtual pages (`1024`..`8192`), returning `(stream_bytes, virtual_edge, first_tile_rgba_64)`.
+/// or `MVP1` virtual pages (`1024`..`8192`), returning `(stream_bytes, virtual_edge)`.
 priv fn mo_encode_pbr_stream(
     color_opt: Option<view DecodedModelImage>,
     normal_opt: Option<view DecodedModelImage>,
@@ -474,7 +465,9 @@ priv fn mo_encode_pbr_stream(
     force_virtual: bool,
     flip_green: bool,
     gain: f32,
-) -> (Vec<u8>, Option<u32>, Vec<u8>) fails { ImportError } {
+    emissive: bool,
+    usage: CutoutUsage, normal_scale: f32, occlusion_strength: f32,
+) -> (Vec<u8>, Option<u32>) fails { ImportError } {
     let has_alpha = (flags & art.MAT_FLAG_ALPHA) != 0u32
     let src_max: u32 = 1u32
     if color_opt is .Some(c) { src_max = mo_max_u32(src_max, mo_max_u32(c.width, c.height)) }
@@ -483,11 +476,19 @@ priv fn mo_encode_pbr_stream(
     if ao_opt is .Some(am) { src_max = mo_max_u32(src_max, mo_max_u32(am.width, am.height)) }
 
     let out = Vec.new<u8>()
-    let base_64_rgba = Vec.new<u8>()
 
-    // 1. Base MAT1 pyramid [64, 256, 512] from 512x512 common base (matches `surfaces.rs::encode_levels`).
-    let (col_512, resp_512) = mo_build_pbr_planes(512u32, color_opt, normal_opt, orm_opt, ao_opt, has_alpha, flip_green, gain)
+    // One source per channel for the three conventional tiers. Cutouts
+    // share a padded silhouette. Opaque maps are sampled before shading.
+    let color_base = mo_prepare_map(color_opt, 512u32, usage, 1.0f32, 1.0f32)
+    let normal_base = mo_prepare_map(normal_opt, 512u32, usage, normal_scale, 1.0f32)
+    let orm_base = mo_prepare_map(orm_opt, 512u32, usage, 1.0f32, 1.0f32)
+    let ao_base = mo_prepare_map(ao_opt, 512u32, usage, 1.0f32, occlusion_strength)
+    let color_low: Option<view DecodedModelImage> = match color_base { .Some(img) => .Some(img), .None => color_opt }
+    let normal_low: Option<view DecodedModelImage> = match normal_base { .Some(img) => .Some(img), .None => normal_opt }
+    let orm_low: Option<view DecodedModelImage> = match orm_base { .Some(img) => .Some(img), .None => orm_opt }
+    let ao_low: Option<view DecodedModelImage> = match ao_base { .Some(img) => .Some(img), .None => ao_opt }
     if has_alpha {
+        let (col_512, resp_512) = mo_build_pbr_planes(512u32, color_low, normal_low, orm_low, ao_low, has_alpha, flip_green, gain, emissive)
         art.pad_tile(mut col_512.items.slice_mut(0u64, col_512.len()), mut resp_512.items.slice_mut(0u64, resp_512.len()), 512u64)
         let mips = art.tile_build_levels(art.MaterialTile {
             slot: 0u32, edge: 512u32, flags, color: move col_512, response: move resp_512
@@ -496,7 +497,6 @@ priv fn mo_encode_pbr_stream(
             let want = art.EDGES[ei]
             for mi in 0u64..mips.len() {
                 if mips[mi].edge == want {
-                    if want == 64u32 { push_bytes(mut base_64_rgba, mips[mi].color.view_of()) }
                     let pkt = art.encode_mat1_from_rgba(0u32, want, flags, mips[mi].color.view_of(), mips[mi].response.view_of()) catch {
                         e => fail .InvalidData { reason: "MAT1 encode failed: ${e}" }
                     }
@@ -506,38 +506,46 @@ priv fn mo_encode_pbr_stream(
             }
         }
     } else {
-        let col_256 = mo_resize_rgba(col_512.view_of(), 512u32, 512u32, 256u32, 256u32)
-        let resp_256 = mo_resize_rgba(resp_512.view_of(), 512u32, 512u32, 256u32, 256u32)
-        let col_64 = mo_resize_rgba(col_256.view_of(), 256u32, 256u32, 64u32, 64u32)
-        let resp_64 = mo_resize_rgba(resp_256.view_of(), 256u32, 256u32, 64u32, 64u32)
-        push_bytes(mut base_64_rgba, col_64.view_of())
-        let p64 = art.encode_mat1_from_rgba(0u32, 64u32, flags, col_64.view_of(), resp_64.view_of()) catch {
-            e => fail .InvalidData { reason: "MAT1 64 encode failed: ${e}" }
+        for n in art.EDGES {
+            let (col, resp) = mo_build_pbr_planes(n, color_low, normal_low, orm_low, ao_low, has_alpha, flip_green, gain, emissive)
+            let pkt = art.encode_mat1_from_rgba(0u32, n, flags, col.view_of(), resp.view_of()) catch {
+                e => fail .InvalidData { reason: "MAT1 ${n} encode failed: ${e}" }
+            }
+            push_bytes(mut out, pkt.view_of())
         }
-        let p256 = art.encode_mat1_from_rgba(0u32, 256u32, flags, col_256.view_of(), resp_256.view_of()) catch {
-            e => fail .InvalidData { reason: "MAT1 256 encode failed: ${e}" }
-        }
-        let p512 = art.encode_mat1_from_rgba(0u32, 512u32, flags, col_512.view_of(), resp_512.view_of()) catch {
-            e => fail .InvalidData { reason: "MAT1 512 encode failed: ${e}" }
-        }
-        push_bytes(mut out, p64.view_of())
-        push_bytes(mut out, p256.view_of())
-        push_bytes(mut out, p512.view_of())
     }
 
     // 2. Finer tier: virtual MVP1 pages OR single detail MAT1 tile (1024/2048).
     let limit = mo_min_u32(src_max, cap)
     let v_edge_out: Option<u32> = .None
-    if cap > 512u32 {
+    if limit >= 1024u32 {
+        let color_sharp = mo_prepare_map(color_opt, cap, usage, 1.0f32, 1.0f32)
+        let normal_sharp = mo_prepare_map(normal_opt, cap, usage, normal_scale, 1.0f32)
+        let orm_sharp = mo_prepare_map(orm_opt, cap, usage, 1.0f32, 1.0f32)
+        let ao_sharp = mo_prepare_map(ao_opt, cap, usage, 1.0f32, occlusion_strength)
+        let color_high: Option<view DecodedModelImage> = match color_sharp { .Some(img) => .Some(img), .None => color_opt }
+        let normal_high: Option<view DecodedModelImage> = match normal_sharp { .Some(img) => .Some(img), .None => normal_opt }
+        let orm_high: Option<view DecodedModelImage> = match orm_sharp { .Some(img) => .Some(img), .None => orm_opt }
+        let ao_high: Option<view DecodedModelImage> = match ao_sharp { .Some(img) => .Some(img), .None => ao_opt }
         if art.vt_route_edge(cap, limit, force_virtual, flags) is .Some(v_edge) {
-            let (col_v, resp_v) = mo_build_pbr_planes(v_edge, color_opt, normal_opt, orm_opt, ao_opt, has_alpha, flip_green, gain)
-            let vpages = art.vt_encode_virtual_pages(v_edge, flags, false, v_edge, v_edge, col_v.view_of(), resp_v.view_of()) catch {
-                e => fail .InvalidData { reason: "virtual pages encode failed: ${e}" }
+            if has_alpha {
+                let (col_v, resp_v) = mo_build_pbr_planes(v_edge, color_high, normal_high, orm_high, ao_high, has_alpha, flip_green, gain, emissive)
+                let pages = art.vt_encode_virtual_pages(v_edge, flags, false, v_edge, v_edge, col_v.view_of(), resp_v.view_of()) catch {
+                    e => fail .InvalidData { reason: "virtual pages encode failed: ${e}" }
+                }
+                push_bytes(mut out, pages.view_of())
+            } else {
+                for l in 0u32..art.vt_levels(v_edge) {
+                    let (col, resp) = mo_build_pbr_planes(v_edge >> l, color_high, normal_high, orm_high, ao_high, has_alpha, flip_green, gain, emissive)
+                    let pages = art.vt_encode_level_pages(v_edge, l, flags, false, col.view_of(), resp.view_of()) catch {
+                        e => fail .InvalidData { reason: "virtual pages encode failed: ${e}" }
+                    }
+                    push_bytes(mut out, pages.view_of())
+                }
             }
-            push_bytes(mut out, vpages.view_of())
             v_edge_out = .Some(v_edge)
         } else if art.vt_detail_edge(cap, limit, force_virtual, flags) is .Some(d_edge) {
-            let (col_d, resp_d) = mo_build_pbr_planes(d_edge, color_opt, normal_opt, orm_opt, ao_opt, has_alpha, flip_green, gain)
+            let (col_d, resp_d) = mo_build_pbr_planes(d_edge, color_high, normal_high, orm_high, ao_high, has_alpha, flip_green, gain, emissive)
             if has_alpha {
                 art.pad_tile(mut col_d.items.slice_mut(0u64, col_d.len()), mut resp_d.items.slice_mut(0u64, resp_d.len()), d_edge.to_u64())
             }
@@ -547,7 +555,7 @@ priv fn mo_encode_pbr_stream(
             push_bytes(mut out, pd.view_of())
         }
     }
-    (move out, v_edge_out, move base_64_rgba)
+    (move out, v_edge_out)
 }
 
 /// Encodes a relief map (`MAT1` `[64, 256, 512]` plus optional 4-plane `MVP1` virtual pages
@@ -559,26 +567,23 @@ priv fn mo_encode_relief_stream(
     aniso_rotation: f32,
     aniso_tex_opt: Option<view DecodedModelImage>,
     colour_virtual_edge: Option<u32>,
+    occlusion_strength: f32,
 ) -> Vec<u8> fails { ImportError } {
     let out = Vec.new<u8>()
     let flags = art.MAT_FLAG_MODEL
-    let (col_512, resp_512) = mo_build_relief_planes(512u32, ao_opt, height_opt, aniso_strength, aniso_rotation, aniso_tex_opt)
-    let col_256 = mo_resize_rgba(col_512.view_of(), 512u32, 512u32, 256u32, 256u32)
-    let resp_256 = mo_resize_rgba(resp_512.view_of(), 512u32, 512u32, 256u32, 256u32)
-    let col_64 = mo_resize_rgba(col_256.view_of(), 256u32, 256u32, 64u32, 64u32)
-    let resp_64 = mo_resize_rgba(resp_256.view_of(), 256u32, 256u32, 64u32, 64u32)
-    let p64 = art.encode_mat1_from_rgba(0u32, 64u32, flags, col_64.view_of(), resp_64.view_of()) catch {
-        e => fail .InvalidData { reason: "relief MAT1 64 encode failed: ${e}" }
+    let ao_base = mo_prepare_map(ao_opt, 512u32, CutoutUsage {}, 1.0f32, occlusion_strength)
+    let height_base = mo_prepare_map(height_opt, 512u32, CutoutUsage {}, 1.0f32, 1.0f32)
+    let aniso_tex_base = mo_prepare_map(aniso_tex_opt, 512u32, CutoutUsage {}, 1.0f32, 1.0f32)
+    let ao_low: Option<view DecodedModelImage> = match ao_base { .Some(img) => .Some(img), .None => ao_opt }
+    let height_low: Option<view DecodedModelImage> = match height_base { .Some(img) => .Some(img), .None => height_opt }
+    let aniso_tex_low: Option<view DecodedModelImage> = match aniso_tex_base { .Some(img) => .Some(img), .None => aniso_tex_opt }
+    for n in art.EDGES {
+        let (col, resp) = mo_build_relief_planes(n, ao_low, height_low, aniso_strength, aniso_rotation, aniso_tex_low)
+        let pkt = art.encode_mat1_from_rgba(0u32, n, flags, col.view_of(), resp.view_of()) catch {
+            e => fail .InvalidData { reason: "relief MAT1 ${n} encode failed: ${e}" }
+        }
+        push_bytes(mut out, pkt.view_of())
     }
-    let p256 = art.encode_mat1_from_rgba(0u32, 256u32, flags, col_256.view_of(), resp_256.view_of()) catch {
-        e => fail .InvalidData { reason: "relief MAT1 256 encode failed: ${e}" }
-    }
-    let p512 = art.encode_mat1_from_rgba(0u32, 512u32, flags, col_512.view_of(), resp_512.view_of()) catch {
-        e => fail .InvalidData { reason: "relief MAT1 512 encode failed: ${e}" }
-    }
-    push_bytes(mut out, p64.view_of())
-    push_bytes(mut out, p256.view_of())
-    push_bytes(mut out, p512.view_of())
 
     if colour_virtual_edge is .Some(c_edge) {
         let r_max: u32 = 0u32
@@ -593,11 +598,19 @@ priv fn mo_encode_relief_stream(
             if art.VIRTUAL_EDGES[vi] <= lim { r_edge = .Some(art.VIRTUAL_EDGES[vi]); break }
         }
         if r_edge is .Some(re) {
-            let (col_r, resp_r) = mo_build_relief_planes(re, ao_opt, height_opt, aniso_strength, aniso_rotation, aniso_tex_opt)
-            let vpages = art.vt_encode_virtual_pages(re, flags, true, re, re, col_r.view_of(), resp_r.view_of()) catch {
-                e => fail .InvalidData { reason: "relief virtual pages encode failed: ${e}" }
+            let ao_sharp = mo_prepare_map(ao_opt, re, CutoutUsage {}, 1.0f32, occlusion_strength)
+            let height_sharp = mo_prepare_map(height_opt, re, CutoutUsage {}, 1.0f32, 1.0f32)
+            let aniso_tex_sharp = mo_prepare_map(aniso_tex_opt, re, CutoutUsage {}, 1.0f32, 1.0f32)
+            let ao_high: Option<view DecodedModelImage> = match ao_sharp { .Some(img) => .Some(img), .None => ao_opt }
+            let height_high: Option<view DecodedModelImage> = match height_sharp { .Some(img) => .Some(img), .None => height_opt }
+            let aniso_tex_high: Option<view DecodedModelImage> = match aniso_tex_sharp { .Some(img) => .Some(img), .None => aniso_tex_opt }
+            for l in 0u32..art.vt_levels(re) {
+                let (col, resp) = mo_build_relief_planes(re >> l, ao_high, height_high, aniso_strength, aniso_rotation, aniso_tex_high)
+                let pages = art.vt_encode_level_pages(re, l, flags, true, col.view_of(), resp.view_of()) catch {
+                    e => fail .InvalidData { reason: "relief virtual pages encode failed: ${e}" }
+                }
+                push_bytes(mut out, pages.view_of())
             }
-            push_bytes(mut out, vpages.view_of())
         }
     }
     out
@@ -644,6 +657,17 @@ pub fn cook_pbr_material(
     mut img_cache: ModelImageCache,
     mut pool: ModelMapPool,
     settings: std.json.Value,
+) -> CookedMaterialEntry fails { ImportError } {
+    cook_scene_pbr_material(pm, images, mut img_cache, mut pool, settings, .None)?
+}
+
+fn cook_scene_pbr_material(
+    pm: PbrMaterial,
+    images: [EmbeddedImage],
+    mut img_cache: ModelImageCache,
+    mut pool: ModelMapPool,
+    settings: std.json.Value,
+    scene: Option<view ImportedScene>,
 ) -> CookedMaterialEntry fails { ImportError } {
     let name = pm.name.clone()
     let fin = art.Finish {}
@@ -873,10 +897,22 @@ pub fn cook_pbr_material(
         let color_v: Option<view DecodedModelImage> = match color_img { .Some(c) => .Some(c), .None => .None }
         let normal_v: Option<view DecodedModelImage> = match normal_img { .Some(nm) => .Some(nm), .None => .None }
         let orm_v: Option<view DecodedModelImage> = match orm_img { .Some(om) => .Some(om), .None => .None }
-        let (raw_stream, v_edge, tile64) = mo_encode_pbr_stream(
-            color_v, normal_v, orm_v, color_ao_v, flags, cap, force_virtual, flip_green, gain,
+        let usage = if has_alpha && !fin.blend && fin.cutoff > 0.0f32
+            && scene is .Some(source) && pm.base_color_tex is .Some(tex) {
+            CutoutUsage.for_image(source, tex.image_index)
+        } else { CutoutUsage {} }
+        let (raw_stream, v_edge) = mo_encode_pbr_stream(
+            color_v, normal_v, orm_v, color_ao_v, flags, cap, force_virtual, flip_green, gain, false,
+            usage, pm.normal_scale, pm.occlusion_strength,
         )?
-        fin.average = art.mean_color_weighted(tile64.view_of(), true)
+        // Use the texels the player sees, including the colour codec.
+        let tiers = art.parse_material_stream(raw_stream.view_of()) catch {
+            e => fail .InvalidData { reason: "missing model texture fallback: ${e}" }
+        }
+        let tile = art.decode_material_tile(raw_stream.view_of(), tiers[0u64]) catch {
+            e => fail .InvalidData { reason: "invalid model texture fallback: ${e}" }
+        }
+        fin.average = art.mean_color_weighted(tile.color.view_of(), true)
         colour_virtual_edge = v_edge
         if groom_opt is .Some(_) {
             if color_img is .Some(ci) {
@@ -899,7 +935,7 @@ pub fn cook_pbr_material(
             let r_h_v: Option<view DecodedModelImage> = match height_img { .Some(h) => .Some(h), .None => .None }
             let r_an_v: Option<view DecodedModelImage> = match aniso_img { .Some(a) => .Some(a), .None => .None }
             let relief_stream = mo_encode_relief_stream(
-                r_ao_v, r_h_v, pm.anisotropy_strength, pm.anisotropy_rotation, r_an_v, colour_virtual_edge,
+                r_ao_v, r_h_v, pm.anisotropy_strength, pm.anisotropy_rotation, r_an_v, colour_virtual_edge, pm.occlusion_strength,
             )?
             let r_idx = pool.insert(move relief_stream)?
             fin.relief_map = .Some(r_idx)
@@ -924,15 +960,17 @@ pub fn cook_pbr_material(
 
     // 8. Encode emissive map (`origin/main:maps.rs:1013-1042`)
     if emissive_img is .Some(em) {
-        fin.emissive_average = .Some(art.mean_color_weighted(em.rgba.view_of(), false))
+        let proxy = mo_shrink_to_edge(em, 512u32)
+        fin.emissive_average = .Some(art.mean_color_weighted(proxy.rgba.view_of(), false))
         let (em_cap, em_virt) = match colour_virtual_edge {
             .Some(_) => (cap, true)
             .None => (if cap > 2048u32 { 512u32 } else { cap }, false)
         }
         let em_v: Option<view DecodedModelImage> = .Some(em)
         let none_v: Option<view DecodedModelImage> = .None
-        let (em_stream, _ev, _t64) = mo_encode_pbr_stream(
-            em_v, none_v, none_v, none_v, art.MAT_FLAG_MODEL, em_cap, em_virt, false, 1.0f32,
+        let (em_stream, _ev) = mo_encode_pbr_stream(
+            em_v, none_v, none_v, none_v, art.MAT_FLAG_MODEL, em_cap, em_virt, false, 1.0f32, true,
+            CutoutUsage {}, 1.0f32, 1.0f32,
         )?
         let em_idx = pool.insert(move em_stream)?
         fin.emissive_map = .Some(em_idx)
