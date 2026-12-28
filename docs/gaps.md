@@ -4,7 +4,7 @@ Open work on the engine: requests from the games, follow-ups from finished work,
 
 - **Taking an item.** Write who has it in its first line. Delete it when the change is on `main`.
 - **Adding an item.** Say what happens, how to see it, where it is in the code, and how to check a fix.
-- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-220. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
+- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-221. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
 - **Paths.** `forest/…` is in the game project (Stillwater and Dreadnaught), not in this repository. Its `work/` folder holds generated evidence that may exist on one machine only, so each item says how to see the problem again.
 - **Size.** Small is about one file, medium is one subsystem with tests, large needs a design first.
 
@@ -17,6 +17,10 @@ Items marked *optional* have a workaround or an accepted limit.
 3. [Shadow specks and trails](#shadow-specks-and-trails-behind-moving-things) once somebody can compare them in Dreadnaught or Meridian. The drawn scenes show little more.
 
 ## Rendering
+
+### ER-220 · Codex (Heralds of Destruction) · Sequence markers take the wrong path across a loop
+
+Rust 0.2.2 and Venom 0.2.0. In a looping 10-frame cinematic at 10 frames per second, place markers at frames 0, 1, 4 and 9. Seek to 8.5 and advance 0.3 seconds. The live player crosses 9, 0 and 1 but reports 4. Reverse from 1.5 with the same interval and it also reports 4. A full revolution from 0 returns no markers. Both players reproduced this through `sequence_step` in built Wasm. Trace the step in `crates/render/src/lib.rs` and the corresponding `web/player.mjs` sequence path being migrated to compiled Venom. Preserve traversal order in each direction, tie order and bounded output. Verify live and offline consumers.
 
 ### ER-219 · Codex (Heralds of Destruction) · Material override specialization rejects a valid folded vector
 
