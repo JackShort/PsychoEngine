@@ -1331,8 +1331,13 @@ impl RateLog {
         // Keep a lifetime, and at least the second a slow frame can span.
         let life = f64::from(c.lifetime) * hz;
         let keep = now - life.max(hz) - 2.;
-        while self.steps.len() > 1 && self.steps[1].from <= keep {
-            self.steps.remove(0);
+        let mut gone = 0;
+        while gone + 1 < self.steps.len() && self.steps[gone + 1].from <= keep {
+            gone += 1;
+        }
+        if gone > 0 {
+            // Move the surviving suffix once, even when a shorter lifetime expires many steps.
+            self.steps.drain(..gone);
             // Its burst, if any, is over as well.
             self.steps[0].burst = 0;
             self.base = whole(self.steps[0].births);
@@ -1619,6 +1624,26 @@ pub fn inspect(p: &Project, seconds: f64) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn local_rate_expiration_keeps_the_last_anchor_and_its_birth_number() {
+        let long = Config { burst: 3, lifetime: 6., capacity: 4096, ..Default::default() };
+        let short = Config { lifetime: 1., ..long.clone() };
+        let mut history = RateLog::steady(0., 1, &long);
+        for tick in 1..=220 {
+            let rate = if tick % 2 == 0 { 120. } else { 0. };
+            history.record(tick, rate, Scale::default(), &long);
+        }
+        let mut compact = history.clone();
+        history.record(221, 0., Scale::default(), &long);
+        compact.record(221, 0., Scale::default(), &short);
+        let mut expected = history.steps.split_off(history.steps.iter().position(|s| s.from == 159.).unwrap());
+        assert_eq!(expected[0].burst, 3);
+        expected[0].burst = 0;
+        assert_eq!(compact.base, whole(expected[0].births));
+        assert_eq!(compact.steps, expected);
+        assert!(compact.fits(221));
+    }
+
     #[test]
     fn admission_is_bounded_and_reversible() {
         for rate in [0., 0.3, 1., 6.78, 43., 100., 499.99, 500., 7919., MAX_RATE] {
