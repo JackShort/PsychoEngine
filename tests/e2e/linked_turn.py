@@ -40,7 +40,31 @@ def add_city(project, roster):
     scene_file.write_text(json.dumps(scene, separators=(",", ":")))
 
 
-def install(client, work, roster=False, city=False):
+def check_thread_resolution(client, work, revision):
+    # A threaded-only installation must refuse invalid explicit selections
+    # before writing a sealed build. Restore the default selection afterward.
+    drivers = Path(client.env["ENGINE_HOME"])/"target/client-threaded"
+    mixed = work/"mixed-player"
+    mixed.mkdir()
+    (mixed/"player_bg.wasm").write_bytes((drivers/"player_bg.wasm").read_bytes())
+    (mixed/"player.js").write_bytes((ROOT/"web/player.mjs").read_bytes())
+    cases = [
+        ("target/client-threaded", "invalid_request"),
+        (str(work/"missing-player"), "missing_player"),
+        (str(mixed), "invalid_player"),
+    ]
+    try:
+        for directory, code in cases:
+            client.env["PE_WEB_CLIENT"] = directory
+            job = await_build(client, client("build.create", revision=revision,
+                                             requestKey="reject-" + code))
+            assert job["state"] == "failed" and job["error"]["code"] == code, job
+    finally:
+        client.env.pop("PE_WEB_CLIENT", None)
+    print("Verified relative, missing and mixed worker clients are rejected")
+
+
+def install(client, work, roster=False, city=False, threaded=False):
     binding = link_game.Link(FIXTURE)
     link = binding.script()
     project = work / "compass"
@@ -63,6 +87,8 @@ def install(client, work, roster=False, city=False):
         dict(op="create", id="lamp", at=[1,.8,1], components={
             "Visual": dict(kind="box", color="#305cff", size=[.8,.8,.8])})
     ])["revision"]
+    if threaded and not roster:
+        check_thread_resolution(client, work, revision)
     if roster:
         from skinned_bend import bend
         (project/'assets').mkdir(exist_ok=True)
@@ -164,8 +190,10 @@ def main():
         players=args.players.resolve() if args.players else make_players(work/"players",FIXTURE)
         client=make_client(args.engine,players,work)
         if args.threaded:
-            client.env["PE_WEB_CLIENT"] = str(players/"target/client-threaded")
-        app,game=install(client,work,args.roster,args.city)
+            client.env.pop("PE_WEB_CLIENT", None)
+            if args.roster:
+                client.env["PE_WEB_CLIENT"] = str(players/"target/client-threaded")
+        app,game=install(client,work,args.roster,args.city,args.threaded)
         if args.threaded:
             assert (app/"player_bg.wasm").read_bytes() == (players/"target/client-threaded/player_bg.wasm").read_bytes()
         verify(app,game,work,args.roster,args.profile)
