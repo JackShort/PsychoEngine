@@ -4,7 +4,7 @@ Open work on the engine: requests from the games, follow-ups from finished work,
 
 - **Taking an item.** Write who has it in its first line. Delete it when the change is on `main`.
 - **Adding an item.** Say what happens, how to see it, where it is in the code, and how to check a fix.
-- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-255. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
+- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-258. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
 - **Paths.** `forest/…` is in the game project (Stillwater and Dreadnaught), not in this repository. Its `work/` folder holds generated evidence that may exist on one machine only, so each item says how to see the problem again.
 - **Size.** Small is about one file, medium is one subsystem with tests, large needs a design first.
 
@@ -17,6 +17,18 @@ Items marked *optional* have a workaround or an accepted limit.
 3. [Shadow specks and trails](#shadow-specks-and-trails-behind-moving-things) once somebody can compare them in Dreadnaught or Meridian. The drawn scenes show little more.
 
 ## Rendering
+
+### ER-257 · Codex (Heralds of Destruction) · Block Venom desktop gameplay presses consumed by UI surfaces
+
+Venom b566eb2bd. Bind Mouse0 to primary and press a screen with block enabled and no interactive accessibility element. interface.Surface reports consumed while both live SDL and desktop replay still deliver primary at 1.0. A native assertion using the real Surface and DeviceInput reproduced both deliveries. See targets/player-desktop/src/play_project.blood, script_pointer.blood and desktop_host.blood. Honor the authoritative surface result for both press paths and continue delivering required releases to avoid stuck actions. Check pass-through surfaces and live versus replay with identical inputs. A local candidate passed 16 native checks, upstream verification pending.
+
+### ER-256 · Codex (Heralds of Destruction) · Retire only the matching browser composition echo
+
+Rust e283eb09a and Venom b566eb2bd. Commit the same IME value twice in one field before the deferred echo expiry runs. Deliver the first expiry and then the second commit’s corresponding input event. Both web/platform.mjs adapters submit a third edit on this sequence. Matched compiled input tests reproduced it on both branches alongside 9,340 unaffected batches. Keep the echo lifetime scoped to its commit in the compiled input path for ER-178. Verify delayed events, field changes, focus loss and a following ordinary keystroke. This is an event ordering reproduction, not an OS-specific diagnosis.
+
+### ER-255 · Codex (Heralds of Destruction) · Refresh Venom forward passes when a material graph changes
+
+Venom b566eb2bd, still present in 904d24549. On the native Painter, enable an overlay, set a screen graph, edit its uniforms, replace the graph and remove it. The lit pass was cleared before its leases were released, transparent passes kept the previous program and dropping the graph failed to restore every stock pass. A uniform change also replaced render targets. Five native checks reproduced the lifecycle issues. In packages/render/src/painter_extras.blood inspect set_screen_graph, rebuild_forward_module and wear_scene_materials. Compare crates/render/src/replacement.rs on Rust main. Change all dependent forward programs on graph replacement and preserve their targets on parameter updates. Check custom masters and the first frame of an opened project separately. The stock battle has no graph override and does not establish this path.
 
 ### ER-254 · Codex (Heralds of Destruction) · Preserve a welded static mesh through import
 
