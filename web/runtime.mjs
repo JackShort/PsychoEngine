@@ -9,7 +9,7 @@ let rendererOptions
 let antiAliasing='tsr'
 let timeline=null
 let coarseMaterials, skyMap, materialRequests=[]
-let controlKey=null, cutTick=-1, viewCutTick=-1, rttCutTick=-1, shownTick=-1, interfacePack=null, lastUiStatic=null, layout=null, remap={}
+let frameClock, controlKey=null, shownTick=-1, interfacePack=null, lastUiStatic=null, layout=null, remap={}
 let levelCatalog=null,levelTerrain=null,levels=null,cellFeed=null,levelPrefix='',streamAbort=new AbortController(),rebuildLevel=false,levelHeld=false
 let nextTile=0,program
 let CameraController
@@ -31,24 +31,14 @@ function seatViews(data,sample,alpha,missed){
   // The planar renderer draws one camera.
   if(sample||data.camera||data.menu||!source.game.play||!g.game_views||!renderer.viewLayout)return []
   const views=JSON.parse(g.game_views(alpha,width,height))
-  const fresh=viewCutTick!==g.tick()
-  if(views.some(v=>v.cut)&&fresh)viewCutTick=g.tick()
-  for(const [i,v] of views.entries()){
-    v.fov=normal(v.fov*normal(data.fovScale??1,.6,1.5),5,155)
-    if(data.reducedMotion)v.roll=0
-    v.cut=v.cut&&fresh||!!missed?.views?.includes(i)
-  }
-  return views
+  return frameClock.views(views,missed?.views)
 }
 function renderTargetViews(alpha,missed){
   if(!source.game.play||typeof g.game_render_targets!=='function'||!renderer.viewLayout)return null
   const rtt=JSON.parse(g.game_render_targets(alpha))
   const keys=Object.keys(rtt)
   if(!keys.length)return null
-  const fresh=rttCutTick!==g.tick()
-  if(fresh&&keys.some(k=>rtt[k].cut))rttCutTick=g.tick()
-  for(const k of keys)rtt[k].cut=Boolean(rtt[k].cut)&&fresh||!!missed?.targets?.includes(k)
-  return rtt
+  return frameClock.views(rtt,missed?.targets,keys)
 }
 // Headset eyes for this frame, or null. The planar renderer draws one camera.
 let stereoRefused=false,stereoCopy=null
@@ -286,7 +276,7 @@ async function openSave(data,replay){
   } catch(e) { send('invalid',{id,request,reason:message(e)}) }
   finally{if(mine)replay.free()}
 }
-let eventsIndex = 0, lastHud = -90, carry = 0, lastCommittedLook = [0, 0], mustRefresh = true, suspended = false
+let eventsIndex = 0, lastHud = -90, mustRefresh = true, suspended = false
 let opened = false // Whether `ready` was sent.
 let recoveryCount = 0, lastLoss = -Infinity, activeLoads = 0, activePages = 0, loadGeneration = 0, backgroundRequest = false
 // Slot and edge of the material maps among the active loads.
@@ -443,7 +433,7 @@ function publishLevel(bundle,game,kept=false){
       queueMaterials(renderer.residentMaterials?.())
     }
   }
-  mustRefresh=true;rebuildLevel=true;levelHeld=false;cutTick=-1;viewCutTick=-1;rttCutTick=-1;shownTick=-1;controlKey=null
+  mustRefresh=true;rebuildLevel=true;levelHeld=false;frameClock.reset(true);shownTick=-1;controlKey=null
 }
 async function navigate(mutate,beforeCommit){
   if(levels)g=await levels.navigate(g,renderer,mutate,beforeCommit)
@@ -769,7 +759,9 @@ async function start(data) {
   program=module
   if(bindings.pe_cpu_run && !self.crossOriginIsolated)
     throw Error('This threaded player requires cross-origin isolation. Serve it with COOP same-origin and COEP require-corp, or use a standard build.')
+  frameClock?.free()
   wasm = typeof init==='function' ? await init({module}) : initSync({module})
+  frameClock=new bindings.FrameClock()
   startTicks(bindings,module,wasm.memory)
   g = walkTiles ? Game.with_navigation(text(world),code,walkTiles) : new Game(text(world),code)
   if(gameWasmModule && typeof bindings.instantiateGameWasm==='function'){
@@ -1129,8 +1121,7 @@ async function stepLevels(data,steps){
   }
   const {advanced,held,resetCarry}=await levels.step(g,renderer,steps,data.input,data.pulse,applyControls)
   levelHeld=held
-  // A real-time wait is measured separately and never accumulates tick debt.
-  carry=resetCarry?0:carry-advanced
+  return {advanced,resetCarry}
 }
 // Wasm evaluates time, input replay, track values, and crossed events. Keep
 // one status for paused redraws. Reading status must never repeat a cue.
@@ -1139,7 +1130,7 @@ function syncSequence(op,status){
   timeline=status.loaded?status:null
   const sample=timeline?.sample
   if(op==='load'||op==='clear'||op==='seek'){
-    carry=0;queuedThrough=0;queuedLook.length=0;lastCommittedLook=[0,0];controlKey=null;cutTick=-1;viewCutTick=-1;rttCutTick=-1;shownTick=-1;mustRefresh=true
+    frameClock.reset();queuedThrough=0;controlKey=null;shownTick=-1;mustRefresh=true
   }
   if(op!=='step'||!sample)return
   if(sample.shot!==prior?.sample.shot)mustRefresh=true
@@ -1167,7 +1158,7 @@ function completeLater(){
 // A pointer sample for a tick already computing would invalidate all
 // outstanding work. Accept it exactly once at the first unsent tick, as on
 // desktop. Carry held inputs into further catch-up steps, never the pulse.
-function scheduleLive(data,depth){
+function scheduleLive(data){
   const held=JSON.stringify(data.input)
   let first=0
   if(data.pulse||controlKey!==held){
@@ -1176,13 +1167,13 @@ function scheduleLive(data,depth){
     if(first)queuedThrough=first
     controlKey=data.pulse?null:held
   }
-  const count=Math.max(0,first-g.tick())
-  if(data.pulse&&count&&depth>count){
-    ticks.start(g,count)
+  const {release:after,count}=frameClock.release(first)
+  if(after){
+    ticks.start(g,after)
     const release=ticks.queue_live(g,held,queuedThrough)
     if(release){queuedThrough=release;controlKey=held}
   }
-  ticks.start(g,Math.max(depth,count))
+  ticks.start(g,count)
   return first
 }
 
@@ -1190,96 +1181,55 @@ async function render(data) {
   // The page asked for this picture before it heard that the save is open.
   if (!renderer || suspended || data.opening&&!saveOpening.replay) { send('skip'); return }
   const before = now()
-  if(data.menu||data.stereo||timeline)hold=null
-  const rate = hold?0:normal(data.speed,0,16)
-  const pulseLook=[Number(data.pulse?.lookDX)||0,Number(data.pulse?.lookDY)||0]
-  const tickBefore=g.tick()
-  // Levels and timelines own their stepping. Never predict a seek or a pause.
-  const predict=!!(ticks&&!levels&&rate&&!timeline&&!data.menu&&!data.stereo&&data.stopAtTick===undefined)
+  const plan=frameClock.begin(data,g.tick(),g.ended(),hold,levels,timeline,source.game.play,ticks,tickRuntime?.pe_cpu_async?.())
+  const {rate,steps,predict,pipeline}=plan
+  if(plan.cancelHold)hold=null
   if(!predict)ticks?.stop()
-  const pipeline=!!(predict&&ticks.publish_live&&source.game.play&&data.input!==undefined&&rate===1&&tickRuntime.pe_cpu_async())
-  let inputTick=0
   const advance=n=>predict?ticks.advance(g,n):g.advance_profiled(n)
+  let level
   if(timeline){
-    const seconds=normal(data.elapsed,0,.24)*rate
-    if(timeline.playing&&seconds>0){
-      g.sequence_step(seconds)
+    if(timeline.playing&&plan.seconds>0){
+      g.sequence_step(plan.seconds)
       syncSequence('step',JSON.parse(g.sequence_status()))
     }
-  }else if (rate && !g.ended()) {
-    carry += normal(data.elapsed,0,.24)*60*rate
-    const maxSteps = Math.max(30,Math.ceil(rate*15))
-    const steps = Math.min(maxSteps,Math.floor(carry),data.stopAtTick===undefined?maxSteps:Math.max(0,data.stopAtTick-g.tick()))
-    if(steps&&levels)await stepLevels(data,steps)
-    else if(steps&&pipeline){
-      ticks.publish_live(g,steps)
-      const paid=g.tick()-tickBefore
-      carry-=paid
-      if(paid&&!g.ended()){
-        inputTick=scheduleLive(data,Math.min(4,Math.max(1,Math.floor(carry+1.34))))
+  }else if(steps){
+    if(levels)level=await stepLevels(data,steps)
+    else if(pipeline)ticks.publish_live(g,steps)
+    else {
+      if(plan.pulse){
+        g.controls(JSON.stringify({...data.input,...data.pulse}))
+        controlKey=null
+        advance(1)
       }
-    }
-    else if (steps) {
-      let consumed=0
-      if (source.game.play && data.input !== undefined) {
-        const key=JSON.stringify(data.input)
-        if(data.pulse){
-          const before=JSON.stringify({...data.input,...data.pulse})
-          g.controls(before);controlKey=null
-          advance(1);consumed=1
+      const remaining=steps-plan.pulse
+      if(remaining&&!g.ended()){
+        if(plan.controls){
+          const key=JSON.stringify(data.input)
+          if(key!==controlKey){g.controls(key);controlKey=key}
         }
-        if(steps>consumed&&key!==controlKey&&!g.ended()){g.controls(key);controlKey=key}
+        if(plan.deferred)ticks.advance_live(g,remaining)
+        else advance(remaining)
       }
-      // Never defer a pulse or drop elapsed time. For steady playback
-      // publish the finished prefix and carry any unpaid ticks forward.
-      const defer=predict&&!data.pulse&&ticks.advance_live
-      if(steps>consumed&&!g.ended()){
-        if(defer)ticks.advance_live(g,steps-consumed)
-        else advance(steps-consumed)
-      }
-      carry-=defer&&!g.ended()?g.tick()-tickBefore:steps
     }
   }
-  if(predict&&!pipeline&&!g.ended()&&tickRuntime.pe_cpu_async())ticks.start(g,4)
-  const advanced=Math.max(0,g.tick()-tickBefore)
-  // A submitted mouse delta stays in the visual preview until the camera
-  // pose contains it. The last tick contributes only its uninterpolated part.
-  let uncommittedLook=[0,0]
-  if(data.menu||!rate||g.ended()||timeline){
-    lastCommittedLook=[0,0]
-    queuedLook.length=0
-  }else{
-    if(advanced)lastCommittedLook=[0,0]
-    if(inputTick&&(pulseLook[0]||pulseLook[1]))queuedLook.push([inputTick,pulseLook])
-    while(queuedLook.length&&queuedLook[0][0]<=g.tick()){
-      const [at,delta]=queuedLook.shift()
-      if(at===g.tick())lastCommittedLook=delta
-    }
-    if(!pipeline&&advanced===1)lastCommittedLook=pulseLook
-    if(!advanced)uncommittedLook=pulseLook
-    for(const [,delta] of queuedLook){
-      uncommittedLook[0]+=delta[0]
-      uncommittedLook[1]+=delta[1]
-    }
+  const depth=frameClock.commit(g.tick(),g.ended(),level)
+  let inputTick=0
+  if(depth){
+    if(pipeline)inputTick=scheduleLive(data)
+    else ticks.start(g,depth)
   }
   configureTarget(data)
   const drawn = now()
   const sample=timeline?.sample
-  // Poses interpolate between the previous tick and this one, also when play is catching up.
-  const alpha=sample?.alpha??(rate && !levelHeld && !g.ended() ? normal(carry,0,1) : 1)
-  const lens = sample?.camera ?? data.camera ?? (source.game.play ? JSON.parse(g.game_camera(alpha)) : null)
+  const {alpha,seconds}=frameClock.present(data,inputTick,levelHeld,sample)
+  const lens=sample?.camera??data.camera??(source.game.play?JSON.parse(g.game_camera(alpha)):null)
   const missed=missedCuts()
-  const fresh = lens?.cut && cutTick !== g.tick()
-  if(fresh)cutTick=g.tick()
-  const cut = fresh || !sample&&!data.camera&&missed?.camera
-  if (!sample && lens && source.game.play && !data.menu) {
-    lens.fov *= normal(data.fovScale ?? 1,.6,1.5)
-    if (data.reducedMotion) lens.roll=0
-  }
+  const stereo=headset(data)
+  const views=stereo?[]:seatViews(data,sample,alpha,missed)
+  const camera=frameClock.camera(data,lens,missed,mustRefresh,sample,stereo,views)
   const shading=data.shading||sample?.lighting?.shading?{...data.shading,...sample?.lighting?.shading}:undefined
-  const opts = {...lens, ...sample?.lighting, ...(shading&&{shading}), scale, alpha,
-     seconds:sample?.seconds??(data.menu?data.time:Math.max(0,g.tick()-1+alpha)/60),
-     cut:Boolean(data.cut || mustRefresh || cut), clearGi:data.rebuild || rebuildLevel, live:true}
+  const opts={...lens,...sample?.lighting,...(shading&&{shading}),scale,alpha,seconds,
+     ...camera,clearGi:data.rebuild||rebuildLevel,live:true}
   if(hold)opts.tilesOnly=true
   // Only renderer preferences. Never put cache state into the simulation.
   if(data.clip!==undefined)opts.clip=data.clip
@@ -1289,30 +1239,10 @@ async function render(data) {
   if(data.shadowAttribution||data.liveEdit?.shadowAttribution)opts.shadowAttribution=true
   if(data.freezeShadowAttribution||data.liveEdit?.freezeShadowAttribution)opts.freezeShadowAttribution=true
   // Headset eyes sit at the game camera, after the spring arm has placed it.
-  const stereo=headset(data)
-  const views=stereo?[]:seatViews(data,sample,alpha,missed)
   if(views.length)opts.views=views
   if(stereo){
     opts.stereo=stereo
     if(data.xrHands)opts.xrHands=data.xrHands
-  }
-  if(opts.cut)lastCommittedLook=[0,0]
-  if(!stereo&&!views.length&&!sample&&!data.camera&&!data.menu&&rate&&!g.ended()&&data.lookPreview){
-    const lp=data.lookPreview
-    const carryBack=opts.cut?0:Math.max(0,1-alpha)
-    const dx=uncommittedLook[0]+carryBack*lastCommittedLook[0]
-    const dy=uncommittedLook[1]+carryBack*lastCommittedLook[1]
-    if(dx!==0||dy!==0){
-      const limit=Math.PI*2
-      const yawRad=Number.isFinite(lp.yawRad)?lp.yawRad:1
-      const pitchRad=Number.isFinite(lp.pitchRad)?lp.pitchRad:1
-      opts.lookPreview={
-        yaw:Math.max(-limit,Math.min(limit,dx*yawRad)),
-        pitch:Math.max(-limit,Math.min(limit,dy*pitchRad)),
-        maxPitchDeg:Number.isFinite(lp.maxPitchDeg)?lp.maxPitchDeg:89,
-        viewmodel:lp.viewmodel!==false,
-      }
-    }
   }
   const renderTargets=renderTargetViews(alpha,missed)
   if(renderTargets)opts.renderTargets=renderTargets
@@ -1399,7 +1329,7 @@ function checkpoint(id) {
 }
 function changed() {
   armActive=false
-  carry=0;queuedThrough=0;queuedLook.length=0;lastCommittedLook=[0,0];mustRefresh=true;controlKey=null;cutTick=-1;viewCutTick=-1;rttCutTick=-1;shownTick=-1
+  frameClock.reset();queuedThrough=0;mustRefresh=true;controlKey=null;shownTick=-1
   state(true)
 }
 function resolveControls(proposal,init=false){
@@ -1579,7 +1509,6 @@ try{
   readWorker=new URL(import.meta.url).search===readerURL.search
 }catch{}
 let ticks,tickRuntime,tickWorker,pageWorker,discardWorker
-const queuedLook=[]
 let queuedThrough=0
 const drawWorkers=[]
 function startDrawWorkers(bindings,module,memory){
