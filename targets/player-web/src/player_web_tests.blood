@@ -2820,3 +2820,32 @@ test "web_scene_survey_keeps_pending_readbacks_separate_across_release_and_resiz
     assert sp.end_survey(0u32, []) is .Ok(_)
     assert sp.survey.bytes() == 0u64
 }
+
+test "web_scene_painter_rejects_missing_damaged_and_mismatched_foundations" {
+    let .Ok(g) = WebGameSession.open(FIRST_GAME_WORLD_JSON, []) else { assert false; return }
+    let empty_sources = pe_codec.SortedMap.new<Result<Vec<u8>, str>>()
+    let .Ok(cooked) = try art.cook_scene(g.project, empty_sources) else { assert false; return }
+    let .Some(sc) = cooked.files.get_view("scenery.json") else { assert false; return }
+    let .Some(f) = cooked.files.get_view("scenery/foundation.mesh") else { assert false; return }
+    let manifest = std.text.from_utf8_lossy(sc.view_of())
+    let bytes = f.view_of()
+    let short = bytes[0u64..bytes.len() - 1u64]
+    let .Err(missing) = build_web_scene_pack(g.world_text, g.project, manifest, [], [], [], .Rgba8) else { assert false; return }
+    assert missing.contains("missing foundation.mesh")
+    let .Err(no_manifest) = build_web_scene_pack(g.world_text, g.project, "", bytes, [], [], .Rgba8) else { assert false; return }
+    assert no_manifest.contains("missing scenery.json")
+    let .Err(bad) = build_web_scene_pack(g.world_text, g.project, "?", bytes, [], [], .Rgba8) else { assert false; return }
+    assert bad.contains("scenery.json")
+    let .Err(truncated) = build_web_scene_pack(g.world_text, g.project, manifest, short, [], [], .Rgba8) else { assert false; return }
+    assert truncated.contains("foundation.mesh")
+    let wrong = bytes.to_vec()
+    wrong[0u64] ^= 1u8
+    assert build_web_scene_pack(g.world_text, g.project, manifest, wrong.view_of(), [], [], .Rgba8) is .Err(_)
+    assert build_web_scene_pack(g.world_text, g.project, "", [], [], [], .Rgba8) is .Ok(_)
+    let .Ok((sp, _)) = WebScenePainter.open(
+        g, manifest, bytes, [], [], 160u32, 90u32, 160u32, 90u32, true, 0u32, 134_217_728u64, false, "{}",
+    ) else { assert false; return }
+    assert sp.replace_scene(g, -1i64, manifest, short, [], []) is .Err(_)
+    let ui = WebUiSession.new(160u32, 90u32)
+    assert sp.draw_frame(g, mut ui, 1.0f32, "{}") is .Ok(_)
+}

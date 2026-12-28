@@ -546,49 +546,63 @@ pub fn build_web_scene_pack(
     format: art.BlockFormat,
 ) -> Result<pe_stage.ScenePack, str> {
     let reading = read_web_project(world_text)
-    let library = move reading.library
-    let issues = move reading.issues
+    let pack = web_scene_geometry(
+        project.clone_project(), reading.library, scenery_json, foundation_bytes, coarse_bytes, sky_bytes, format,
+    )?
+    pack.library = move reading.library
+    pack.issues = move reading.issues
+    .Ok(move pack)
+}
 
-    // Path A: Pre-cooked `scenery.json` + `foundation.mesh` supplied by web export / live host
+/// A running game owns its material library and diagnostics. Transfer the scoped
+/// project directly into its scene, leaving the library in the game across levels.
+priv fn web_scene_geometry(
+    move project: world.Project,
+    library: world.MaterialLibrary,
+    scenery_json: str,
+    foundation_bytes: [u8],
+    coarse_bytes: [u8],
+    sky_bytes: [u8],
+    format: art.BlockFormat,
+) -> Result<pe_stage.ScenePack, str> {
     let trimmed_scenery = scenery_json.trim()
-    if !trimmed_scenery.is_empty() && !foundation_bytes.is_empty() {
+    if !trimmed_scenery.is_empty() || !foundation_bytes.is_empty() {
+        // An export needs its entire foundation, including split parts. Recooking
+        // without sources here can silently replace a broken model with a triangle.
+        if trimmed_scenery.is_empty() { return .Err("missing scenery.json for foundation.mesh") }
+        if foundation_bytes.is_empty() { return .Err("missing foundation.mesh for scenery.json") }
         let sc_bytes: [u8] = trimmed_scenery
-        let cat_res = try { Result<art.Catalogue, str>.Ok(art.Catalogue.read(sc_bytes)?) } catch {
-            e => Result<art.Catalogue, str>.Err("failed to read scenery.json: ${e}")
+        let catalogue = art.Catalogue.read(sc_bytes) catch {
+            e => return .Err("failed to read scenery.json: ${e}")
         }
-        if cat_res is .Ok(catalogue) && !catalogue.scene.pages.is_empty() {
-            let base_res = try {
-                let raw_copy = Vec.with_capacity<u8>(foundation_bytes.len())
-                raw_copy.push_bytes(foundation_bytes)
-                Result<art.Geometry, str>.Ok(art.Geometry.decode_for_owned(catalogue.scene.pages[0u64], move raw_copy, false)?)
-            } catch {
-                e => Result<art.Geometry, str>.Err("failed to decode foundation.mesh: ${e}")
-            }
-            if base_res is .Ok(base) {
-                let textures = build_textures_from_layers(catalogue.scene.materials.view_of(), coarse_bytes, .None, format)
-                let sky_vec = Vec.with_capacity<u8>(sky_bytes.len())
-                if !sky_bytes.is_empty() { sky_vec.push_bytes(sky_bytes) }
-                let sky = art.SkyPackage { base: move sky_vec, finer: [] }
-                let cell_patch = art.scene_cell_patch(project)
-                return .Ok(pe_stage.ScenePack {
-                    project: project.clone_project()
-                    issues: move issues
-                    library: move library
-                    catalogue: move catalogue
-                    base: move base
-                    textures: move textures
-                    sky: move sky
-                    prefix: ""
-                    native: false
-                    baked_light: .None
-                    scenery_pages: []
-                    cell_patch: move cell_patch
-                })
-            }
+        catalogue.scene.check_pages(false) catch {
+            e => return .Err("invalid scenery.json page list: ${e}")
         }
+        let base = art.Geometry.decode_for_owned(catalogue.scene.pages[0u64], foundation_bytes.to_vec(), false) catch {
+            e => return .Err("failed to decode foundation.mesh and its parts: ${e}")
+        }
+        catalogue.check_foundation(base, false) catch {
+            e => return .Err("scenery.json does not match foundation.mesh: ${e}")
+        }
+        let textures = build_textures_from_layers(catalogue.scene.materials.view_of(), coarse_bytes, .None, format)
+        let cell_patch = art.scene_cell_patch(project)
+        return .Ok(pe_stage.ScenePack {
+            project: move project
+            issues: []
+            library: world.MaterialLibrary {}
+            catalogue: move catalogue
+            base: move base
+            textures: move textures
+            sky: art.SkyPackage { base: sky_bytes.to_vec(), finer: [] }
+            prefix: ""
+            native: false
+            baked_light: .None
+            scenery_pages: []
+            cell_patch: move cell_patch
+        })
     }
 
-    // Path B: In-memory cook via `art.cook_scene` (zero cuboid fallbacks — real cooked scene!)
+    // A bare live project has no cooked pair.
     let empty_sources = pe_codec.SortedMap.new<Result<Vec<u8>, str>>()
     let cooked = art.cook_player_scene(project, empty_sources, WebPluginSet.static_water(project), art.scene_cell_patch(project), .None, library) catch {
         why => return .Err("in-memory scene cook failed: ${why}")
@@ -642,9 +656,9 @@ pub fn build_web_scene_pack(
     let textures = build_textures_from_layers(catalogue.scene.materials.view_of(), coarse_bytes, .Some(move files), format)
     let cell_patch = art.scene_cell_patch(project)
     .Ok(pe_stage.ScenePack {
-        project: project.clone_project()
-        issues: move issues
-        library: move library
+        project: move project
+        issues: []
+        library: world.MaterialLibrary {}
         catalogue: move catalogue
         base: move base
         textures: move textures
@@ -1065,10 +1079,10 @@ priv fn prepare_web_scene_pack_meta(
     str,
 ), str> {
     let scoped_proj = scoped_project_for_active_level(game)
-    let pack = build_web_scene_pack(
-        game.world_text, scoped_proj, scenery_json, foundation_bytes, coarse_bytes, sky_bytes, format,
+    let pack = web_scene_geometry(
+        move scoped_proj, game.material_library, scenery_json, foundation_bytes, coarse_bytes, sky_bytes, format,
     )?
-    let (active_cloth, active_grooms) = count_presentation_sims(scoped_proj, pack.catalogue)
+    let (active_cloth, active_grooms) = count_presentation_sims(pack.project, pack.catalogue)
     let (labels, material_layers, pages_meta, groups_meta, models_meta, proxies_count, proxies_digest, conventional_json) =
         capture_catalogue_meta(pack.catalogue)
     .Ok((
@@ -1091,13 +1105,13 @@ priv fn prepare_web_scene_pack_meta(
 priv fn open_running_scene_boxed(
     mut keeper: pe_render.Keeper,
     move pack_box: std.Box<pe_stage.ScenePack>,
-    play: world.Arcade,
+    game: WebGameSession,
     move opts: pe_stage.SceneOptions,
 ) -> Result<std.Box<pe_stage.RunningScene>, str> {
     let shore = WebPluginSet.static_water(pack_box.view_of()[0u64].project)
     let packs = pack_box.view_of_mut()
     packs[0u64].terrain_in_water(opts.tier.is_compact(), move shore)
-    pe_stage.RunningScene.open_boxed(mut keeper, pack_box.take(), play, move opts)
+    pe_stage.RunningScene.open_with_library(mut keeper, pack_box.take(), game.run.state.play, move opts, game.material_library)
 }
 
 priv struct ParsedOpenOpts {
@@ -1382,7 +1396,7 @@ pub fn WebScenePainter.open_boxed(
     let (keeper_box, resolved_budgets) = open_keeper_boxed(opts.rw, opts.rh, opts.tier, game.project, options_json)
     let running = {
         let kl = keeper_box.view_of_mut()
-        open_running_scene_boxed(mut kl[0u64], move pack_box, game.run.state.play, pe_stage.SceneOptions {
+        open_running_scene_boxed(mut kl[0u64], move pack_box, game, pe_stage.SceneOptions {
             half_floats: opts.half_floats
             max_texture_side: max_side
             drawn: [opts.iw, opts.ih]
@@ -2272,6 +2286,12 @@ pub fn WebScenePainter.replace_scene(
     if expected_tick >= 0i64 && game.run.state.tick.to_i64() != expected_tick {
         return .Err("Scene replacement tick mismatch")
     }
+    // Validate a replacement before releasing anything in the current scene.
+    let (
+        pack_box, active_cloth, active_grooms,
+        labels, material_layers, pages_meta, groups_meta, models_meta,
+        proxies_count, proxies_digest, conventional_json,
+    ) = prepare_web_scene_pack_meta(game, manifest_json, base_bytes, coarse_bytes, sky_bytes, sp.block_format)?
     sp.begin_stream()
     sp.live.release_gpu(mut sp.keeper)
     {
@@ -2283,13 +2303,8 @@ pub fn WebScenePainter.replace_scene(
     if std.mem.take(mut sp.cluster_snap_batch) is .Some(csb) {
         csb.release(mut sp.keeper)
     }
-    let (
-        pack_box, active_cloth, active_grooms,
-        labels, material_layers, pages_meta, groups_meta, models_meta,
-        proxies_count, proxies_digest, conventional_json,
-    ) = prepare_web_scene_pack_meta(game, manifest_json, base_bytes, coarse_bytes, sky_bytes, sp.block_format)?
 
-    let next_running = open_running_scene_boxed(mut sp.keeper, move pack_box, game.run.state.play, pe_stage.SceneOptions {
+    let next_running = open_running_scene_boxed(mut sp.keeper, move pack_box, game, pe_stage.SceneOptions {
         half_floats: sp.half_floats
         drawn: sp.drawn
         shown: sp.shown
