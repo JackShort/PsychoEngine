@@ -73,6 +73,9 @@ pub struct ListFrame {
     pub still_casters: bool = true
     /// Bitmask of sun cascades redrawing static depth (`Env.still_maps`, ER-113).
     pub still_maps: u8 = 0u8
+    /// Subset that gathers all geometry. A missing retained map can also
+    /// request stationary pieces in its dynamic list.
+    full_maps: u32 = 0u32
     /// When true, bypasses retained/compact fast paths so audits verify bit-exact parity (`ad4d2e515`).
     pub audit: bool = false
     /// Split bounce-proxy budget; `0` selects compact whole-piece proxies even across parallel groups (`ad4d2e515`).
@@ -88,6 +91,7 @@ fn ListFrame.cache_frame(mut f: ListFrame) {
     f.boxes = if f.sight.views.len() == 1u64 { .Some(BoxTest.new(f.sight.views[0u64])) } else { .None }
     f.facing = if !f.sight.views.is_empty() { .Some(BillboardFacing.from_view(f.sight.views[0u64])) } else { .None }
     f.still_maps = 0u8
+    f.full_maps = 0u32
     f.sun_rows.clear()
     if f.sun is .Some(maps) {
         f.sun_rows.reserve(SUN_CASCADES)
@@ -95,6 +99,7 @@ fn ListFrame.cache_frame(mut f: ListFrame) {
             f.sun_rows.push(maps[k])
             if maps[k].active && (maps[k].gather == .All || maps[k].misses(0u32)) {
                 f.still_maps |= 1u8 << k.to_u8()
+                if maps[k].gather == .All { f.full_maps |= 1u32 << k.to_u32() }
             }
         }
     }
@@ -605,7 +610,11 @@ priv fn CompactProp.submit(mut p: CompactProp, mut l: ActorLists, group: u32, mu
             l.objects.push(row)
             l.stats.culled += 1u32
         }
-        l.cast_piece(f, who, now, mut a.parts[0u64], model, 0u64, p.made, sent, object, away, false, false, false, .None)
+        if !f.attribute_sun && !a.parts[0u64].high && (hits.sun & f.full_maps) == hits.sun {
+            l.cast_settled(f, p, who.tag, hits.sun, object, away)
+        } else {
+            l.cast_piece(f, who, now, mut a.parts[0u64], model, 0u64, p.made, sent, object, away, false, false, false, .None)
+        }
         return
     }
     l.piece(f, who, now, mut a.parts[0u64], model, 0u64, p.made, sent)
@@ -2058,6 +2067,46 @@ fn note_range(mut ranges: Vec<MasterRange>, r: MasterRange) {
     ranges.push(r)
 }
 
+/// Record one retained placement in the same order for general pieces and
+/// the one-piece fast path. Placement and geometry have separate hashes.
+@inline(always)
+priv fn ActorLists.still_cast(mut l: ActorLists, k: u64, map: OrthoFrustum, mixed: u64, place: u64, part: u32, center: pe_math.Vec3, half: pe_math.Vec3) {
+    l.sums.static_hashes[k] = l.sums.static_hashes[k].wrapping_add(mixed)
+    l.sums.static_places[k] = l.sums.static_places[k].wrapping_add(place)
+    l.sums.static_counts[k] += 1u32
+    if k >= 2u64 && k - 2u64 < CASCADE_DISTANT && map.calm {
+        l.stills[k - 2u64].push(SunStill {
+            place: place ^ part.to_u64().wrapping_mul(0x9e37_79b9_7f4a_7c15u64)
+            detail: (mixed & 0xffff_ffffu64).to_u32()
+            rect: map.rect(center, half.add(pe_math.Vec3.splat(SUN_PAD)))
+        })
+    }
+}
+
+/// CompactProp.of has excluded wind, displacement, rigging, custom masks
+/// and separate sections. A base mesh in a full-depth pass can share its
+/// submission and both shadow stamps across all the selected cascades.
+priv fn ActorLists.cast_settled(mut l: ActorLists, f: ListFrame, prop: CompactProp, tag: u32, mask: u32, object: u32, away: f32) {
+    let center = prop.bounds.center()
+    let half = prop.bounds.half()
+    let item = ListedPiece {
+        start: prop.made.start, count: prop.made.count, distance: away, object
+        masked: prop.made.shadow_masked, master: prop.made.shadow_master
+        reach: center.extend(prop.radius), half
+    }
+    let own = (tag.to_u64() << 32u64).wrapping_mul(0x9e37_79b9_7f4a_7c15u64)
+    let mixed = spread_word(std.num.max(prop.made.stamp ^ own, 1u64))
+    let place = spread_word(prop.made.place ^ own)
+    let remaining = mask
+    while remaining != 0u32 {
+        let k = std.u32.trailing_zeros(remaining).to_u64()
+        remaining &= remaining - 1u32
+        l.sun_static[k].push(item)
+        l.still_cast(k, f.sun_rows[k], mixed, place, 0u32, center, half)
+    }
+    l.masks.push([mask, 0u32])
+}
+
 /// Of a piece whose shadow some map sees.
 priv fn ActorLists.cast_piece(mut l: ActorLists, f: ListFrame, who: PieceOwner, now: PartNow, mut part: ActorPart, model: DrawModel, i: u64, made: MadePiece, sent: PieceSent, object: u32, away: f32, wind_moving: bool, bent: bool, bends: bool, job: Option<u32>) {
     let reach = sent.reach
@@ -2179,16 +2228,7 @@ priv fn ActorLists.cast_piece(mut l: ActorLists, f: ListFrame, who: PieceOwner, 
                 }
                 if !cut { l.sun_static[k].push(cascade_item) }
                 if place == 0u64 { place = spread_word(f.bent_stamp(made.place, reach, bent, false, made.bulges) ^ own) }
-                l.sums.static_hashes[k] = l.sums.static_hashes[k].wrapping_add(mixed)
-                l.sums.static_places[k] = l.sums.static_places[k].wrapping_add(place)
-                l.sums.static_counts[k] += 1u32
-                if k >= 2u64 && k - 2u64 < CASCADE_DISTANT && maps[k].calm {
-                    l.stills[k - 2u64].push(SunStill {
-                        place: place ^ who.part.to_u64().wrapping_mul(0x9e37_79b9_7f4a_7c15u64)
-                        detail: (mixed & 0xffff_ffffu64).to_u32()
-                        rect: maps[k].rect(center, half.add(pe_math.Vec3.splat(SUN_PAD)))
-                    })
-                }
+                l.still_cast(k, maps[k], mixed, place, who.part, center, half)
                 masks[0u64] |= 1u32 << k.to_u32()
             }
             if masks[0u64] != 0u32 || masks[1u64] != 0u32 { l.masks.push(masks) }
