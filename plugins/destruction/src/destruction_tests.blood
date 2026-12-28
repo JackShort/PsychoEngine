@@ -1255,3 +1255,38 @@ test "verify_pbt_quickhull_and_breakable_support_invariants" {
         n_verts >= 4u64 && n_tris >= 4u64 && idx_ok
     }
 }
+
+priv fn debris_commands(d: pe_gpu_abi.GpuDevice, op: u32) -> u32 {
+    let count = 0u32
+    let at = 0u64
+    while at < d.stream.cmds.len() {
+        let header = d.stream.cmds[at]
+        if (header & 0xffffu32) == op { count += 1u32 }
+        let words = header >> 16u32
+        if words == 0u32 { break }
+        at += words.to_u64()
+    }
+    count
+}
+
+test "destruction precompiles shared programs without packet storage" {
+    let dev = pe_gpu_abi.GpuDevice.new(1280u32, 720u32, 1u64)
+    let fx = DestructionPresentation {}
+    dev.begin_frame()
+    let frame = pe_render.plugin_frame_layout(mut dev)?
+    assert fx.precompile(mut dev, frame) is .Ok(_)
+    assert fx.precompile(mut dev, frame) is .Ok(_)
+    assert !fx.active && fx.report() is .None
+    assert debris_commands(dev, pe_gpu_abi.OP_CREATE_COMPUTE_PIPELINE) == 1u32
+    assert debris_commands(dev, pe_gpu_abi.OP_WIDE_RENDER_PIPELINE) == 2u32
+    assert debris_commands(dev, pe_gpu_abi.OP_CREATE_BUFFER) == 0u32
+    let setup = dev.finish_frame()
+    assert setup.compute_dispatches == 0u32 && setup.draw_calls == 0u32
+    dev.begin_frame()
+    assert fx.start(mut dev, frame, 134217728u64) is .Ok(_)
+    assert fx.precompile(mut dev, frame) is .Ok(_)
+    assert debris_commands(dev, pe_gpu_abi.OP_CREATE_BUFFER) > 0u32
+    assert debris_commands(dev, pe_gpu_abi.OP_CREATE_SHADER_MODULE) == 0u32
+    assert debris_commands(dev, pe_gpu_abi.OP_CREATE_COMPUTE_PIPELINE) == 0u32
+    assert debris_commands(dev, pe_gpu_abi.OP_WIDE_RENDER_PIPELINE) == 0u32
+}

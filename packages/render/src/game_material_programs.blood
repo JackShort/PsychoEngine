@@ -276,6 +276,58 @@ pub fn plan_materials(l: world.MaterialLibrary, ground: str, held: [str], shade:
     out
 }
 
+/// A driven animation can fade between poses even if every appearance
+/// started out opaque. Match the passes chosen by MaterialPrograms.want_blend.
+@derive(Copy)
+priv struct FadeUse {
+    driven: bool = false
+    animated: bool = false
+    shadow_only: bool = false
+    held: bool = false
+    opacity: f32 = 1.0f32
+}
+
+priv fn plan_fading_slot(mut plans: Vec<MaterialPlan>, l: world.MaterialLibrary, id: str, used: FadeUse) {
+    let .Some(r) = l.resolve(id) else { return }
+    let n = l.master_number(r.master)
+    if n == 0u32 { return }
+    let i = n.to_u64() - 1u64
+    if used.shadow_only {
+        // A translucent shadow uses the haze pass even before its first
+        // visible impact. An opaque instance of the same master does not.
+        if r.blend == .Translucent && (plans[i].shader.has_surface || plans[i].shader.has_mask) {
+            plans[i].need |= NEED_HAZE
+        }
+        return
+    }
+    if r.blend == .Translucent || (plans[i].need & NEED_LAYER) != 0u32 { return }
+    plans[i].need |= if used.held { NEED_HELD } else if r.unlit { NEED_BLEND_UNLIT } else { NEED_BLEND }
+    if plans[i].shader.has_vertex { plans[i].need |= NEED_SHADOW_HOLES }
+}
+
+priv fn plan_fading_visual(mut plans: Vec<MaterialPlan>, l: world.MaterialLibrary, v: world.VisualSpec, parent: FadeUse) {
+    let used = FadeUse {
+        shadow_only: parent.shadow_only || v.shadow_only
+        driven: parent.driven, animated: parent.animated || (parent.driven && !(v.clip is .None))
+        held: parent.held || v.viewmodel, opacity: parent.opacity * v.opacity
+    }
+    if used.shadow_only || used.animated || used.opacity < 0.9999f32 {
+        if v.material is .Some(id) { plan_fading_slot(mut plans, l, id, used) }
+        for i in 0u64..v.materials.len() {
+            if v.materials.val_at_view(i) is .Some(id) { plan_fading_slot(mut plans, l, id, used) }
+        }
+    }
+    for child in v.parts { plan_fading_visual(mut plans, l, child, used) }
+}
+
+fn plan_actor_fades(mut plans: Vec<MaterialPlan>, l: world.MaterialLibrary, entities: [world.Entity]) {
+    for i in 0u64..entities.len() {
+        if entities[i].visual is .Some(v) {
+            plan_fading_visual(mut plans, l, v, FadeUse { driven: !(entities[i].driver is .None) })
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Pipelines
 // ---------------------------------------------------------------------------

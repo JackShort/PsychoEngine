@@ -194,3 +194,75 @@ test "the program of a range is the one that the lists sorted it by" {
         assert r == MaterialRange { master: 3u32, program: p, masked: true, deferred: false }
     }
 }
+
+test "driven actor fades use the opening batch and leave static masters alone" {
+    let none = pe_codec.SortedMap.new<str>()
+    let masters = pe_codec.SortedMap.new<str>()
+    let instances = pe_codec.SortedMap.new<str>()
+    let _ = masters.insert("metal", "{\"surface\":\"return oe_surface(p);\"}")
+    let _ = masters.insert("stone", "{\"surface\":\"var o = oe_surface(p); o.roughness = 0.3; return o;\"}")
+    let _ = instances.insert("glow", "{\"parent\":\"metal\",\"unlit\":true}")
+    let library = materials_of(none, masters, instances)
+    let body = world.VisualSpec.default()
+    body.clip = .Some("idle")
+    let _ = body.materials.insert("0", "metal")
+    let child = world.VisualSpec.default()
+    child.material = .Some("glow")
+    body.parts.push(move child)
+    let actor = world.Entity.new("actor", "Actor")
+    actor.visual = .Some(body.clone_visual())
+    let unmoved = planned(library)?
+    plan_actor_fades(mut unmoved, library, [actor.clone_entity()])
+    assert unmoved[0u64].need == (NEED_MODEL | NEED_NOTES)
+    actor.driver = .Some(world.Driver {})
+    let prop = world.Entity.new("prop", "Prop")
+    prop.driver = .Some(world.Driver {})
+    let look = world.VisualSpec.default()
+    look.material = .Some("stone")
+    prop.visual = .Some(look.clone_visual())
+    let plans = planned(library)?
+    plan_actor_fades(mut plans, library, [actor.clone_entity(), prop.clone_entity()])
+    assert plans[0u64].need == (NEED_MODEL | NEED_NOTES | NEED_BLEND | NEED_BLEND_UNLIT)
+    assert plans[1u64].need == (NEED_MODEL | NEED_NOTES)
+    let k = Keeper.new(64u32, 64u32, 1u64 << 30u64)
+    let p = MaterialPrograms.new(mut k, MaterialEnv {}, move plans)?
+    let needs = Vec.filled<u32>(2u64, 0u32)
+    p.want_blend(mut needs, 1u32, true, MaterialWish {})
+    p.want_blend(mut needs, 1u32, false, MaterialWish {})
+    let changed = p.ensure(mut k, needs.view_of())?
+    assert !changed
+    body.shadow_only = true
+    actor.visual = .Some(move body)
+    look.opacity = 0.7f32
+    prop.visual = .Some(move look)
+    let other = planned(library)?
+    plan_actor_fades(mut other, library, [move actor, move prop])
+    assert other[0u64].need == (NEED_MODEL | NEED_NOTES)
+    assert other[1u64].need == (NEED_MODEL | NEED_NOTES | NEED_BLEND)
+}
+
+test "translucent shadow casters reuse the prepared haze program" {
+    let l = small_materials()
+    let actor = world.Entity.new("haze", "Haze")
+    let parent = world.VisualSpec.default()
+    parent.shadow_only = true
+    let look = world.VisualSpec.default()
+    let _ = look.materials.insert("0", "glow")
+    parent.parts.push(move look)
+    actor.visual = .Some(parent.clone_visual())
+    let plans = plan_materials(l, "", [], [])?
+    assert (plans[3u64].need & NEED_HAZE) == 0u32
+    plan_actor_fades(mut plans, l, [actor.clone_entity()])
+    assert (plans[3u64].need & NEED_HAZE) != 0u32
+    let _ = parent.parts[0u64].materials.insert("0", "glow-solid")
+    actor.visual = .Some(move parent)
+    let masked = plan_materials(l, "", [], [])?
+    plan_actor_fades(mut masked, l, [move actor])
+    assert (masked[3u64].need & NEED_HAZE) == 0u32
+    let k = Keeper.new(64u32, 64u32, 1u64 << 30u64)
+    let programs = MaterialPrograms.new(mut k, MaterialEnv {}, move plans)?
+    assert programs.program(4u32, .Haze) is .Some(_)
+    let needs = Vec.filled<u32>(5u64, 0u32)
+    programs.want(mut needs, 4u32, NEED_HAZE)
+    assert !programs.ensure(mut k, needs.view_of())?
+}

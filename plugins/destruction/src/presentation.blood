@@ -13,12 +13,39 @@ pub fn DebrisFrame.sample(game: DestructionState) -> DebrisFrame {
     move frame
 }
 
-/// Device state persists between frames. No pipeline or buffer is made for a
-/// scene until simulation has actually emitted at least one debris packet.
+/// Keep the opening programs until the first debris packet. No packet
+/// buffers, per-view groups or draws are needed while the scene is intact.
 pub struct DestructionPresentation {
+    programs: Option<DebrisPrograms> = .None
     instances: Vec<DestructionRenderInst> = []
     fault: Option<str> = .None
     pub active: bool = false
+}
+
+/// Join the scene's opening pipeline batch. A direct renderer or preview
+/// without an opening phase can still initialize on its first packet.
+pub fn DestructionPresentation.precompile(
+    mut p: DestructionPresentation, mut d: pe_gpu_abi.GpuDevice, frame: pe_gpu_abi.BindGroupLayout,
+) -> Result<(), str> {
+    if !p.instances.is_empty() || p.programs is .Some(_) { return .Ok(()) }
+    let programs = DebrisPrograms.link(mut d, frame) catch {
+        why => return .Err("compile debris: ${why}")
+    }
+    p.programs = .Some(move programs)
+    .Ok(())
+}
+
+fn DestructionPresentation.start(
+    mut p: DestructionPresentation, mut d: pe_gpu_abi.GpuDevice, frame: pe_gpu_abi.BindGroupLayout, binding: u64,
+) -> Result<(), str> {
+    p.precompile(mut d, frame)?
+    let .Some(programs) = std.mem.replace(mut p.programs, .None) else { return .Err("missing debris programs") }
+    let limit = debris_packet_limit(binding, binding, 65535u32)
+    let inst = programs.allocate(mut d, limit) catch {
+        why => return .Err("create debris: ${why}")
+    }
+    p.instances.push(move inst)
+    .Ok(())
 }
 
 pub fn DestructionPresentation.prepare(
@@ -29,14 +56,7 @@ pub fn DestructionPresentation.prepare(
     p.fault = .None
     if packets.is_empty() { return .Ok(()) }
     let fresh = p.instances.is_empty()
-    if fresh {
-        // Largest binding already includes the adapter's buffer-size limit.
-        let limit = debris_packet_limit(binding, binding, 65535u32)
-        let inst = DestructionRenderInst.new_with_frame_layout(mut k.dev, painter.plugin_frame_layout(), limit) catch {
-            why => return .Err("create debris: ${why}")
-        }
-        p.instances.push(move inst)
-    }
+    if fresh { p.start(mut k.dev, painter.plugin_frame_layout(), binding)? }
     let frame = painter.frame_view(picture, fresh)
     frame.tick = tick
     frame.alpha = alpha

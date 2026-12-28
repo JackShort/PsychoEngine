@@ -63,3 +63,37 @@ pub fn Painter.admit_surface_program(mut t: Painter, mut k: Keeper, pending: Pre
         t.scene[0u64].clear[i - 5u64] = .Some(ClearProgram { absent: pending.absent, pipeline: pending.pipeline })
     }
 }
+
+/// The opacity of an animated actor also fades its attached pieces. Inspect the
+/// resolved paints, including material overrides, before the lists take them.
+/// Custom masters prepare their own blend programs with the material batch.
+pub fn SceneCast.fading_surface_kinds(c: SceneCast, entities: [world.Entity]) -> SurfaceKindSet {
+    let wanted = SurfaceKindSet.empty()
+    for i in 0u64..c.shown.len() {
+        let shown: view ShownActor = c.shown[i]
+        if entities[shown.entity.to_u64()].driver is .None { continue }
+        let animated = false
+        for p in shown.parts {
+            if p.clip is .Some(_) { animated = true; break }
+        }
+        if !animated { continue }
+        for part in c.actors[i].parts {
+            if part.shadow_only || !part.shown { continue }
+            for paint in part.paints {
+                if paint.custom[0u64] != 0u32 || paint.cutoff > 1.0f32 { continue }
+                wanted.add(SURFACE_KIND_ALL[5u64 + clear_program(paint.program)], true)
+            }
+        }
+        if wanted.has(.Sheer) && wanted.has(.Blend) { break }
+    }
+    wanted
+}
+
+/// Use the same specialization and cache as drawing and background compilation.
+pub fn Painter.admit_opening_surfaces(mut t: Painter, mut k: Keeper, wanted: SurfaceKindSet) fails { pe_gpu_abi.AbiError } {
+    for i in 0u64..7u64 {
+        if !wanted.has(SURFACE_KIND_ALL[i]) { continue }
+        let .Some(pending) = t.prepare_surface_program(mut k, i.to_u32())? else { continue }
+        t.admit_surface_program(mut k, pending)
+    }
+}

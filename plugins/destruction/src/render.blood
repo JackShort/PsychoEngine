@@ -219,12 +219,21 @@ pub fn fragment_source(code: str, lit: bool) -> str fails { pe_render.ShaderErro
     pe_render.linked_text("${WGSL_SHAPES}\n${code}", pe_render.TextOptions { lighting: lit })?
 }
 
+/// The fixed fragment programs depend on the renderer's layout, never on
+/// the number of fragments, the extent or the active depth attachment.
+struct DebrisPrograms {
+    pose_pipe: pe_gpu_abi.ComputePipeline
+    shade_pipe: pe_gpu_abi.RenderPipeline
+    draw_pipe: pe_gpu_abi.RenderPipeline
+    pose_bgl: pe_gpu_abi.BindGroupLayout
+    shade_bgl: pe_gpu_abi.BindGroupLayout
+    draw_bgl: pe_gpu_abi.BindGroupLayout
+}
+
 priv fn fragment_pipelines(
-    mut d: pe_gpu_abi.GpuDevice, frame: pe_gpu_abi.BindGroupLayout, max_packets: u64,
+    mut d: pe_gpu_abi.GpuDevice, frame: pe_gpu_abi.BindGroupLayout,
     poses: str, shadows: str, shards: str,
-) -> DestructionRenderInst fails { pe_gpu_abi.AbiError } {
-    let cap = std.num.min(DEFAULT_DEBRIS_PACKETS, max_packets)
-    let uniform = debris_buffer(mut d, "uniform", 32u64, gpu.BUF_UNIFORM | gpu.BUF_COPY_DST)?
+) -> DebrisPrograms fails { pe_gpu_abi.AbiError } {
     let cs = pe_gpu_abi.STAGE_COMPUTE
     let vs = pe_gpu_abi.STAGE_VERTEX
     let rows = pe_gpu_abi.BIND_READ_STORAGE
@@ -245,6 +254,15 @@ priv fn fragment_pipelines(
     let pose_pipe = d.create_compute_pipeline(pose_layout.id, pose_shader, "cs_main", false)?
     let shade_pipe = fragment_render_pipeline(mut d, "pe-destruction.fragmentShade", frame, shade_bgl, shadows, true)?
     let draw_pipe = fragment_render_pipeline(mut d, "pe-destruction.fragmentDraw", frame, draw_bgl, shards, false)?
+    DebrisPrograms { pose_pipe, shade_pipe, draw_pipe, pose_bgl, shade_bgl, draw_bgl }
+}
+
+fn DebrisPrograms.allocate(
+    move programs: DebrisPrograms, mut d: pe_gpu_abi.GpuDevice, max_packets: u64,
+) -> DestructionRenderInst fails { pe_gpu_abi.AbiError } {
+    let DebrisPrograms { pose_pipe, shade_pipe, draw_pipe, pose_bgl, shade_bgl, draw_bgl } = move programs
+    let cap = std.num.min(DEFAULT_DEBRIS_PACKETS, max_packets)
+    let uniform = debris_buffer(mut d, "uniform", 32u64, gpu.BUF_UNIFORM | gpu.BUF_COPY_DST)?
     let storage = debris_rows(mut d, cap, uniform, pose_bgl, draw_bgl)?
     let indices = debris_buffer(mut d, "indices", 72u64, gpu.BUF_INDEX | gpu.BUF_COPY_DST)?
     let index_bytes = Vec.filled<u8>(72u64, 0u8)
@@ -269,6 +287,15 @@ priv fn fragment_pipelines(
 pub fn DestructionRenderInst.new_with_frame_layout(
     mut d: pe_gpu_abi.GpuDevice, frame: pe_gpu_abi.BindGroupLayout, max_packets: u64,
 ) -> DestructionRenderInst fails { pe_plugin.PluginError } {
+    let programs = DebrisPrograms.link(mut d, frame)?
+    programs.allocate(mut d, max_packets) catch {
+        why => fail pe_plugin.PluginError.GpuFailed { inner: why }
+    }
+}
+
+fn DebrisPrograms.link(
+    mut d: pe_gpu_abi.GpuDevice, frame: pe_gpu_abi.BindGroupLayout,
+) -> DebrisPrograms fails { pe_plugin.PluginError } {
     let poses = fragment_source(WGSL_FRAGMENTPOSE, false) catch {
         why => fail pe_plugin.PluginError.ValidationFailed { reason: "link fragmentPose: ${why}" }
     }
@@ -278,7 +305,7 @@ pub fn DestructionRenderInst.new_with_frame_layout(
     let shards = fragment_source(WGSL_FRAGMENTDRAW, true) catch {
         why => fail pe_plugin.PluginError.ValidationFailed { reason: "link fragmentDraw: ${why}" }
     }
-    fragment_pipelines(mut d, frame, max_packets, poses, shades, shards) catch {
+    fragment_pipelines(mut d, frame, poses, shades, shards) catch {
         why => fail pe_plugin.PluginError.GpuFailed { inner: why }
     }
 }
