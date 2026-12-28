@@ -1,4 +1,4 @@
-"""Verify desktop quality commands at actual presentation boundaries."""
+"""Verify desktop quality commands, launch timing and the active simulation seed."""
 import argparse
 import json
 import os
@@ -32,6 +32,9 @@ def run(player, project, work):
         {"inspect": "changed.json"},
         command("quality", mode="mobile"),
         {"inspect": "repeat.json"},
+        command("restart", seed=0xF1234567),
+        {"wait": {"frames": 2}},
+        {"inspect": "restarted.json", "record": "replay.json"},
         {"exit": True},
     ]))
     subprocess.run([str(player.resolve()), str(project.resolve()), "--data", str(work / "data"),
@@ -52,6 +55,15 @@ def run(player, project, work):
     assert first == inspect("same", "compact") == inspect("reset", "compact")
     changed = inspect("changed", "mobile")
     assert changed > first and changed == inspect("repeat", "mobile")
+    launch = json.loads((work / "first.json").read_bytes())["startup"]["launch"]
+    stages = launch["stagesMs"]
+    assert set(stages) == {"files", "world", "window", "device", "scene", "pipelines", "firstFrame"}
+    assert all(ms >= 0 for ms in stages.values()) and launch["firstFrameMs"] > 0
+    assert abs(sum(stages.values()) - launch["firstFrameMs"]) < 0.01
+    restarted = json.loads((work / "restarted.json").read_bytes())
+    replay = json.loads((work / "replay.json").read_bytes())
+    assert restarted["startup"]["launch"] == launch
+    assert restarted["hud"]["seed"] == replay["recording"]["seed"] == 0xF1234567
     return dict(compact=first, mobile=changed)
 
 
