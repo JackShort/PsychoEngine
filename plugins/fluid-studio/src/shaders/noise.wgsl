@@ -6,7 +6,8 @@ fn stirred(at:vec3f)->vec4f{
   let o=vec3i(i&1,(i>>1u)&1,i>>2u);
   let w=select(1.-f,f,o==vec3i(1));
   let q=(c+o)&vec3i(TILE-1);
-  sum+=w.x*w.y*w.z*noise[u32(q.x+TILE*(q.y+TILE*q.z))];
+  // Use the same fused accumulation for every trilinear tap.
+  sum=fma(vec4f(w.x*w.y*w.z),noise[u32(q.x+TILE*(q.y+TILE*q.z))],sum);
  }
  return sum;
 }

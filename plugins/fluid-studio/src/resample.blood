@@ -276,7 +276,11 @@ pub fn GasGrid.focus(g: GasGrid, v: Volume) -> Result<[f32; 4], str> {
     let crop = [side; 4]
     for k in 0u64..3u64 {
         let center = (inner.origin[k] - g.origin[k] + inner.extent * 0.5f32) / g.extent
-        crop[k] = pe_math.f32_clamp(std.f32.round((center - side * 0.5f32) * 256.0f32), 0.0f32, (1.0f32 - side) * 256.0f32) / 256.0f32
+        // Keep a valid rounded negative zero. The serialized crop is part of
+        // the volume digest, so clamping on equality would change the asset.
+        let start_cell = std.f32.round((center - side * 0.5f32) * 256.0f32)
+        let end_cell = (1.0f32 - side) * 256.0f32
+        crop[k] = (if start_cell < 0.0f32 { 0.0f32 } else { pe_math.f32_min(start_cell, end_cell) }) / 256.0f32
         let start = g.origin[k] + crop[k] * g.extent
         let rim = side * g.extent * 1.5f32 / g.edge.to_f32()
         if start + rim > bounds.lo[k] || start + side * g.extent - rim < bounds.hi[k] { return .Ok(FULL_GAS_CROP) }
@@ -468,8 +472,11 @@ fn gas_sky(g: GasGrid, field: [[f32; 3]], mut out: Vec<u8>) {
                 let i = x + n * (y + n * z)
                 let at = x + z * n
                 let tau = pe_math.f32_min(field[i][0u64] / s.density_range, 1.0f32) * full
-                let vertical = std.f32.exp(-0.5f32 * tau)
-                let diagonal = std.f32.exp(-0.5f32 * std.f32.sqrt(1.25f32) * tau)
+                // Round attenuation once at the f32 boundary. A one-ULP
+                // exponential error accumulates down the column and can
+                // change a quantized sky-shadow sample.
+                let vertical = std.f64.exp((-0.5f32 * tau).to_f64()).to_f32()
+                let diagonal = std.f64.exp((-0.5f32 * std.f32.sqrt(1.25f32) * tau).to_f64()).to_f32()
                 let direct = above[at][0u64] * vertical
                 next[at][0u64] = direct * vertical
                 let cone = 0.0f32

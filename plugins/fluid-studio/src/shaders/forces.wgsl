@@ -17,7 +17,7 @@
   var n=vec3f(0.);
   for(var a=0;a<3;a++){n[a]=whirl[cell(b,c+AXES[a])].w-whirl[cell(b,c-AXES[a])].w;}
   let l=length(n);
-  if l>1e-5{f+=step.more.x*step.h*cross(n/l,w.xyz);}
+  if l>1e-5{f+=cell_terms(step.more.x*step.h*cross(n/l,w.xyz));}
  }
  let thick=clamp(g.x*4.+g.y/150.+g.z*4.,0.,1.);
  if step.stir.x>0.&&thick>0.{

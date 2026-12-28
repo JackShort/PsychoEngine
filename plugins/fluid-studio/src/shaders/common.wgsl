@@ -57,3 +57,13 @@ fn cell(b:u32,c:vec3i)->u32{
 fn middle(b:u32,c:vec3i)->vec3f{return step.origin.xyz+(vec3f(places[b].xyz*8+c)+.5)*step.h;}
 fn turned(q:vec4f,v:vec3f)->vec3f{return v+2.*cross(q.xyz,cross(q.xyz,v)+q.w*v);}
 const AXES=array<vec3i,3>(vec3i(1,0,0),vec3i(0,1,0),vec3i(0,0,1));
+
+// At pressure and vorticity boundaries the following addition must see a
+// rounded f32. Flush subnormal contributions, as a device may already do.
+// Testing the stored exponent also keeps the next term out of this sum.
+fn cell_term(x:f32)->f32{
+ return select(x,0.,(bitcast<u32>(x)&0x7f800000u)==0u);
+}
+fn cell_terms(x:vec3f)->vec3f{
+ return select(x,vec3f(0.),(bitcast<vec3u>(x)&vec3u(0x7f800000u))==vec3u(0u));
+}

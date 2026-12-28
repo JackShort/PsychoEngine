@@ -1561,6 +1561,14 @@ priv fn GpuFluidSolver.change(s: GpuFluidSolver, speed: f32, salt: u32) -> ([[f3
     ([place(first), place(first + 1i64)], phase - first.to_f32())
 }
 
+priv fn fluid_settling(time: f32, settle: f32) -> f32 {
+    if settle <= 0.0f32 { return 1.0f32 }
+    // Evaluate exp at higher precision and round once. A one-ULP change
+    // in the injected curl can change the adaptive step schedule.
+    let phase = -pe_math.f32_max(time, 0.0f32) / settle
+    std.f64.exp(phase.to_f64()).to_f32()
+}
+
 priv fn GpuFluidSolver.pattern(s: GpuFluidSolver, n: pe_fluid_studio.Noise, salt: u32) -> ([f32; 4], [[f32; 4]; 2]) {
     let (shifts, share) = s.change(n.speed, salt)
     let tiles = 2.0f32 * pe_fluid_studio.NOISE_WHIRL.to_f32() / pe_fluid_studio.NOISE_EDGE.to_f32() / pe_math.f32_max(n.scale, 4.0f32 * s.doc.cell)
@@ -1580,11 +1588,7 @@ priv fn GpuFluidSolver.pattern(s: GpuFluidSolver, n: pe_fluid_studio.Noise, salt
         shifts[si][1u64] -= wy
         shifts[si][2u64] -= wz
     }
-    let left: f32 = if n.settle > 0.0f32 {
-        std.f32.exp(-pe_math.f32_max(s.time, 0.0f32) / n.settle)
-    } else {
-        1.0f32
-    }
+    let left = fluid_settling(s.time, n.settle)
     ([n.strength * left, tiles, share, 0.0f32], shifts)
 }
 
