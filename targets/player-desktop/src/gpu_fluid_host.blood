@@ -231,6 +231,10 @@ pub struct FluidGpu {
     pub stream: pe_gpu_abi.CommandStream
     next_id: u32
     free_ids: Vec<u32>
+    // The resource kind and attempt that created each live handle. The driver
+    // can recycle handles, so their integer order does not tell their age.
+    live_ids: Vec<(u64, u32)>
+    attempt: u64
     ephemeral_bgs: Vec<u32>
     next_req_id: u32
     work_groups: u64
@@ -322,6 +326,8 @@ needs { pe.ffi.wgpu.WgpuRaw, pe.ffi.wgpu.MetalVramObjc, objc.ObjcArc } {
         stream: pe_gpu_abi.CommandStream.new()
         next_id: 1u32
         free_ids: Vec.with_capacity<u32>(256u64)
+        live_ids: [(0u64, 0u32)]
+        attempt: 1u64
         ephemeral_bgs: Vec.with_capacity<u32>(64u64)
         next_req_id: 1u32
         work_groups: 0u64
@@ -344,17 +350,53 @@ pub fn FluidGpu.close(mut g: FluidGpu) needs { pe.ffi.wgpu.WgpuRaw } {
     }
 }
 
-priv fn FluidGpu.alloc_id(mut g: FluidGpu) -> u32 {
-    if !g.free_ids.is_empty() {
-        return g.free_ids.pop() ?? g.next_id
+priv fn FluidGpu.alloc_id(mut g: FluidGpu, kind: u32) -> u32 {
+    let prior = g.free_ids.pop() catch { _ => 0u32 }
+    if prior != 0u32 {
+        let id = prior
+        g.live_ids[id.to_u64()] = (g.attempt, kind)
+        return id
     }
     let id = g.next_id
     g.next_id += 1u32
+    g.live_ids.push((g.attempt, kind))
     id
+}
+
+/// Only the interrupted unit is repeated. Surviving resources allocated before
+/// it (solver state or the caller's scene) remain valid when a shot retries.
+priv fn FluidGpu.begin_attempt(mut g: FluidGpu) -> u64 {
+    g.attempt += 1u64
+    g.cut = false
+    g.attempt
+}
+
+priv fn fluid_loss_exhausted() -> str {
+    "${pe_fluid_studio.BROKEN_OFF_WHY}, ${pe_fluid_studio.BROKEN_OFF_TRIES} times in a row. Try again when less runs beside it, or with larger cells"
+}
+
+priv fn FluidGpu.interrupted(mut g: FluidGpu, start: u64, trial: u32) -> bool
+needs { pe.ffi.wgpu.WgpuRaw, std.sys.Clock } {
+    if !g.cut { return false }
+    // Clear the signal even on the last attempt. An exhausted draw nested in a
+    // replay is a failure, not permission to repeat all five draws five times.
+    g.cut = false
+    if g.work_groups > 0u64 || !g.stream.cmds.is_empty() { g.submit_work() }
+    let id = g.live_ids.len()
+    while id > 1u64 {
+        id -= 1u64
+        let (born, kind) = g.live_ids[id]
+        if born >= start { g.destroy_resource(kind, id.to_u32()) }
+    }
+    g.flush_stream()
+    let shift = if trial < 4u32 { trial } else { 4u32 }
+    std.sys.Clock.sleep(std.time.millis((250u32 << shift).to_i64()))
+    true
 }
 
 priv fn FluidGpu.release_id(mut g: FluidGpu, id: u32) {
     if id != 0u32 {
+        g.live_ids[id.to_u64()] = (0u64, 0u32)
         g.free_ids.push(id)
     }
 }
@@ -441,7 +483,7 @@ priv fn FluidGpu.destroy_ephemeral_bgs(mut g: FluidGpu) {
 
 pub fn FluidGpu.create_buffer_raw(mut g: FluidGpu, label: str, bytes: u64, usage: u32) -> FluidBuf {
     let sz = if bytes < 16u64 { 16u64 } else { fluid_align_up_u64(bytes, 4u64) }
-    let id = g.alloc_id()
+    let id = g.alloc_id(pe_gpu_abi.RES_BUFFER)
     let at = g.begin_op()
     g.stream.push_word(id)
     g.stream.push_word(sz.to_u32())
@@ -499,14 +541,14 @@ pub fn FluidGpu.uniform_bytes(mut g: FluidGpu, data: [u8]) -> FluidBuf needs { p
 
 priv fn FluidGpu.compile_kernel(mut g: FluidGpu, name: str, wgsl: str, entry: str, uses: str) -> FluidKernel
 needs { pe.ffi.wgpu.WgpuRaw } {
-    let mod_id = g.alloc_id()
+    let mod_id = g.alloc_id(pe_gpu_abi.RES_SHADER_MODULE)
     let at_m = g.begin_op()
     g.stream.push_word(mod_id)
     g.push_text(wgsl)
     g.push_text(name)
     g.end_op(at_m, pe_gpu_abi.OP_CREATE_SHADER_MODULE)
 
-    let bgl_id = g.alloc_id()
+    let bgl_id = g.alloc_id(pe_gpu_abi.RES_BIND_GROUP_LAYOUT)
     let ub: [u8] = uses
     let at_l = g.begin_op()
     g.stream.push_word(bgl_id)
@@ -529,14 +571,14 @@ needs { pe.ffi.wgpu.WgpuRaw } {
     }
     g.end_op(at_l, pe_gpu_abi.OP_WIDE_LAYOUT)
 
-    let pl_id = g.alloc_id()
+    let pl_id = g.alloc_id(pe_gpu_abi.RES_PIPELINE_LAYOUT)
     let at_pl = g.begin_op()
     g.stream.push_word(pl_id)
     g.stream.push_word(1u32)
     g.stream.push_word(bgl_id)
     g.end_op(at_pl, pe_gpu_abi.OP_CREATE_PIPELINE_LAYOUT)
 
-    let pipe_id = g.alloc_id()
+    let pipe_id = g.alloc_id(pe_gpu_abi.RES_COMPUTE_PIPELINE)
     let at_p = g.begin_op()
     g.stream.push_word(pipe_id)
     g.stream.push_word(pl_id)
@@ -566,7 +608,7 @@ needs { pe.ffi.wgpu.WgpuRaw } {
     }
     g.work_groups += more
 
-    let bg_id = g.alloc_id()
+    let bg_id = g.alloc_id(pe_gpu_abi.RES_BIND_GROUP)
     let at_bg = g.begin_op()
     g.stream.push_word(bg_id)
     g.stream.push_word(kernel.layout_id)
@@ -686,6 +728,7 @@ needs { pe.ffi.wgpu.WgpuRaw } {
     g.check()?
 
     let out = Vec.with_capacity<Vec<u8>>(from.len())
+    let failure: Option<str> = .None
     for i in 0u64..from.len() {
         let sz = from[i].1
         if sz == 0u64 {
@@ -695,9 +738,10 @@ needs { pe.ffi.wgpu.WgpuRaw } {
         let dst = Vec.filled<u8>(sz, 0u8)
         let got = pe.ffi.wgpu.WgpuRaw.take_readback(g.ctx, reqs[i], mut dst.items.slice_mut(0u64, sz))
         g.destroy_buffer(staging[i])
-        if got < 0i64 || got.to_u64() != sz {
-            g.flush_stream()
-            return .Err("GPU buffer readback failed (wanted ${sz} bytes, got ${got})")
+        if (got < 0i64 || got.to_u64() != sz) && failure is .None {
+            // Drain the rest and check the device loss counter before deciding
+            // whether this is a broken command buffer or an ordinary map error.
+            failure = .Some("GPU buffer readback failed (wanted ${sz} bytes, got ${got})")
         }
         out.push(move dst)
     }
@@ -708,9 +752,8 @@ needs { pe.ffi.wgpu.WgpuRaw } {
         g.lost_seen = lost
         g.cut = true
     }
-    if g.cut {
-        return .Err(pe_fluid_studio.BROKEN_OFF_WHY)
-    }
+    if g.cut { return .Err(pe_fluid_studio.BROKEN_OFF_WHY) }
+    if failure is .Some(why) { return .Err(move why) }
     .Ok(move out)
 }
 
@@ -3079,6 +3122,7 @@ priv fn GpuFluidPainter.scene(
         let cal_b = pack_gpu_lamps(fires.view_of())
         gpu.destroy_buffer(sc.lamps)
         sc.lamps = gpu.filled_bytes("lamps", cal_b.view_of())
+        gpu.finish()?
     }
     .Ok(move sc)
 }
@@ -3371,7 +3415,7 @@ priv fn gpu_paint_frame_shots(
     mut tops: Vec<f32>,
     mut pics_rgba: Vec<Option<pe_fluid_studio.PaintPicture>>,
     mut pics_f16: Vec<Option<Vec<u8>>>,
-) -> Result<(), str> needs { std.sys.Fs, std.sys.Stdio, pe.ffi.wgpu.WgpuRaw } {
+) -> Result<(), str> needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, pe.ffi.wgpu.WgpuRaw } {
     // Capture before painting while the solver still owns this sparse frame.
     // Only in-memory orders retain the filtered bytes. Disk orders stream each
     // sample into the job folder and release the temporary storage immediately.
@@ -3418,12 +3462,12 @@ priv fn gpu_paint_frame_shots(
                 // Retry scene lighting if OS breaks off GPU work
                 let built: Option<GpuPaintScene> = .None
                 let b_err: Option<str> = .None
-                for _try in 0u32..pe_fluid_studio.BROKEN_OFF_TRIES {
-                    gpu.cut = false
+                for trial in 0u32..pe_fluid_studio.BROKEN_OFF_TRIES {
+                    let mark = gpu.begin_attempt()
                     match painter.scene(mut gpu, doc, vol, range, lamps) {
                         .Ok(s) => { built = .Some(move s); break }
                         .Err(why) => {
-                            if !gpu.cut { b_err = .Some(why); break }
+                            if !gpu.interrupted(mark, trial) { b_err = .Some(why); break }
                         }
                     }
                 }
@@ -3437,7 +3481,7 @@ priv fn gpu_paint_frame_shots(
                     .None => {
                         err_out = match b_err {
                             .Some(w) => .Some(w)
-                            .None => .Some("${pe_fluid_studio.BROKEN_OFF_WHY}, ${pe_fluid_studio.BROKEN_OFF_TRIES} times in a row. Try again when less runs beside it, or with larger cells")
+                            .None => .Some(fluid_loss_exhausted())
                         }
                         break
                     }
@@ -3447,15 +3491,15 @@ priv fn gpu_paint_frame_shots(
         if sh.channel.is_film() {
             let nums_opt: Option<Vec<[f32; 4]>> = .None
             let n_err: Option<str> = .None
-            for _try in 0u32..pe_fluid_studio.BROKEN_OFF_TRIES {
-                gpu.cut = false
+            for trial in 0u32..pe_fluid_studio.BROKEN_OFF_TRIES {
+                let mark = gpu.begin_attempt()
                 match painter.numbers(mut gpu, lit_scenes[idx], sh.camera, sh.channel) {
                     .Ok(ns) => { nums_opt = .Some(move ns); break }
-                    .Err(why) => { if !gpu.cut { n_err = .Some(why); break } }
+                    .Err(why) => { if !gpu.interrupted(mark, trial) { n_err = .Some(why); break } }
                 }
             }
             let .Some(nums) = nums_opt else {
-                err_out = .Some(n_err ?? pe_fluid_studio.BROKEN_OFF_WHY)
+                err_out = .Some(n_err ?? fluid_loss_exhausted())
                 break
             }
             let f16b = pe_fluid_studio.encode_f16_quads(nums.view_of())
@@ -3469,15 +3513,15 @@ priv fn gpu_paint_frame_shots(
         } else {
             let pic_opt: Option<pe_fluid_studio.PaintPicture> = .None
             let p_err: Option<str> = .None
-            for _try in 0u32..pe_fluid_studio.BROKEN_OFF_TRIES {
-                gpu.cut = false
+            for trial in 0u32..pe_fluid_studio.BROKEN_OFF_TRIES {
+                let mark = gpu.begin_attempt()
                 match painter.draw(mut gpu, lit_scenes[idx], sh.camera, sh.channel) {
                     .Ok(pic) => { pic_opt = .Some(move pic); break }
-                    .Err(why) => { if !gpu.cut { p_err = .Some(why); break } }
+                    .Err(why) => { if !gpu.interrupted(mark, trial) { p_err = .Some(why); break } }
                 }
             }
             let .Some(pic) = pic_opt else {
-                err_out = .Some(p_err ?? pe_fluid_studio.BROKEN_OFF_WHY)
+                err_out = .Some(p_err ?? fluid_loss_exhausted())
                 break
             }
             tops[i] = pic.most
@@ -3645,7 +3689,7 @@ priv fn gpu_replay_once(
     mut tops: Vec<f32>,
     mut pics_rgba: Vec<Option<pe_fluid_studio.PaintPicture>>,
     mut pics_f16: Vec<Option<Vec<u8>>>,
-) -> Result<(), str> needs { std.sys.Fs, std.sys.Stdio, pe.ffi.wgpu.WgpuRaw } {
+) -> Result<(), str> needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, pe.ffi.wgpu.WgpuRaw } {
     let doc = order.doc
     let t_start = std.perf.now_ns()
     let take = GpuFluidTake.new(mut gpu, doc.clone_doc())?
@@ -3760,7 +3804,7 @@ pub fn run_fluid_gpu_order_core(
     out_folder: Option<str>,
     emit_stdout: bool,
 ) -> Result<FluidGpuExecOutcome, str>
-needs { std.sys.Fs, std.sys.Stdio, pe.ffi.wgpu.WgpuRaw, pe.ffi.wgpu.MetalVramObjc, objc.ObjcArc } {
+needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, pe.ffi.wgpu.WgpuRaw, pe.ffi.wgpu.MetalVramObjc, objc.ObjcArc } {
     let gpu = FluidGpu.open()?
     defer { gpu.close() }
 
@@ -3792,12 +3836,12 @@ needs { std.sys.Fs, std.sys.Stdio, pe.ffi.wgpu.WgpuRaw, pe.ffi.wgpu.MetalVramObj
         .None => {
             let sim_res: Option<(pe_fluid_studio.SimRun, Vec<(u32, pe_fluid_studio.Volume)>)> = .None
             let sim_err: Option<str> = .None
-            for _try in 0u32..pe_fluid_studio.BROKEN_OFF_TRIES {
-                gpu.cut = false
+            for trial in 0u32..pe_fluid_studio.BROKEN_OFF_TRIES {
+                let mark = gpu.begin_attempt()
                 match gpu_simulate_once(mut gpu, order, frames.view_of(), run_dir_opt, emit_stdout) {
                     .Ok(pair) => { sim_res = .Some(move pair); break }
                     .Err(why) => {
-                        if !gpu.cut { sim_err = .Some(why); break }
+                        if !gpu.interrupted(mark, trial) { sim_err = .Some(why); break }
                     }
                 }
             }
@@ -3806,7 +3850,7 @@ needs { std.sys.Fs, std.sys.Stdio, pe.ffi.wgpu.WgpuRaw, pe.ffi.wgpu.MetalVramObj
                 .None => {
                     let msg = match sim_err {
                         .Some(w) => w
-                        .None => "${pe_fluid_studio.BROKEN_OFF_WHY}, ${pe_fluid_studio.BROKEN_OFF_TRIES} times in a row. Try again when less runs beside it, or with larger cells"
+                        .None => fluid_loss_exhausted()
                     }
                     return .Err(msg)
                 }
@@ -3852,19 +3896,19 @@ needs { std.sys.Fs, std.sys.Stdio, pe.ffi.wgpu.WgpuRaw, pe.ffi.wgpu.MetalVramObj
         if needs_replay {
             let rep_ok = false
             let rep_err: Option<str> = .None
-            for _try in 0u32..pe_fluid_studio.BROKEN_OFF_TRIES {
-                gpu.cut = false
+            for trial in 0u32..pe_fluid_studio.BROKEN_OFF_TRIES {
+                let mark = gpu.begin_attempt()
                 samples.truncate(0u64)
                 match gpu_replay_once(
                     mut gpu, mut painter, order, mut samples, shown.view_of(), run, range,
                     out_folder, emit_stdout, mut tops, mut pics_rgba, mut pics_f16,
                 ) {
                     .Ok(_) => { rep_ok = true; break }
-                    .Err(why) => { if !gpu.cut { rep_err = .Some(why); break } }
+                    .Err(why) => { if !gpu.interrupted(mark, trial) { rep_err = .Some(why); break } }
                 }
             }
             if !rep_ok {
-                return .Err(rep_err ?? "${pe_fluid_studio.BROKEN_OFF_WHY}, ${pe_fluid_studio.BROKEN_OFF_TRIES} times in a row. Try again when less runs beside it, or with larger cells")
+                return .Err(rep_err ?? fluid_loss_exhausted())
             }
         } else {
             let done_cnt: u64 = 0u64
@@ -3916,7 +3960,7 @@ needs { std.sys.Fs, std.sys.Stdio, pe.ffi.wgpu.WgpuRaw, pe.ffi.wgpu.MetalVramObj
 
 /// Runs a fluid order directory (`<folder>/order.json` -> `<folder>/shot-<i>.rgba` + NDJSON stdout).
 pub fn run_fluid_gpu_order_dir(folder: str, emit_stdout: bool) -> Result<FluidGpuExecOutcome, str>
-needs { std.sys.Fs, std.sys.Stdio, pe.ffi.wgpu.WgpuRaw, pe.ffi.wgpu.MetalVramObjc, objc.ObjcArc } {
+needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, pe.ffi.wgpu.WgpuRaw, pe.ffi.wgpu.MetalVramObjc, objc.ObjcArc } {
     let order_path = "${folder}/${pe_fluid_studio.ORDER_FILE}"
     let order_txt = std.sys.Fs.read_text(order_path) catch {
         std.sys.IoError { kind, .. } => return .Err("cannot read ${order_path}: ${kind.message()}")
@@ -3944,7 +3988,7 @@ pub fn parse_fluid_worker_dir(args: [str]) -> Option<str> {
 /// Authoring-only `--fluid-worker <dir>` (and `--tool fluid-studio <dir>`) main entrypoint.
 /// Called strictly from `targets/player-desktop/src/author_main.blood` (NEVER shipping `main.blood`).
 pub fn run_fluid_worker_main(args: [str]) -> u8
-needs { std.sys.Fs, std.sys.Stdio, pe.ffi.wgpu.WgpuRaw, pe.ffi.wgpu.MetalVramObjc, objc.ObjcArc } {
+needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, pe.ffi.wgpu.WgpuRaw, pe.ffi.wgpu.MetalVramObjc, objc.ObjcArc } {
     let .Some(folder) = parse_fluid_worker_dir(args) else {
         let msg = "missing order folder for --fluid-worker"
         let _ = try std.sys.Stdio.write_out("${pe_fluid_studio.encode_worker_word_failed(msg)}\n")
@@ -3969,7 +4013,7 @@ needs { std.sys.Fs, std.sys.Stdio, pe.ffi.wgpu.WgpuRaw, pe.ffi.wgpu.MetalVramObj
 /// Convenience 1-line hook for `targets/player-desktop/src/author_main.blood`:
 /// checks `std.sys.Env` args for `--fluid-worker` / `--tool fluid-studio` and executes it if present.
 pub fn try_run_fluid_worker_from_env() -> Option<u8>
-needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, pe.ffi.wgpu.WgpuRaw, pe.ffi.wgpu.MetalVramObjc, objc.ObjcArc } {
+needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, pe.ffi.wgpu.WgpuRaw, pe.ffi.wgpu.MetalVramObjc, objc.ObjcArc } {
     let args = Vec.new<str>()
     let i: u64 = 0u64
     loop {
@@ -4066,5 +4110,61 @@ test "gpu_fluid_gas_transported_mass_is_never_negative" {
         assert gpu.finish() is .Ok(_)
         gpu.close()
         for k in [0u64, 2u64, 3u64] { assert peak[k] > 0.0f32 }
+    }
+}
+
+test "gpu_fluid_interrupted_compute_retries_the_whole_shot_and_tells_one_loss_once" {
+    provide {
+        std.sys.Clock.Live, pe.ffi.wgpu.WgpuRaw, pe.ffi.wgpu.MetalVramObjc,
+        objc.Runtime, objc.TryRuntime, objc.ArcRuntime, objc.DarwinArc,
+    } {
+        let .Ok(gpu) = FluidGpu.open() else { assert false; return }
+        defer { gpu.close() }
+        let source = "@group(0) @binding(0) var<storage,read> a:array<u32>;\n@group(0) @binding(1) var<storage,read_write> b:array<u32>;\n@compute @workgroup_size(4) fn main(@builtin(global_invocation_id) id:vec3u){b[id.x]=a[id.x];}"
+        let copy = gpu.compile_kernel("copy", source, "main", "rw")
+        let seven = fluid_pack_u32s([7u32; 4])
+        let from = gpu.filled_bytes("from", seven.view_of())
+        let to = gpu.buffer("to", 16u64)
+        for lost in [0u32, 2u32, 99u32] {
+            let attempts = 0u32
+            let answer: Option<str> = .None
+            for trial in 0u32..pe_fluid_studio.BROKEN_OFF_TRIES {
+                attempts += 1u32
+                let mark = gpu.begin_attempt()
+                // This temporary would leak if an early return inside a failed
+                // shot skipped the solver's ordinary cleanup.
+                let temporary = gpu.buffer("attempt", 128u64)
+                for i in 0u32..3u32 {
+                    if i == 1u32 && attempts <= lost {
+                        pe.ffi.wgpu.WgpuRaw.broken_off_inject_for_test(gpu.ctx, 1u32)
+                    } else {
+                        gpu.dispatch(copy, [from, to], 1u32, 1u32, 1u32)
+                        gpu.submit_work()
+                    }
+                }
+                match gpu.fetch([(to, 16u64)]) {
+                    .Ok(read) => {
+                        assert read[0u64] == seven
+                        gpu.destroy_buffer(temporary)
+                        answer = .Some("ok")
+                        break
+                    }
+                    .Err(reason) => {
+                        assert reason == pe_fluid_studio.BROKEN_OFF_WHY
+                        assert gpu.interrupted(mark, trial)
+                        assert !gpu.cut && gpu.live_ids[temporary.id.to_u64()].0 == 0u64
+                        assert gpu.live_ids[from.id.to_u64()].0 != 0u64
+                    }
+                }
+            }
+            if lost < pe_fluid_studio.BROKEN_OFF_TRIES {
+                assert answer == .Some("ok") && attempts == lost + 1u32
+            } else {
+                assert answer is .None && attempts == pe_fluid_studio.BROKEN_OFF_TRIES
+                assert fluid_loss_exhausted().contains("5 times in a row")
+            }
+        }
+        assert gpu.fetch([(to, 16u64)]) is .Ok(out) && out[0u64] == seven
+        assert gpu.total_validation_errors == 0u32
     }
 }
