@@ -4,7 +4,7 @@ Open work on the engine: requests from the games, follow-ups from finished work,
 
 - **Taking an item.** Write who has it in its first line. Delete it when the change is on `main`.
 - **Adding an item.** Say what happens, how to see it, where it is in the code, and how to check a fix.
-- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-182. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
+- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-183. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
 - **Paths.** `forest/…` is in the game project (Stillwater and Dreadnaught), not in this repository. Its `work/` folder holds generated evidence that may exist on one machine only, so each item says how to see the problem again.
 - **Size.** Small is about one file, medium is one subsystem with tests, large needs a design first.
 
@@ -17,6 +17,10 @@ Items marked *optional* have a workaround or an accepted limit.
 3. [Shadow specks and trails](#shadow-specks-and-trails-behind-moving-things) once somebody can compare them in Dreadnaught or Meridian. The drawn scenes show little more.
 
 ## Rendering
+
+### ER-182 · Codex (Heralds of Destruction) · Authoring rejects supported surface coatings
+
+At 0.2.0-venom through 296f5c903, open a project with a translucent material master, a surface function and `onSurface:true`. The shared scene reader, renderer and operation schemas support it. The CLI reports "has no field 'onSurface'" for both the frost slush and the scorch layer before the first workshop session. Restore `packages/engine/src/material_rules.blood` field and resolved-material parity with Rust, validate master and instance restrictions, then open, import and validate the full project.
 
 ### ER-181 · Codex (Heralds of Destruction) · Invalid web foundation can silently replace models with triangles
 
