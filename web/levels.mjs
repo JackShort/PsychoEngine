@@ -21,11 +21,8 @@ export async function readFoundation(files,prefix,read){
   return out
 }
 
-// A level waits at most this long, in ms, for the pipelines that it opens with.
-const PIPELINES=60000
-
 export class LevelStream {
-  constructor(index,files,{asset,send,publish,now,resident,timeoutMs=10000}){
+  constructor(index,files,{asset,send,publish,now,resident,policy,timeoutMs}){
     const folders=Object.values(index?.scenes||{})
     if(index?.version!==1 || !folders.length || folders.length>4096 ||
        !Object.hasOwn(index.scenes,index.initial) || index.scenes[index.initial]!=='' ||
@@ -40,7 +37,8 @@ export class LevelStream {
     this.send=send
     this.publish=publish
     this.now=now
-    this.timeoutMs=timeoutMs
+    this.policy=policy
+    this.timeoutMs=timeoutMs??policy.pe_level_defaults(0)
     this.warm=null
     this.job=null
   }
@@ -113,12 +111,13 @@ export class LevelStream {
   }
   prefetch(game,status){
     const to=status.cell?.warm
-    if(!to||to===status.id||!Object.hasOwn(this.index.scenes,to)){
-      this.evict()
-      return
-    }
-    if(this.warm?.to===to&&this.warm.from===status.id)return
+    const known=!!to&&Object.hasOwn(this.index.scenes,to)
+    const same=this.warm?.to===to&&this.warm?.from===status.id
+    // Avoid rebuilding the package fingerprint for a retained or absent hint.
+    const action=this.policy.pe_level_prefetch(known,to!==status.id,same,0,false,0,0)
+    if(action===1)return
     this.evict()
+    if(action===0)return
     const hint=this.warm={from:status.id,to,at:null,start:this.now(),attempt:0}
     const cap=this.index.cells?.maxBytes
     const pkg=this.index.cells?.packages?.[to]
@@ -130,11 +129,9 @@ export class LevelStream {
     const lengths=required.map(key=>this.files[key]?.bytes)
     const measured=lengths.every(n=>Number.isSafeInteger(n)&&n>0)
     hint.bytes=measured?lengths.reduce((sum,n)=>sum+n,0):0
-    if(!Number.isInteger(cap)||cap<1024||cap>512*1024*1024||
-       !Array.isArray(pkg?.foundation)||pkg.foundation.length!==required.length||
-       !required.every(name=>pkg.foundation.includes(name))||
-       !measured||hint.bytes!==pkg.foundationBytes||
-       hint.bytes>cap){
+    const complete=measured&&Array.isArray(pkg?.foundation)&&pkg.foundation.length===required.length&&
+      required.every(name=>pkg.foundation.includes(name))&&typeof cap==='number'&&typeof pkg.foundationBytes==='number'
+    if(this.policy.pe_level_prefetch(known,to!==status.id,false,cap,complete,hint.bytes,pkg?.foundationBytes)!==3){
       this.report(hint,'prefetchSkipped','unverified or over budget')
       return
     }
@@ -150,7 +147,7 @@ export class LevelStream {
   retry(job,error){
     if(job!==this.job)return
     job.ready=null
-    job.retryAt=this.now()+Math.min(8000,1000*job.attempt)
+    job.retryAt=this.now()+this.policy.pe_level_retry(job.attempt)
     this.report(job,'retrying',message(error))
     if(job.attempt===1)this.send('notice',{text:'Waiting for the next level. Retrying…',reason:message(error)})
   }
@@ -168,16 +165,18 @@ export class LevelStream {
     })
   }
   observe(game,status){
-    const p=status.pending
-    if(game.ended()){this.discard();return}
-    if(!p){
+    const p=status.pending,hint=this.warm
+    const action=this.policy.pe_level_observe(game.ended(),!!p,
+      !!this.job&&this.job.at===p?.at&&this.job.to===p?.to,
+      !!hint&&hint.to===p?.to&&hint.from===status.id,!!hint?.controller,!!hint?.failed,p?.to===status.id)
+    if(action===0)return
+    if(action===1){this.discard();return}
+    if(action===2){
       if(this.job)this.discard()
       this.prefetch(game,status)
       return
     }
-    if(this.job && this.job.at===p.at && this.job.to===p.to)return
-    const hint=this.warm
-    if(hint?.controller&&!hint.failed&&hint.to===p.to&&hint.from===status.id){
+    if(action===3){
       // Promote an in-flight request without starting a second fetch. A late
       // response can satisfy this job only while it is still the same object.
       this.warm=null
@@ -190,7 +189,7 @@ export class LevelStream {
     }
     this.discard()
     const job=this.job={from:status.id,to:p.to,at:p.at,start:this.now(),attempt:0}
-    if(job.to!==job.from)this.begin(job)
+    if(action===5)this.begin(job)
     // Native runs start a background loader. The browser already has a
     // dedicated game worker and can prepare while the fetch is in flight.
     this.prepareSimulation(game,job)
@@ -203,17 +202,12 @@ export class LevelStream {
   prepare(renderer,game,bundle){
     return renderer.prepareLevel(game,bundle.id,bundle.raw,bundle.base,bundle.materials||empty,bundle.sky||empty)
   }
-  canBatch(game){
-    return !this.job && !this.warm &&
-      typeof game.levelFlags==='function' &&
-      typeof game.advanceLevelsProfiled==='function' &&
-      game.levelFlags()===0
-  }
   async step(game,renderer,steps,input,pulse,applyControls){
     let remaining=steps,advanced=0,pendingPulse=pulse||null
     while(remaining>0&&!game.ended()){
-      if(this.canBatch(game)){
-        const batch=pendingPulse?1:remaining
+      const flags=typeof game.advanceLevelsProfiled==='function'?game.levelFlags?.():undefined
+      const batch=this.policy.pe_level_batch(!!this.job,!!this.warm,flags??-1,remaining,!!pendingPulse)
+      if(batch){
         const stepPulse=pendingPulse
         pendingPulse=null
         applyControls(stepPulse)
@@ -245,22 +239,21 @@ export class LevelStream {
     const before=JSON.parse(game.levelStatus())
     this.observe(game,before)
     const job=this.job
-    const due=job && job.at===game.tick()+1
     const key=this.index.cancelInput
-    const cancel=input===undefined?before.cancelling:!!key&&Math.round((input[key]||0)*1000)>0
-    if(job && job.retryAt!=null && job.retryAt<=this.now() && !(due&&cancel))this.begin(job)
+    const cancel=input===undefined?Number(!!before.cancelling):Number((key&&input[key])||0)
     if(job?.ready && job.to!==job.from)job.pipelines??=renderer.levelPipelines?.(game,job.ready.id,job.ready.raw)??0
-    if(due && !cancel && job.to!==job.from){
-      if(!job.ready){
-        if(job.wait==null){job.wait=this.now();this.report(job,'waiting')}
-        return 'held'
-      }
-      // Its first frame would stop until they are compiled. The level before
-      // it is still drawn while it waits here.
-      if(job.pipelines&&renderer.compiling(job.pipelines)&&!(this.now()-job.wait>=PIPELINES)){
-        if(job.wait==null){job.wait=this.now();this.report(job,'waiting')}
-        return 'held'
-      }
+    const clock=this.now(),tick=game.tick()
+    const plan=compiling=>this.policy.pe_level_tick(job.at,tick,cancel,job.retryAt!=null,clock-job.retryAt,
+      job.to!==job.from,!!job.ready,compiling,clock-(job.wait??clock))
+    let action=job?plan(false):0
+    if((action&8)&&job.pipelines)action=plan(renderer.compiling(job.pipelines))
+    const due=!!(action&1)
+    if(action&2)this.begin(job)
+    if(action&4){
+      if(job.wait==null){job.wait=this.now();this.report(job,'waiting')}
+      return 'held'
+    }
+    if(action&8){
       const start=this.now()
       let prepared
       try{prepared=await this.prepare(renderer,game,job.ready)}
@@ -285,9 +278,9 @@ export class LevelStream {
       advance()
       if(due)job.activateMs=this.now()-activation
       const after=JSON.parse(game.levelStatus())
-      const changed=before.serial!==after.serial
-      if(changed){
-        if(!due || after.id!==job.to)throw Error('Level boundary mismatch')
+      const result=this.policy.pe_level_result(before.serial!==after.serial,!!job,due,after.id===job?.to,!!after.pending)
+      if(result===3)throw Error('Level boundary mismatch')
+      if(result===2){
         const commit=this.now()
         let kept=false
         if(job.prepared){
@@ -299,13 +292,13 @@ export class LevelStream {
         job.commitMs=this.now()-commit
         this.report(job,'loaded')
         this.discard()
-      }else if(job && (due||!after.pending)){
+      }else if(result===1){
         this.report(job,after.last?.status||'cancelled',after.last?.reason)
         if(job!==this.job){job.prepared?.free?.();job.prepared=null}
         this.discard()
       }
       this.observe(game,after)
-      return changed?'loaded':'advanced'
+      return result===2?'loaded':'advanced'
     }catch(error){
       if(job&&job!==this.job){job.prepared?.free?.();job.prepared=null}
       this.discard()
@@ -455,14 +448,15 @@ export function extractBundleCellSlices(bytes){
 // draw, fetches a few digest-checked files at a time and installs them
 // between frames. Arrival order only changes what is drawn.
 export class CellFeed {
-  constructor(files,asset,{limit=16,every=8,index=null,bundleCacheLimit=32}={}){
+  constructor(files,asset,{policy,limit,every,index=null,bundleCacheLimit}={}){
     this.files=files
     this.asset=asset
-    this.limit=limit
-    this.every=every
+    this.policy=policy
+    this.limit=limit??policy.pe_level_defaults(1)
+    this.every=every??policy.pe_level_defaults(2)
     this.index=index
     this.mode=index?.stream?.manifest?.mode||null
-    this.bundleCacheLimit=Math.max(1,bundleCacheLimit)
+    this.bundleCacheLimit=Math.max(1,bundleCacheLimit??policy.pe_level_defaults(3))
     this.frame=0
     this.flight=new Set()
     this.unpacking=new Set()
@@ -483,12 +477,6 @@ export class CellFeed {
     if(this.queued.has(key))return
     this.queued.add(key)
     this.ready.push({key,payload,count})
-  }
-  usesPagedForCell(key,want,info){
-    if(!info)return false
-    if(this.mode==='paged'||want.mode==='paged')return true
-    const bKey=`stream/bundles/${info.pageName}.json`
-    return !this.files[key]&&Boolean(this.files[bKey])
   }
   cacheBundle(pageName,entry){
     if(this.bundles.has(pageName))this.bundles.delete(pageName)
@@ -588,28 +576,18 @@ export class CellFeed {
     if(!want)return
     this.stats=want
     for(const key of want.cells||[]){
-      if(this.queued.has(key)||this.unpacking.has(key)||(this.failed.get(key)||0)>=3)continue
-      const info=cellKeyToPage(key)
-      if(this.usesPagedForCell(key,want,info)){
-        const {pageName}=info
-        const mKey=`stream/manifests/${pageName}.json`
-        const bKey=`stream/bundles/${pageName}.json`
-        if(!this.manifests.has(pageName)){
-          if(this.flight.size<this.limit&&!this.flight.has(mKey)&&this.files[mKey]&&(this.failed.get(mKey)||0)<3){
-            this.fetchManifest(pageName,mKey,bKey)
-          }
-          continue
-        }
-        if(!this.bundles.has(pageName)){
-          if(this.flight.size<this.limit&&!this.flight.has(bKey)&&this.files[bKey]&&(this.failed.get(bKey)||0)<3){
-            this.fetchBundle(pageName,bKey)
-          }
-          continue
-        }
-        this.unpackCellFromBundle(key,info)
-      }else{
-        if(this.flight.size>=this.limit)break
-        if(this.flight.has(key)||!this.files[key])continue
+      const info=cellKeyToPage(key),pageName=info?.pageName
+      const mKey=`stream/manifests/${pageName}.json`,bKey=`stream/bundles/${pageName}.json`
+      const action=this.policy.pe_level_cell(
+        this.queued.has(key)||this.unpacking.has(key),this.failed.get(key)||0,this.flight.size>=this.limit,
+        !!this.files[key],this.flight.has(key),!!info,this.mode==='paged'||want.mode==='paged',
+        !!this.files[mKey],this.manifests.has(pageName),this.flight.has(mKey),this.failed.get(mKey)||0,
+        !!this.files[bKey],this.bundles.has(pageName),this.flight.has(bKey),this.failed.get(bKey)||0)
+      if(action===1)break
+      if(action===3)this.fetchManifest(pageName,mKey,bKey)
+      if(action===4)this.fetchBundle(pageName,bKey)
+      if(action===5)this.unpackCellFromBundle(key,info)
+      if(action===2){
         this.flight.add(key)
         this.asset(key,false).then(bytes=>{this.bytes+=bytes.byteLength;this.enqueue(key,bytes,true)})
           .catch(()=>this.recordFailure(key))
@@ -617,8 +595,10 @@ export class CellFeed {
       }
     }
     for(const key of want.pages||[]){
-      if(this.flight.size>=this.limit)break
-      if(this.flight.has(key)||this.queued.has(key)||!this.files[key]||(this.failed.get(key)||0)>=3)continue
+      const action=this.policy.pe_level_page(this.queued.has(key),this.failed.get(key)||0,
+        this.flight.size>=this.limit,!!this.files[key],this.flight.has(key))
+      if(action===1)break
+      if(action!==2)continue
       this.flight.add(key)
       this.asset(key,false).then(async bytes=>{
         this.bytes+=bytes.byteLength

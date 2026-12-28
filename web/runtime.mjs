@@ -690,7 +690,8 @@ async function start(data) {
   g = walkTiles ? Game.with_navigation(text(world),code,walkTiles) : new Game(text(world),code)
   if(source.game.play?.levels){
     if(!levelIndex)throw Error('Missing level index')
-    levels=new LevelStream(JSON.parse(text(levelIndex)),manifest.files,{
+    const policy=bindings
+    levels=new LevelStream(JSON.parse(text(levelIndex)),manifest.files,{policy,
       asset,send,publish:publishLevel,now,
       resident:()=>({prefix:levelPrefix,scenery,base,materials:coarseMaterials,sky:skyMap})
     })
@@ -700,7 +701,7 @@ async function start(data) {
        (levels.index.cancelInput??null)!==(catalog.cancelInput??null) ||
        !streamed&&(entries.length!==Object.keys(levels.index.scenes).length ||
        entries.some(id=>!Object.hasOwn(levels.index.scenes,id))))throw Error('Level index mismatch')
-    if(streamed)cellFeed=new CellFeed(manifest.files,asset)
+    if(streamed)cellFeed=new CellFeed(manifest.files,asset,{policy})
     levelCatalog=new Map(source.scene.entities.map(e=>[e.id,e]))
     levelTerrain=source.game.terrain
     selectLevel(g)
