@@ -4,7 +4,7 @@ Open work on the engine: requests from the games, follow-ups from finished work,
 
 - **Taking an item.** Write who has it in its first line. Delete it when the change is on `main`.
 - **Adding an item.** Say what happens, how to see it, where it is in the code, and how to check a fix.
-- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-194. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
+- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-195. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
 - **Paths.** `forest/…` is in the game project (Stillwater and Dreadnaught), not in this repository. Its `work/` folder holds generated evidence that may exist on one machine only, so each item says how to see the problem again.
 - **Size.** Small is about one file, medium is one subsystem with tests, large needs a design first.
 
@@ -18,17 +18,13 @@ Items marked *optional* have a workaround or an accepted limit.
 
 ## Rendering
 
+### ER-194 · Codex (Heralds of Destruction) · Near-field spatial mix differs between players
+
+On the 0.2.2 Rust and 0.2.0-venom shared device branches based on 413556595 and 2c2b88508, feed the same baked sample to the two 48 kHz players, tick 2 listening toward −Z, tick 1 cue at [2,0,−4], pan, inverse distance and air 0.32. The first 24,576 frames differ by up to 0.00881 (−26.8 dB relative RMS). The same cue without spatial processing and the distant case [100,0,−200] match to within 2e−8. Investigate packages/sound/src/stream.blood at the 20 kHz bypass and the always-active path in crates/world/src/audio/acoustics/path.rs. Also compare delivered frames vs filled blocks for an unaligned 24,000-frame request, previously reported as 24,064 in Venom. Verify dry, close, distant, off-axis, varying distance, and split deliveries against actual compiled output.
+
 ### ER-193 · Codex (Heralds of Destruction) · Music refused by the 32-bit mixer
 
 Rust 0.2.2, shared playback work against 9a2a83edd. On wasm32 open The Capital's two graph sources with a 1 TiB streaming limit (1099511627776). The verified 10,362,435-byte score fails with “limit 0” while the same input works in the Venom player. In the mixer from crates/desktop/src/audio, graphs.rs and mixer.rs narrow 64-bit budgets with as usize, wrapping exact multiples of 4 GiB. Preserve transport limits, saturate address-space ceilings and combined byte allowances, and keep explicit zero as zero. Compare complete 48 kHz mixes at 128 and 512 samples per packet in both exports and retest caps in the shared desktop path.
-
-### ER-191 · Codex (Heralds of Destruction) · Rubble differs between strict asset cooks
-
-With the same source GLBs in 0.2.0-venom through cbb8e263d and the earlier Rust city, four of 567 level counts still differ by up to two triangles after the full damage payload and thresholds match. The first mismatching positions in an annex are in the rubble. Rust f44caceb2 uses a deterministic fourth root in destruction::rubble::profile. Compare with wr_profile in Venom which still calls a platform power function. Recheck against a fresh current Rust cook. Differences from historical files alone do not establish causation.
-
-### ER-190 · Codex (Heralds of Destruction) · Sparse browser samples read the wrong channel and transfer a full frame
-
-The 0.2.0-venom web/player.mjs Renderer.resolvedSamples path through cbb8e263d reads a full diagnostic frame, returns the wrong depth channel and accounts for only eight bytes per point. Compare a few requested points against the fourth component of the last presented HDR history in the Rust renderer. Move sample selection and layout into Venom, use sparse GPU copies and check measured transfer bytes, depth, bounds and order against a real rendered surface.
 
 ### ER-189 · Codex (Heralds of Destruction) · Long web frames in a full city
 
