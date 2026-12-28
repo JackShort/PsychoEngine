@@ -1,0 +1,77 @@
+/// Pipeline requests can run while a resource batch is assembled. Asking for
+/// a bind group from a pipeline's inferred layout waits for its compilation.
+namespace pe_gpu_abi
+
+/// A group in this batch may only refer to earlier ids. In particular, a
+/// forward reference must not accidentally start working when moved later.
+priv fn prior_bindings(words: [u32]) -> bool {
+    if words.len() < 6u64 || words[2u64] == 0u32 || words[2u64] >= words[1u64] ||
+        words[3u64] > BG_LAYOUT_COMPUTE_AUTO ||
+        words.len() != 6u64 + 5u64 * words[5u64].to_u64() { return false }
+    let at = 8u64
+    while at < words.len() {
+        if words[at] == 0u32 || words[at] >= words[1u64] { return false }
+        at += 5u64
+    }
+    true
+}
+
+/// Find an uninterrupted run of resource creations and uploads, ending at
+/// id reuse or any command that could consume, retire or submit a group.
+priv fn pipeline_batch(words: [u32], start: u64) -> (u64, u64, u64) {
+    let at = start
+    let first = words.len()
+    let until = 0u64
+    let last_id = 0u32
+    while at < words.len() {
+        let head = words[at]
+        let op = head & 65535u32
+        let next = at + (head >> 16u32).to_u64()
+        let pipeline = op == OP_CREATE_RENDER_PIPELINE || op == OP_CREATE_COMPUTE_PIPELINE ||
+            op == OP_WIDE_RENDER_PIPELINE || op == OP_WIDE_COMPUTE_PIPELINE
+        if (op >= OP_CREATE_BUFFER && op <= OP_CREATE_QUERY_SET) ||
+            (op >= OP_WIDE_TEXTURE && op <= OP_WIDE_LAYOUT) || pipeline {
+            if next <= at + 1u64 || words[at + 1u64] <= last_id { break }
+            last_id = words[at + 1u64]
+            if op == OP_CREATE_BIND_GROUP {
+                if !prior_bindings(words[at..next]) { break }
+                if first == words.len() && words[at + 3u64] != BG_LAYOUT_EXPLICIT { first = at }
+            }
+            if pipeline { until = next }
+        } else if op != OP_WRITE_BUFFER && op != OP_WRITE_TEXTURE && op != OP_WIDE_WRITE_TEXTURE {
+            break
+        }
+        at = next
+    }
+    (first, until, at)
+}
+
+/// Stable within both classes. Resource ids, descriptor bytes, upload order
+/// and payload offsets are unchanged. Only the affected command words move.
+pub fn CommandStream.overlap_pipelines(mut s: CommandStream) -> bool {
+    if validate_command_words(s.cmds.view_of()) != .Some(s.cmd_count) { return false }
+    let changed = false
+    let at = 0u64
+    while at < s.cmds.len() {
+        let (first, until, end) = pipeline_batch(s.cmds.view_of(), at)
+        if first < until {
+            let ordered = Vec.with_capacity<u32>(until - first)
+            for groups in [false, true] {
+                let i = first
+                while i < until {
+                    let head = s.cmds[i]
+                    let n = (head >> 16u32).to_u64()
+                    if ((head & 65535u32) == OP_CREATE_BIND_GROUP) == groups {
+                        let dest = ordered.len()
+                        ordered.items.copy_from_slice(dest, s.cmds.view_of(), i, n)
+                    }
+                    i += n
+                }
+            }
+            for i in 0u64..ordered.len() { s.cmds[first + i] = ordered[i] }
+            changed = true
+        }
+        at = if end > at { end } else { at + (s.cmds[at] >> 16u32).to_u64() }
+    }
+    changed
+}

@@ -1,0 +1,66 @@
+/// Wall-clock stage boundaries, independent of simulation and script time.
+/// A later device replacement must preserve the original launch report.
+namespace pe_player_desktop
+
+@derive(Copy)
+struct DesktopLaunch {
+    began: u64 = 0u64
+    files: u64 = 0u64
+    world: u64 = 0u64
+    window: u64 = 0u64
+    device: u64 = 0u64
+    scene: u64 = 0u64
+    pipelines: u64 = 0u64
+    first: Option<u64> = .None
+}
+
+fn DesktopLaunch.presented(mut l: DesktopLaunch, now: u64) {
+    if l.first is .None { l.first = .Some(now) }
+}
+
+priv fn elapsed_launch_ms(start: u64, end: u64) -> std.json.Value {
+    interface.j_f64(if end > start { (end - start).to_f64() / 1000000.0 } else { 0.0 })
+}
+
+fn DesktopLaunch.report(l: DesktopLaunch) -> std.json.Value {
+    let stages = std.json.object()
+    let from = l.began
+    for (name, at) in [("files", l.files), ("world", l.world), ("window", l.window),
+                       ("device", l.device), ("scene", l.scene), ("pipelines", l.pipelines)] {
+        if at != 0u64 {
+            stages.push(name, elapsed_launch_ms(from, at))
+            from = at
+        }
+    }
+    let launch = std.json.object()
+    launch.push("loadingFrameMs", std.json.Value.Null)
+    if l.first is .Some(at) {
+        stages.push("firstFrame", elapsed_launch_ms(from, at))
+        launch.push("firstFrameMs", elapsed_launch_ms(l.began, at))
+    } else {
+        launch.push("firstFrameMs", std.json.Value.Null)
+    }
+    launch.push("stagesMs", stages.finish())
+    launch.finish()
+}
+
+test "desktop launch stages include file reads and close only at the first presentation" {
+    let l = DesktopLaunch {
+        began: 11000000u64, files: 12000000u64, world: 14000000u64, window: 17000000u64,
+        device: 21000000u64, scene: 26000000u64, pipelines: 32500000u64
+    }
+    let before = l.report()
+    assert before.get_view("firstFrameMs") is .Some(.Null)
+    let partial = interface.j_get(before, "stagesMs")
+    assert partial.get_view("firstFrame") is .None
+    l.presented(40000000u64)
+    let recovered = l
+    recovered.presented(80000000u64)
+    let launch = recovered.report()
+    assert interface.j_get_f64(launch, "firstFrameMs") == .Some(29.0)
+    let stages = interface.j_get(launch, "stagesMs")
+    for (name, ms) in [("files", 1.0f64), ("world", 2.0f64), ("window", 3.0f64), ("device", 4.0f64),
+                       ("scene", 5.0f64), ("pipelines", 6.5f64), ("firstFrame", 7.5f64)] {
+        assert interface.j_get_f64(stages, name) == .Some(ms)
+    }
+}

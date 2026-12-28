@@ -2908,6 +2908,7 @@ priv fn open_window_graphics(
             choices.refused(attempt, why)
             continue
         }
+        b.launch.device = std.perf.now_ns()
         let pair = match move LiveWindowPicture.open_project(root, project, mut b, a, size, profile, pretend_mib, scripted, planar) {
             .Ok(value) => move value
             .Err(why) => {
@@ -2921,7 +2922,7 @@ priv fn open_window_graphics(
         }
         // Submitting here includes the pipelines in the backend attempt.
         // Later passes can still encounter a real device loss and reopen.
-        let begun = std.perf.now_ns()
+        b.launch.scene = std.perf.now_ns()
         if send_and_wait(b.wgpu_ctx, mut pair.picture.keeper) is .Err(why) {
             let OpenedWindowPicture { picture, lacks: _ } = move pair
             LiveWindowPicture.close(move picture)
@@ -2929,7 +2930,7 @@ priv fn open_window_graphics(
             choices.refused(attempt, why)
             continue
         }
-        b.pipelines_ns = std.perf.now_ns() - begun
+        b.launch.pipelines = std.perf.now_ns()
         b.choices = move choices
         return .Ok(OpenedBackend { gpu: move b, opened: move pair })
     }
@@ -3336,6 +3337,11 @@ priv fn LiveWindowPicture.show(
 
 priv fn LiveWindowPicture.send(mut g: LiveWindowPicture, b: NativeGpuBackend) -> Result<(), str> needs { pe.ffi.wgpu.WgpuRaw } {
     let ctx = b.wgpu_ctx
+    // The first picture discovers the actual surface kinds in view.
+    // Let Dawn start independent pipelines before waiting for their layouts.
+    if b.total_frames == 0u32 && std.os.target_os() == 1u8 {
+        let _ = g.keeper.dev.stream.overlap_pipelines()
+    }
     let (status, report) = send_stream(ctx, mut g.keeper)
     if status == 0i32 && report.validation_errors == 0u32 { return .Ok(()) }
     if b.is_device_lost() { return .Err("the graphics card was lost: ${last_words(ctx)}") }
@@ -3382,6 +3388,7 @@ needs {
     pe_script.GameDlRaw,
     std.Unsafe,
 } {
+    let launch_ns = std.perf.now_ns()
     let root = resolve_sealed_content_root(root_in)
     let initial_ui_bytes: Option<Vec<u8>> = .None
     let build_id = PLAYER_BUILD_ID.clone()
@@ -3449,6 +3456,7 @@ needs {
         .None
     }
 
+    let world_ready = std.perf.now_ns()
     let .Some(sdl) = pe.ffi.sdl3.SdlSession.open(pe.ffi.sdl3.INIT_VIDEO | pe.ffi.sdl3.INIT_GAMEPAD) else {
         if move editor is .Some(ed) { LiveStdinEditor.close(move ed) }
         return .Err("the window system does not answer: ${pe.ffi.sdl3.why_sdl_failed()}")
@@ -3516,6 +3524,7 @@ needs {
     let ray_switch = pe_render.RaySwitch.read(std.sys.Env.var("PSYCHOENGINE_RAY_QUERY"))
     let size = picture_size(window.seen)
     let arcade_opt: Option<view world.Arcade> = match session.run { .Some(r) => .Some(r.state.play), .None => .None }
+    let window_ready = std.perf.now_ns()
     let installed = match move open_window_graphics(
         BackendChoices.read(window.surface.kind), window.surface, ray_switch, root, project_copy,
         arcade_opt, size, session.settings.profile(), cli.graphics_memory_mib, !(cli.script is .None),
@@ -3529,7 +3538,10 @@ needs {
         }
     }
     let OpenedBackend { gpu: backend, opened: opened_pic } = move installed
-    backend.launch_ns = started_ns
+    backend.launch.began = launch_ns
+    backend.launch.files = started_ns
+    backend.launch.world = world_ready
+    backend.launch.window = window_ready
     let game_line = if !build_id.is_empty() { "${game_id}, build ${build_id}" } else { game_id.clone() }
     let _ = pe.ffi.crash.CrashRaw.set_desktop_facts(
         std.bytes.of_str(name),
@@ -4168,8 +4180,7 @@ needs {
                         .Err(e) => return .Err(GpuRecovery.failed_reopen(said, e))
                     }
                     let OpenedBackend { gpu: next_gpu, opened: next_opened } = move reopened
-                    next_gpu.launch_ns = backend.launch_ns
-                    next_gpu.first_frame_ns = backend.first_frame_ns
+                    next_gpu.launch = backend.launch
                     backend = move next_gpu
                     times.restart_gpu()
                     gpu_rows.clear()
@@ -4197,7 +4208,7 @@ needs {
             pictures += 1u32
             shown.scene.note_resizes(shown.keeper, pictures)
             times.record_measured_tick(.Some(pictures), session.tick(), frame_target_ms(window.seen.refresh_hz), clock)
-            if backend.first_frame_ns == 0u64 { backend.first_frame_ns = std.perf.now_ns() - backend.launch_ns }
+            if backend.launch.first is .None { backend.launch.presented(std.perf.now_ns()) }
             drain_and_record_gpu_timings(backend, mut times, mut gpu_rows)
             shown.scene.screen_timings(backend)
             session.settings.video.feedback(pictures, dt_ns, window.seen.refresh_hz, gpu_rows, (backend.features & pe.ffi.wgpu.FEAT_TIMESTAMP_QUERY) != 0u32, shown)
@@ -4248,7 +4259,6 @@ needs {
         let step_now = std.perf.now_ns()
         if script_opt.take() is .Some(sc) {
             if drawn { clock.mark(CPU_AFTER, step_now) }
-            if backend.first_frame_ns == 0u64 { backend.first_frame_ns = std.perf.now_ns() - backend.launch_ns }
             drain_and_record_gpu_timings(backend, mut times, mut gpu_rows)
             shown.scene.screen_timings(backend)
             let watched_script = devices.focused && screen.watched(step_now, session.mode)

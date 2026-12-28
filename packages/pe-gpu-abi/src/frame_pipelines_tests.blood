@@ -1,0 +1,88 @@
+namespace pe_gpu_abi
+
+test "frame pipelines can overlap without changing resource ids, descriptor words or upload bytes" {
+    let d = GpuDevice.new(64u32, 48u32, 1u64)
+    let buf = d.create_buffer("before", gpu.BufferDesc {
+        size: 16u64, usage: gpu.BufferUsage.from_bits(gpu.BUF_UNIFORM | gpu.BUF_COPY_DST)
+    })?
+    let module = d.create_shader_module("worker", "@group(0) @binding(0) var<uniform> x: u32; @compute @workgroup_size(1) fn main() { let y = x; }")?
+    let p = d.create_compute_pipeline(0u32, module, "main", true)?
+    let entry = [BindGroupEntry { binding: 0u32, res_kind: RES_BUFFER, res_id: buf.id, offset: 0u32, size: 16u32 }]
+    let first = d.stream.cmds.len()
+    let _ = d.create_bind_group(p.id, BG_LAYOUT_COMPUTE_AUTO, 0u32, entry)?
+    let next = d.stream.cmds.len()
+    d.queue_write_buffer(buf, 0u32, b"abcd")?
+    let q = d.create_compute_pipeline(0u32, module, "main", true)?
+    let second = d.stream.cmds.len()
+    let _ = d.create_bind_group(q.id, BG_LAYOUT_COMPUTE_AUTO, 0u32, entry)?
+    let original = Vec.new<u32>()
+    let payload = Vec.new<u8>()
+    for v in d.stream.cmds.view_of() { original.push(v) }
+    for v in d.stream.payload.view_of() { payload.push(v) }
+    assert d.stream.overlap_pipelines()
+    let at = 0u64
+    for range in [[0u64, first], [next, second], [first, next], [second, original.len()]] {
+        for i in range[0u64]..range[1u64] {
+            assert d.stream.cmds[at] == original[i]
+            at += 1u64
+        }
+    }
+    assert at == d.stream.cmds.len()
+    assert validate_command_words(d.stream.cmds.view_of()) is .Some(n) && n == d.stream.cmd_count
+    assert d.stream.payload.len() == payload.len()
+    for i in 0u64..payload.len() { assert d.stream.payload[i] == payload[i] }
+    assert !d.stream.overlap_pipelines()
+}
+
+test "frame pipelines stay on their side of submits, retirements, pass boundaries and id reuse" {
+    for barrier in [OP_DESTROY_RESOURCE, OP_SUBMIT, OP_ERROR_SCOPE, OP_CONFIGURE_SURFACE,
+        OP_SET_BIND_GROUP, OP_SCENE_READY, OP_SUBMIT_HIDDEN, OP_CREATE_BUFFER] {
+        let s = CommandStream.new()
+        s.push_cmd5(OP_CREATE_BIND_GROUP, 2u32, 1u32, BG_LAYOUT_COMPUTE_AUTO, 0u32, 0u32)
+        if barrier == OP_SCENE_READY || barrier == OP_SUBMIT_HIDDEN {
+            s.push_hdr(barrier, 0u32)
+        } else {
+            s.push_cmd5(barrier, 2u32, 0u32, 0u32, 0u32, 0u32)
+        }
+        s.push_cmd5(OP_WIDE_RENDER_PIPELINE, 3u32, 1u32, 0u32, 0u32, 0u32)
+        let hash = s.checksum()
+        assert !s.overlap_pipelines()
+        assert s.checksum() == hash
+    }
+}
+
+test "frame pipelines overlap inside each batch separated by presentation" {
+    let d = GpuDevice.new(64u32, 48u32, 1u64)
+    let module = d.create_shader_module("two", "@compute @workgroup_size(1) fn main() {}")?
+    let first = d.create_compute_pipeline(0u32, module, "main", true)?
+    let entries: [BindGroupEntry; 0] = []
+    for _ in 0u64..2u64 {
+        let _ = d.create_bind_group(first.id, BG_LAYOUT_COMPUTE_AUTO, 0u32, entries)?
+        let _ = d.create_wide_compute("next", 0u32, module, "main", [])?
+        let e = CommandEncoder.new()
+        e.scene_ready()
+        let _ = d.submit_hidden(e)?
+    }
+    assert d.stream.overlap_pipelines()
+    let at = 0u64
+    for op in [OP_CREATE_SHADER_MODULE, OP_CREATE_COMPUTE_PIPELINE,
+               OP_WIDE_COMPUTE_PIPELINE, OP_CREATE_BIND_GROUP, OP_SCENE_READY, OP_SUBMIT_HIDDEN,
+               OP_WIDE_COMPUTE_PIPELINE, OP_CREATE_BIND_GROUP, OP_SCENE_READY, OP_SUBMIT_HIDDEN] {
+        assert (d.stream.cmds[at] & 65535u32) == op
+        at += (d.stream.cmds[at] >> 16u32).to_u64()
+    }
+    assert at == d.stream.cmds.len()
+}
+
+test "frame pipelines keep malformed packets and forward references untouched" {
+    let s = CommandStream.new()
+    s.push_cmd5(OP_CREATE_BIND_GROUP, 2u32, 3u32, BG_LAYOUT_RENDER_AUTO, 0u32, 0u32)
+    s.push_cmd5(OP_WIDE_COMPUTE_PIPELINE, 3u32, 0u32, 0u32, 0u32, 0u32)
+    assert !s.overlap_pipelines()
+    s.cmds[2u64] = 1u32
+    s.cmd_count += 1u32
+    assert !s.overlap_pipelines()
+    s.cmd_count -= 1u32
+    s.push_hdr(OP_CREATE_BUFFER, 12u32)
+    assert !s.overlap_pipelines()
+}
