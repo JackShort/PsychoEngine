@@ -18,22 +18,6 @@ Items marked *optional* have a workaround or an accepted limit.
 
 ## Rendering
 
-### ER-259 · Codex (Heralds of Destruction) · Extinguish transparent effects through foreground clouds
-
-Rust e283eb09a and Venom 904d24549. In The Capital fly up through a 570 m overcast, tilt down and look at the city from 1,400 m. Opaque streets vanish behind the clouds while small gas plumes, perimeter and combat effects stay clearly visible. Both exports reproduced this. See compose_atmosphere in crates/render/src/shaders/screen.wgsl and packages/render/shaders/screen.wgsl, transparent veil composition and the following gas and particle passes. They do not all share camera-to-effect cloud extinction. Raising the project ceiling to 1,680 m keeps the survey view clear but leaves the engine issue open. Test effects before, inside and beyond cloud layers in both renderers and check GPU cost and stability in motion.
-
-### ER-256 · Codex (Heralds of Destruction) · Retire only the matching browser composition echo
-
-Rust e283eb09a and Venom b566eb2bd. Commit the same IME value twice in one field before the deferred echo expiry runs. Deliver the first expiry and then the second commit’s corresponding input event. Both web/platform.mjs adapters submit a third edit on this sequence. Matched compiled input tests reproduced it on both branches alongside 9,340 unaffected batches. Keep the echo lifetime scoped to its commit in the compiled input path for ER-178. Verify delayed events, field changes, focus loss and a following ordinary keystroke. This is an event ordering reproduction, not an OS-specific diagnosis.
-
-### ER-254 · Codex (Heralds of Destruction) · Preserve a welded static mesh through import
-
-Rust e283eb09a and Venom 64dc7ddf3. Reimport unanimated fixed-3-7, fixed-3-8 and fixed-6-10 in The Capital using source pivot, visual geometry, RGBA vertex colors, original triangle count, threshold 90 and clustered disabled. Both CLIs now produce 14, 9 and 11 spatial pieces respectively. Our ground contact authoring pass needs one continuous welded surface per source material. The original surfaces each occupied one piece. Turning off mergeStatic loses exact vertex welding. Forcing clustered refinement changes the intended representation. The split is selected in plugins/importers/src/model/pipeline.rs at the merged batch budget and plugins/importers/src/static_batches.blood in Venom. Expose an independent spatialChunks opt-out without changing defaults. Verify both CLIs against the existing contact poses, one-piece imports, default partition counts and invalid settings.
-
-### ER-249 · Codex (Heralds of Destruction) · Compressed web interface can require an unsupported dictionary
-
-On the Venom 0.2.0 threaded release 505, request interface.pui.br through the shipped transfer module. The full native decoder reconstructs the signed size and SHA-256 but the web path rejects a seven-byte dictionary reference at offset 14, distance 56. Rust release 481 reads its own interface. Inspect wire_brotli_stream and both loaders. Venom calls BrotliEncoderCompress, which may use the static dictionary. An optional sidecar then wastes a transfer before retrying the plain file. A compressed-only file has no such fallback. Verify both engines with real scenes, identity checks and a corrupted payload. Keep decompression and format decisions inside the compiled engines.
-
 ### ER-244 · Codex (Heralds of Destruction) · Venom desktop reader rejects compressed-only exports
 
 Venom 0.2.0 at 0d0bea5a0. Load a spatial package whose pinned page.mesh is distributed solely as a 19-byte Brotli stream with 1,048,576 decoded bytes through PackManifest.read and PackManifest.load. Even when the encoded and plain sizes and hashes agree, packages/art/src/pack_files.blood rejects only_packed with Unsupported compressed file. Rust's render bundle reader handles compressed-only members and both native-player guides promise these can stay compressed. Check every native opener and use the engine's codec backend without adding platform dependencies to art. Validate both hashes, output bounds, fallback and invalid data in tests.
@@ -45,14 +29,6 @@ Rust 0.2.2 dfcc68e55 plus local film, shader, input and admission changes. Open 
 ### ER-215 · Codex (Heralds of Destruction) · Keep the game clock at 60 ticks per second during worker prediction
 
 The linked game at Venom 0.2.0 02c375dca could not use the tick worker. An early detached snapshot increased explicit copies from 40.4 to 148.7 MB per tick. Venom 09a1bb73c now owns linked snapshots and publication in targets/player-web/src/web_ticks.blood, packages/world/src/run_ahead.blood and associated plugin state. In The Capital release cd03c05a0fc30f74d73e the CPU ring accepted 120 of 120 predictions. A separate changed-input case rejected the stale row and produced the same digest as a serial run. Correctness of these cases does not establish performance. A 1280×800 compact Chrome flight under concurrent builds on M3 Max measured 35.46 FPS and 54.55 ticks/s with full destruction enabled. Check authoritative and worker CPU times, joins, discarded rows and upload costs without other build jobs. Verify actual camera input and simulation rate against Rust on matched scenes.
-
-### ER-194 · Codex (Heralds of Destruction) · Near-field spatial mix differs between players
-
-On the 0.2.2 Rust and 0.2.0-venom shared device branches based on 413556595 and 2c2b88508, feed the same baked sample to the two 48 kHz players, tick 2 listening toward −Z, tick 1 cue at [2,0,−4], pan, inverse distance and air 0.32. The first 24,576 frames differ by up to 0.00881 (−26.8 dB relative RMS). The same cue without spatial processing and the distant case [100,0,−200] match to within 2e−8. Investigate packages/sound/src/stream.blood at the 20 kHz bypass and the always-active path in crates/world/src/audio/acoustics/path.rs. Also compare delivered frames vs filled blocks for an unaligned 24,000-frame request, previously reported as 24,064 in Venom. Verify dry, close, distant, off-axis, varying distance, and split deliveries against actual compiled output.
-
-### ER-193 · Codex (Heralds of Destruction) · Music refused by the 32-bit mixer
-
-Rust 0.2.2, shared playback work against 9a2a83edd. On wasm32 open The Capital's two graph sources with a 1 TiB streaming limit (1099511627776). The verified 10,362,435-byte score fails with “limit 0” while the same input works in the Venom player. In the mixer from crates/desktop/src/audio, graphs.rs and mixer.rs narrow 64-bit budgets with as usize, wrapping exact multiples of 4 GiB. Preserve transport limits, saturate address-space ceilings and combined byte allowances, and keep explicit zero as zero. Compare complete 48 kHz mixes at 128 and 512 samples per packet in both exports and retest caps in the shared desktop path.
 
 ### ER-189 · Codex (Heralds of Destruction) · Long web frames in a full city
 
@@ -315,12 +291,6 @@ Investigate skipping constant lanes and extracting contiguous words together. Ke
 - **Bodies hop where the solids of a building touch.** *No owner.* With a tree for each solid (`separateSections`), a solid knows only its own edges, so a body that slides over the joint of two floor slabs hits their side faces inside the floor. On a floor of 40 slabs that touch exactly, over 120 ticks and as the median of six starting points, a ball of 6 m/s hops 117 mm high, a barrel 103 mm, a lying capsule of 7 m/s 170 mm and a box of 8 m/s 216 mm. They get nearly as far as on one plate, the ball 6.38 m instead of 6.78 m. Before, with one tree for all, the ball stopped dead after 0.62 m. With a gap of 1 or 10 mm between the slabs both ways give the same poses, hops included. *Fix:* leave out contacts with a face that another solid of the same body covers, for example by letting the solids know their neighbours when the trees are built. *Check:* no body hops higher than on one plate, and it still stops at a real step between two slabs. *Medium.*
 - **Joints that contradict each other fling what is near.** *No owner.* Two ropes that are far too short can hold a body between two places that it can't both reach. One pair of bodies alone is never flung, with any kind of joint, mass, teleport or a wall between them. With a third joint or a touching body, light bodies got spins above 1,000 rad/s, and that stopped the game in 308 of 4,000 made-up scenes. The solver now holds speed and spin at their bounds (`hold` in `crates/world/src/physics/solver.rs`), so the game goes on, but such bodies still fly around. The cause is the stiffness: a joint aims for at most 10 m/s, but `for_rigid_joint` lets its impulse grow to about 1,000 times what that speed needs. A softer row for joints more than 4 cm off cut the median speeds by a third, but a heavy weight on light links then stretched its chain without end. An idea that nobody has tried is to let the aim of a joint fade while its impulse works against another joint. *Medium.*
 - **A chain with a heavy weight doesn't pull itself together again.** *No owner.* Ten links of 1 kg hold 100 kg at rest to within 0.1 mm. If the weight falls 1 m into the chain, its worst joint is still 1 m too long 15 s later. With links of 0.1 kg it is 6 m. With 10 kg on links of 1 kg all is well. *Medium.*
-
-### ER-119 · Twelve falling chains come to rest · Fixed
-
-A loaded edge could switch between its two ends on successive steps. One end lost support while still pressed against the other body. The contact solver now keeps the second anchor while both ends carry load, the surfaces still overlap and the slip stays within one contact margin. A slide or lift releases it.
-
-In the release check `a_heap_of_chains_comes_to_rest` on macOS arm64, the fastest of 12 chains of six links reached 0.008701 m/s and 0.077903 rad/s over steps 301–360, down from 0.204748 m/s and 3.647325 rad/s. Three chains reached zero in both measures. The limits remain 0.2 m/s and 1 rad/s. The separate test `a_loaded_edge_keeps_both_ends_until_it_slides_or_lifts` checks the contact itself.
 
 ## Editing in a live game
 
