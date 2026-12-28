@@ -54,6 +54,9 @@ export const bindings=(controls={},remap={})=>pageRules('arcade','bindings',{con
 export const keyFlags=e=>({shift:e.shiftKey,ctrl:e.ctrlKey,alt:e.altKey,meta:e.metaKey,control:e.ctrlKey})
 // "control" on a pointer has always included Command.
 export const pointerFlags=e=>({...keyFlags(e),control:e.ctrlKey||e.metaKey})
+export const wheelDelta=(e,rules)=>pageRules('wheel','',{
+  units:e.deltaMode,delta:e.deltaY,page:e.currentTarget?.clientHeight
+},rules)
 export const systemKey=e=>e.ctrlKey||e.metaKey||e.altKey
 
 // Keyboard, pointer and button transitions, and the rules they belong to. A
@@ -199,172 +202,101 @@ export class Haptics {
   stop(){this.hub.stop()}
   inspect(){return {...JSON.parse(this.rules.inspectHaptics()),enabled:this.enabled}}
 }
-// The game owns a cursor policy. Only the browser knows if relative motion
-// is actually available. Keep this adapter independent of game and UI state.
+// One compiled capture session per canvas. DOM references and a pending
+// browser promise stay on the page. The player matches physical presses,
+// grant numbers, restoration modes and temporary loss policies.
 export const cursorModes=['visible','hidden','captured']
 
 export class PlayCursor {
+  #rules
+  #state
+  #promise
+  #dirty=true
+  #closed=false
   constructor(surface,{lost,report=()=>{},signal}){
     this.surface=surface
     this.doc=surface.ownerDocument
     this.lost=lost
     this.report=report
-    this.mode='visible'
-    this.held=null
-    this.restore=null
-    this.active=false
-    this.armed=false
-    this.acquired=false
-    this.error=null
-    this.pending=null
-    this.attempts=0
-    this.generation=0
-    this.doc.addEventListener('pointerlockchange',()=>this.changed(),{signal})
-    this.doc.addEventListener('pointerlockerror',()=>this.reject(this.pending,'denied'),{signal})
-    signal?.addEventListener('abort',()=>this.release(),{once:true})
+    this.doc.addEventListener('pointerlockchange',()=>this.#event('changed'),{signal})
+    this.doc.addEventListener('pointerlockerror',()=>{
+      // Promise-capable implementations report rejection twice. Only the
+      // promise names its request, so use the event for older browsers.
+      if(this.#promise!==this.pending)this.#event('reject',{attempt:this.pending,error:'denied'})
+    },{signal})
+    signal?.addEventListener('abort',()=>{
+      this.release()
+      this.#closed=true
+      this.#rules?.free()
+    },{once:true})
   }
   get supported(){return typeof this.surface.requestPointerLock==='function'&&typeof this.doc.exitPointerLock==='function'}
   get owns(){return this.doc.pointerLockElement===this.surface}
-  get locked(){return this.active&&this.mode==='captured'&&this.owns}
+  get locked(){return this.owns&&(this.acquired||this.pending!==null)}
+  get active(){return this.#state?.active??false}
+  get acquired(){return this.#state?.acquired??false}
+  get pending(){return this.#state?.pending??null}
+  get attempts(){return this.#state?.view.attempts??0}
+  get held(){return this.#state?.held??null}
+  get restore(){return this.#state?.restore??null}
   read(){
-    return {mode:this.mode,actual:this.locked?'captured':this.active&&this.mode!=='visible'?'hidden':'visible',
-            supported:this.supported,locked:this.locked,pending:!!this.pending,error:this.error,attempts:this.attempts}
+    return this.#state?{...this.#state.view}:{mode:'visible',actual:'visible',supported:this.supported,
+      locked:false,pending:false,error:null,attempts:0}
   }
-  // Unlike persistent FPS capture, a held UI drag needs its matching up
-  // event and a continuous position, even beyond a screen edge. Track the
-  // physical press before worker feedback so a late command after up is inert.
-  press(event){
-    if(event.pointerType!=='mouse'||this.locked)return
-    if(event.type==='pointerdown'){
-      this.held={id:event.pointerId,button:event.button,x:event.clientX,y:event.clientY}
-    }else if(this.held?.id===event.pointerId){
-      if(event.type==='pointermove'){
-        this.held.x=event.clientX
-        this.held.y=event.clientY
-      }else if(event.type==='pointercancel'||event.type==='pointerup'){
-        this.endDrag(this.held.button)
-      }
-    }
-  }
-  drag(button,cancelOnLoss=false){
-    if(!pageRules('actions','drag',{active:this.active,held:this.held?.button,button,cursor:this.mode}))return
-    this.restore={mode:this.mode,cancelOnLoss}
-    this.set('captured',true)
-    if(!this.pending&&!this.locked)this.restoreMode()
-  }
-  lossPolicy(){
-    return {temporary:this.restore!==null,cancelOnLoss:this.restore?.cancelOnLoss===true}
-  }
-  restoreMode(){
-    if(this.restore===null)return
-    const mode=this.restore.mode
-    this.restore=null
-    this.set(mode)
-  }
-  dragBy(dx,dy){
-    if(!this.locked||this.restore===null||!this.held)return
-    this.held.x+=dx
-    this.held.y+=dy
-    return {...this.held}
-  }
-  endDrag(button){
-    if(!this.held||this.held.button!==button)return
-    const up=this.locked&&this.restore!==null?this.held:null
-    this.held=null
-    this.restoreMode()
-    return up
-  }
-  set(mode,temporary=false){
-    if(!pageRules('actions','valid',{cursor:mode}))return false
-    if(!temporary)this.restore=null
-    if(mode!==this.mode){
-      if(this.mode==='captured')this.unlock()
-      this.mode=mode
-      this.error=null
-      this.sync(this.active)
-    }
-    return true
-  }
-  // A UI press is resolved asynchronously in the worker. Allow the start or
-  // resume command from that press to use the same transient user activation.
-  arm(event){
-    if(!player)return // The page can get a press before the first world message.
-    const arm=pageRules('actions','arm',{trusted:event.isTrusted,repeat:event.repeat,composing:event.isComposing,
-      type:event.type,code:event.code,device:event.pointerType,...keyFlags(event)})
-    if(arm!=null)this.armed=arm
-  }
-  sync(active){
-    if(!active){
-      if(this.active)this.release()
-      return
-    }
-    this.active=true
-    const mode=this.mode
-    const style=mode==='visible'?'':'none'
+  lossPolicy(){return this.#state?.policy??{temporary:false,cancelOnLoss:false}}
+  #event(mode,fields){
+    // Events may arrive before the first worker response, or after abort.
+    if(!player||this.#closed)return
+    this.#rules??=new player.InputRules()
+    const plan=pageRules('pointerLock',mode,{
+      owns:this.owns,occupied:!!this.doc.pointerLockElement,supported:this.supported,
+      activation:this.doc.defaultView?.navigator?.userActivation?.isActive,...fields
+    },this.#rules)
+    if(!plan)return
+    this.#state=plan
+    const style=plan.view.actual==='visible'?'':'none'
     if(this.surface.style.cursor!==style)this.surface.style.cursor=style
-    if(mode!=='captured'||this.owns||this.pending||this.error)return
-    if(!this.supported){this.error='unsupported';this.report(this.read());return}
-    if(!this.armed)return
-    this.armed=false
-    if(this.doc.pointerLockElement||this.doc.defaultView?.navigator?.userActivation?.isActive===false)return
-    const request={attempt:++this.attempts,generation:this.generation}
-    this.pending=request
+    if(plan.exit)this.doc.exitPointerLock()
+    if(plan.report)this.report(plan.report)
+    if(plan.lost){this.lost(plan.lost);this.report(this.read())}
+    if(plan.ask)this.#request(plan.ask)
+    return plan
+  }
+  #request(attempt){
+    const reject=error=>this.#event('reject',{attempt,error:error?.name||'denied'})
     try{
       const p=this.surface.requestPointerLock()
-      p?.then?.(()=>{
-        if(this.pending===request)this.changed()
-        else if((!this.active||this.mode!=='captured')&&this.owns)this.doc.exitPointerLock()
-      },err=>this.reject(request,err?.name||'denied'))
-    }catch(err){this.reject(request,err?.name||'denied')}
+      if(!p?.then)return
+      this.#promise=attempt
+      p.then(()=>{
+        if(this.#closed){if(this.owns)this.doc.exitPointerLock();return}
+        this.#event('granted',{attempt})
+      },reject)
+    }catch(error){reject(error)}
   }
-  reject(request,name){
-    if(!request||request!==this.pending)return
-    this.pending=null
-    if(request.generation!==this.generation)return
-    this.error=name
-    this.report(this.read())
-    this.restoreMode()
+  press(event){
+    if(event.pointerType!=='mouse'||(event.type==='pointermove'&&!this.held))return
+    return this.#event('press',{device:event.pointerType,type:event.type,id:event.pointerId,
+      button:event.button,buttons:event.buttons,x:event.clientX,y:event.clientY})?.up
   }
-  changed(){
-    if(this.owns){
-      if(this.acquired)return
-      const request=this.pending
-      this.pending=null
-      if(!this.active||this.mode!=='captured'||!request||request.generation!==this.generation){
-        this.unlock()
-        return
-      }
-      this.acquired=true
-      this.error=null
-      this.report(this.read())
-    }else if(this.acquired){
-      // The worker may still have a drag request in flight. Retire the
-      // press before notifying the page, even if play stays active.
-      const policy=this.lossPolicy()
-      this.acquired=false
-      this.armed=false
-      this.held=null
-      this.restoreMode()
-      this.lost(policy)
-      this.report(this.read())
-    }
+  drag(button,cancelOnLoss=false){this.#event('drag',{button,cancelOnLoss})}
+  dragBy(dx,dy){
+    if(!this.#rules||this.#closed||!this.restore)return
+    return pageRules('pointerLock','motion',{owns:this.owns,dx,dy},this.#rules)??undefined
   }
-  unlock(){
-    this.generation++
-    this.pending=null
-    this.acquired=false
-    if(this.owns)this.doc.exitPointerLock()
+  endDrag(button){return this.#event('end',{button})?.up}
+  set(cursor){return !!this.#event('set',{cursor})}
+  arm(event){
+    this.#dirty=true
+    this.#event('arm',{trusted:event.isTrusted,repeat:event.repeat,composing:event.isComposing,
+      type:event.type,code:event.code,device:event.pointerType,...keyFlags(event)})
   }
-  release(){
-    if(this.restore!==null)this.mode=this.restore.mode
-    this.restore=null
-    this.held=null
-    this.active=false
-    this.armed=false
-    this.error=null
-    this.surface.style.cursor=''
-    this.unlock()
+  sync(active){
+    if(!this.#dirty&&this.active===active)return
+    this.#dirty=false
+    this.#event('sync',{active})
   }
+  release(){this.#event('release')}
 }
 
 // Tracked device samples and UI feedback cross the bridge as one batch.

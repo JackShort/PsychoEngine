@@ -1,5 +1,5 @@
 //! Input ownership, temporary drag capture and headset entry. The browser owns
-//! the physical press, pointer-lock lease and transient activation token.
+//! device events, the pointer-lock API and transient user activation.
 use super::{number, text};
 use serde_json::{Value, json};
 
@@ -36,7 +36,7 @@ fn cursor(q: &Value) -> Value {
            "preference":(!reset).then_some(mode)})
 }
 
-fn arm(q: &Value) -> Value {
+pub(super) fn arm(q: &Value) -> Value {
     if q["trusted"] != true || q["repeat"] == true || q["composing"] == true {
         return Value::Null;
     }

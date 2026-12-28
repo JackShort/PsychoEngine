@@ -79,13 +79,7 @@ impl Mods {
     }
 }
 
-#[derive(Clone, Copy)]
-struct Drag {
-    id: i64,
-    button: i64,
-    at: [f64; 2],
-    mods: Mods,
-}
+type Drag = render::input::pointer::Drag<Mods>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DragLoss {
@@ -142,23 +136,13 @@ impl Cursor {
     }
     fn observe(&mut self, kind: &str, button: i64, id: i64, at: [f64; 2], mods: Mods) {
         if !self.locked {
-            if kind == "pointerdown" {
-                self.held = Some(Drag { button, id, at, mods });
-            } else if let Some(held) = &mut self.held {
-                if held.id == id {
-                    if kind == "pointermove" {
-                        held.at = at;
-                    } else if matches!(kind, "pointerup" | "pointercancel") {
-                        self.held = None;
-                    }
-                }
-            }
+            Drag::observe(&mut self.held, kind, Drag { button, id, at, mods }, None);
         }
     }
     // A viewport can request an unbounded drag from UI feedback. A tap
     // released before that feedback arrives cannot start a grab.
     fn drag(&mut self, button: i64, loss: DragLoss) {
-        if !self.active || self.mode == "captured" || !self.held.is_some_and(|held| held.button == button) {
+        if !Drag::eligible(self.held, self.active, self.mode == "captured", button) {
             return;
         }
         let mode = self.mode.clone();
@@ -176,10 +160,7 @@ impl Cursor {
     }
     fn drag_by(&mut self, dx: f64, dy: f64) -> Option<Drag> {
         self.restore.as_ref()?;
-        let held = self.held.as_mut()?;
-        held.at[0] += dx;
-        held.at[1] += dy;
-        Some(*held)
+        Some(self.held.as_mut()?.motion(dx, dy))
     }
     fn end_drag(&mut self, button: i64) -> Option<Drag> {
         let held = self.held.filter(|held| held.button == button)?;

@@ -210,3 +210,58 @@ assert.match(ask('cursor',{request:{mode:'captured',untilRelease:0,persist:true}
 assert.equal(ask('paint',{pending:true,phase:'menu',waited:1499}).playable,false)
 assert.equal(ask('paint',{pending:true,phase:'menu',waited:1500}).playable,true)
 console.log('Modal input, temporary capture, XR intent, haptic routing and presentation passed')
+
+// A button chord can release its first button without a pointerup. Retire
+// the drag before UI feedback, identify the released button for the UI, and
+// leave a different pointer's motion alone. Middle and right are not 1 << i.
+{
+  const ctrl=new AbortController()
+  const own=Object.assign(new EventTarget(),{
+    pointerLockElement:null,
+    exitPointerLock(){this.pointerLockElement=null;this.dispatchEvent(new Event('pointerlockchange'))}
+  })
+  const requests=[]
+  const canvas={ownerDocument:own,style:{cursor:''},requestPointerLock(){
+    return new Promise((resolve,reject)=>requests.push({resolve,reject}))
+  }}
+  const lock=new PlayCursor(canvas,{signal:ctrl.signal,lost(){assert.fail('intentional release should not report loss')}})
+  lock.sync(true)
+  for(const [button,bits] of [[0,1],[1,4],[2,2],[3,8],[4,16]]){
+    const other=button===0?2:1
+    const initial={...down,button,buttons:bits}
+    const move={...initial,type:'pointermove',buttons:other,clientX:52}
+    lock.press(initial)
+    lock.arm(initial)
+    assert.equal(lock.press({...move,pointerId:9}),undefined)
+    assert.equal(lock.press({...move,buttons:bits|other}),undefined)
+    assert.deepEqual(lock.press(move),{button,id:7,x:52,y:21})
+    lock.drag(button,true)
+    assert.equal(lock.pending,null)
+    assert.equal(lock.held,null)
+  }
+  assert.equal(requests.length,0)
+  const start=()=>{lock.press(down);lock.arm(down);lock.drag(2,true)}
+  start()
+  lock.press({...down,type:'pointermove',buttons:1})
+  assert.equal(lock.read().mode,'visible')
+  start()
+  own.dispatchEvent(new Event('pointerlockerror'))
+  requests[0].reject(new Error('stale'))
+  await Promise.resolve()
+  assert(lock.pending)
+  own.pointerLockElement=canvas
+  requests[1].resolve()
+  await Promise.resolve()
+  assert(lock.locked)
+  assert.deepEqual(lock.dragBy(5,-16),{button:2,id:7,x:16,y:5})
+  assert.deepEqual(lock.endDrag(2),{button:2,id:7,x:16,y:5})
+  assert.equal(lock.read().actual,'visible')
+  assert.equal(own.pointerLockElement,null)
+  ctrl.abort()
+}
+for(const [units,delta,want] of [[0,-0.25,-0.25],[1,2,200],[2,-1,-480]]){
+  assert.equal(pageRules('wheel','',{units,delta,page:480}),want)
+}
+assert.equal(pageRules('mouseBinding','',{button:2}),null)
+assert.deepEqual(pageRules('mouseBinding','',{button:2,shift:true}),{bind:'Shift+Mouse2'})
+console.log('Deferred grants, mouse chords, modified bindings and wheel units passed')

@@ -2,12 +2,14 @@
 //! The caller owns DOM handles, pointer capture, trusted user activation and the clock.
 mod actions;
 mod lifecycle;
+mod lock;
 use super::{Modifiers, PlayerInput, interaction};
 use serde_json::{Value, json};
 
 #[derive(Default)]
 pub(super) struct Surface {
     presses: interaction::Presses,
+    cursor: lock::PointerLock,
     tracked: super::tracked::Tracked,
     arcade: super::arcade::ArcadeControls,
 }
@@ -135,6 +137,15 @@ impl Surface {
     pub(super) fn request(&mut self, input: &mut PlayerInput, v: &Value) -> Value {
         match text(&v["kind"]) {
             "actions" => actions::request(v),
+            "pointerLock" => self.cursor.request(v),
+            "wheel" => json!(super::pointer::wheel(number(&v["delta"]),v["units"].as_u64().unwrap_or(0),number(&v["page"]))),
+            "mouseBinding" => {
+                if !["shift","ctrl","alt","meta"].iter().any(|k|flag(&v[*k])) {return Value::Null;}
+                let key = format!("Mouse{}",v["button"].as_i64().unwrap_or(-1));
+                let mut event = v.clone();
+                event["code"] = json!(key);
+                capture(input,&event,true)
+            }
             "lifecycle" => lifecycle::request(v),
             "tracked" => self.tracked.request(v),
             "arcade" => self.arcade.request(v),

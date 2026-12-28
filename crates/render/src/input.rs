@@ -9,6 +9,7 @@
 pub mod arcade;
 mod family;
 pub mod interaction;
+pub mod pointer;
 mod haptics;
 mod keys;
 mod look;
