@@ -19,7 +19,9 @@ struct Id{@builtin(workgroup_id) group:vec3u,@builtin(local_invocation_id) local
   let part=min(step,left);let q=p+d*.5*part;var g:vec4f;
   // Near by, whole cells would show as stripes.
   if n<8{g=gas_at(q);}else{g=gas_near(q);}
-  sum+=dim(g)*part*view.low.w;
+  // Optical depth is density times the path through this cell.
+  let path=view.smoke.w*view.low.w*part;
+  sum=fma(path,g.x+g.w,sum);
   t+=part;step=min(step*1.02,3.);
   if sum>30.{break;}
  }

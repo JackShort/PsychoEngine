@@ -17,12 +17,28 @@ fn bent_at(p:vec3f)->Bent{
  return Bent(sum.one*n,sum.two*n,sum.out*n);
 }
 // One bump across is 16 cells of the tile, which is 8 bumps wide.
+struct BumpCell{f:vec3f,lo:vec3i,hi:vec3i}
+fn bump_cell(at:vec3f)->BumpCell{
+ let p=at*16.-.5;let base=floor(p);let c=vec3i(base);
+ return BumpCell(p-base,c&vec3i(127),(c+1)&vec3i(127));
+}
+fn add_bump(cell:BumpCell,i:i32,sum:f32)->f32{
+ let which=vec3i(i&1,(i>>1u)&1,i>>2u)==vec3i(1);
+ let w=select(1.-cell.f,cell.f,which);let q=select(cell.lo,cell.hi,which);
+ return fma(w.x*w.y*w.z,bumps[u32(q.x+128*(q.y+128*q.z))],sum);
+}
+// The dense noise used by the skin is sampled many times per ray.
+// Keep its eight taps fixed so they can issue together.
 fn bump(at:vec3f)->f32{
- let p=at*16.-.5;let b=floor(p);let f=p-b;let c=vec3i(b);var sum=0.;
- for(var i=0;i<8;i++){
-  let o=vec3i(i&1,(i>>1u)&1,i>>2u);let w=select(1.-f,f,o==vec3i(1));let q=(c+o)&vec3i(127);
-  sum+=w.x*w.y*w.z*bumps[u32(q.x+128*(q.y+128*q.z))];
- }
+ let cell=bump_cell(at);var sum=0.;
+ for(var i=0;i<8;i++){sum=add_bump(cell,i,sum);}
+ return sum;
+}
+// Strand samples displace heat. Avoid fetching the far plane when
+// its weight is zero and accumulate the other samples in order.
+fn strand_bump(at:vec3f)->f32{
+ let cell=bump_cell(at);let taps=sample_taps(cell.f.z);var sum=0.;
+ for(var i=0;i<taps;i++){sum=add_bump(cell,i,sum);}
  return sum;
 }
 const MIDDLE=.7255;
@@ -30,7 +46,11 @@ fn heads(x:vec3f)->f32{
  // Some places are smooth and others full of small heads.
  let r=min(view.detail.z*mix(.35,1.25,smoothstep(.45,.95,bump(x*.41+7.3))),1.);
  // Each size lies turned to the others, or their creases would line up.
- let y=vec3f(.8*x.x-.6*x.z,x.y,.6*x.x+.8*x.z);let z=vec3f(x.x,.6*x.y+.8*x.z,.6*x.z-.8*x.y);let w=vec3f(.6*y.x-.8*y.y,.8*y.x+.6*y.y,y.z);
+ // Keep the rounding of the second rotation fixed. Its z component
+ // is multiplied by the frequency of the next layer before sampling.
+ let y=vec3f(.8*x.x-.6*x.z,x.y,.6*x.x+.8*x.z);
+ let z=vec3f(x.x,.6*x.y+.8*x.z,fma(-.8,x.y,.6*x.z));
+ let w=vec3f(.6*y.x-.8*y.y,.8*y.x+.6*y.y,y.z);
  return (bump(x)+r*bump(y*2.13+3.1)+r*r*bump(z*4.61+5.7)+r*r*r*bump(w*9.83+1.9))/(1.+r+r*r+r*r*r)-MIDDLE;
 }
 // Cells of fire are torn and of any shape, not round. More than half a bump would
@@ -48,13 +68,13 @@ fn skin(p:vec3f,m:Bent)->f32{
  if a>.02*b{sum+=a*heads(uneven((x-m.one.xyz)/view.detail.x));}
  if b>.02*a{sum+=b*heads(uneven((x-m.two.xyz)/view.detail.x+vec3f(3.7,1.3,5.9)));}
  // Two patterns at once are flatter than one.
- return clamp(MIDDLE+sum/sqrt(a*a+b*b),0.,1.);
+ return clamp(MIDDLE+sum/sqrt(fma(b,b,a*a)),0.,1.);
 }
 // Flames have no round heads. Hot gas that shoots up draws them out into strands,
 // four times as long as wide: 1 in the middle of one, 0 between two.
 fn strands(x:vec3f)->f32{
  let y=vec3f(.8*x.x-.6*x.z,x.y*.24,.6*x.x+.8*x.z);let z=vec3f(.6*x.x+.8*x.z,x.y*.3,.6*x.z-.8*x.x);
- return (bump(y*1.3)+.7*bump(z*2.9+3.1)+.45*bump(y*6.1+5.7))/2.15;
+ return (strand_bump(y*1.3)+.7*strand_bump(z*2.9+3.1)+.45*strand_bump(y*6.1+5.7))/2.15;
 }
 fn strand(p:vec3f,m:Bent)->f32{
  let x=view.low.xyz+p*view.low.w;let a=view.turns.x+1e-5;let b=view.turns.y+1e-5;var sum=0.;

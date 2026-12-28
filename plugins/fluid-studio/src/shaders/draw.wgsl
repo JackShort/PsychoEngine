@@ -92,7 +92,8 @@ fn hg(c:f32,g:f32)->f32{let q=1.+g*g-2.*g*c;return (1.-g*g)/(12.566*q*sqrt(q));}
 fn around_at(p:vec3f)->vec3f{
  let q=p*.5-.5;let base=floor(q);let f=q-base;let c=vec3i(base);
  var sum=vec3f(0.);var all_of=0.;
- for(var k=0;k<8;k++){
+ let taps=sample_taps(f.z);
+ for(var k=0;k<taps;k++){
   let o=vec3i(k&1,(k>>1u)&1,k>>2u);let w=select(1.-f,f,o==vec3i(1));let s=c+o;
   let b=brick_at(s>>vec3u(2u));
   if b!=0u{let l=s&vec3i(3);let v=w.x*w.y*w.z;sum+=v*around[(b-1u)*64u+u32(l.x+4*(l.y+4*l.z))].rgb;all_of+=v;}
@@ -102,7 +103,8 @@ fn around_at(p:vec3f)->vec3f{
 fn shade_at(p:vec3f)->f32{
  let q=p-.5;let base=floor(q);let f=q-base;let c=vec3i(base);
  var sum=0.;var all_of=0.;
- for(var k=0;k<8;k++){
+ let taps=sample_taps(f.z);
+ for(var k=0;k<taps;k++){
   let o=vec3i(k&1,(k>>1u)&1,k>>2u);let w=select(1.-f,f,o==vec3i(1));let s=c+o;
   let b=brick_at(s>>vec3u(3u));
   if b!=0u{let v=w.x*w.y*w.z;sum+=v*shade[(b-1u)*512u+inside(s&vec3i(7))];all_of+=v;}
@@ -180,7 +182,9 @@ fn film(x:vec3f)->vec3f{
    let p=start+d*r.x*stride;let g=fine_at(p);let thick=dim(g);
    if thick>1e-4{
     let clear=exp(-thick*h*stride);
-    color+=left*(1.-clear)/thick*(view.smoke.w*g.x*view.smoke.rgb*round_at(p)+glow(g));
+    let lit=round_at(p);
+    let own=glow(g);
+    color+=left*(1.-clear)/thick*(view.smoke.w*g.x*view.smoke.rgb*lit+own);
     left*=clear;
     if left<.003{break;}
    }

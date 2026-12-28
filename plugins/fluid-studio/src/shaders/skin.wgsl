@@ -42,7 +42,9 @@ fn torn(at:vec3i,c:vec3i,which:u32)->f32{
    let o=drift[(b-1u)*64u+block(s&vec3i(3))];ends[k]=mark(select(o.xy,o.zw,which==1u));far+=2.;
   }
   var one=vec3f(0.);one[a]=1.;
-  m[a]=one-select(vec3f(0.),(ends[1]-ends[0])/(max(far,2.)*view.low.w),far>0.);
+  // Each usable neighbour contributes two cells of separation.
+  m[a]=one;
+  if far>0.{m[a]=one-(ends[1]-ends[0])/(far*view.low.w);}
  }
  let g=transpose(m)*m;
  return length(vec3f(g[0].x-1.,g[1].y-1.,g[2].z-1.))+1.414*length(vec3f(g[0].y,g[0].z,g[1].z));
