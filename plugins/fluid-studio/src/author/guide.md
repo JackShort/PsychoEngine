@@ -163,6 +163,8 @@ turbulence({ strength: 2, scale: 0.25, speed: 2 })
 
 ## games
 
+Both films and volumes accept optional `license` and `author` strings. Each field keeps the previous asset’s value when omitted on a rebake. New assets default to `MIT` and `this project`. Set the terms and attribution explicitly when these defaults do not apply. Use nonblank text without control characters, up to 4096 UTF-8 bytes for the license and 256 for the author.
+
 Use `fluid.bake` with `volumeEdge` to record an animated 3D clip for a `Gas` component. The recipe origin sits at the entity position. The camera can move through the smoke, and solid walls cut the plume at their actual depth.
 
     fluid.build  id: "stack" recipe: "chimney"

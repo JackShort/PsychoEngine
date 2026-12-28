@@ -10,7 +10,7 @@ import struct
 import time
 import zlib
 
-from fluid_studio import Client, POP, ROUND, refused, root, workplace
+from fluid_studio import Client, POP, ROUND, await_build, refused, root, workplace
 
 
 def whole(client, answer):
@@ -24,10 +24,13 @@ def whole(client, answer):
     return answer
 
 
-def inspect_clip(out, folder, name, result):
+def inspect_clip(out, folder, name, result, author="this project", license="MIT"):
     asset = json.loads((folder / "assets" / f"{name}.asset.json").read_text())
-    assert asset["format"] == "volume" and asset["license"] == "MIT" and asset["distribute"]
-    assert asset["settings"]["provenance"]["uid"] == "fluid.bake:" + result["id"]
+    assert asset["format"] == "volume" and asset["distribute"]
+    assert (asset["author"], asset["license"]) == (author, license)
+    provenance = asset["settings"]["provenance"]
+    assert provenance["uid"] == "fluid.bake:" + result["id"]
+    assert (provenance["seller"], provenance["license"]) == (author, license)
     report = result["volume"]
     assert asset["settings"]["volume"] == report, (asset, report)
     assert asset["source"] == f"assets/data/{asset['digest']}.volume"
@@ -94,6 +97,12 @@ def run(engine, out):
         (dict(volumeEdge=48, heatRange=[410, 410]), "heatRange"),
         (dict(volumeEdge=48, frames=76), "32 MiB"),
         (dict(holdFrom=1), "volumeEdge"),
+        (dict(volumeEdge=24, author=" \t"), "author must be nonblank text"),
+        (dict(volumeEdge=24, license={}), "license must be nonblank text"),
+        (dict(volumeEdge=24, license=None), "license must be nonblank text"),
+        (dict(volumeEdge=24, author="A\nB"), "author must be nonblank text"),
+        (dict(volumeEdge=24, author="ø" * 129), "256 UTF-8 bytes"),
+        (dict(volumeEdge=24, license="ø" * 2049), "4096 UTF-8 bytes"),
     ]):
         refused(lambda: bake(f"bad-{i}", id="flare", **opts), reason)
         assert head() == before
@@ -107,15 +116,28 @@ def run(engine, out):
     clip = inspect_clip(out, folder, "flare-volume", first)
     impact = c("scene.query", component="Gas", fields=["components"])["rows"][0]["components"]
     assert impact["Gas"]["asset"] == "flare-volume" and impact["Transform"]["translation"] == [1, 0, -3]
-    again = bake("repeat", background=True, **options, **{"as": "same"})
-    assert inspect_clip(out, folder, "same", again) == clip
+    again = bake("repeat", background=True, author="  冬 Studio ", license=" CC BY 4.0 ",
+                 **options, **{"as": "same"})
+    assert inspect_clip(out, folder, "same", again, "  冬 Studio ", " CC BY 4.0 ") == clip
     assert again["volume"] == first["volume"] and again["place"] is None
+
+    # Reuse a cached simulation under the same asset name. Each unspecified
+    # field follows the saved metadata even when the encoded clip is unchanged.
+    terms = "LicenseRef-Studio-Only"
+    for key, change, author, license in [
+        ("terms", dict(license=terms), "  冬 Studio ", terms),
+        ("artist", dict(author="J. Peña & Co."), "J. Peña & Co.", terms),
+        ("inherited", {}, "J. Peña & Co.", terms),
+    ]:
+        rebaked = bake(key, **options, **change, **{"as": "same"})
+        assert inspect_clip(out, folder, "same", rebaked, author, license) == clip
 
     before = head()
     refused(lambda: bake("collision", id="flare", **{"as": "flare-volume"}), "id_taken")
     assert head() == before
-    updated = bake("replace", id="flare", entity="impact", volumeEdge=32, frames=6)
-    inspect_clip(out, folder, "flare-volume", updated)
+    updated = bake("replace", id="flare", entity="impact", volumeEdge=32, frames=6,
+                   author=" Ember Team ", license="CC0-1.0")
+    inspect_clip(out, folder, "flare-volume", updated, " Ember Team ", "CC0-1.0")
     assert updated["volume"]["info"]["edge"] == 32 and "heat" not in updated["volume"]["info"]
     impact = c("scene.query", component="Gas", fields=["components"])["rows"][0]["components"]
     assert impact["Transform"]["translation"] == [1, 0, -3]
@@ -129,6 +151,11 @@ def run(engine, out):
     inspect_clip(out, folder, "round-volume", loop)
     assert len(c("scene.query", component="Gas", fields=["components"])["rows"]) == 2
     assert not any((folder / ".engine" / "fluid-orders").glob("**/*.lattice"))
+    built = await_build(c, c("build.create", revision=head(), requestKey="credits"), 1800)
+    assert built["state"] == "succeeded", built
+    build = folder / ".engine" / "builds" / built["result"]["build"]
+    credits = next(build.rglob("credits.txt")).read_text()
+    assert "Ember Team" in credits and "CC0-1.0" in credits, credits
     print("Verified volume baking, replay identity, revision safety, component placement and looping.")
 
 

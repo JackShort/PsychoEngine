@@ -250,6 +250,8 @@ def main():
 
         png, about, *_ = exported("round-film", "round")
         assert json.loads(about.read_text())["sheet"] == sheet
+        assert json.loads(about.read_text())["author"] == "this project"
+        assert json.loads(about.read_text())["license"] == "MIT"
         frames = pictures(png, sheet)
         steps = [apart(a, b) for a, b in zip(frames, frames[1:])]
         seam = apart(frames[-1], frames[0])
@@ -267,13 +269,30 @@ def main():
 
         # One that burns once has a lamp that follows it.
         whole(c("fluid.build", base=head(), id="pop", source=POP, channels=[], views=[], requestKey="pop"))
-        pop = whole(c("fluid.bake", base=head(), id="pop", entity="pop", size=512, frames=16, requestKey="bake-pop", waitMs=250000))
+        before = head()
+        for key in ("author", "license"):
+            refused(lambda: c("fluid.bake", base=before, id="pop", requestKey="bad-" + key,
+                              **{key: "  "}), key + " must be nonblank text")
+            assert before == head()
+        pop = whole(c("fluid.bake", base=head(), id="pop", entity="pop", size=512, frames=16,
+                      author="冬 Studio", license="CC BY 4.0", requestKey="bake-pop", waitMs=250000))
+        asset = json.loads((folder / "assets" / "pop-film.asset.json").read_text())
+        assert asset["author"] == "冬 Studio" and asset["license"] == "CC BY 4.0"
+        provenance = asset["settings"]["provenance"]
+        assert provenance["seller"] == "冬 Studio" and provenance["license"] == "CC BY 4.0"
         # Gas this fast shows twice between two pictures, so the film says where it goes.
         moves, blend = pop["emitter"]["simulation"]["sheet"].get("motion", 0), pop["blending"]
         print("between two pictures", blend, moves)
         assert blend["motion"] and moves > 0 and blend["moved"] < blend["faded"] * .8, blend
         files = exported("pop-film", "pop")
         assert [f.name for f in files] == ["pop.png", "pop.json", "pop-motion.png", "pop-fire.png"], files
+        assert json.loads(files[1].read_text())["author"] == "冬 Studio"
+        assert json.loads(files[1].read_text())["license"] == "CC BY 4.0"
+        whole(c("fluid.bake", base=head(), id="pop", entity="pop", size=512, frames=16,
+                requestKey="recredit-pop", waitMs=250000, license="LicenseRef-Studio-Only"))
+        again_meta = json.loads(exported("pop-film", "pop-rebaked")[1].read_text())
+        assert again_meta["author"] == "冬 Studio"
+        assert again_meta["license"] == "LicenseRef-Studio-Only"
         assert json.loads(files[1].read_text())["motion"]["reach"] == moves
         assert json.loads(files[1].read_text())["fire"]["full"] > 0 and spread(files[3]) > 40
         assert pop["emitter"]["simulation"]["sheet"]["fireMap"]
@@ -365,6 +384,8 @@ def main():
         assert built["state"] == "succeeded", built
         game = Path(c("export.web", build=built["result"]["build"], path="dist/game", requestKey="web")["path"])
         without_studio(game)
+        credits = next(game.rglob("credits.txt")).read_text()
+        assert "冬 Studio" in credits and "LicenseRef-Studio-Only" in credits, credits
 
         before = head()
         print(refused(lambda: c("fluid.build", base=before, id="bad", source=FIRE.replace("fuel: p", "feul: p"), requestKey="bad"), "feul"))
