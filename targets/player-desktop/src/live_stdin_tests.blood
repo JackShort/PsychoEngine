@@ -1387,3 +1387,47 @@ test "er244: session_load_script_source reads compressed-only orders.venom.br an
         std.test.assert_eq("unsealed orders.venom fallback", session_load_script_source(root3, "", proj), plain)
     }
 }
+
+test "er244: desktop_level_prefix reads compressed-only levels.json.br and rejects tampering" {
+    provide { std.sys.MemFs } {
+        let plain = "{\"version\":1,\"initial\":\"hall\",\"scenes\":{\"hall\":\"\",\"vault\":\"levels/a407a8c0a433c7b7c8f2/\"},\"cancelInput\":null}"
+        let wire = Vec.with_capacity<u8>(plain.len() + 4u64)
+        let hdr: u32 = ((plain.len().to_u32() - 1u32) << 4u32) | (1u32 << 20u32)
+        wire.push((hdr & 0xffu32).to_u8())
+        wire.push(((hdr >> 8u32) & 0xffu32).to_u8())
+        wire.push(((hdr >> 16u32) & 0xffu32).to_u8())
+        wire.push_bytes(std.bytes.of_str(plain).view_of())
+        wire.push(3u8)
+
+        let plain_sha = pe_codec.sha256(plain)
+        let br_sha = pe_codec.sha256(wire.view_of())
+
+        // 1. Default compressed-only `levels.json.br`.
+        let root1 = "/sealed-levels-default"
+        std.sys.Fs.make_dir_all(root1)?
+        let man1 = "{\"schema\":1,\"build\":\"b1\",\"files\":{\"levels.json\":{\"bytes\":${plain.len()},\"sha256\":\"${plain_sha}\",\"brotli\":{\"only\":1,\"direct\":1,\"bytes\":${wire.len()},\"sha256\":\"${br_sha}\"}}}}"
+        std.sys.Fs.write("${root1}/manifest.json", std.bytes.of_str(man1))?
+        std.sys.Fs.write("${root1}/levels.json.br", wire.clone())?
+        std.test.assert_eq("default compressed-only initial level", desktop_level_prefix(root1, "hall"), "")
+        std.test.assert_eq("default compressed-only hashed level", desktop_level_prefix(root1, "vault"), "levels/a407a8c0a433c7b7c8f2/")
+
+        // 2. Remapped compressed-only path `files/levels.br`.
+        let root2 = "/sealed-levels-remapped"
+        std.sys.Fs.make_dir_all("${root2}/files")?
+        let man2 = "{\"schema\":1,\"build\":\"b2\",\"files\":{\"levels.json\":{\"path\":\"files/levels\",\"bytes\":${plain.len()},\"sha256\":\"${plain_sha}\",\"brotli\":{\"only\":1,\"direct\":1,\"bytes\":${wire.len()},\"sha256\":\"${br_sha}\"}}}}"
+        std.sys.Fs.write("${root2}/manifest.json", std.bytes.of_str(man2))?
+        std.sys.Fs.write("${root2}/files/levels.br", wire.clone())?
+        std.test.assert_eq("remapped compressed-only hashed level", desktop_level_prefix(root2, "vault"), "levels/a407a8c0a433c7b7c8f2/")
+
+        // 3. Tampered `.br` refuses to fall back to unsealed `levels.json`.
+        std.sys.Fs.write("${root1}/levels.json", std.bytes.of_str(plain))?
+        std.sys.Fs.write("${root1}/levels.json.br", std.bytes.of_str("corrupted"))?
+        std.test.assert_eq("tampered levels.json.br rejected", desktop_level_prefix(root1, "vault"), "")
+
+        // 4. Unsealed project without `manifest.json` keeps direct `levels.json` fallback.
+        let root3 = "/unsealed-levels"
+        std.sys.Fs.make_dir_all(root3)?
+        std.sys.Fs.write("${root3}/levels.json", std.bytes.of_str(plain))?
+        std.test.assert_eq("unsealed levels.json fallback", desktop_level_prefix(root3, "vault"), "levels/a407a8c0a433c7b7c8f2/")
+    }
+}
