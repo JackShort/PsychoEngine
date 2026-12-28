@@ -103,6 +103,12 @@ pub fn spatial(at: Option<[f64; 3]>, camera: Option<&Value>, range: f64) -> Plac
     }
 }
 
+/// Project budgets are u64 even when the mixer has a 32-bit address space.
+/// A larger allowance still permits every representable read. Zero stays zero.
+pub(super) fn addressable_limit(bytes: u64) -> usize {
+    usize::try_from(bytes).unwrap_or(usize::MAX)
+}
+
 /// What the build's cue, music and ambient files may still use.
 struct Allowance {
     files: usize,
@@ -244,7 +250,7 @@ impl Library {
     }
     /// A limit the export does not state does not apply.
     fn allowance(&self) -> Allowance {
-        let limit = |key: &str| self.limits[key].as_u64().map_or(usize::MAX, |v| v as usize);
+        let limit = |key: &str| self.limits[key].as_u64().map_or(usize::MAX, addressable_limit);
         Allowance {
             files: limit("files"),
             file: limit("fileBytes"),
@@ -266,7 +272,7 @@ impl Library {
             .get(&name)
             .filter(|p| p.bytes > 0)
             .ok_or("Missing audio")?;
-        if pin.bytes as usize > limit {
+        if pin.bytes > limit as u64 {
             return Err(over_budget(format!("{} bytes, limit {limit}", pin.bytes)));
         }
         self.reader.read(&name, pin)
@@ -1935,6 +1941,15 @@ mod tests {
     use super::super::{desk, engine::Engine};
     use super::*;
     use world::audio::codec;
+
+    #[test]
+    fn audio_limits_never_wrap_on_narrow_targets() {
+        assert_eq!(addressable_limit(0), 0);
+        assert_eq!(addressable_limit(10_362_435), 10_362_435);
+        for bytes in [1_u64 << 32, (1_u64 << 32) + 1, 1_u64 << 40, u64::MAX] {
+            assert_eq!(addressable_limit(bytes) as u64, bytes.min(usize::MAX as u64));
+        }
+    }
 
     // A real, seekable two-frame FLAC. Positive samples before the block
     // boundary, negative samples in a short final block for cursor tests.

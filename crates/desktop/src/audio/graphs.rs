@@ -5,7 +5,7 @@ use super::ticks::{SOON, Ticks};
 use super::desk::{Desk, Knob, Turn};
 use super::dsp::Convolver;
 use super::engine::{BUSES, Clip, Engine, SOURCE_RATE, Stream};
-use super::mixer::{Decoded, Library, Meta, Mixer, REACH, Sustained, bus_index, clamp, spatial, vector};
+use super::mixer::{Decoded, Library, Meta, Mixer, REACH, Sustained, addressable_limit, bus_index, clamp, spatial, vector};
 use render::SoundBank;
 use serde_json::{Map, Value, json};
 use std::{
@@ -30,6 +30,17 @@ pub struct Prepared {
 fn parse(text: &str) -> Result<Value, String> {
     serde_json::from_str(text).map_err(|e| e.to_string())
 }
+/// The codec is known only after reading the file. Pool both budgets for
+/// I/O, respecting the largest permitted single file. The bank accounts
+/// for decoded and streaming data separately once it recognizes the codec.
+fn sample_read_limits(limits: &Value) -> (usize, usize) {
+    let limit = |key: &str| addressable_limit(limits[key].as_u64().unwrap_or(0));
+    let bytes = limit("bytes");
+    let streams = limit("streamBytes");
+    let largest = bytes.min(limit("fileBytes")).max(streams.min(limit("streamFileBytes")));
+    (bytes.saturating_add(streams), largest)
+}
+
 fn synthesize(config: &Value, budgets: &Value, library: &Library, rate: f64) -> Result<Prepared, String> {
     let start = Instant::now();
     let text = config.to_string();
@@ -45,11 +56,7 @@ fn synthesize(config: &Value, budgets: &Value, library: &Library, rate: f64) -> 
     // same verified recordings feed the clips and the continuous stream.
     let mut files = vec![];
     if plan["samples"].is_object() {
-        // The codec is known only after a file is read, so reads share both
-        // allowances and the bank then debits PCM and streams separately.
-        let limit = |key: &str| plan["samples"]["limits"][key].as_u64().unwrap_or(0) as usize;
-        let mut remaining = limit("bytes") + limit("streamBytes");
-        let largest = limit("bytes").min(limit("fileBytes")).max(limit("streamBytes").min(limit("streamFileBytes")));
+        let (mut remaining, largest) = sample_read_limits(&plan["samples"]["limits"]);
         let streaming: HashSet<String> = config["graphs"]
             .as_object()
             .into_iter()
@@ -319,7 +326,7 @@ impl Graphs {
         ((e.now() + 0.002).max(shifted) * SOURCE_RATE).round() / SOURCE_RATE
     }
     fn reserve_with(&mut self, m: &mut Mixer, e: &mut Desk, priority: f64, t: f64, cue: &str) -> bool {
-        let limit = self.policy()["voices"].as_u64().unwrap_or(u64::MAX) as usize;
+        let limit = self.policy()["voices"].as_u64().map_or(usize::MAX, addressable_limit);
         let active: Vec<&Meta> = m.active.iter().filter(|v| v.graph.is_some() && !v.ending && v.until > t).collect();
         if active.len() < limit {
             return true;
@@ -681,6 +688,21 @@ impl Graphs {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn large_stream_budgets_preserve_read_caps_and_explicit_zero() {
+        let mut limits = json!({"bytes": 10, "fileBytes": 8, "streamBytes": 1_u64 << 40, "streamFileBytes": 25_000_000});
+        let (total, largest) = sample_read_limits(&limits);
+        assert_eq!(total, addressable_limit((1_u64 << 40) + 10));
+        assert_eq!(largest, 25_000_000);
+        limits["bytes"] = json!(u64::MAX);
+        assert_eq!(sample_read_limits(&limits), (usize::MAX, 25_000_000));
+        limits["streamFileBytes"] = json!(0);
+        assert_eq!(sample_read_limits(&limits), (usize::MAX, 8));
+        limits["bytes"] = json!(0);
+        limits["streamBytes"] = json!(0);
+        assert_eq!(sample_read_limits(&limits), (0, 0));
+    }
 
     #[test]
     fn valid_trigger_accepts_relaxed_doppler_velocity_and_audible_range() {
