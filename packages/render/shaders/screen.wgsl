@@ -679,12 +679,14 @@ fn shafts(uv:vec2f)->vec3f{
    let haze=sat((f.aerial.w+.5*f.aerial.x)*510.);
    return sunlight()*cloud_shadow(f.eye.xyz)*(.032/f32(samples))*ray*exp(-distance(q,uv)*1.63)*haze;
 }
+struct CloudSample{color:vec4f,log_depth:f32}
 // Depth-aware bilateral upsample of the half-resolution volumetric cloud buffer.
-// Hard-rejects sky vs solid silhouette mismatches to eliminate silhouette haloing.
-fn sample_clouds_bilateral(uv:vec2f,solid:bool,d:f32)->vec4f{
+// Hard-rejects sky vs solid silhouette mismatches to eliminate silhouette haloing,
+// and preserves opacity-weighted log cloud depth for camera-to-effect extinction.
+fn sample_clouds_bilateral(uv:vec2f,solid:bool,d:f32)->CloudSample{
    // Check the full-resolution depth before the bilateral gather. A thin
    // foreground surface may have no representative in the half-size image.
-   if solid&&below_clouds(d){return vec4f(0.,0.,0.,1.);}
+   if solid&&below_clouds(d){return CloudSample(vec4f(0.,0.,0.,1.),0.);}
    let full_log_d=select(20.,log2(1.+d),solid);
    let cdim=textureDimensions(cloud_color);
    let cmax=vec2i(cdim)-vec2i(1);
@@ -700,7 +702,10 @@ fn sample_clouds_bilateral(uv:vec2f,solid:bool,d:f32)->vec4f{
    var offs=array<vec2i,4>(vec2i(0,0),vec2i(1,0),vec2i(0,1),vec2i(1,1));
    var sum=vec4f(0.);
    var wsum=0.;
+   var dsum=0.;
+   var dwsum=0.;
    var best_c=vec4f(0.,0.,0.,1.);
+   var best_d=0.;
    var best_gap=1e9;
    for(var k=0;k<4;k++){
       let p=clamp(base+offs[k],vec2i(0),cmax);
@@ -708,7 +713,7 @@ fn sample_clouds_bilateral(uv:vec2f,solid:bool,d:f32)->vec4f{
       let m=textureLoad(cloud_meta,p,0);
       let tap_sky=m.x>19.;
       let gap=abs(full_log_d-m.x);
-      if gap<best_gap{best_gap=gap;best_c=c;}
+      if gap<best_gap{best_gap=gap;best_c=c;best_d=m.y;}
       var bw=ws[k];
       if solid==tap_sky{
          bw*=1e-6;
@@ -717,9 +722,14 @@ fn sample_clouds_bilateral(uv:vec2f,solid:bool,d:f32)->vec4f{
       }
       sum+=c*bw;
       wsum+=bw;
+      if m.y>.05{
+         let dw=bw*max(1e-4,1.-sat(c.a));
+         dsum+=m.y*dw;
+         dwsum+=dw;
+      }
    }
-   if wsum>1e-4{return sum/wsum;}
-   return best_c;
+   if wsum>1e-4{return CloudSample(sum/wsum,select(0.,dsum/dwsum,dwsum>1e-6));}
+   return CloudSample(best_c,best_d);
 }
 // Legacy @group(0)-only opaque composition used by standalone `compose` callers
 // without a forward indirect G-buffer or SSGI pass.
@@ -755,10 +765,11 @@ fn air_before(c:vec3f,uv:vec2f,ray:vec3f,d:f32,px_pos:vec2f)->vec3f{
 }
 // Clouds and air lie in front of the opaque scene at distance `d`. The share
 // `veil.y` of the pixel shows transparent surfaces at `veil.x/veil.y` metres
-// instead, which have less air in front of them and no clouds.
+// instead, which receive only the foreground clouds and air up to that distance.
 fn compose_atmosphere(c_in:vec3f,uv:vec2f,ray:vec3f,d:f32,solid:bool,px_pos:vec2f,veil:vec2f)->vec4f{
    var c=c_in;
    let hidden=sat(veil.y);
+   let veil_d=select(d,min(d,veil.x/veil.y),hidden>.002);
    // The flash behind the clouds belongs to the sky. Lit surfaces and
    // participating media already receive the storm in their own passes.
    // Compose it before extinction so walls and clouds can occlude it.
@@ -766,14 +777,21 @@ fn compose_atmosphere(c_in:vec3f,uv:vec2f,ray:vec3f,d:f32,solid:bool,px_pos:vec2
       c+=vec3f(.41,.69,1.31)*f.storm.y*(1.-hidden);
    }
    if f.cloud_ctrl.x!=0u{
-      let cl=sample_clouds_bilateral(uv,solid,d);
-      c=c*mix(cl.a,1.,hidden)+cl.rgb*(1.-hidden);
+      let cl_s=sample_clouds_bilateral(uv,solid,d);
+      let cl=cl_s.color;
+      let bg_c=c*cl.a+cl.rgb;
+      if hidden>.002{
+         let cl_v=cloud_layer_to(cl,cl_s.log_depth,f.eye.xyz,ray,near_along(ray),d,solid,veil_d);
+         c=mix(bg_c,c*cl_v.a+cl_v.rgb,hidden);
+      }else{
+         c=bg_c;
+      }
    }
    let shaft_mu=dot(ray,f.sun.xyz);
    if shaft_mu>.42{c+=shafts(uv)*smoothstep(.42,.65,shaft_mu);}
    let lit=c;
    c=air_before(lit,uv,ray,d,px_pos);
-   if hidden>.002{c=mix(c,air_before(lit,uv,ray,min(d,veil.x/veil.y),px_pos),hidden);}
+   if hidden>.002{c=mix(c,air_before(lit,uv,ray,veil_d,px_pos),hidden);}
    return vec4f(max(vec3f(0.),c),d);
 }
 // Standalone @group(0)-only compose entry point (no indirect G-buffer / SSGI).

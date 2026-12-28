@@ -115,3 +115,378 @@ test "the clouds draw with the shader of the plugin" {
         assert wgsl_bare(file) == WGSL_CLOUDS
     }
 }
+
+test "transparent, gas and particle shaders wire camera-to-effect cloud extinction" {
+    let screen = linked_text(screen_text(), TextOptions {})?
+    assert screen.contains("fn cloud_layer_to(")
+    assert screen.contains("fn cloud_transmittance(")
+    assert screen.contains("cloud_layer_to(cl,cl_s.log_depth,f.eye.xyz,ray,near_along(ray),d,solid,veil_d)")
+    let gas = linked_text(WGSL_GAS, TextOptions { lighting: true })?
+    assert gas.contains("fn cloud_transmittance(")
+    assert gas.contains("cloud_transmittance(f.eye.xyz,p,distance_to_gas)")
+    assert gas.contains("cloud_transmittance(f.eye.xyz,f.eye.xyz+ray*first_gas,first_gas)")
+    let particles = linked_text(sprite_text(SpriteLook {})?, TextOptions { lighting: true })?
+    assert particles.contains("fn extinguish_cloud(")
+    assert particles.contains("cloud_transmittance(f.eye.xyz,p,distance(p,f.eye.xyz))")
+}
+
+priv fn er259_sat(x: f32) -> f32 { pe_math.f32_clamp(x, 0.0f32, 1.0f32) }
+priv fn er259_mix(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * t }
+priv fn er259_smooth(e0: f32, e1: f32, x: f32) -> f32 {
+    let t = er259_sat((x - e0) / (e1 - e0))
+    t * t * (3.0f32 - 2.0f32 * t)
+}
+
+priv fn er259_frame_row(f: FrameBlock, at: u64) -> pe_math.Vec4 {
+    let w = |i: u64| -> f32 { std.f32.from_bits(frame_word_at(f, at + i * 4u64)) }
+    pe_math.vec4(w(0u64), w(1u64), w(2u64), w(3u64))
+}
+
+priv fn er259_planet_altitude(f: FrameBlock, p: pe_math.Vec3) -> f32 {
+    let shell = er259_frame_row(f, OFF_FRAME_CLOUD_SHELL)
+    let aerial = er259_frame_row(f, OFF_FRAME_AERIAL)
+    let r = pe_math.f32_max(shell.x, 20000.0f32)
+    pe_math.vec3(p.x, r + (p.y - aerial.z), p.z).length() - r
+}
+
+priv fn er259_sphere_hits(f: FrameBlock, eye: pe_math.Vec3, d: pe_math.Vec3, alt: f32) -> [f32; 2] {
+    let shell = er259_frame_row(f, OFF_FRAME_CLOUD_SHELL)
+    let aerial = er259_frame_row(f, OFF_FRAME_AERIAL)
+    let r = pe_math.f32_max(shell.x, 20000.0f32)
+    let h_eye = eye.y - aerial.z
+    let o = pe_math.vec3(eye.x, r + h_eye, eye.z)
+    let b = o.dot(d)
+    let c = eye.x * eye.x + eye.z * eye.z + (h_eye - alt) * (2.0f32 * r + h_eye + alt)
+    let disc = b * b - c
+    if disc <= 0.0f32 { return [-1.0f32, -1.0f32] }
+    let s = std.f32.sqrt(disc)
+    if b >= 0.0f32 { return [-b - s, -c / pe_math.f32_max(b + s, 1e-5f32)] }
+    [c / pe_math.f32_max(-b + s, 1e-5f32), -b + s]
+}
+
+priv fn er259_top_fraction(f: FrameBlock) -> f32 {
+    let shape = er259_frame_row(f, OFF_FRAME_CLOUD_SHELL + 16u64)
+    let ctype = er259_sat(shape.y)
+    let t0 = er259_sat(ctype * 2.0f32)
+    let t1 = er259_sat(ctype * 2.0f32 - 1.0f32)
+    let top = er259_mix(er259_mix(0.375f32, 0.625f32, t0), 0.89f32, t1)
+    if shape.w > 0.01f32 && ctype > 0.5f32 {
+        top = pe_math.f32_max(top, er259_mix(top, 0.98f32, er259_sat(shape.w) * er259_smooth(0.5f32, 0.92f32, ctype)))
+    }
+    pe_math.f32_clamp(top, 0.20f32, 1.0f32)
+}
+
+priv fn er259_profile_cdf(u_in: f32, a: f32, b: f32) -> f32 {
+    let u = er259_sat(u_in)
+    if u <= a {
+        let x = u / pe_math.f32_max(a, 1e-5f32)
+        return a * x * x * x * (1.0f32 - 0.5f32 * x)
+    }
+    let top = 1.0f32 - b
+    let base_area = 0.5f32 * a
+    if u <= top { return base_area + (u - a) }
+    let v = (u - top) / pe_math.f32_max(b, 1e-5f32)
+    base_area + (top - a) + b * (v - v * v * v * (1.0f32 - 0.5f32 * v))
+}
+
+priv fn er259_profile_weight(u: f32, a: f32, b: f32) -> f32 {
+    if u <= 0.0f32 || u >= 1.0f32 { return 0.0f32 }
+    er259_smooth(0.0f32, a, u) * (1.0f32 - er259_smooth(1.0f32 - b, 1.0f32, u))
+}
+
+priv fn er259_mono_path(f: FrameBlock, eye: pe_math.Vec3, ray: pe_math.Vec3, ta: f32, tb: f32, h0: f32, inv_span: f32, a: f32, b: f32) -> f32 {
+    let len = tb - ta
+    if len <= 1e-4f32 { return 0.0f32 }
+    let ua = er259_sat((er259_planet_altitude(f, eye.add(ray.scale(ta))) - h0) * inv_span)
+    let ub = er259_sat((er259_planet_altitude(f, eye.add(ray.scale(tb))) - h0) * inv_span)
+    let du = std.f32.abs(ub - ua)
+    let w = if du > 0.001f32 {
+        std.f32.abs(er259_profile_cdf(ub, a, b) - er259_profile_cdf(ua, a, b)) / pe_math.f32_max(du, 1e-5f32)
+    } else {
+        er259_profile_weight(0.5f32 * (ua + ub), a, b)
+    }
+    len * w
+}
+
+priv fn er259_weighted_span(f: FrameBlock, eye: pe_math.Vec3, ray: pe_math.Vec3, ta: f32, tb: f32, h0: f32, inv_span: f32, a: f32, b: f32, t_min: f32) -> f32 {
+    if tb <= ta + 1e-4f32 { return 0.0f32 }
+    if ta < t_min && t_min < tb {
+        return er259_mono_path(f, eye, ray, ta, t_min, h0, inv_span, a, b) + er259_mono_path(f, eye, ray, t_min, tb, h0, inv_span, a, b)
+    }
+    er259_mono_path(f, eye, ray, ta, tb, h0, inv_span, a, b)
+}
+
+priv fn er259_cumulus_path(f: FrameBlock, eye: pe_math.Vec3, ray: pe_math.Vec3, near_t: f32, t_limit: f32) -> f32 {
+    let shell = er259_frame_row(f, OFF_FRAME_CLOUD_SHELL)
+    let shape = er259_frame_row(f, OFF_FRAME_CLOUD_SHELL + 16u64)
+    let aerial = er259_frame_row(f, OFF_FRAME_AERIAL)
+    if shape.x <= 0.0001f32 || shape.z <= 0.0001f32 || shell.z <= 0.0f32 || t_limit <= near_t { return 0.0f32 }
+    let h0 = shell.y - aerial.z
+    let thick = pe_math.f32_max(shell.z, 100.0f32)
+    let top_f = er259_top_fraction(f)
+    let span = pe_math.f32_max(thick * top_f, 20.0f32)
+    let h1 = h0 + span
+    let alt_eye = er259_planet_altitude(f, eye)
+    let s0 = er259_sphere_hits(f, eye, ray, h0)
+    let s1 = er259_sphere_hits(f, eye, ray, h1)
+    let (t0, t1, t2, t3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    if alt_eye < h0 {
+        if s0[1u64] > 0.0f32 && s1[1u64] > s0[1u64] {
+            t0 = pe_math.f32_max(near_t, s0[1u64])
+            t1 = pe_math.f32_min(t_limit, s1[1u64])
+        }
+    } else if alt_eye <= h1 {
+        if s0[0u64] > 0.0f32 {
+            t0 = near_t
+            t1 = pe_math.f32_min(t_limit, s0[0u64])
+            if s0[1u64] > s0[0u64] && s0[1u64] < t_limit && s1[1u64] > s0[1u64] {
+                t2 = pe_math.f32_max(near_t, s0[1u64])
+                t3 = pe_math.f32_min(t_limit, s1[1u64])
+            }
+        } else if s1[1u64] > near_t {
+            t0 = near_t
+            t1 = pe_math.f32_min(t_limit, s1[1u64])
+        }
+    } else {
+        if s1[1u64] > 0.0f32 && s1[0u64] < t_limit {
+            if s0[0u64] > 0.0f32 && s0[0u64] > s1[0u64] {
+                t0 = pe_math.f32_max(near_t, s1[0u64])
+                t1 = pe_math.f32_min(t_limit, s0[0u64])
+                if s0[1u64] > s0[0u64] && s0[1u64] < t_limit && s1[1u64] > s0[1u64] {
+                    t2 = pe_math.f32_max(near_t, s0[1u64])
+                    t3 = pe_math.f32_min(t_limit, s1[1u64])
+                }
+            } else {
+                t0 = pe_math.f32_max(near_t, pe_math.f32_max(0.0f32, s1[0u64]))
+                t1 = pe_math.f32_min(t_limit, s1[1u64])
+            }
+        }
+    }
+    if t1 <= t0 + 1e-4f32 && t3 <= t2 + 1e-4f32 { return 0.0f32 }
+    let r = pe_math.f32_max(shell.x, 20000.0f32)
+    let o = pe_math.vec3(eye.x, r + (eye.y - aerial.z), eye.z)
+    let t_min = -o.dot(ray)
+    let ctype = er259_sat(shape.y)
+    let base_soft = pe_math.f32_clamp(er259_mix(0.05f32, 0.11f32, ctype) / top_f, 0.05f32, 0.35f32)
+    let top_soft = pe_math.f32_clamp(er259_mix(0.10f32, 0.22f32, 1.0f32 - ctype * 0.5f32) / top_f, 0.10f32, 0.45f32)
+    let inv_span = 1.0f32 / span
+    er259_weighted_span(f, eye, ray, t0, t1, h0, inv_span, base_soft, top_soft, t_min)
+        + er259_weighted_span(f, eye, ray, t2, t3, h0, inv_span, base_soft, top_soft, t_min)
+}
+
+priv fn er259_cirrus_hit(f: FrameBlock, eye: pe_math.Vec3, ray: pe_math.Vec3, near_t: f32, t_limit: f32) -> f32 {
+    let shell = er259_frame_row(f, OFF_FRAME_CLOUD_SHELL)
+    let detail = er259_frame_row(f, OFF_FRAME_CLOUD_SHELL + 32u64)
+    let aerial = er259_frame_row(f, OFF_FRAME_AERIAL)
+    if detail.w <= 0.0001f32 { return -1.0f32 }
+    let h_c = shell.w - aerial.z
+    let sc = er259_sphere_hits(f, eye, ray, h_c)
+    let t_c = if er259_planet_altitude(f, eye) < h_c { sc[1u64] } else { sc[0u64] }
+    if t_c <= near_t || t_c >= t_limit { return -1.0f32 }
+    t_c
+}
+
+priv fn er259_cloud_layer_to(f: FrameBlock, cl: pe_math.Vec4, log_cloud_d: f32, eye: pe_math.Vec3, ray: pe_math.Vec3, near_t: f32, scene_d: f32, solid: bool, effect_d: f32) -> pe_math.Vec4 {
+    let shell = er259_frame_row(f, OFF_FRAME_CLOUD_SHELL)
+    let detail = er259_frame_row(f, OFF_FRAME_CLOUD_SHELL + 32u64)
+    let tr = er259_sat(cl.w)
+    if tr >= 0.9999f32 && cl.x <= 1e-5f32 && cl.y <= 1e-5f32 && cl.z <= 1e-5f32 { return pe_math.vec4(0.0f32, 0.0f32, 0.0f32, 1.0f32) }
+    if solid && effect_d >= scene_d * 0.999f32 { return cl }
+    let eff_limit = scene_d
+    if !solid {
+        let r = pe_math.f32_max(shell.x, 20000.0f32)
+        let alt_eye = er259_planet_altitude(f, eye)
+        eff_limit = pe_math.f32_max(95000.0f32, std.f32.sqrt(pe_math.f32_max(0.0f32, alt_eye) * (2.0f32 * r + pe_math.f32_max(0.0f32, alt_eye))) + shell.z * 6.0f32)
+        let hit_g = er259_sphere_hits(f, eye, ray, -250.0f32)
+        if alt_eye > -250.0f32 && hit_g[0u64] > 0.0f32 { eff_limit = pe_math.f32_min(eff_limit, hit_g[0u64]) }
+    }
+    let frac = 0.0f32
+    if shell.z <= 0.0f32 {
+        if log_cloud_d > 0.05f32 {
+            let cd = std.f32.pow(2.0f32, pe_math.f32_clamp(log_cloud_d, 0.0f32, 20.0f32)) - 1.0f32
+            frac = er259_smooth(cd * 0.5f32, cd * 1.5f32, effect_d)
+        }
+    } else {
+        let w_total = er259_cumulus_path(f, eye, ray, near_t, eff_limit)
+        let w_eff = er259_cumulus_path(f, eye, ray, near_t, pe_math.f32_min(effect_d, eff_limit))
+        let t_c = er259_cirrus_hit(f, eye, ray, near_t, eff_limit)
+        let w_opt = w_total
+        if w_total > 1e-3f32 && log_cloud_d > 0.05f32 {
+            let avg_d = std.f32.pow(2.0f32, pe_math.f32_clamp(log_cloud_d, 0.0f32, 20.0f32)) - 1.0f32
+            let w_mean = er259_cumulus_path(f, eye, ray, near_t, pe_math.f32_min(avg_d, eff_limit))
+            if w_mean > 1e-3f32 {
+                let tau = -std.f32.ln(pe_math.f32_max(tr, 1e-4f32))
+                let ratio = if tau > 0.05f32 {
+                    tau * (1.0f32 - tr) / pe_math.f32_max(1.0f32 - (1.0f32 + tau) * tr, 1e-4f32)
+                } else {
+                    2.0f32 + tau * (1.0f32 / 3.0f32)
+                }
+                w_opt = pe_math.f32_clamp(w_mean * ratio, 1e-3f32, w_total)
+            } else if t_c > 0.0f32 {
+                w_opt = 0.0f32
+            }
+            if t_c > 0.0f32 && avg_d > t_c - pe_math.f32_clamp(t_c * 0.02f32, 20.0f32, 250.0f32) && er259_cumulus_path(f, eye, ray, near_t, pe_math.f32_min(t_c, eff_limit)) >= w_total * 0.999f32 {
+                w_opt = 0.0f32
+            }
+        }
+        let (w_cir_tot, w_cir_eff) = (0.0f32, 0.0f32)
+        if t_c > 0.0f32 {
+            let band = pe_math.f32_clamp(t_c * 0.02f32, 20.0f32, 250.0f32)
+            w_cir_tot = 80.0f32 * detail.w
+            w_cir_eff = w_cir_tot * er259_smooth(t_c - band, t_c + band, effect_d)
+        }
+        let denom = w_opt + w_cir_tot
+        if denom > 1e-4f32 {
+            frac = er259_sat((pe_math.f32_min(w_eff, w_opt) + w_cir_eff) / denom)
+        }
+    }
+    if frac <= 1e-5f32 { return pe_math.vec4(0.0f32, 0.0f32, 0.0f32, 1.0f32) }
+    if frac >= 0.9999f32 { return cl }
+    let tau = -std.f32.ln(pe_math.f32_max(tr, 1e-4f32))
+    let tr_v = std.f32.exp(-tau * frac)
+    let op = 1.0f32 - tr
+    let rad_scale = if op > 1e-4f32 { (1.0f32 - tr_v) / op } else { frac }
+    pe_math.vec4(cl.x * rad_scale, cl.y * rad_scale, cl.z * rad_scale, tr_v)
+}
+
+priv fn er259_cloud_transmittance(f: FrameBlock, origin: pe_math.Vec3, target_p: pe_math.Vec3, d: f32) -> f32 {
+    if frame_word_at(f, OFF_FRAME_CLOUD_SHELL + 80u64) == 0u32 || d <= 1e-4f32 { return 1.0f32 }
+    let shell = er259_frame_row(f, OFF_FRAME_CLOUD_SHELL)
+    let shape = er259_frame_row(f, OFF_FRAME_CLOUD_SHELL + 16u64)
+    let detail = er259_frame_row(f, OFF_FRAME_CLOUD_SHELL + 32u64)
+    let aerial = er259_frame_row(f, OFF_FRAME_AERIAL)
+    let has_cumulus = shape.x > 0.0001f32 && shape.z > 0.0001f32 && shell.z > 0.0f32
+    let has_cirrus = detail.w > 0.0001f32
+    if !has_cumulus && !has_cirrus { return 1.0f32 }
+    let h0 = shell.y - aerial.z
+    let h_c = shell.w - aerial.z
+    let lowest = if has_cumulus { if has_cirrus { pe_math.f32_min(h0, h_c) } else { h0 } } else { h_c }
+    let alt_eye = er259_planet_altitude(f, origin)
+    let alt_p = er259_planet_altitude(f, target_p)
+    if alt_eye <= lowest && alt_p <= lowest { return 1.0f32 }
+    let ray = target_p.sub(origin).scale(1.0f32 / d)
+    let tau = 0.0f32
+    if has_cumulus {
+        let w_path = er259_cumulus_path(f, origin, ray, 0.0f32, d)
+        if w_path > 1e-4f32 {
+            let cov = er259_sat(shape.x)
+            let ramp = er259_smooth(0.0f32, 0.06f32, cov)
+            let boost = er259_smooth(0.82f32, 1.0f32, cov) * 0.45f32
+            let thr_k = er259_mix(0.82f32, 0.55f32, er259_sat(detail.y))
+            let erode_k = 1.0f32 - 0.42f32 * er259_sat(detail.x) * er259_mix(0.24f32, 0.52f32, er259_sat(detail.y))
+            let w0 = er259_sat(0.55f32 * 1.15f32 - (1.0f32 - cov) * 1.05f32 + boost) * ramp
+            let w1 = er259_sat(0.76f32 * 1.15f32 - (1.0f32 - cov) * 1.05f32 + boost) * ramp
+            let t0 = (1.0f32 - w0) * thr_k
+            let t1 = (1.0f32 - w1) * thr_k
+            let d0 = er259_sat((0.32f32 - t0) / pe_math.f32_max(1.0f32 - t0, 1e-5f32)) * w0
+            let d1 = er259_sat((0.46f32 - t1) / pe_math.f32_max(1.0f32 - t1, 1e-5f32)) * w1
+            let sigma = (0.55f32 * d0 + 0.45f32 * d1) * erode_k * 0.96f32 * shape.z * 0.016f32
+            tau += w_path * sigma
+        }
+    }
+    if has_cirrus {
+        let t_c = er259_cirrus_hit(f, origin, ray, 0.0f32, 1e7f32)
+        if t_c > 0.0f32 {
+            let band = pe_math.f32_clamp(t_c * 0.02f32, 20.0f32, 250.0f32)
+            let cir_frac = er259_smooth(t_c - band, t_c + band, d)
+            if cir_frac > 1e-4f32 {
+                let c_cov = er259_sat(detail.w)
+                let thr = er259_mix(0.84f32, 0.22f32, c_cov)
+                let dens = er259_smooth(thr, pe_math.f32_min(0.99f32, thr + 0.36f32), 0.56f32) * c_cov
+                let r = pe_math.f32_max(shell.x, 20000.0f32)
+                let p_c = origin.add(ray.scale(t_c))
+                let up_p = pe_math.vec3(p_c.x, r + (p_c.y - aerial.z), p_c.z).normalize()
+                let cos_v = pe_math.f32_max(std.f32.abs(up_p.dot(ray)), 0.14f32)
+                let od = (dens * 0.42f32 / cos_v) * std.f32.exp(-t_c * 0.0000065f32)
+                tau += od * cir_frac
+            }
+        }
+    }
+    if tau <= 1e-6f32 { return 1.0f32 }
+    std.f32.exp(-pe_math.f32_min(tau, 32.0f32))
+}
+
+priv fn er259_overcast_frame(active: bool, base_altitude: f32, cirrus: f32) -> FrameBlock {
+    let clouds = PlanetClouds {
+        active, shadow_active: false, cirrus_active: cirrus > 0.0001f32, sky_coupled: active
+        sea_level: 0.0f32, planet_radius: 6371000.0f32, base_altitude, thickness: 1200.0f32
+        coverage: 0.92f32, cloud_type: 0.35f32, density: 1.4f32, detail: 0.5f32, erosion: 0.4f32
+        curl: 0.3f32, anvil: 0.0f32, cirrus, cirrus_altitude: 8500.0f32, multi_scatter: 1.0f32
+        silver_lining: 0.4f32, wind: [0.0f32, 0.0f32], evolution: 0.0f32, seed: 7u32
+        shadow_strength: 0.0f32, shadow_reach: 1000.0f32
+    }
+    let f = FrameBlock.new()
+    f.fill_clouds(clouds, pe_math.Vec3.zero(), pe_math.vec3(0.3f32, 0.8f32, 0.5f32).normalize(), 1u32, false, 128u32)
+    f
+}
+
+test "cloud extinction behaves smoothly before, inside and beyond cloud layers" {
+    let eye = pe_math.vec3(0.0f32, 1400.0f32, 0.0f32)
+    let city = pe_math.vec3(0.0f32, 10.0f32, -800.0f32)
+    let to_city = city.sub(eye)
+    let scene_d = to_city.length()
+    let ray = to_city.scale(1.0f32 / scene_d)
+    let cl = pe_math.vec4(0.72f32, 0.74f32, 0.78f32, 0.01f32)
+    let log_d = std.f32.ln(1.0f32 + 420.0f32) / std.f32.ln(2.0f32)
+
+    // 1. Clouds disabled: zero regression.
+    let off = er259_overcast_frame(false, 570.0f32, 0.0f32)
+    assert er259_cloud_transmittance(off, eye, city, scene_d) == 1.0f32
+
+    // 2. 570 m overcast viewed from 1,400 m (The Capital survey view).
+    let overcast = er259_overcast_frame(true, 570.0f32, 0.0f32)
+    // Effect before cloud top (~1230 m) sees zero cloud extinction.
+    let before_t = (1400.0f32 - 1320.0f32) / (-ray.y)
+    let before_p = eye.add(ray.scale(before_t))
+    assert er259_cloud_transmittance(overcast, eye, before_p, before_t) == 1.0f32
+    let cl_before = er259_cloud_layer_to(overcast, cl, log_d, eye, ray, 0.1f32, scene_d, true, before_t)
+    assert cl_before.w == 1.0f32 && cl_before.x == 0.0f32 && cl_before.y == 0.0f32 && cl_before.z == 0.0f32
+
+    // Dense sweep through the cloud layer: strictly monotonic and smooth in motion.
+    let prev_t = 1.0f32
+    let prev_v = 1.0f32
+    let max_step_t = 0.0f32
+    let max_step_v = 0.0f32
+    let mid_t = 1.0f32
+    let mid_v = 1.0f32
+    for i in 0u32..41u32 {
+        let alt = 1260.0f32 - (i.to_f32() / 40.0f32) * 720.0f32
+        let dist = (1400.0f32 - alt) / (-ray.y)
+        let pt = eye.add(ray.scale(dist))
+        let tr = er259_cloud_transmittance(overcast, eye, pt, dist)
+        let lv = er259_cloud_layer_to(overcast, cl, log_d, eye, ray, 0.1f32, scene_d, true, dist)
+        assert tr <= prev_t + 1e-6f32 && lv.w <= prev_v + 1e-6f32
+        max_step_t = pe_math.f32_max(max_step_t, prev_t - tr)
+        max_step_v = pe_math.f32_max(max_step_v, prev_v - lv.w)
+        if i == 12u32 { mid_t = tr; mid_v = lv.w }
+        prev_t = tr
+        prev_v = lv.w
+    }
+    assert mid_t > 0.02f32 && mid_t < 0.98f32
+    assert mid_v > 0.02f32 && mid_v < 0.98f32
+    assert max_step_t < 0.15f32 && max_step_v < 0.25f32
+
+    // Beyond the cloud deck (city streets & ground plumes at 10 m): fully extinguished.
+    assert er259_cloud_transmittance(overcast, eye, city, scene_d) < 0.05f32
+    let cl_beyond = er259_cloud_layer_to(overcast, cl, log_d, eye, ray, 0.1f32, scene_d, true, scene_d * 0.95f32)
+    assert std.f32.abs(cl_beyond.w - cl.w) < 1e-4f32 && std.f32.abs(cl_beyond.x - cl.x) < 1e-4f32
+
+    // Ground camera looking at an effect below the 570 m deck sees zero extinction.
+    let ground_eye = pe_math.vec3(0.0f32, 10.0f32, 0.0f32)
+    let low_fx = pe_math.vec3(0.0f32, 300.0f32, -200.0f32)
+    assert er259_cloud_transmittance(overcast, ground_eye, low_fx, low_fx.sub(ground_eye).length()) == 1.0f32
+
+    // 3. Raising the cloud ceiling to 1,680 m leaves the 1,400 m survey view clear.
+    let high_deck = er259_overcast_frame(true, 1680.0f32, 0.0f32)
+    assert er259_cloud_transmittance(high_deck, eye, city, scene_d) == 1.0f32
+    let cl_clear = er259_cloud_layer_to(high_deck, cl, log_d, eye, ray, 0.1f32, scene_d, true, scene_d * 0.8f32)
+    assert cl_clear.w == 1.0f32
+
+    // 4. Upper cirrus layer: before cirrus stays 1.0, beyond cirrus extinguishes.
+    let with_cirrus = er259_overcast_frame(true, 570.0f32, 0.65f32)
+    let up_ray = pe_math.vec3(0.0f32, 0.8f32, -0.6f32).normalize()
+    let pre_cir = eye.add(up_ray.scale(4000.0f32))
+    let post_cir = eye.add(up_ray.scale(12000.0f32))
+    assert er259_cloud_transmittance(with_cirrus, eye, pre_cir, 4000.0f32) == 1.0f32
+    assert er259_cloud_transmittance(with_cirrus, eye, post_cir, 12000.0f32) < 0.92f32
+}

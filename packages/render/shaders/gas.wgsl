@@ -144,7 +144,10 @@ fn gas_pixel(v:GasQuad,jitter:vec2f,layer:bool)->GasPixel {
             let side=select(vec2i(-1),vec2i(1),jitter*vec2f(1.,-1.)>vec2f(0.));
             let q=clamp(pixel+side,vec2i(0),last);
             let z=min(textureLoad(gas_opaque,q,0),min(textureLoad(gas_opaque,vec2i(q.x,pixel.y),0),textureLoad(gas_opaque,vec2i(pixel.x,q.y),0)));
-            if axial*camera_axial(z)>front{return GasPixel(vec4f(0.),vec4f(fade));}
+            if axial*camera_axial(z)>front{
+                let ct=select(1.,cloud_transmittance(f.eye.xyz,f.eye.xyz+ray*front,front),f.cloud_ctrl.x!=0u);
+                return GasPixel(vec4f(0.),vec4f(fade*ct));
+            }
         }
         return GAS_CLEAR;
     }
@@ -154,6 +157,11 @@ fn gas_pixel(v:GasQuad,jitter:vec2f,layer:bool)->GasPixel {
     let first_gas=max(front,max(sum_span.x,diff_span.x));
     let last_gas=min(back,min(sum_span.y,diff_span.y));
     if last_gas<=first_gas{return GAS_CLEAR;}
+    // Camera-to-effect cloud extinction is monotonic along the ray: skip the
+    // 3D atlas march completely when a thick foreground cloud hides the entry.
+    if f.cloud_ctrl.x!=0u&&cloud_transmittance(f.eye.xyz,f.eye.xyz+ray*first_gas,first_gas)<=1e-5{
+        return GAS_CLEAR;
+    }
 
     let n=row.first.w;
     let scale=1./vec3f(textureDimensions(gas_atlas));
@@ -343,7 +351,8 @@ fn gas_pixel(v:GasQuad,jitter:vec2f,layer:bool)->GasPixel {
     }
     let opacity=sat(weight);
     radiance=gas_haze(radiance,opacity,p,ray,uv,distance_to_gas);
-    let shown=fade*seen/max(energy,1e-8);
+    let cloud_t=select(1.,cloud_transmittance(f.eye.xyz,p,distance_to_gas),f.cloud_ctrl.x!=0u);
+    let shown=fade*cloud_t*seen/max(energy,1e-8);
     return GasPixel(vec4f(clamp(radiance*shown,vec3f(0.),vec3f(65000.)),opacity*shown),vec4f(0.));
 }
 @fragment fn gas_scene(v:GasQuad)->@location(0) vec4f {
