@@ -1,0 +1,425 @@
+/// Unit tests for `spatialChunks` static-batch partitioning opt-out (ER-254):
+/// default partition counts, explicit true/null parity, single-piece exact welding
+/// per source material with preserved contact poses and RGBA vertex colors,
+/// `models.prepare` re-welding, invalid settings rejection, and schema exposure.
+namespace pe_importers
+
+priv fn sb_pack_glb(json_str: str, bin_data: [u8]) -> Vec<u8> {
+    let jb: [u8] = json_str
+    let jpad = (4u64 - (jb.len() % 4u64)) % 4u64
+    let jlen = jb.len() + jpad
+    let bpad = (4u64 - (bin_data.len() % 4u64)) % 4u64
+    let blen = bin_data.len() + bpad
+    let total = 12u64 + 8u64 + jlen + 8u64 + blen
+    let out = Vec.with_capacity<u8>(total)
+    push_str_bytes(mut out, "glTF")
+    push_u32_le(mut out, 2u32)
+    push_u32_le(mut out, total.to_u32())
+    push_u32_le(mut out, jlen.to_u32())
+    push_str_bytes(mut out, "JSON")
+    push_bytes(mut out, jb)
+    for _ in 0u64..jpad { out.push(32u8) }
+    push_u32_le(mut out, blen.to_u32())
+    out.push(66u8); out.push(73u8); out.push(78u8); out.push(0u8)
+    push_bytes(mut out, bin_data)
+    for _ in 0u64..bpad { out.push(0u8) }
+    out
+}
+
+/// Unindexed 64 x 64 ridge (8,192 triangles, 24,576 soup vertices -> 4,290 exact welded
+/// vertices with a hard normal & UV seam at x = 32) spanning 120 m x 120 m, matching
+/// Rust's `unindexed_terrain_glb(64, 64, 120.)`.
+priv fn sb_unindexed_ridge_glb() -> Vec<u8> {
+    let nx: u64 = 64u64
+    let nz: u64 = 64u64
+    let mid: u64 = 32u64
+    let span: f32 = 120.0f32
+    let vcount = nx * nz * 6u64
+    let bin = Vec.with_capacity<u8>(vcount * 36u64)
+
+    let pos_off = bin.len()
+    let corners: [u64; 6] = [0u64, 2u64, 1u64, 1u64, 2u64, 3u64]
+    for z in 0u64..nz {
+        for x in 0u64..nx {
+            for k in 0u64..6u64 {
+                let c = corners[k]
+                let ix = x + (c % 2u64)
+                let iz = z + (c / 2u64)
+                let fx = ix.to_f32() / nx.to_f32()
+                let fz = iz.to_f32() / nz.to_f32()
+                let y = if ix >= mid { (ix - mid).to_f32() * 0.05f32 } else { 0.0f32 }
+                push_f32_le(mut bin, fx * span)
+                push_f32_le(mut bin, y)
+                push_f32_le(mut bin, fz * span)
+            }
+        }
+    }
+    let pos_len = bin.len() - pos_off
+
+    let nrm_off = bin.len()
+    for _ in 0u64..nz {
+        for x in 0u64..nx {
+            let right = x >= mid
+            let n0 = if right { 0.6f32 } else { 0.0f32 }
+            let n1 = if right { 0.8f32 } else { 1.0f32 }
+            for _ in 0u64..6u64 {
+                push_f32_le(mut bin, n0)
+                push_f32_le(mut bin, n1)
+                push_f32_le(mut bin, 0.0f32)
+            }
+        }
+    }
+    let nrm_len = bin.len() - nrm_off
+
+    let uv_off = bin.len()
+    for z in 0u64..nz {
+        for x in 0u64..nx {
+            let shift = if x >= mid { 0.5f32 } else { 0.0f32 }
+            for k in 0u64..6u64 {
+                let c = corners[k]
+                let ix = x + (c % 2u64)
+                let iz = z + (c / 2u64)
+                push_f32_le(mut bin, (ix.to_f32() / nx.to_f32()) * 0.5f32 + shift)
+                push_f32_le(mut bin, iz.to_f32() / nz.to_f32())
+            }
+        }
+    }
+    let uv_len = bin.len() - uv_off
+
+    let idx_off = bin.len()
+    for i in 0u64..vcount { push_u32_le(mut bin, i.to_u32()) }
+    let idx_len = bin.len() - idx_off
+
+    let json = "{\"asset\":{\"version\":\"2.0\"},\"scene\":0,\"scenes\":[{\"nodes\":[0]}],\"nodes\":[{\"mesh\":0,\"name\":\"ground\"}],\"materials\":[{\"name\":\"stone\",\"pbrMetallicRoughness\":{\"baseColorFactor\":[0.7,0.7,0.7,1.0]}}],\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0,\"NORMAL\":1,\"TEXCOORD_0\":2},\"indices\":3,\"material\":0}]}],\"buffers\":[{\"byteLength\":${bin.len()}}],\"bufferViews\":[{\"buffer\":0,\"byteOffset\":${pos_off},\"byteLength\":${pos_len}},{\"buffer\":0,\"byteOffset\":${nrm_off},\"byteLength\":${nrm_len}},{\"buffer\":0,\"byteOffset\":${uv_off},\"byteLength\":${uv_len}},{\"buffer\":0,\"byteOffset\":${idx_off},\"byteLength\":${idx_len}}],\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":${vcount},\"type\":\"VEC3\",\"min\":[0,0,0],\"max\":[120,1.6,120]},{\"bufferView\":1,\"componentType\":5126,\"count\":${vcount},\"type\":\"VEC3\"},{\"bufferView\":2,\"componentType\":5126,\"count\":${vcount},\"type\":\"VEC2\"},{\"bufferView\":3,\"componentType\":5125,\"count\":${vcount},\"type\":\"SCALAR\"}]}"
+    sb_pack_glb(json, bin.view_of())
+}
+
+/// Multi-primitive, multi-material static GLB with RGBA `COLOR_0`:
+/// - Two adjacent primitives (`road` west & east, meeting along x = 60 m) -> 8,192 tris, 120 m x 120 m
+/// - One large primitive (`plaza`) -> 4,096 tris, 120 m x 60 m
+priv fn sb_multi_material_ground_glb() -> Vec<u8> {
+    let nx: u64 = 64u64
+    let nz: u64 = 64u64
+    let span: f32 = 120.0f32
+    let corners: [u64; 6] = [0u64, 2u64, 1u64, 1u64, 2u64, 3u64]
+    let bin = Vec.new<u8>()
+    let views = Vec.new<str>()
+    let accessors = Vec.new<str>()
+    let prims = Vec.new<str>()
+
+    let add_strip = |x0: u64, x1: u64, z0: u64, z1: u64, z_offset: f32, alpha: u8, mat: u64| {
+        let vc = (x1 - x0) * (z1 - z0) * 6u64
+        let pos_off = bin.len()
+        let lo = [std.f32.MAX; 3]
+        let hi = [-std.f32.MAX; 3]
+        for z in z0..z1 {
+            for x in x0..x1 {
+                for k in 0u64..6u64 {
+                    let c = corners[k]
+                    let ix = x + (c % 2u64)
+                    let iz = z + (c / 2u64)
+                    let px = (ix.to_f32() / nx.to_f32()) * span
+                    let py = if ix >= 32u64 { (ix - 32u64).to_f32() * 0.05f32 } else { 0.0f32 }
+                    let pz = (iz.to_f32() / nz.to_f32()) * span + z_offset
+                    if px < lo[0u64] { lo[0u64] = px }; if px > hi[0u64] { hi[0u64] = px }
+                    if py < lo[1u64] { lo[1u64] = py }; if py > hi[1u64] { hi[1u64] = py }
+                    if pz < lo[2u64] { lo[2u64] = pz }; if pz > hi[2u64] { hi[2u64] = pz }
+                    push_f32_le(mut bin, px)
+                    push_f32_le(mut bin, py)
+                    push_f32_le(mut bin, pz)
+                }
+            }
+        }
+        let pos_len = bin.len() - pos_off
+
+        let nrm_off = bin.len()
+        for _ in 0u64..vc {
+            push_f32_le(mut bin, 0.0f32); push_f32_le(mut bin, 1.0f32); push_f32_le(mut bin, 0.0f32)
+        }
+        let nrm_len = bin.len() - nrm_off
+
+        let uv_off = bin.len()
+        for z in z0..z1 {
+            for x in x0..x1 {
+                for k in 0u64..6u64 {
+                    let c = corners[k]
+                    let ix = x + (c % 2u64)
+                    let iz = z + (c / 2u64)
+                    push_f32_le(mut bin, ix.to_f32() / nx.to_f32())
+                    push_f32_le(mut bin, iz.to_f32() / nz.to_f32())
+                }
+            }
+        }
+        let uv_len = bin.len() - uv_off
+
+        let col_off = bin.len()
+        for _ in 0u64..vc {
+            bin.push(200u8); bin.push(160u8); bin.push(120u8); bin.push(alpha)
+        }
+        let col_len = bin.len() - col_off
+
+        let idx_off = bin.len()
+        for i in 0u64..vc { push_u32_le(mut bin, i.to_u32()) }
+        let idx_len = bin.len() - idx_off
+
+        let b0 = views.len()
+        views.push("{\"buffer\":0,\"byteOffset\":${pos_off},\"byteLength\":${pos_len}}")
+        views.push("{\"buffer\":0,\"byteOffset\":${nrm_off},\"byteLength\":${nrm_len}}")
+        views.push("{\"buffer\":0,\"byteOffset\":${uv_off},\"byteLength\":${uv_len}}")
+        views.push("{\"buffer\":0,\"byteOffset\":${col_off},\"byteLength\":${col_len}}")
+        views.push("{\"buffer\":0,\"byteOffset\":${idx_off},\"byteLength\":${idx_len}}")
+
+        let a0 = accessors.len()
+        accessors.push("{\"bufferView\":${b0},\"componentType\":5126,\"count\":${vc},\"type\":\"VEC3\",\"min\":[${lo[0u64]},${lo[1u64]},${lo[2u64]}],\"max\":[${hi[0u64]},${hi[1u64]},${hi[2u64]}]}")
+        accessors.push("{\"bufferView\":${b0 + 1u64},\"componentType\":5126,\"count\":${vc},\"type\":\"VEC3\"}")
+        accessors.push("{\"bufferView\":${b0 + 2u64},\"componentType\":5126,\"count\":${vc},\"type\":\"VEC2\"}")
+        accessors.push("{\"bufferView\":${b0 + 3u64},\"componentType\":5121,\"normalized\":true,\"count\":${vc},\"type\":\"VEC4\"}")
+        accessors.push("{\"bufferView\":${b0 + 4u64},\"componentType\":5125,\"count\":${vc},\"type\":\"SCALAR\"}")
+
+        prims.push("{\"material\":${mat},\"indices\":${a0 + 4u64},\"attributes\":{\"POSITION\":${a0},\"NORMAL\":${a0 + 1u64},\"TEXCOORD_0\":${a0 + 2u64},\"COLOR_0\":${a0 + 3u64}}}")
+    }
+
+    add_strip(0u64, 32u64, 0u64, 64u64, 0.0f32, 128u8, 0u64)
+    add_strip(32u64, 64u64, 0u64, 64u64, 0.0f32, 128u8, 0u64)
+    add_strip(0u64, 64u64, 0u64, 32u64, 125.0f32, 200u8, 1u64)
+
+    let join = |rows: [str]| -> str {
+        let out = ""
+        for i in 0u64..rows.len() {
+            if i > 0u64 { out.push(",") }
+            out.push(rows[i])
+        }
+        out
+    }
+
+    let json = "{\"asset\":{\"version\":\"2.0\"},\"scene\":0,\"scenes\":[{\"nodes\":[0]}],\"nodes\":[{\"mesh\":0,\"name\":\"district\"}],\"materials\":[{\"name\":\"road\",\"pbrMetallicRoughness\":{\"baseColorFactor\":[0.6,0.6,0.6,1.0]}},{\"name\":\"plaza\",\"pbrMetallicRoughness\":{\"baseColorFactor\":[0.8,0.75,0.7,1.0]}}],\"meshes\":[{\"primitives\":[${join(prims.view_of())}]}],\"buffers\":[{\"byteLength\":${bin.len()}}],\"bufferViews\":[${join(views.view_of())}],\"accessors\":[${join(accessors.view_of())}]}"
+    sb_pack_glb(json, bin.view_of())
+}
+
+priv fn sb_sample_height(stream: art.VisualStream, x: f32, z: f32) -> Option<f32> {
+    let target = pe_math.vec3(x, 0.0f32, z)
+    let tris = stream.indices.len() / 3u64
+    for t in 0u64..tris {
+        let i = t * 3u64
+        let a = pe_math.Vec3.from_array(stream.vertices[stream.indices[i].to_u64()].pos)
+        let b = pe_math.Vec3.from_array(stream.vertices[stream.indices[i + 1u64].to_u64()].pos)
+        let c = pe_math.Vec3.from_array(stream.vertices[stream.indices[i + 2u64].to_u64()].pos)
+        let p = pe_math.vec3(a.x, 0.0f32, a.z)
+        let q = pe_math.vec3(b.x, 0.0f32, b.z)
+        let r = pe_math.vec3(c.x, 0.0f32, c.z)
+        let whole = q.sub(p).cross(r.sub(p)).y
+        if std.f32.abs(whole) <= 1.0e-8f32 { continue }
+        let u = r.sub(q).cross(target.sub(q)).y / whole
+        let v = p.sub(r).cross(target.sub(r)).y / whole
+        let w = q.sub(p).cross(target.sub(p)).y / whole
+        if u >= -1.0e-4f32 && v >= -1.0e-4f32 && w >= -1.0e-4f32 {
+            return .Some(u * a.y + v * b.y + w * c.y)
+        }
+    }
+    .None
+}
+
+test "spatialChunks default, explicit true, and null keep identical spatial partition counts" {
+    let glb = sb_unindexed_ridge_glb()
+    let omitted = import_model_asset(
+        "ground.glb",
+        glb.view_of(),
+        "{\"visual\":true,\"pivot\":\"source\",\"triangles\":8192,\"coarseTriangles\":8192,\"threshold\":90,\"clustered\":false}",
+    )?
+    let explicit_true = import_model_asset(
+        "ground.glb",
+        glb.view_of(),
+        "{\"visual\":true,\"pivot\":\"source\",\"triangles\":8192,\"coarseTriangles\":8192,\"threshold\":90,\"clustered\":false,\"spatialChunks\":true}",
+    )?
+    let explicit_null = import_model_asset(
+        "ground.glb",
+        glb.view_of(),
+        "{\"visual\":true,\"pivot\":\"source\",\"triangles\":8192,\"coarseTriangles\":8192,\"threshold\":90,\"clustered\":false,\"spatialChunks\":null}",
+    )?
+
+    assert omitted.model_file.model.pieces.len() == 16u64
+    assert omitted.model_file.stream.vertices.len() == 4_290u64
+    assert omitted.digest == explicit_true.digest
+    assert omitted.digest == explicit_null.digest
+    assert omitted.vmd1_bytes == explicit_true.vmd1_bytes
+    assert omitted.vmd1_bytes == explicit_null.vmd1_bytes
+
+    let rep = std.json.Value.parse(omitted.report_json)?
+    let .Some(sc) = rep.get_view("spatialChunks") else { assert false; return }
+    assert mo_json_u64(sc.to_owned(), "batches", 0u64) == 1u64
+    assert mo_json_u64(sc.to_owned(), "chunks", 0u64) == 16u64
+    assert mo_json_u64(rep, "weldedVertices", 0u64) == 24_576u64 - 4_290u64
+}
+
+test "spatialChunks false preserves exact vertex welding, single continuous piece, and contact poses" {
+    let glb = sb_unindexed_ridge_glb()
+    let omitted = import_model_asset(
+        "ground.glb",
+        glb.view_of(),
+        "{\"visual\":true,\"pivot\":\"source\",\"triangles\":8192,\"coarseTriangles\":8192,\"threshold\":90,\"clustered\":false}",
+    )?
+    let one_piece = import_model_asset(
+        "ground.glb",
+        glb.view_of(),
+        "{\"visual\":true,\"pivot\":\"source\",\"triangles\":8192,\"coarseTriangles\":8192,\"threshold\":90,\"clustered\":false,\"mergeStatic\":true,\"spatialChunks\":false}",
+    )?
+
+    assert one_piece.model_file.model.pieces.len() == 1u64
+    assert one_piece.model_file.model.detail is .None
+    assert one_piece.model_file.stream.vertices.len() == 4_290u64
+    assert one_piece.model_file.stream.indices.len() == 8_192u64 * 3u64
+    let p0 = one_piece.model_file.model.pieces[0u64]
+    assert p0.min == [0.0f32, 0.0f32, 0.0f32]
+    assert p0.max == [120.0f32, 1.6f32, 120.0f32]
+
+    let rep = std.json.Value.parse(one_piece.report_json)?
+    assert mo_json_u64(rep, "parts", 0u64) == 1u64
+    assert mo_json_u64(rep, "weldedVertices", 0u64) == 24_576u64 - 4_290u64
+    assert rep.get_view("spatialChunks") is .None
+
+    // Contact surface heights across former chunk boundaries and ridge stay identical.
+    let probes: [(f32, f32); 6] = [
+        (15.0f32, 15.0f32),
+        (30.0f32, 30.0f32),
+        (60.0f32, 45.0f32),
+        (75.5f32, 60.0f32),
+        (90.0f32, 90.0f32),
+        (118.0f32, 112.0f32),
+    ]
+    for i in 0u64..6u64 {
+        let (x, z) = probes[i]
+        let .Some(ha) = sb_sample_height(omitted.model_file.stream, x, z) else { assert false; return }
+        let .Some(hb) = sb_sample_height(one_piece.model_file.stream, x, z) else { assert false; return }
+        assert std.f32.abs(ha - hb) < 1.0e-5f32
+    }
+
+    // Contrast: mergeStatic:false keeps 1 piece but loses exact vertex welding.
+    let unmerged = import_model_asset(
+        "ground.glb",
+        glb.view_of(),
+        "{\"visual\":true,\"pivot\":\"source\",\"triangles\":8192,\"coarseTriangles\":8192,\"threshold\":90,\"clustered\":false,\"mergeStatic\":false}",
+    )?
+    assert unmerged.model_file.model.pieces.len() == 1u64
+    assert unmerged.model_file.stream.vertices.len() == 24_576u64
+
+    // Deferred LOD with spatialChunks:false also keeps 1 continuous piece in both LOD streams.
+    let one_lod = import_model_asset(
+        "ground.glb",
+        glb.view_of(),
+        "{\"visual\":true,\"pivot\":\"source\",\"triangles\":8192,\"coarseTriangles\":1200,\"threshold\":90,\"clustered\":false,\"spatialChunks\":false}",
+    )?
+    assert one_lod.model_file.model.pieces.len() == 1u64
+    let .Some(det) = one_lod.model_file.model.detail else { assert false; return }
+    assert det.ranges.len() == 1u64
+    assert one_lod.model_file.detail.vertices.len() == 4_290u64
+    assert one_lod.model_file.stream.indices.len() / 3u64 <= 1_400u64
+    let lod_rep = std.json.Value.parse(one_lod.report_json)?
+    assert lod_rep.get_view("spatialChunks") is .None
+
+    // Re-preparing an already-chunked model with spatialChunks:false re-welds into 1 piece.
+    let mf = omitted.model_file
+    let inherited = std.json.Value.Null
+    let prep_cfg = std.json.Value.parse("{\"triangles\":8192,\"coarseTriangles\":8192,\"spatialChunks\":false}")?
+    let (prep_bytes, _, prep_rep, _) = prepare_model_file(mut mf, prep_cfg, mut inherited, .None)?
+    let rewelded = art.ModelFile.read(prep_bytes.view_of())?
+    assert rewelded.model.pieces.len() == 1u64
+    assert rewelded.stream.vertices.len() == 4_290u64
+    assert prep_rep.get_view("spatialChunks") is .None
+}
+
+test "spatialChunks false keeps one continuous welded piece per source material with RGBA colors" {
+    let glb = sb_multi_material_ground_glb()
+    let chunked = import_model_asset(
+        "district.glb",
+        glb.view_of(),
+        "{\"visual\":true,\"pivot\":\"source\",\"triangles\":12288,\"coarseTriangles\":12288,\"threshold\":90,\"clustered\":false}",
+    )?
+    assert chunked.model_file.model.pieces.len() > 2u64
+    let chunked_rep = std.json.Value.parse(chunked.report_json)?
+    let .Some(sc) = chunked_rep.get_view("spatialChunks") else { assert false; return }
+    assert mo_json_u64(sc.to_owned(), "batches", 0u64) == 2u64
+
+    let welded = import_model_asset(
+        "district.glb",
+        glb.view_of(),
+        "{\"visual\":true,\"pivot\":\"source\",\"triangles\":12288,\"coarseTriangles\":12288,\"threshold\":90,\"clustered\":false,\"mergeStatic\":true,\"spatialChunks\":false}",
+    )?
+    assert welded.model_file.model.pieces.len() == 2u64
+    let welded_rep = std.json.Value.parse(welded.report_json)?
+    assert mo_json_u64(welded_rep, "parts", 0u64) == 2u64
+    assert welded_rep.get_view("spatialChunks") is .None
+    // Road: 65 * 65 = 4,225 welded verts across both merged halves; Plaza: 65 * 33 = 2,145 verts.
+    let expected_verts = 65u64 * 65u64 + 65u64 * 33u64
+    assert welded.model_file.stream.vertices.len() == expected_verts
+    assert mo_json_u64(welded_rep, "weldedVertices", 0u64) == 12_288u64 * 3u64 - expected_verts
+
+    let saw_road = false
+    let saw_plaza = false
+    for part in welded.model_file.model.pieces {
+        let want_alpha: u8 = if part.material_name == .Some("road") {
+            saw_road = true
+            128u8
+        } else if part.material_name == .Some("plaza") {
+            saw_plaza = true
+            200u8
+        } else {
+            assert false
+            0u8
+        }
+        let first = part.first.to_u64()
+        let end = first + part.count.to_u64()
+        for ii in first..end {
+            let vi = welded.model_file.stream.indices[ii].to_u64()
+            assert welded.model_file.stream.vertices[vi].color[3u64] == want_alpha
+        }
+    }
+    assert saw_road && saw_plaza
+}
+
+test "spatialChunks rejects invalid non-boolean settings and exposes schema metadata" {
+    let glb = sb_unindexed_ridge_glb()
+    let bad_vals: [str; 6] = ["\"yes\"", "\"false\"", "123", "0", "{}", "[]"]
+    for i in 0u64..6u64 {
+        let v = bad_vals[i]
+        let configs: [str; 3] = [
+            "{\"triangles\":8192,\"coarseTriangles\":8192,\"spatialChunks\":${v}}",
+            "{\"mergeStatic\":false,\"spatialChunks\":${v}}",
+            "{\"clustered\":true,\"spatialChunks\":${v}}",
+        ]
+        for ci in 0u64..3u64 {
+            match try import_model_asset("ground.glb", glb.view_of(), configs[ci]) {
+                .Ok(_) => assert false
+                .Err(e) => assert e.message().contains("spatialChunks must be true or false")
+            }
+        }
+    }
+
+    // Also rejected through `models.prepare` (`prepare_model_file`).
+    let base = import_model_asset(
+        "ground.glb",
+        glb.view_of(),
+        "{\"triangles\":8192,\"coarseTriangles\":8192,\"spatialChunks\":false}",
+    )?
+    let mf = base.model_file
+    let inherited = std.json.Value.Null
+    let bad_prep = std.json.Value.parse("{\"spatialChunks\":\"yes\"}")?
+    match try prepare_model_file(mut mf, bad_prep, mut inherited, .None) {
+        .Ok(_) => assert false
+        .Err(.Refused { message, .. }) => assert message.contains("spatialChunks must be true or false")
+        .Err(_) => assert false
+    }
+
+    // Schema enrichment exposes `spatialChunks` (boolean, default true) on `models.prepare`.
+    let plug = ImportersAuthorPlugin.new()
+    let base_schema = std.json.Value.parse("{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"},\"source\":{\"type\":\"string\"},\"geometry\":{\"type\":\"object\"},\"settings\":{\"type\":\"object\"}}}")?
+    let enriched = pe_plugin.AuthorPlugin.enrich_input_schema(plug, "models.prepare", base_schema)
+    let .Some(props) = enriched.get_view("properties") else { assert false; return }
+    let .Some(settings_s) = props.get_view("settings") else { assert false; return }
+    let .Some(sprops) = settings_s.get_view("properties") else { assert false; return }
+    let .Some(sp) = sprops.get_view("spatialChunks") else { assert false; return }
+    assert mo_json_str(sp.to_owned(), "type", "") == "boolean"
+    assert mo_json_bool(sp.to_owned(), "default", false) == true
+    assert mo_json_str(sp.to_owned(), "description", "").contains("continuous welded piece")
+    let .Some(ms) = sprops.get_view("mergeStatic") else { assert false; return }
+    assert mo_json_str(ms.to_owned(), "description", "").contains("spatialChunks")
+}
