@@ -28,8 +28,9 @@ pub fn pe_gpu_prepare_packets(mut words: [u32], count: u32, prewarm: bool) -> u3
     while at < words.len() {
         let head = words[at]
         let op = head & 65535u32
-        let next = at + (head >> 16u32).to_u64()
-        if !browser_operation(op) || next == at || next > words.len() { return std.u32.MAX }
+        let count_words = (head >> 16u32).to_u64()
+        if !browser_operation(op) || !pe_gpu_abi.command_fits(op, count_words, words.len() - at) { return std.u32.MAX }
+        let next = at + count_words
         if prewarm && needs_pipeline(op) {
             for i in at..next {
                 words[used] = words[i]
@@ -47,6 +48,9 @@ test "GPU packets reject hidden native operations and incomplete or miscounted s
     let scene = [(1u32 << 16u32) | pe_gpu_abi.OP_SCENE_READY]
     assert pe_gpu_prepare_packets(mut scene, 1u32, false) == 1u32
     assert pe_gpu_prepare_packets(mut scene, 1u32, true) == 0u32
+    let padded = [(2u32 << 16u32) | pe_gpu_abi.OP_SCENE_READY, 0u32]
+    assert pe_gpu_prepare_packets(mut padded, 1u32, false) == std.u32.MAX
+    assert pe_gpu_prepare_packets(mut padded, 1u32, true) == std.u32.MAX
     let partial = [(2u32 << 16u32) | pe_gpu_abi.OP_SUBMIT]
     assert pe_gpu_prepare_packets(mut partial, 1u32, false) == std.u32.MAX
     let cmd = [(1u32 << 16u32) | pe_gpu_abi.OP_SUBMIT]

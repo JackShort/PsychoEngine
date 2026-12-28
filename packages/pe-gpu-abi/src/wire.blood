@@ -7,7 +7,7 @@ pub const HEADER_WORDS: u64 = 12u64
 pub const OPCODE_COUNT: u32 = 36u32
 /// The highest operation that a stream can hold. 37 to 39 are free, and those from 40 on are in
 /// `wide.blood` and `lists.blood`.
-pub const OP_LAST: u32 = 67u32
+pub const OP_LAST: u32 = OP_SCENE_READY
 
 // ---------------------------------------------------------------------------
 // Complete 36-Opcode WebGPU Command Stream Table (word0 = op | (total_words << 16))
@@ -330,6 +330,14 @@ pub fn known_op(op: u32) -> bool {
     (op >= 1u32 && op <= OPCODE_COUNT) || (op >= 40u32 && op <= OP_LAST)
 }
 
+/// Validates the header before reading any operands. The scene boundary
+/// is a single word, including when the browser can ignore the hint.
+@inline
+pub fn command_fits(op: u32, words: u64, remaining: u64) -> bool {
+    known_op(op) && words > 0u64 && words <= remaining &&
+        (op != OP_SCENE_READY || words == 1u64)
+}
+
 /// Validates packet framing of a command word slice, returning the decoded command count or `.None`.
 pub fn validate_command_words(cmds: [u32]) -> Option<u32> {
     let ip: u64 = 0u64
@@ -339,7 +347,7 @@ pub fn validate_command_words(cmds: [u32]) -> Option<u32> {
         let hdr: u32 = cmds[ip]
         let op: u32 = hdr & 0xffffu32
         let words: u64 = (hdr >> 16u32).to_u64()
-        if !known_op(op) || words == 0u64 || ip + words > n {
+        if !command_fits(op, words, n - ip) {
             return .None
         }
         ip += words
