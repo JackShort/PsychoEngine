@@ -1,0 +1,381 @@
+/// The original single-seat shell has one navigation owner per input surface.
+/// No recording bytes, device handles or presentation callbacks live here.
+namespace world
+
+struct ArcadeOpening {
+    id: str = ""
+    saved: bool = false
+    imported: bool = false
+    watching: bool = false
+    end: f64 = 0.0
+    previous: str = "menu"
+    shown: Option<f64> = .None
+    cancelled: bool = false
+}
+struct ArcadeReplay {
+    end: f64 = 0.0
+    desired: f64 = 0.0
+    paused: bool = false
+    seek: str = ""
+    deferred: bool = false
+}
+pub struct ArcadeFlow {
+    phase: str = ""
+    ready: bool = false
+    recovering: bool = false
+    run: u64 = 0u64
+    serial: u64 = 0u64
+    menu_reset: str = ""
+    opening: ArcadeOpening = ArcadeOpening {}
+    replay: ArcadeReplay = ArcadeReplay {}
+}
+
+fn arcade_heading(saved: bool, watching: bool) -> str {
+    if !saved { "Starting" } else if watching { "Opening replay" } else { "Restoring game" }
+}
+fn arcade_can_leave(pointer: bool, since: f64) -> bool { !pointer || since >= 400.0 }
+fn arcade_restart(phase: str) -> bool { phase == "paused" || phase == "replay" || phase == "result" }
+fn arcade_target(tick: f64, end: f64) -> f64 { std.num.min(std.num.max(0.0,std.f64.floor(tick+0.5)),end) }
+fn arcade_time(tick: f64, end: f64) -> std.json.Value {
+    let out = std.json.object()
+    out.push("elapsed",tv_num(std.f64.floor(tick/60.0)))
+    out.push("duration",tv_num(std.f64.floor(end/60.0)))
+    out.push("done",tv_bool(tick>=end))
+    out.finish()
+}
+fn arcade_playback(paused: bool) -> std.json.Value {
+    let out = std.json.object()
+    out.push("icon",tv_str(if paused { "play" } else { "pause" }))
+    out.push("label",tv_str(if paused { "Play replay" } else { "Pause replay" }))
+    out.push("sound",tv_str(if paused { "paused" } else { "replay" }))
+    out.finish()
+}
+priv fn ArcadeFlow.id(mut c: ArcadeFlow, kind: str) -> str {
+    c.serial += 1u64
+    "${kind}-${c.serial}"
+}
+priv fn ArcadeFlow.waiting(c: ArcadeFlow) -> bool { !c.opening.id.is_empty() && !c.opening.cancelled }
+priv fn ArcadeFlow.seeking(c: ArcadeFlow) -> bool { !c.replay.seek.is_empty() }
+priv fn ArcadeFlow.state(c: ArcadeFlow) -> std.json.Value {
+    let out = std.json.object()
+    let active = c.ready && (c.phase == "playing" || (c.phase == "replay" && !c.replay.paused))
+    out.push("ready",tv_bool(c.ready))
+    out.push("run",tv_num(c.run.to_f64()))
+    out.push("active",tv_bool(active))
+    out.push("opening",tv_bool(c.waiting()))
+    out.push("busy",tv_bool(c.waiting() || c.seeking()))
+    if c.phase == "replay" {
+        let r = std.json.object()
+        r.push("end",tv_num(c.replay.end))
+        r.push("desired",tv_num(c.replay.desired))
+        r.push("paused",tv_bool(c.replay.paused))
+        r.push("seek",if c.seeking() { tv_str(c.replay.seek) } else { .Null })
+        out.push("replay",r.finish())
+    } else { out.push("replay",.Null) }
+    out.finish()
+}
+priv fn ArcadeFlow.present(mut c: ArcadeFlow, phase: str, mut out: std.json.ObjectBuilder) {
+    c.phase = phase.clone()
+    if c.recovering { return }
+    out.push("phase",tv_str(phase))
+    match phase {
+        "menu" => { out.push("screen",tv_str("menu")); out.push("foreign",tv_bool(true)) }
+        "paused" => out.push("screen",tv_str("pause"))
+        "result" => { out.push("screen",tv_str("result")); out.push("save",tv_str("last")) }
+        "playing" => { out.push("activate",tv_bool(true)); out.push("update",tv_bool(true)) }
+        _ => {}
+    }
+}
+priv fn ArcadeFlow.menu(mut c: ArcadeFlow, mut out: std.json.ObjectBuilder) {
+    if c.waiting() && c.opening.saved { out.push("leave",tv_bool(true)) }
+    c.opening = ArcadeOpening {}
+    if arcade_restart(c.phase) {
+        c.run += 1u64
+        let id = c.id("menu")
+        c.menu_reset = id.clone()
+        out.push("reset",tv_str(id))
+    }
+    c.replay = ArcadeReplay {}
+    out.push("cut",tv_bool(true))
+    c.present("menu",mut out)
+}
+priv fn ArcadeFlow.pause(mut c: ArcadeFlow, tick: f64, mut out: std.json.ObjectBuilder) {
+    c.present("paused",mut out)
+    if tick > 0.0 && !c.recovering { out.push("save",tv_str("auto")) }
+}
+priv fn ArcadeFlow.enter(mut c: ArcadeFlow, held: bool, q: std.json.Value, mut out: std.json.ObjectBuilder) {
+    out.push("neutral",tv_bool(held))
+    out.push("sync",tv_bool(true))
+    if tracked_flag(q,"ended") { c.present("result",mut out) }
+    else if tracked_flag(q,"hidden") { c.pause(tracked_number(q,"observed"),mut out) }
+    else { c.present("playing",mut out) }
+}
+priv fn ArcadeFlow.playback(mut c: ArcadeFlow, paused: bool, mut out: std.json.ObjectBuilder) {
+    c.replay.paused = paused
+    if !c.recovering { out.push("playback",arcade_playback(paused)) }
+}
+priv fn ArcadeFlow.time(mut c: ArcadeFlow, tick: f64, mut out: std.json.ObjectBuilder) {
+    out.push("time",arcade_time(tick,c.replay.end))
+    if tick >= c.replay.end && !c.replay.paused { c.playback(true,mut out) }
+}
+// Slider changes replace the destination, never the in-flight seek.
+priv fn ArcadeFlow.seek(mut c: ArcadeFlow, destination: f64, mut out: std.json.ObjectBuilder) {
+    c.replay.desired = arcade_target(destination,c.replay.end)
+    c.replay.deferred = c.recovering
+    if c.seeking() || c.replay.deferred { return }
+    let id = c.id("seek")
+    c.replay.seek = id.clone()
+    let request = std.json.object()
+    request.push("id",tv_str(id))
+    request.push("tick",tv_num(c.replay.desired))
+    out.push("seek",request.finish())
+}
+priv fn ArcadeFlow.opened(mut c: ArcadeFlow, q: std.json.Value, mut out: std.json.ObjectBuilder) {
+    if c.opening.saved { out.push("resume",tv_bool(c.opening.imported)) }
+    out.push("begun",tv_bool(true))
+    out.push("opened",tv_bool(true))
+    out.push("cut",tv_bool(true))
+    c.run += 1u64
+    if c.opening.watching {
+        c.replay = ArcadeReplay { end: c.opening.end }
+        c.present("replay",mut out)
+        c.playback(false,mut out)
+        c.seek(0.0,mut out)
+    } else {
+        c.replay = ArcadeReplay {}
+        let saved = c.opening.saved
+        c.enter(saved,q,mut out)
+    }
+    c.opening = ArcadeOpening {}
+}
+priv fn ArcadeFlow.invalid(mut c: ArcadeFlow, id: str, reason: str, tick: f64, mut out: std.json.ObjectBuilder) -> bool {
+    if id.is_empty() { return false }
+    let other = false
+    let previous = "menu"
+    if c.waiting() && c.opening.id == id {
+        previous = c.opening.previous.clone()
+        if c.opening.saved {
+            other = reason.contains("other_version")
+            out.push("invalid",tv_str(if other { "foreign" } else { "record" }))
+        }
+        c.opening = ArcadeOpening {}
+    } else if id == c.menu_reset { c.menu_reset = "" }
+    else if id != c.replay.seek { return false }
+    out.push("failed",tv_bool(true))
+    if other {
+        out.push("notice",tv_str("This save is from another version of the game and does not fit this one. It stays stored."))
+        out.push("duration",tv_num(8000.0))
+    } else {
+        out.push("notice",tv_str("This recording could not be restored. ${reason}"))
+        out.push("duration",tv_num(4400.0))
+    }
+    if previous == "paused" { c.pause(tick,mut out) } else { c.menu(mut out) }
+    true
+}
+
+fn ArcadeFlow.request(mut c: ArcadeFlow, q: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    let tick = tracked_number(q,"tick")
+    let event = tracked_string(q,"event")
+    let id = tracked_string(q,"id")
+    if c.phase == "failure" && event != "boot" && event != "failure" { return .Null }
+    match event {
+        "boot" => { let serial = c.serial; c = ArcadeFlow { phase: "loading", serial: serial } }
+        "failure" => {
+            c.ready = false
+            c.recovering = false
+            c.opening = ArcadeOpening {}
+            c.replay = ArcadeReplay {}
+            out.push("dropFrame",tv_bool(true))
+            c.present("failure",mut out)
+        }
+        "ready" => {
+            if c.phase != "loading" || c.recovering { return .Null }
+            c.ready = true
+        }
+        "menu" => {
+            if !c.ready { return .Null }
+            c.menu(mut out)
+        }
+        "start" => {
+            // A late click may outlive the cover that produced it.
+            if !c.ready || c.waiting() || (c.phase != "menu" && c.phase != "paused" && c.phase != "result") { return .Null }
+            let saved = tracked_flag(q,"saved")
+            let watching = saved && tracked_flag(q,"watch")
+            let token = c.id("open")
+            c.menu_reset = ""
+            c.opening = ArcadeOpening { id: token.clone(), saved: saved, watching: watching,
+                imported: tracked_string(q,"slot") == "imported", end: std.num.max(0.0,tracked_number(q,"ticks")),
+                previous: c.phase.clone() }
+            c.present("starting",mut out)
+            out.push("heading",tv_str(arcade_heading(saved,watching)))
+            out.push("gesture",tv_bool(!watching))
+            out.push(if saved { "restore" } else { "reset" },tv_str(token))
+        }
+        "opening" => {
+            if !c.ready || !c.waiting() || !c.opening.saved || c.opening.id != id { return .Null }
+            if c.opening.shown is .None {
+                c.opening.shown = .Some(tracked_number(q,"now"))
+                out.push("reveal",tv_bool(true))
+            }
+            out.push("progress",tv_num(std.num.clamp(tracked_number(q,"done")/std.num.max(tracked_number(q,"ticks"),1.0),0.0,1.0)))
+        }
+        "cancel" => {
+            let since = match c.opening.shown { .Some(at) => tracked_number(q,"now")-at, .None => 0.0 }
+            if !c.ready || !c.waiting() || !c.opening.saved || !arcade_can_leave(tracked_flag(q,"pointer"),since) { return .Null }
+            // Keep the token until another operation supersedes it. A restore
+            // may already have committed just before the worker saw leave.
+            c.opening.cancelled = true
+            out.push("leave",tv_bool(true))
+            if c.opening.previous == "paused" { c.pause(tick,mut out) }
+            else { out.push("cut",tv_bool(true)); c.present("menu",mut out) }
+        }
+        "restored" | "reset" => {
+            if id.is_empty() { return .Null }
+            if event == "reset" && id == c.menu_reset {
+                c.menu_reset = ""
+                out.push("begun",tv_bool(true))
+            } else {
+                if c.opening.id != id || c.opening.saved != (event == "restored") { return .Null }
+                c.opened(q,mut out)
+            }
+        }
+        "invalid" => {
+            if !c.invalid(id,tracked_string(q,"reason"),tick,mut out) { return .Null }
+        }
+        "enter" => {
+            if !c.ready || c.phase != "paused" { return .Null }
+            c.run += 1u64
+            out.push("gesture",tv_bool(true))
+            c.enter(true,q,mut out)
+        }
+        "pause" => {
+            if !c.ready { return .Null }
+            if c.phase == "playing" { c.pause(tick,mut out) }
+            else if c.phase == "replay" { c.playback(true,mut out) }
+            else { return .Null }
+        }
+        "result" => {
+            if c.phase != "playing" { return .Null }
+            c.present("result",mut out)
+        }
+        "scrub" => {
+            if !c.ready || c.phase != "replay" { return .Null }
+            c.playback(true,mut out)
+            c.seek(tracked_number(q,"target"),mut out)
+        }
+        "toggle" => {
+            if !c.ready || c.phase != "replay" { return .Null }
+            if tick >= c.replay.end { c.seek(0.0,mut out) }
+            let paused = !c.replay.paused
+            c.playback(paused,mut out)
+        }
+        "time" => {
+            if !c.ready || c.phase != "replay" || c.seeking() { return .Null }
+            c.time(tick,mut out)
+        }
+        "seeked" => {
+            if id.is_empty() || id != c.replay.seek { return .Null }
+            c.replay.seek = ""
+            let observed = tracked_number(q,"observed")
+            let desired = c.replay.desired
+            if desired != observed { c.seek(desired,mut out) }
+            else {
+                c.run += 1u64
+                out.push("sync",tv_bool(true))
+                out.push("cut",tv_bool(true))
+                out.push("update",tv_bool(true))
+                out.push("resetDisplay",tv_bool(true))
+                out.push("sound",tv_str(if c.replay.paused { "paused" } else { "replay" }))
+                c.time(observed,mut out)
+            }
+        }
+        "suspend" => {
+            if c.recovering { return .Null }
+            c.ready = false
+            c.recovering = true
+            let changing = tracked_flag(q,"changing")
+            out.push("dropFrame",tv_bool(true))
+            out.push("phase",tv_str("recovering"))
+            out.push("lost",tv_bool(!changing))
+            out.push("graphics",tv_str(if changing { "Updating graphics" } else { "Restoring graphics" }))
+        }
+        "recover" => {
+            if !c.recovering { return .Null }
+            c.ready = true
+            c.recovering = false
+            match c.phase {
+                "playing" | "paused" => { out.push("cut",tv_bool(true)); c.pause(tick,mut out) }
+                "replay" => {
+                    out.push("cut",tv_bool(true))
+                    c.present("replay",mut out)
+                    c.playback(true,mut out)
+                    if c.replay.deferred { let target = c.replay.desired; c.seek(target,mut out) }
+                }
+                "result" => { out.push("cut",tv_bool(true)); c.present("result",mut out) }
+                "starting" => {
+                    out.push("cut",tv_bool(true))
+                    c.present("starting",mut out)
+                    c.opening.shown = .None
+                    out.push("heading",tv_str(arcade_heading(c.opening.saved,c.opening.watching)))
+                }
+                _ => c.menu(mut out)
+            }
+        }
+        _ => return .Null
+    }
+    out.push("state",c.state())
+    out.finish()
+}
+
+test "arcade flow opening can race a commit and ignores superseded replies" {
+    let c = ArcadeFlow { phase: "menu", ready: true }
+    let open = std.json.Value.parse("{\"event\":\"start\",\"saved\":true,\"slot\":\"imported\"}") catch { _ => { assert false; return } }
+    let a = tracked_string(c.request(open),"restore")
+    let cancel = std.json.Value.parse("{\"event\":\"cancel\"}") catch { _ => { assert false; return } }
+    assert tracked_flag(c.request(cancel),"leave")
+    let b = tracked_string(c.request(open),"restore")
+    for event in ["invalid","restored","opening"] {
+        let stale = std.json.object()
+        stale.push("event",tv_str(event))
+        stale.push("id",tv_str(a))
+        assert c.request(stale.finish()) is .Null
+    }
+    assert tracked_flag(c.request(cancel),"leave")
+    let reply = std.json.object()
+    reply.push("event",tv_str("restored"))
+    reply.push("id",tv_str(b))
+    let done = reply.finish()
+    let result = c.request(done)
+    assert tracked_flag(result,"resume")
+    assert tracked_string(result,"phase") == "playing"
+    assert c.request(done) is .Null
+}
+
+test "arcade flow coalesces slider changes without rewinding on recovery" {
+    let c = ArcadeFlow { phase: "replay", ready: true, replay: ArcadeReplay { end: 120.0, seek: "first" } }
+    for target in [47.0f64,60.0f64] {
+        let q = std.json.object()
+        q.push("event",tv_str("scrub"))
+        q.push("target",tv_num(target))
+        assert c.request(q.finish()).get_view("seek").is_none()
+    }
+    let receipt = std.json.Value.parse("{\"event\":\"seeked\",\"id\":\"first\",\"observed\":0}") catch { _ => { assert false; return } }
+    let next = tracked_field(c.request(receipt),"seek")
+    assert tracked_number(next,"tick") == 60.0
+    let finish = std.json.object()
+    finish.push("event",tv_str("seeked"))
+    finish.push("id",tracked_field(next,"id"))
+    finish.push("observed",tv_num(60.0))
+    assert tracked_number(tracked_field(c.request(finish.finish()),"time"),"elapsed") == 1.0
+    let start = std.json.object()
+    start.push("event",tv_str("start"))
+    assert c.request(start.finish()) is .Null
+    for event in ["toggle","suspend","recover"] {
+        let q = std.json.object()
+        q.push("event",tv_str(event))
+        q.push("tick",tv_num(84.0))
+        assert c.request(q.finish()).get_view("seek").is_none()
+    }
+    assert c.replay.paused && c.ready
+}

@@ -170,3 +170,31 @@ test "game HUD keeps authored UI fields and reports only current sound state" {
     assert g.reset(.Some(2u32), .Some(world.PLAYER_NONE)) is .Ok(_)
     assert g.frame_hud_json().contains("\"seat\":0") && g.status_json().contains("\"seat\":0")
 }
+
+test "Replacing one replay command invalidates a pending tick even if the count is unchanged" {
+    let text: [u8] = WORKER_WORLD
+    let gh = pe_game_open(text, [])
+    assert gh != 0u64
+    let left: [u8] = "{\"moveX\":-1}"
+    let right: [u8] = "{\"moveX\":1}"
+    assert pe_game_controls(gh, left) == 1i64
+    assert pe_game_advance(gh, 2) == 2i64
+    assert pe_game_seek(gh, 0) == 0i64
+    let job = pe_tick_begin(gh)
+    let packet = pe_tick_record(gh, 1)
+    assert job != 0u64 && packet != 0u64
+    let before = pe_tick_commands(gh, 1)
+    assert pe_tick_calculate(job, packet)
+    assert pe_game_controls(gh, right) == 1i64
+    assert pe_tick_commands(gh, 1) != before
+    assert pe_tick_publish(gh, packet) == 0i32
+    assert pe_game_tick(gh) == 0u32
+    pe_tick_close(job)
+    let fresh = pe_tick_begin(gh)
+    let row = pe_tick_record(gh, 1)
+    assert pe_tick_calculate(fresh, row)
+    assert pe_tick_publish(gh, row) == 1i32
+    pe_tick_close(fresh)
+    assert pe_game_tick(gh) == 1u32
+    assert pe_game_close(gh)
+}

@@ -32,7 +32,8 @@ priv enum AheadDone<M, P> {
 pub struct Ahead<M, P> {
     /// The last tick queued in this batch.
     pub until: u32
-    /// How many commands each queued tick read, indexed from `head`.
+    revision: u32
+    /// Input stamps for each queued tick, indexed from `head`.
     read: Vec<u64>
     /// Completed speculative ticks, aligned with `read`.
     done: Vec<AheadDone<M, P>>
@@ -135,6 +136,7 @@ pub fn Run.detached_ahead<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>) -> 
     r.hand_progress()
     let ahead = Ahead {
         until: r.state.tick
+        revision: r.inputs.revision
         read: Vec.new<u64>()
         done: Vec.new<AheadDone<M, P>>()
         head: 0u64
@@ -153,7 +155,7 @@ pub fn Run.detached_ahead<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>) -> 
 /// Whether further ticks may follow these. If not, take them all and begin anew
 /// (`crates/world/src/run/ahead.rs::Run::may_extend`).
 pub fn Run.may_extend<M: GameplayModule, P: PluginSet>(r: Run<M, P>, ahead: Ahead<M, P>) -> bool {
-    ahead.open && ahead.until < r.state.limit && !r.more_than_steps() && !r.has_progress_to_hand()
+    ahead.revision == r.inputs.revision && ahead.open && ahead.until < r.state.limit && !r.more_than_steps() && !r.has_progress_to_hand()
 }
 
 /// Begin the ticks after these, `ticks` at most. Their input is what `control_after` got
@@ -178,7 +180,7 @@ priv fn Run.send_ahead<M: GameplayModule, P: PluginSet>(
     while ahead.until < stop_at {
         let tick = ahead.until + 1u32
         let row = r.inputs.at_tick(tick)
-        ahead.read.push(row.len())
+        ahead.read.push(r.inputs.row_stamp(row.len()))
         ahead.until = tick
         if !ahead.stopped {
             let result = ahead.prepare_one(move row)
@@ -272,7 +274,7 @@ priv fn Ahead.finished<M: GameplayModule, P: PluginSet>(
 /// the caller observes a completed result. A cancelled entry can be dropped.
 pub struct AheadRow<M, P> {
     tick: u32
-    count: u64
+    stamp: u64
     commands: Vec<Command>
     staged: bool = false
     outcome: AheadDone<M, P>
@@ -286,7 +288,7 @@ pub fn Run.can_queue_tick<M: GameplayModule, P: PluginSet>(r: Run<M, P>, tick: u
 pub fn Run.ahead_row<M: GameplayModule, P: PluginSet>(r: Run<M, P>, tick: u32) -> Option<AheadRow<M, P>> {
     if !r.can_queue_tick(tick) { return .None }
     let commands = r.inputs.at_tick(tick)
-    .Some(AheadRow { tick, count: commands.len(), commands: move commands, outcome: .Empty })
+    .Some(AheadRow { tick, stamp: r.inputs.row_stamp(commands.len()), commands: move commands, outcome: .Empty })
 }
 
 pub fn Ahead.calculate<M: GameplayModule, P: PluginSet>(mut a: Ahead<M, P>, mut row: AheadRow<M, P>) {
@@ -295,16 +297,16 @@ pub fn Ahead.calculate<M: GameplayModule, P: PluginSet>(mut a: Ahead<M, P>, mut 
     row.outcome = a.prepare_one(std.mem.take(mut row.commands), !row.staged)
 }
 
-pub fn Run.valid_ahead_row<M: GameplayModule, P: PluginSet>(r: Run<M, P>, tick: u32, count: u64) -> bool {
+pub fn Run.valid_ahead_row<M: GameplayModule, P: PluginSet>(r: Run<M, P>, tick: u32, stamp: u64) -> bool {
     !r.more_than_steps() && tick > r.state.tick && tick - r.state.tick == 1u32 &&
-        tick <= r.state.limit && r.inputs.count_at_tick(tick) == count
+        tick <= r.state.limit && r.inputs.pending_stamp(tick) == stamp
 }
 
 /// Publish once, transferring ownership of the completed state. A command
 /// arriving after submission invalidates that result and all its successors.
 pub fn Run.publish_row<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>, move row: AheadRow<M, P>) -> Result<bool, str> {
     let tick = row.tick
-    if !r.valid_ahead_row(tick, row.count) { return .Ok(false) }
+    if !r.valid_ahead_row(tick, row.stamp) { return .Ok(false) }
     match move row.outcome {
         .Empty => .Ok(false)
         .Failed { error } => .Err(r.stop_before_commit(error))
@@ -354,7 +356,7 @@ pub fn Run.can_take_ahead<M: GameplayModule, P: PluginSet>(r: Run<M, P>, ahead: 
     if (ahead.until - r.state.tick).to_u64() != remaining || remaining == 0u64 {
         return false
     }
-    ahead.read[ahead.head] == r.inputs.count_at_tick(r.state.tick + 1u32)
+    ahead.read[ahead.head] == r.inputs.pending_stamp(r.state.tick + 1u32)
 }
 
 /// Release consumed rows immediately. A continuously extended lookahead

@@ -466,3 +466,70 @@ test('the exported player assigns worker lanes from the reported core count',()=
       [0,0,1,1,15,23,31,39,39])
   }finally{policy.free?.()}
 })
+
+
+test('page queues display callbacks and raw settings until the player is ready',async()=>{
+  const page=await import('../../web/resolution.mjs?before-bindings')
+  const settings=page.GraphicsSettings.fromStored('{"shadows":"medium","bloom":"invalid"}')
+  const cadence=new page.Cadence('mobile',40)
+  const resolution=new page.Resolution('mobile',.92)
+  for(let i=0;i<32;i++)cadence.callback(1000/120)
+  assert.equal(cadence.due(0,true),false)
+  assert.equal(cadence.report().callbackHz,null)
+  assert.doesNotThrow(()=>resolution.report())
+  page.connectDisplay(bindings)
+  cadence.connect()
+  assert.equal(cadence.base,30)
+  assert.equal(cadence.selected,40)
+  assert.ok(Math.abs(cadence.report().callbackHz-120)<.001)
+  assert.equal(resolution.report().scale,.92)
+  assert.equal(settings.model().shadows,'medium')
+  assert.deepEqual(JSON.parse(settings.toStored()),{shadows:'medium'})
+  settings.load({bloom:'on',shadows:'bogus'})
+  assert.deepEqual(JSON.parse(settings.toStored()),{shadows:'medium',bloom:'on'})
+  resolution.retarget('ultra',32)
+  cadence.retarget('ultra',32)
+  assert.equal(resolution.scale,.92)
+  assert.equal(cadence.selected,40)
+  assert.equal(cadence.base,60)
+  assert.equal(resolution.configure(0),false)
+  assert.equal(cadence.configure('40'),false)
+  assert.equal(resolution.mode,.92)
+  assert.equal(cadence.mode,40)
+})
+
+test('stored display choices are decoded independently in the compiled player',async()=>{
+  const page=await import('../../web/resolution.mjs?settings')
+  const preferences={quality:'ultra',outputResolution:'2160p',antiAliasing:'fxaa',
+    shadowCacheMiB:'0',resolution:.91,frameLimit:144}
+  const raw={w:800,h:600,dpr:3,mobile:true,cores:2,preferences}
+  const opening=page.bootDisplay(bindings,raw)
+  assert.deepEqual([opening.profile,opening.scale,opening.antiAliasing],['ultra',.91,'fxaa'])
+  assert.deepEqual([opening.resolveWidth,opening.resolveHeight],[1600,1200])
+  assert.ok(opening.outputResolutions.includes('2160p'))
+  assert.deepEqual(page.displayPreferences(preferences),{...preferences,shadowCacheMiB:0})
+  const invalid={...preferences,quality:'constructor',outputResolution:'native ',frameLimit:61,
+    antiAliasing:'fxaa ',shadowCacheMiB:'00'}
+  assert.deepEqual(page.displayPreferences(invalid),{quality:'auto',outputResolution:'auto',frameLimit:'auto',
+    antiAliasing:'tsr',shadowCacheMiB:null,resolution:.91})
+  assert.equal(page.shadowCacheBudget('4294967295'),4294967295)
+  assert.equal(page.shadowCacheBudget('4294967296'),undefined)
+  assert.ok(Object.isFrozen(page.QUALITY_TIERS.standard[1].disabled))
+  assert.ok(Object.isFrozen(page.GRAPHICS_OPTIONS.shadows))
+})
+
+test('temporary headset grids and stale dimensions leave the page fallback intact',()=>{
+  const r=new Resolution('high','auto',{resolveWidth:3840,resolveHeight:2160})
+  const direct=new Resolution('high')
+  for(let tick=1;tick<=320;tick++){
+    const observed=tick<64?[2064,2208]:tick<224?[NaN,0]:[Infinity,undefined]
+    if(tick===224)r.setResolveSize(2560,1440)
+    const [w,h]=tick<64?observed:tick<224?[3840,2160]:[2560,1440]
+    const d={frame:tick,renderer:'spatial',bytes:7,memoryBudgetMiB:16,
+      gpu:[tick,tick<100?18:5,...Array(10).fill(0)]}
+    const actual=r.update({...d,resolveWidth:observed[0],resolveHeight:observed[1]})
+    const expected=direct.update({...d,resolveWidth:w,resolveHeight:h})
+    assert.deepEqual(actual,expected)
+    assert.equal(r.scale,direct.scale)
+  }
+})

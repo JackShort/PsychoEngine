@@ -86,8 +86,10 @@ pub struct DisplayCadence {
 
 pub fn DisplayCadence.new() -> DisplayCadence { DisplayCadence {} }
 
+pub fn DisplayCadence.base_rate(compact: bool) -> f64 { if compact { 30.0f64 } else { 60.0f64 } }
+
 pub fn DisplayCadence.configure(mut c: DisplayCadence, compact: bool, limit: Option<f64>, frame: u32) {
-    c.base_hz = if compact { 30.0f64 } else { 60.0f64 }
+    c.base_hz = DisplayCadence.base_rate(compact)
     c.selected = limit ?? c.base_hz
     c.limit = limit
     c.p80 = -1.0f64
@@ -204,6 +206,10 @@ pub struct ReliefEvaluation {
     pub tier: u32
 }
 
+pub const RELIEF_DEMOTE: f64 = 1.8f64
+pub const RELIEF_SLOW_WINDOWS: u32 = 2u32
+pub const RELIEF_FAST_WINDOWS: u32 = 6u32
+
 pub struct DisplayRelief {
     pub evaluation: Option<ReliefEvaluation> = .None
     compact: bool = false
@@ -246,6 +252,21 @@ priv fn DisplayRelief.disabled_list(r: DisplayRelief) -> std.json.Value {
     for i in 0u64..keys.len() { items.push(interface.j_str(keys[i])) }
     interface.j_list(items)
 }
+/// Snapshot the actual shading ladder for a display inspector.
+pub fn DisplayRelief.tiers(compact: bool) -> std.json.Value {
+    let r = DisplayRelief { compact }
+    let rows = Vec.new<std.json.Value>()
+    for index in 0u32..(r.max_step() + 1u32) {
+        r.step = index
+        let row = std.json.object()
+        row.push("active", interface.j_bool(r.active()))
+        row.push("label", interface.j_str(r.label()))
+        row.push("disabled", r.disabled_list())
+        row.push("shading", r.shading() ?? interface.j_empty_obj())
+        rows.push(row.finish())
+    }
+    interface.j_list(rows)
+}
 pub fn DisplayRelief.summary(r: DisplayRelief, full: bool) -> std.json.Value {
     if !full && !r.active() { return std.json.Value.Null }
     let row = std.json.object()
@@ -276,8 +297,8 @@ priv fn DisplayRelief.reset_window(mut r: DisplayRelief) {
     r.slow = 0u32
     r.fast = 0u32
 }
-priv fn DisplayRelief.evaluate(mut r: DisplayRelief, w: PaceWindow, ratio: f64 = 1.8f64,
-    demote_after: u32 = 2u32, promote_after: u32 = 6u32) -> Option<std.json.Value> {
+priv fn DisplayRelief.evaluate(mut r: DisplayRelief, w: PaceWindow, ratio: f64 = RELIEF_DEMOTE,
+    demote_after: u32 = RELIEF_SLOW_WINDOWS, promote_after: u32 = RELIEF_FAST_WINDOWS) -> Option<std.json.Value> {
     r.evaluation = .None
     if w.p90 < 0.0f64 { r.reset_window(); return .None }
     let demote = w.gpu_budget * ratio

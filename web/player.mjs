@@ -5354,7 +5354,8 @@ export class DisplayPolicy {
     growScratch(e, slot, (n + count) * 8)
     if (n) new Float64Array(e.memory.buffer, slot.ptr, n).set(gpu)
     const result = slot.ptr + n * 8
-    const input = gpu ? [slot.ptr, n] : []
+    // The ABI depends on the export, even when the device reports no samples.
+    const input = name === 'update' || name === 'feedback' ? [slot.ptr, n] : []
     if (!this.call(name, ...args, ...input, result, count)) throw Error('Display policy failed: ' + name)
     return new Float64Array(e.memory.buffer, result, count)
   }
@@ -5373,6 +5374,7 @@ export class StreamPolicy {
   constructor() {
     this.e = requireWasm().exports
     this.slot = { ptr: 0, cap: 0 }
+    this.display = DisplayPolicy.settings('{"catalog":true}')
   }
   free() {
     freeBytes(this.e, this.slot.ptr, this.slot.cap)

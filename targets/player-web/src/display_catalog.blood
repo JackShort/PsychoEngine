@@ -1,0 +1,76 @@
+/// Descriptor transfer runs at connection, never on the animation clock.
+/// Host labels and explicit settings come from the same renderer as desktop.
+namespace pe_player_web
+
+const DISPLAY_SCALE_REASONS: [str; 7] = ["", "memory", "headroom", "gpu far over", "gpu", "missed frames", "little gain"]
+
+priv fn display_strings(items: [str]) -> std.json.Value {
+    let rows = Vec.new<std.json.Value>()
+    for i in 0u64..items.len() { rows.push(interface.j_str(items[i])) }
+    interface.j_list(rows)
+}
+
+fn display_catalog() -> std.json.Value {
+    let profiles = std.json.object()
+    let modes = pe_render.display_quality_modes()
+    if modes is .List { items } {
+        for i in 0u64..items.len() {
+            let name = items[i].as_str() ?? "auto"
+            let tier = pe_render.QualityTier.parse(name) ?? pe_render.QualityTier.Standard
+            let low = tier.is_compact()
+            let profile = std.json.object()
+            profile.push("low", interface.j_bool(low))
+            profile.push("mobile", interface.j_bool(tier == pe_render.QualityTier.Mobile))
+            profile.push("base", interface.j_f64(pe_render.DisplayCadence.base_rate(low)))
+            profile.push("ladder", interface.j_str(if low { "low" } else { "standard" }))
+            profiles.push(name, profile.finish())
+        }
+    }
+    let outputs = Vec.new<std.json.Value>()
+    outputs.push(interface.j_str("auto"))
+    for height in pe_render.DISPLAY_LINES { outputs.push(interface.j_str("${height}p")) }
+    outputs.push(interface.j_str("native"))
+    let tiers = std.json.object()
+    tiers.push("standard", pe_render.DisplayRelief.tiers(false))
+    tiers.push("low", pe_render.DisplayRelief.tiers(true))
+    let out = std.json.object()
+    out.push("profiles", profiles.finish())
+    out.push("qualityModes", modes)
+    out.push("graphicsOptions", std.json.Value.parse(pe_render.GraphicsSettings.options_json()) catch { _ => interface.j_empty_obj() })
+    out.push("antiAliasingModes", pe_render.display_aa_modes())
+    out.push("maxDimension", interface.j_u64(pe_render.DISPLAY_CAP.to_u64()))
+    out.push("outputs", interface.j_list(outputs))
+    out.push("refresh", interface.j_f64(pe_render.DisplayCadence.new().refresh_ms))
+    out.push("history", interface.j_u64(32u64))
+    out.push("tiers", tiers.finish())
+    out.push("demoteRatio", interface.j_f64(pe_render.RELIEF_DEMOTE))
+    out.push("demoteWindows", interface.j_u64(pe_render.RELIEF_SLOW_WINDOWS.to_u64()))
+    out.push("promoteWindows", interface.j_u64(pe_render.RELIEF_FAST_WINDOWS.to_u64()))
+    out.push("scaleReasons", display_strings(DISPLAY_SCALE_REASONS))
+    out.push("reliefReasons", display_strings(["", "gpu relief", "relief headroom"]))
+    out.push("cadenceReasons", display_strings(["", "pressure", "initial headroom", "sustained headroom"]))
+    out.finish()
+}
+
+fn display_preferences(input: std.json.Value) -> std.json.Value {
+    let prefs = std.json.object()
+    let quality = interface.j_get_str(input, "quality") ?? ""
+    prefs.push("quality", interface.j_str(if pe_render.QualityTier.parse(quality) is .Some(_) { quality } else { "auto" }))
+    let output = interface.j_get_str(input, "outputResolution") ?? ""
+    let known = output == "native"
+    for height in pe_render.DISPLAY_LINES { if output == "${height}p" { known = true } }
+    prefs.push("outputResolution", interface.j_str(if known { output } else { "auto" }))
+    let aa = pe_render.AntiAliasing.parse(interface.j_get_str(input, "antiAliasing") ?? "") ?? pe_render.AntiAliasing.Tsr
+    prefs.push("antiAliasing", interface.j_str(aa.name()))
+    let scale = interface.j_get_f64(input, "resolution") ?? 0.0
+    prefs.push("resolution", if pe_render.fixed_display_scale(scale) { interface.j_f64(scale) } else { interface.j_str("auto") })
+    let hz = interface.j_get_f64(input, "frameLimit") ?? 0.0
+    prefs.push("frameLimit", if web_frame_limit(hz) { interface.j_f64(hz) } else { interface.j_str("auto") })
+    let cache = match pe_render.parse_shadow_cache(interface.j_get(input, "shadowCacheMiB")) {
+        .Ok(.Some(n)) => interface.j_u64(n.to_u64())
+        .Ok(.None) => interface.j_str("auto")
+        .Err(_) => interface.j_null()
+    }
+    prefs.push("shadowCacheMiB", cache)
+    prefs.finish()
+}

@@ -96,6 +96,8 @@ pub fn Command.clone_cmd(c: Command) -> Command {
 /// usually appends to the end. The key index names ticks, so inserting
 /// an earlier order never invalidates the positions of other requests.
 pub struct Tape {
+    // Ephemeral input lineage for prediction. Saves still contain only commands.
+    revision: u32 = 0u32
     pub commands: Vec<Command>
     keys: std.Map<str, u32> = std.Map.new<str, u32>()
     // Allocate the streaming checksum only for runs with recorded input.
@@ -105,7 +107,7 @@ pub struct Tape {
 pub fn Tape.new() -> Tape { Tape { commands: Vec.new<Command>() } }
 
 pub fn Tape.clone_tape(t: Tape) -> Tape {
-    Tape { commands: t.commands.clone(), keys: t.keys.clone() }
+    Tape { commands: t.commands.clone(), keys: t.keys.clone(), revision: t.revision }
 }
 
 /// First command after tick, including the fast path for live controls.
@@ -140,6 +142,7 @@ pub fn Tape.push(mut t: Tape, move cmd: Command) {
 }
 
 pub fn Tape.cut(mut t: Tape, tick: u32) {
+    t.revision = t.revision.wrapping_add(1u32)
     let n = t.after(tick)
     t.unwrite_after(n)
     for i in n..t.commands.len() { let _ = t.keys.remove(t.commands[i].id) }
@@ -156,6 +159,16 @@ pub fn Tape.at_tick(t: Tape, tick: u32) -> Vec<Command> {
 pub fn Tape.count_at_tick(t: Tape, tick: u32) -> u64 {
     let (start, end) = t.span(tick)
     end - start
+}
+
+// Each tick admits at most 128 commands. Appends change the low byte.
+// Replacing a recorded future changes the revision even at equal row length.
+fn Tape.row_stamp(t: Tape, count: u64) -> u64 {
+    (t.revision.to_u64() << 8u64) | count
+}
+
+pub fn Tape.pending_stamp(t: Tape, tick: u32) -> u64 {
+    t.row_stamp(t.count_at_tick(tick))
 }
 
 /// Snapshot checkpoint used by `seek`, `save_snapshot`, and `restore_snapshot`.
@@ -1361,7 +1374,7 @@ pub fn Run.reset<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>, seed: u32, s
     r.module.on_reset_seed(seed)
     let start = PluginSet.duplicate(r.initial_plugins)
     r.go_back_to(start)
-    r.inputs = Tape.new()
+    r.inputs = Tape { commands: [], revision: r.inputs.revision.wrapping_add(1u32) }
     r.events.clear()
     r.events.push(SimEvent.new(0u32, "match.started", ""))
     r.receipts.clear()
