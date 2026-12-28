@@ -213,6 +213,7 @@ export class PlayCursor {
     this.mode='visible'
     this.held=null
     this.restore=null
+    this.cancelOnLoss=false
     this.active=false
     this.armed=false
     this.acquired=false
@@ -247,11 +248,15 @@ export class PlayCursor {
       }
     }
   }
-  drag(button){
+  drag(button,cancelOnLoss=false){
     if(!pageRules('actions','drag',{active:this.active,held:this.held?.button,button,cursor:this.mode}))return
     this.restore=this.mode
+    this.cancelOnLoss=cancelOnLoss===true
     this.set('captured',true)
     if(!this.pending&&!this.locked)this.restoreMode()
+  }
+  lossPolicy(){
+    return {temporary:this.restore!==null,cancelOnLoss:this.cancelOnLoss}
   }
   restoreMode(){
     if(this.restore===null)return
@@ -274,7 +279,7 @@ export class PlayCursor {
   }
   set(mode,temporary=false){
     if(!pageRules('actions','valid',{cursor:mode}))return false
-    if(!temporary)this.restore=null
+    if(!temporary){this.restore=null;this.cancelOnLoss=false}
     if(mode!==this.mode){
       if(this.mode==='captured')this.unlock()
       this.mode=mode
@@ -336,9 +341,14 @@ export class PlayCursor {
       this.error=null
       this.report(this.read())
     }else if(this.acquired){
+      // The worker may still have a drag request in flight. Retire the
+      // press before notifying the page, even if play stays active.
+      const policy=this.lossPolicy()
       this.acquired=false
       this.armed=false
-      this.lost()
+      this.held=null
+      this.restoreMode()
+      this.lost(policy)
       this.report(this.read())
     }
   }
@@ -351,6 +361,7 @@ export class PlayCursor {
   release(){
     if(this.restore!==null)this.mode=this.restore
     this.restore=null
+    this.cancelOnLoss=false
     this.held=null
     this.active=false
     this.armed=false

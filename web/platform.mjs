@@ -92,9 +92,18 @@ const actionTrace=[],deviceTrace=[]
 let sentControls='',cursorDefault='visible',cursorPreference
 let releasedAt=-Infinity
 const cursor=new PlayCursor(surface,{
-  lost(){
-    releasedAt=performance.now()
-    if(deviceState({loss:'pointer'}).pause){events.length=0;change('paused')}
+  lost(policy){
+    if(deviceState({loss:'pointer',...policy}).pause){
+      releasedAt=performance.now()
+      events.length=0
+      change('paused')
+    }else if(policy.temporary){
+      // Drop held device state and cancel the interface gesture. A late
+      // physical button-up must not complete the interrupted drag.
+      events.length=0
+      resetInput()
+      route({type:'cancel'})
+    }
   },
   report:state=>device({source:'mouse',kind:'cursor',owner:'platform',...state})
 })
@@ -588,7 +597,7 @@ function command(c,list){
     case 'cursor':{
       const action=intent('actions',{mode:'cursor',request:d,normal:cursorDefault,locked:cursor.locked})
       if(action.error){sample(errors,action.error,24);break}
-      if(action.drag!==undefined){if(inGame())cursor.drag(action.drag);break}
+      if(action.drag!==undefined){if(inGame())cursor.drag(action.drag,action.cancelOnLoss);break}
       cursor.set(action.cursor)
       if(action.reset)resetInput()
       if(action.store){
@@ -787,7 +796,7 @@ function actions(){
   for(const name of ['pointerdown','pointermove','pointerup','pointercancel'])surface.addEventListener(name,point)
   addEventListener('blur',()=>{
     composing=false;justCommitted=null
-    if(rules&&deviceState({loss:'blur',capturing:!!(cursor.locked||cursor.pending)}).pause)change('paused')
+    if(rules&&deviceState({loss:'blur',capturing:!!(cursor.acquired||cursor.locked||cursor.pending),...cursor.lossPolicy()}).pause)change('paused')
     cursor.release();haptics?.stop();focused=false;bindingState.listening=null;device({kind:'blur',owner:'platform'});resetInput();route({type:'cancel'})})
   addEventListener('focus',()=>{focused=true})
   // The next poll would notice too. Release a pulled controller's input now.

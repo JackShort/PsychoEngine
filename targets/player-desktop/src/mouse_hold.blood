@@ -3,7 +3,8 @@
 /// A game asks for one of three ways in `play.controls.cursor`. It gets the mouse only while it is
 /// played in a window that has the keyboard, and gives it back at once when that ends.
 /// Also supports temporary unbounded viewport drag capture (`command("cursor", {mode:"captured",
-/// untilRelease: button})`, ER-124) matching `origin/main:crates/desktop/src/platform.rs`.
+/// untilRelease: button})`). A drag may opt into `cancelOnLoss: true` to resume ordinary
+/// pointer input when interrupted, without leaving gameplay.
 namespace pe_player_desktop
 
 @derive(Copy, Eq)
@@ -12,6 +13,12 @@ pub struct DragHold {
     pub button: i64
     pub x: f64
     pub y: f64
+}
+
+@derive(Copy)
+struct DragRestore {
+    mode: world.CursorMode
+    cancel_on_loss: bool
 }
 
 pub struct MouseHold {
@@ -29,7 +36,9 @@ pub struct MouseHold {
     /// Active mouse button press observed outside lock (for `untilRelease` viewport drag)
     held: Option<DragHold>
     /// Previous cursor mode to restore once a temporary viewport drag ends or is interrupted
-    restore: Option<world.CursorMode>
+    restore: Option<DragRestore>
+    /// Ignore the second Escape delivered just after leaving mouse capture.
+    released_at: Option<u64> = .None
 }
 
 pub fn MouseHold.new(mode: world.CursorMode) -> MouseHold {
@@ -99,7 +108,7 @@ pub fn MouseHold.set_mode(mut h: MouseHold, mode: world.CursorMode) -> Option<u3
 
 /// Requests temporary unbounded pointer capture for a currently held mouse button (`0..=4`).
 /// A tap already released before this command arrives is ignored.
-pub fn MouseHold.drag(mut h: MouseHold, button: i64) -> Option<u32> {
+pub fn MouseHold.drag(mut h: MouseHold, button: i64, cancel_on_loss: bool = false) -> Option<u32> {
     if !h.active || h.mode == .Captured { return .None }
     let .Some(held) = h.held else { return .None }
     if held.button != button { return .None }
@@ -107,7 +116,7 @@ pub fn MouseHold.drag(mut h: MouseHold, button: i64) -> Option<u32> {
     h.mode = .Captured
     h.locked = true
     h.error = ""
-    h.restore = .Some(prev)
+    h.restore = .Some(DragRestore { mode: prev, cancel_on_loss })
     .Some(pe.ffi.sdl3.CURSOR_CAPTURED)
 }
 
@@ -128,18 +137,24 @@ pub fn MouseHold.end_drag(mut h: MouseHold, button: i64) -> (Option<DragHold>, O
     if d.button != button { return (.None, .None) }
     let .Some(prev) = h.restore.take() else { return (.None, .None) }
     h.held = .None
-    let sdl = h.set_mode(prev)
+    let sdl = h.set_mode(prev.mode)
     (.Some(d), sdl)
+}
+
+/// A new, persistent capture supersedes the temporary drag, including its opt-in.
+fn MouseHold.pause_on_loss(h: MouseHold) -> bool {
+    if h.restore is .Some(prior) && prior.cancel_on_loss { return false }
+    h.locked
 }
 
 /// What the system has to be asked for now, if anything. It is asked once each time the game gets the mouse.
 fn MouseHold.follow(mut h: MouseHold, active: bool) -> Option<u32> {
+    if !active { h.held = .None }
     if active == h.active { return .None }
     h.active = active
     if !active {
-        h.held = .None
         if h.restore.take() is .Some(prev) {
-            h.mode = prev
+            h.mode = prev.mode
         }
         h.locked = false
         h.error = ""
@@ -155,7 +170,7 @@ fn MouseHold.refused(mut h: MouseHold, why: str) {
     h.locked = false
     h.error = why.clone()
     if h.restore.take() is .Some(prev) {
-        h.mode = prev
+        h.mode = prev.mode
     }
 }
 
@@ -175,4 +190,29 @@ pub fn MouseHold.apply_mode(mut h: MouseHold, window: u64, sdl_mode: Option<u32>
 /// Once a frame. Answers why the mouse cannot be had, when that is new.
 pub fn MouseHold.sync(mut h: MouseHold, window: u64, active: bool) -> Option<str> needs { pe.ffi.sdl3.Sdl3Raw } {
     h.apply_mode(window, h.follow(active))
+}
+
+test "losing a drag can cancel it without pausing or recapturing" {
+    for mode in [world.CursorMode.Visible, world.CursorMode.Hidden] {
+        let h = MouseHold.new(mode)
+        let _ = h.follow(true)
+        h.observe("pointerdown",2i64,7i64,8.0,9.0)
+        let _ = h.drag(2i64,true)
+        assert h.locked && !h.pause_on_loss()
+        let _ = h.follow(false)
+        let _ = h.follow(true)
+        assert h.drag(2i64,true) is .None
+        assert !h.locked && h.mode == mode && h.drag_by(1.0,1.0) is .None
+        let (stale,_) = h.end_drag(2i64)
+        assert stale is .None
+        h.observe("pointerdown",2i64,7i64,8.0,9.0)
+        let _ = h.drag(2i64)
+        assert h.pause_on_loss()
+        let _ = h.follow(false)
+        let _ = h.follow(true)
+        h.observe("pointerdown",2i64,7i64,8.0,9.0)
+        let _ = h.drag(2i64,true)
+        let _ = h.set_mode(.Captured)
+        assert h.pause_on_loss()
+    }
 }

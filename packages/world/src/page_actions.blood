@@ -14,7 +14,10 @@ priv fn action_cursor(q: std.json.Value) -> std.json.Value {
         let n = button.as_f64() ?? -1.0
         if mode != "captured" || tracked_flag(d,"persist") || n < 0.0 || n > 4.0 || std.f64.floor(n) != n {
             out.push("error",tv_str("Expected temporary mouse capture with button 0 through 4"))
-        } else { out.push("drag",tv_num(n)) }
+        } else {
+            out.push("drag",tv_num(n))
+            if tracked_flag(d,"cancelOnLoss") { out.push("cancelOnLoss",tv_bool(true)) }
+        }
     } else if !action_cursor_valid(mode) {
         out.push("error",tv_str("Expected visible, hidden, captured or default cursor"))
     } else {
@@ -123,10 +126,12 @@ priv fn action_session(q: std.json.Value) -> std.json.Value {
         "off" => false
         _ => !playing || tracked_flag(q,"modal") || tracked_flag(q,"editing")
     }
+    let cancel = tracked_flag(q,"temporary") && tracked_flag(q,"cancelOnLoss") && !tracked_flag(q,"hidden")
     let pause = match tracked_string(q,"loss") {
         "hidden" => playing || replay
-        "blur" => playing && tracked_flag(q,"capturing")
-        "pad" | "pointer" => playing
+        "blur" => playing && tracked_flag(q,"capturing") && !cancel
+        "pointer" => playing && !cancel
+        "pad" => playing
         _ => false
     }
     let previous = tracked_number(q,"previous")
@@ -212,4 +217,20 @@ test "page actions apply the XR gesture deadline and half open bounds" {
     assert !tracked_flag(page_action(q),"enter")
     let e = std.json.Value.parse("{\"mode\":\"gesture\",\"ready\":true,\"trusted\":true,\"age\":4999}") catch { _ => { assert false; return } }
     assert tracked_flag(page_action(e),"pending")
+}
+
+test "page actions allow only opted in temporary drags to cancel on capture loss" {
+    let ask = std.json.Value.parse("{\"mode\":\"cursor\",\"request\":{\"mode\":\"captured\",\"untilRelease\":2,\"cancelOnLoss\":true}}") catch { _ => { assert false; return } }
+    assert tracked_flag(page_action(ask),"cancelOnLoss")
+    for loss in ["pointer", "blur", "hidden", "pad"] {
+        for temporary in [false, true] {
+            for cancel in [false, true] {
+                for hidden in [false, true] {
+                    let input = std.json.Value.parse("{\"mode\":\"session\",\"phase\":\"playing\",\"loss\":\"${loss}\",\"capturing\":true,\"temporary\":${temporary},\"cancelOnLoss\":${cancel},\"hidden\":${hidden}}") catch { _ => { assert false; return } }
+                    let pause = hidden || !temporary || !cancel || loss == "hidden" || loss == "pad"
+                    assert tracked_flag(page_action(input),"pause") == pause
+                }
+            }
+        }
+    }
 }

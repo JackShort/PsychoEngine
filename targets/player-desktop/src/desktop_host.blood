@@ -152,7 +152,7 @@ pub fn build_ui_game_model(
     }
     g.push("display", disp.finish())
 
-    g.push("cursor",hold.ui_value(window.id==0u64))
+    g.push("cursor",hold.ui_value(hold.simulated || window.id==0u64))
     g.push("touch", interface.j_bool(false))
     g.push("caption",session.caption_value())
     g.finish()
@@ -382,7 +382,7 @@ pub fn dispatch_desktop_command(
             if parsed == .Some(.Captured) && !persist && btn_ok {
                 if session.is_playing() {
                     let b = ur.as_i64() ?? 0i64
-                    let _ = hold.apply_mode(window.id, hold.drag(b))
+                    let _ = hold.apply_mode(window.id, hold.drag(b,interface.j_get_bool(data,"cancelOnLoss") ?? false))
                 }
             } else { session.ui.notice="Expected temporary mouse capture with button 0 through 4" }
         } else if parsed is .Some(m) {
@@ -891,15 +891,10 @@ pub fn build_inspect_json(
     ui_obj.push("digest", interface.j_str(session.ui.surface.package.digest))
     ui_obj.push("semantics", interface.j_list(session.ui.accessibility_semantics()))
 
-    let cur_obj = std.json.object()
-    cur_obj.push("mode", interface.j_str(hold.actual_name()))
-    cur_obj.push("locked", interface.j_bool(hold.locked))
-    cur_obj.push("simulated", interface.j_bool(scripted))
-
     let dev_list = Vec.with_capacity<std.json.Value>(session.device_trace.len())
     for i in 0u64..session.device_trace.len() { dev_list.push(session.device_trace[i].clone()) }
     let inp_obj = std.json.object()
-    inp_obj.push("cursor", cur_obj.finish())
+    inp_obj.push("cursor", hold.ui_value(scripted))
     inp_obj.push("devices", interface.j_list(dev_list))
     inp_obj.push("active", interface.j_bool(session.mode == "playing"))
     inp_obj.push("padConnected", interface.j_bool(!devices.pad_slots.is_empty()))
@@ -1313,6 +1308,10 @@ pub fn step_desktop_script(
                 script.modifiers = if down { script.modifiers.union(m) } else { script.modifiers.without(m) }
             }
             if !down { devices.input.key_up(code); continue }
+            if code == "Escape" && session.ui.script_rt.active && session.escape_capture(0u64,mut devices,mut hold,now_ns) {
+                script.modifiers = world.Modifiers.none()
+                continue
+            }
             devices.using_pad = false
             let mods = script.held(step)
             let repeated = !tap && interface.j_get_flag(step,"repeat")
@@ -1390,19 +1389,10 @@ pub fn step_desktop_script(
         if step.get_view("focus") is .Some(.Bool { value }) {
             devices.focused = value
             if !value {
-                if hold.locked && session.mode=="playing" {
-                    session.paused = true
-                    session.mode = "paused"
-                }
-                let _ = hold.sync(0u64,false)
                 script.modifiers = world.Modifiers.none()
-                devices.stop_rumble()
-                devices.let_go()
-                let blur = std.json.object()
-                blur.push("kind",interface.j_str("blur"))
-                blur.push("owner",interface.j_str("platform"))
-                session.device_trace.push(blur.finish())
-                let cmds = session.route_ui(script_event("cancel",script.modifiers),game_model)
+                session.lose_focus(0u64,mut devices,mut hold)
+                let after = build_ui_game_model(mut session,closing,window,mode_keeper,devices,hold)
+                let cmds = session.route_ui(script_event("cancel",script.modifiers),after)
                 for ci in 0u64..cmds.len() {
                     dispatch_desktop_command(cmds[ci], mut session, mut closing, mut window, mut devices, mut speaker, mut hold, mut pools, now_ns)
                 }

@@ -74,7 +74,8 @@ assert.equal(surface.style.cursor,'')
 console.log('Pointer policy, activation, ownership, loss, denial and cancellation passed')
 
 // A deferred UI response to a quick tap must not grab an idle cursor.
-const d=new PlayCursor(surface,{lost(){d.release()}})
+const dragSession=new AbortController()
+const d=new PlayCursor(surface,{signal:dragSession.signal,lost(){d.release()}})
 const down={...event,pointerId:7,button:2,clientX:11,clientY:21}
 d.sync(true)
 d.press(down);d.arm(down)
@@ -113,7 +114,7 @@ for(const reason of ['cancel','denied','lost','paused']){
   d.sync(true)
   assert(!d.locked)
 }
-d.release()
+dragSession.abort()
 console.log('Held viewport drag, unbounded motion and restoration passed')
 
 // Exercise decisions that run during a queued click, without borrowing
@@ -129,6 +130,46 @@ assert.equal(blocked.elapsed,.2)
 assert.equal(ask('session',{...controls,opening:true}).elapsed,0)
 assert.equal(ask('session',{...controls,loss:'blur',capturing:true}).pause,true)
 assert.equal(ask('session',{phase:'replay',loss:'hidden'}).pause,true)
+const dragPolicy={temporary:true,cancelOnLoss:true}
+for(const loss of ['pointer','blur']){
+  const fields={...controls,loss,capturing:true}
+  assert.equal(ask('session',fields).pause,true)
+  assert.equal(ask('session',{...fields,temporary:true}).pause,true)
+  assert.equal(ask('session',{...fields,cancelOnLoss:true}).pause,true)
+  assert.equal(ask('session',{...fields,...dragPolicy}).pause,false)
+  assert.equal(ask('session',{...fields,...dragPolicy,hidden:true}).pause,true)
+}
+for(const loss of ['pad','hidden'])assert.equal(ask('session',{...controls,loss,...dragPolicy}).pause,true)
+const losses=[]
+const camera=new PlayCursor(surface,{lost(policy){losses.push(policy)}})
+const request=ask('cursor',{request:{mode:'captured',untilRelease:2,cancelOnLoss:true}})
+assert.deepEqual(request,{drag:2,cancelOnLoss:true})
+camera.sync(true)
+for(const mode of ['visible','hidden']){
+  camera.set(mode)
+  camera.press(down);camera.arm(down);camera.drag(request.drag,request.cancelOnLoss);acquire()
+  assert.deepEqual(camera.lossPolicy(),dragPolicy)
+  assert(camera.locked)
+  const attempts=camera.attempts
+  doc.exitPointerLock()
+  assert.deepEqual(losses.at(-1),dragPolicy)
+  assert.equal(camera.read().actual,mode)
+  assert.equal(camera.held,null)
+  assert.equal(camera.endDrag(2),undefined)
+  assert.equal(camera.dragBy(10,20),undefined)
+  assert.deepEqual(camera.lossPolicy(),{temporary:false,cancelOnLoss:false})
+  camera.arm({type:'keydown',code:'ShiftLeft',isTrusted:true})
+  camera.drag(2,true);camera.sync(true)
+  assert.equal(camera.attempts,attempts)
+  assert.equal(camera.read().pending,false)
+}
+camera.press(down);camera.arm(down);camera.drag(2,true)
+camera.release();acquire()
+assert.equal(camera.owns,false)
+assert.equal(losses.length,2)
+camera.set('captured');camera.arm(down);camera.sync(true);acquire();doc.exitPointerLock()
+assert.deepEqual(losses.at(-1),{temporary:false,cancelOnLoss:false})
+camera.release()
 assert.equal(ask('click',{phase:'playing',game:true,type:'pointerdown',consumed:true}),false)
 assert.equal(ask('click',{phase:'playing',game:false,type:'pointerup',consumed:true}),true)
 assert.equal(ask('click',{phase:'playing',type:'pointerup',device:'xr-left'}),false)

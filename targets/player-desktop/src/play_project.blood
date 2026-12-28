@@ -1809,6 +1809,49 @@ priv fn PlaySession.tell_phase(mut s: PlaySession, mut speaker: SoundOutput) nee
     speaker.phase(now, s.tick())
 }
 
+/// Cancel on the focus event itself. A gain can be queued in the same frame, so
+/// waiting for the next display would keep a temporary capture and its pressed button.
+fn PlaySession.lose_focus(mut session: PlaySession, window: u64, mut devices: DeviceInput, mut hold: MouseHold) needs { pe.ffi.sdl3.Sdl3Raw } {
+    devices.focused = false
+    if hold.pause_on_loss() && session.mode == "playing" {
+        if session.ui.script_rt.active {
+            session.mode = "paused"
+            session.paused = true
+            session.carry = 0i64
+        } else {
+            let _ = session.pause(mut devices)
+        }
+    }
+    let _ = hold.sync(window,false)
+    devices.stop_rumble()
+    devices.let_go()
+    session.ui.rebinding = .None
+    session.ui.text_entry.composing = false
+    session.ui.text_entry.parts.clear()
+    let blur = std.json.object()
+    blur.push("kind",interface.j_str("blur"))
+    blur.push("owner",interface.j_str("platform"))
+    session.device_trace.push(blur.finish())
+}
+
+/// The platform owns Escape during capture, even for a temporary drag
+/// or when another key is held. Do not also send it to the pause menu.
+fn PlaySession.escape_capture(mut session: PlaySession, window: u64, mut devices: DeviceInput, mut hold: MouseHold, now: u64) -> bool needs { pe.ffi.sdl3.Sdl3Raw } {
+    if !hold.locked {
+        if hold.released_at is .Some(last) && now >= last && now - last < 150000000u64 { return true }
+        return false
+    }
+    hold.released_at = .Some(now)
+    let _ = hold.sync(window,false)
+    devices.menu.clear()
+    devices.stop_rumble()
+    devices.let_go()
+    session.mode = "paused"
+    session.paused = true
+    session.carry = 0i64
+    true
+}
+
 /// Pauses the game, opens the interactive pause menu, releases held controls, and silences rumble.
 pub fn PlaySession.pause(mut s: PlaySession, mut devices: DeviceInput) -> bool needs { pe.ffi.sdl3.Sdl3Raw } {
     if !s.is_playing() { return false }
@@ -3798,7 +3841,19 @@ needs {
                 continue
             }
             screen.used(now, false)
+            if ev.kind == pe.ffi.sdl3.EV_WIN_FOCUS_LOST {
+                session.lose_focus(window.id,mut devices,mut hold)
+                if session.ui.script_rt.active {
+                    let after = build_ui_game_model(mut session,closing,window,mode_keeper,devices,hold)
+                    let cmds = session.route_ui(script_event("cancel",world.Modifiers.none()),after)
+                    for cmd in cmds {
+                        dispatch_desktop_command(cmd,mut session,mut closing,mut window,mut devices,mut speaker,mut hold,mut shown.pools,now)
+                    }
+                }
+                continue
+            }
             if session.ui.script_rt.active && session.ui.listen_key(mut devices,ev) {continue}
+            if session.ui.script_rt.active && is_leave_key(ev) && session.escape_capture(window.id,mut devices,mut hold,now) { continue }
             let game_owns = session.is_playing() && session.mode!="replay" && devices.is_bound(ev)
             if !game_owns && window.takes(ev, now) { continue }
             if session.ui.script_rt.active {
@@ -3868,7 +3923,6 @@ needs {
                 if apply_ui_actions(ui_acts.view_of(), mut session, mut devices, mut speaker, now) { running = false }
                 if ui_took { continue }
             }
-            if hold.locked && ev.kind == pe.ffi.sdl3.EV_WIN_FOCUS_LOST { let _ = session.pause(mut devices) }
             devices.hear(ev, window.seen, session.is_playing(), hold.locked)
         }
 
@@ -4006,7 +4060,15 @@ needs {
 
         if !scripted && window.is_hidden() && cli.max_frames == 0u32 {
             closing.hidden()
-            let _ = session.pause(mut devices)
+            if session.ui.script_rt.active {
+                if session.mode == "playing" || session.mode == "replay" {
+                    session.mode = "paused"
+                    session.paused = true
+                    session.carry = 0i64
+                    devices.stop_rumble()
+                    devices.let_go()
+                }
+            } else { let _ = session.pause(mut devices) }
         }
         let win_hidden_eff = match script_opt { .Some(sc) => sc.hidden, .None => window.is_hidden() }
         let has_mouse = session.is_playing() && devices.focused && !win_hidden_eff && window.modes.pending() is .None
