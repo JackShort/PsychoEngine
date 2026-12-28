@@ -81,6 +81,17 @@ pub struct Eye {
     pub limit: Option<f32>,
 }
 
+/// `capture_props` reads plain indices at an absolute address for every
+/// scenery page. Only paged visual geometry uses the packed triangle stream
+/// addressed by `pt_model_corner`, with three indices per source word.
+fn chunk_address(prototype: bool, page: u32, base: u32, first: u32) -> (u32, u32) {
+    if prototype || page == 0 {
+        (base + first, 0)
+    } else {
+        (first, base / 3 + 1)
+    }
+}
+
 /// The index ranges of one clustered placement: the cut that the GPU makes
 /// in refinement.wgsl, by distance alone, so parts behind the camera keep
 /// the detail they would have in front of it. Gives the first index, how many
@@ -107,12 +118,8 @@ pub fn cut(cuts: &Cuts, groups: &[Group], element: usize, matrix: Mat4, eye: Eye
     let there = |page: u32| cuts.offsets[page as usize][1] != 0;
     let mut show = |[page, first, count]: [u32; 3]| {
         let base = cuts.offsets[page as usize][0];
-        match page {
-            // The foundation holds plain indices, every other page packed ones:
-            // a word for each triangle, which `offsets` counts as three.
-            0 => emit(base + first, count, 0),
-            _ => emit(first, count, base / 3 + 1),
-        }
+        let (first, packed) = chunk_address(cuts.prototype, page, base, first);
+        emit(first, count, packed);
     };
     // The roots of a large model are pages too. Until all that show are there,
     // the finest whole level stands in for the model, as in the real-time picture.
@@ -655,6 +662,15 @@ fn visible_normal(v: Vec3, a: f32, u: (f32, f32)) -> Vec3 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_trace_reads_prototype_detail_from_its_plain_index_range() {
+        assert_eq!(chunk_address(true, 7, 557304, 12), (557316, 0));
+        // The plain address can start off a packed-word boundary.
+        assert_eq!(chunk_address(true, 4, 101, 9), (110, 0));
+        assert_eq!(chunk_address(false, 0, 0, 12), (12, 0));
+        assert_eq!(chunk_address(false, 7, 557304, 12), (12, 185769));
+    }
 
     fn soup(n: usize) -> Vec<f32> {
         let mut x = 7u32;
