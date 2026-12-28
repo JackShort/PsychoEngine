@@ -581,236 +581,20 @@ function getDeviceCache(device) {
   return c
 }
 
-function canonicalConstants(constants) {
-  if (!constants) return null
-  const keys = Object.keys(constants)
-  if (keys.length === 0) return null
-  keys.sort()
-  const out = new Array(keys.length * 2)
-  for (let i = 0; i < keys.length; i++) {
-    const k = keys[i]
-    const v = constants[k]
-    out[i * 2] = k
-    out[i * 2 + 1] = Object.is(v, -0) ? '-0' : Number.isNaN(v) ? 'NaN' : v
-  }
-  return out
-}
-
-function canonicalBglKey(entries) {
-  const list = entries.map((e) => {
-    if (e.buffer) {
-      return [
-        e.binding, e.visibility, 'b',
-        e.buffer.type ?? 'uniform',
-        e.buffer.hasDynamicOffset ? 1 : 0,
-        e.buffer.minBindingSize ?? 0,
-      ]
-    }
-    if (e.sampler) {
-      return [e.binding, e.visibility, 's', e.sampler.type ?? 'filtering']
-    }
-    if (e.texture) {
-      return [
-        e.binding, e.visibility, 't',
-        e.texture.sampleType ?? 'float',
-        e.texture.viewDimension ?? '2d',
-        e.texture.multisampled ? 1 : 0,
-      ]
-    }
-    if (e.storageTexture) {
-      return [
-        e.binding, e.visibility, 'st',
-        e.storageTexture.access ?? 'write-only',
-        e.storageTexture.format,
-        e.storageTexture.viewDimension ?? '2d',
-      ]
-    }
-    return [e.binding, e.visibility, 'x', JSON.stringify(e)]
-  })
-  list.sort((a, b) => a[0] - b[0])
-  return JSON.stringify(list)
-}
-
-function canonicalPlKey(bglIds, bglKeyMap) {
-  const parts = new Array(bglIds.length)
-  for (let i = 0; i < bglIds.length; i++) {
-    const k = bglKeyMap.get(bglIds[i])
-    if (k === undefined) return null
-    parts[i] = k
-  }
-  return JSON.stringify(parts)
-}
-
-function canonicalStencilFace(face) {
-  if (!face) return ['always', 'keep', 'keep', 'keep']
-  return [
-    face.compare ?? 'always',
-    face.failOp ?? 'keep',
-    face.depthFailOp ?? 'keep',
-    face.passOp ?? 'keep',
-  ]
-}
-
-function canonicalRenderPipelineKey(layoutKey, vsKey, fsKey, desc) {
-  if (layoutKey === undefined || vsKey === undefined) return null
-  if (desc.fragment && fsKey === undefined) return null
-  const vbufs = (desc.vertex?.buffers || []).map((b) => (
-    b ? [
-      b.arrayStride,
-      b.stepMode ?? 'vertex',
-      (b.attributes || []).map((a) => [a.shaderLocation, a.offset, a.format]),
-    ] : null
-  ))
-  const vert = [
-    vsKey,
-    desc.vertex?.entryPoint ?? '',
-    canonicalConstants(desc.vertex?.constants),
-    vbufs,
-  ]
-  const frag = desc.fragment ? [
-    fsKey,
-    desc.fragment.entryPoint ?? '',
-    canonicalConstants(desc.fragment.constants),
-    (desc.fragment.targets || []).map((t) => (
-      t ? [
-        t.format,
-        t.writeMask ?? 0xf,
-        t.blend ? [
-          t.blend.color.srcFactor, t.blend.color.dstFactor, t.blend.color.operation,
-          t.blend.alpha.srcFactor, t.blend.alpha.dstFactor, t.blend.alpha.operation,
-        ] : null,
-      ] : null
-    )),
-  ] : null
-  const p = desc.primitive || {}
-  const prim = [
-    p.topology ?? 'triangle-list',
-    p.stripIndexFormat ?? null,
-    p.frontFace ?? 'ccw',
-    p.cullMode ?? 'none',
-    Boolean(p.unclippedDepth),
-  ]
-  const d = desc.depthStencil
-  const depth = d ? [
-    d.format,
-    Boolean(d.depthWriteEnabled),
-    d.depthCompare ?? null,
-    canonicalStencilFace(d.stencilFront),
-    canonicalStencilFace(d.stencilBack),
-    (d.stencilReadMask ?? 0xffffffff) >>> 0,
-    (d.stencilWriteMask ?? 0xffffffff) >>> 0,
-    d.depthBias || 0,
-    d.depthBiasSlopeScale || 0,
-    d.depthBiasClamp || 0,
-  ] : null
-  const m = desc.multisample || {}
-  const ms = [
-    m.count || 1,
-    (m.mask ?? 0xffffffff) >>> 0,
-    Boolean(m.alphaToCoverageEnabled),
-  ]
-  return JSON.stringify(['r', layoutKey, vert, frag, prim, depth, ms])
-}
-
-function canonicalComputePipelineKey(layoutKey, csKey, desc) {
-  if (layoutKey === undefined || csKey === undefined) return null
-  return JSON.stringify([
-    'c',
-    layoutKey,
-    csKey,
-    desc.compute?.entryPoint ?? '',
-    canonicalConstants(desc.compute?.constants),
-  ])
-}
-
-// Studio uses the same 17 GPU intervals as the desktop trace reader. Device time is a
-// separate clock from performance.now(). Missing passes stay NaN throughout the trace.
-// Indexing follows the render timer. Only the named pass owns its interval.
-// Filtering, skin, glossy and other dedicated passes have their own counters.
-const GPU_SPAN_WIDTH = 36
-const CORE_GPU_PASSES = new Map([
-  ['cull and refine', 0], ['sun cascade', 1], ['outer sun cascade', 2],
-  ['multi-bounce DDGI', 3], ['sky and forward', 4], ['depth pyramid', 5],
-  ['contact, atmosphere, water and particles', 6], ['motion reprojection and upscale', 7],
-  ['spatial resolve', 7], ['bloom', 8], ['bloom of the last picture', 8],
-  ['present', 9], ['web_present_swapchain', 9], ['transfer', 9],
-  ['pe_ui_overlay', 10], ['particle layer', 15], ['particles_draw', 15],
-  ['volumetric inject', 16],
-])
-function classifyPassLabel(label, custom) {
-  if (!label) return -1
-  const authored = custom?.findIndex(p => p.id === label) ?? -1
-  if (authored >= 0) return authored < 4 ? 11 + authored : -1
-  if (label.startsWith('web_ui_over_')) return 10
-  return CORE_GPU_PASSES.get(label) ?? -1
-}
-
-const SUN_CASCADE_PASSES = ['sun cascade', 'outer sun cascade', 'distant sun cascade 0',
-  'distant sun cascade 1', 'detail sun cascade']
-
-function applyGpuTimings(report, latest, row, shadows) {
-  if (shadows && report.sunShadowAttribution) {
-    for (const layer of report.sunShadowAttribution.cascades) {
-      const pass = shadows[layer.index]
-      if (pass) {
-        layer.gpuTimingFrame = pass.frame
-        layer.gpuMs = pass.ms
-      }
-    }
+// Merge the engine's diagnostic fields into the caller's existing report.
+// Optional fields stay absent for features that did not execute.
+function applyGpuTimings(report, values) {
+  for (const layer of report.sunShadowAttribution?.cascades ?? []) {
+    Object.assign(layer, values.cascades[layer.index])
   }
   for (const stage of report.graphics?.stages ?? []) {
-    if (!stage.executing) continue
-    const timing = latest.get(stage.id)
-    if (timing?.ms > 0) stage.timing = { frame: timing.frame, gpuMs: timing.ms, source: 'timestamp-query' }
+    if (stage.executing && Object.hasOwn(values.stages, stage.id)) stage.timing = values.stages[stage.id]
   }
-  const s = report.shading
-  if (!s) return
-  const sample = (...names) => {
-    for (const name of names) {
-      const t = latest.get(name)
-      if (t) return t
-    }
-  }
-  const source = 'timestamp-query'
-  const empty = { unavailable: 'No completed timestamp batch for an interactive frame.' }
-  const drained = { unavailable: 'No undrained timestamp batch for an interactive frame.' }
-  const recent = i => row?.[i + 2] > 0 ? { frame: row[0], ms: row[i + 2] } : null
-  const vis = sample('visbuffer unpack')
-  if (s.visBuffer && vis) s.visBuffer.timing = {
-    frame: vis.frame, unpackMs: vis.ms, source, includes: 'visibility buffer screen-space unpack pass'
-  }
-  const trace = sample('contact shadow and ambient occlusion'), filter = sample('occlusion filter')
-  if (s.ambientOcclusion) s.ambientOcclusion.timing = trace && filter && trace.frame === filter.frame ?
-    { frame: trace.frame, traceMs: trace.ms, filterMs: filter.ms, source, includes: 'sun contact shadow' } : empty
-  const forward = recent(4), indirect = recent(3), compose = recent(6)
-  if (s.lightClusters) s.lightClusters.timing = forward ?
-    { frame: forward.frame, forwardMs: forward.ms, indirectMs: indirect?.ms ?? null,
-      composeMs: compose?.ms ?? null, source, includes: 'all shading in each pass' } : drained
-  if (s.decals) s.decals.timing = forward ?
-    { frame: forward.frame, forwardMs: forward.ms, source, includes: 'all shading in the forward pass' } : drained
-  if (s.meshTracing) {
-    s.meshTracing.timing = indirect ?
-      { frame: indirect.frame, indirectMs: indirect.ms, forwardMs: forward?.ms ?? null, source,
-        includes: 'The indirect pass includes every probe and local reflection update. The forward pass includes all shading and traced reflections.' } : drained
-    const glossy = sample('glossy reflections')
-    if (glossy && s.meshTracing.glossyPass) {
-      s.meshTracing.glossyPass.timing = { frame: glossy.frame, computeMs: glossy.ms, source }
-    }
-  }
-  const skin = sample('skin diffusion', 'pe_skin_diffusion')
-  if (s.subsurface) s.subsurface.timing = skin ?
-    { frame: skin.frame, filterMs: skin.ms, source, includes: 'the screen filter alone' } : empty
-  const glass = sample('transparent over the finished opaque scene', 'see-through')
-  if (s.refraction) s.refraction.timing = glass ?
-    { frame: glass.frame, transparentMs: glass.ms, source, includes: 'transparent surfaces after copying the scene' } : empty
-  const feedback = sample('virtual tile feedback')
-  if (report.virtualTexture && feedback) {
-    report.virtualTexture.timing = { frame: feedback.frame, gatherMs: feedback.ms, source }
-  }
-  if (s.sunShadows) {
-    const cut = sample('cut casters'), detail = sample('detail sun cascade')
-    s.sunShadows.casterCut = cut ? { ...cut, source, includes: 'the choice of clusters that the cascades draw' } : null
-    if (s.sunShadows.detail && detail) s.sunShadows.detail.timing = { ...detail, source, includes: "the detail cascade's depth pass" }
+  for (const [path, value] of Object.entries(values.fields)) {
+    const keys = path.split('.'), field = keys.pop()
+    let parent = report
+    for (const key of keys) parent = parent?.[key]
+    if (parent && typeof parent === 'object') parent[field] = value
   }
 }
 
@@ -857,12 +641,9 @@ export function createGpuDriver(device, options = {}) {
   const TS_READ_MODE = globalThis.GPUMapMode?.READ ?? 1
   let tsSlots = null
   let activeTiming = null
-  const gpuTimingRows = []
-  const latestPasses = new Map()
-  let shadowPasses = null
+  const meter = e.pe_gpu_timing_open()
   let timingGeneration = 0
-  let lastTimedFrame = 0, lastTimedEnd = 0n
-  let latestPresent = null
+  let traceGeneration = 0
 
   function releaseQuerySlot(slot) {
     for (const handle of [slot.querySet, slot.resolveBuf, slot.readBuf]) {
@@ -894,7 +675,7 @@ export function createGpuDriver(device, options = {}) {
     const begin = activeTiming.used
     const end = begin + 1
     activeTiming.used += 2
-    activeTiming.records.push({ begin, end, label: desc.label, passIdx: classifyPassLabel(desc.label, activeTiming.custom) })
+    activeTiming.records.push(desc.label)
     desc.timestampWrites = {
       querySet: activeTiming.slot.querySet,
       beginningOfPassWriteIndex: begin,
@@ -965,9 +746,19 @@ export function createGpuDriver(device, options = {}) {
   const seenOpcodes = new Set()
 
   const headerSlot = allocBytes(e, HEADER_WORDS * 4, 16)
+  const keyScratch = allocBytes(e, 16 * 1024, 16)
   const cmdScratch = { ptr: 0, cap: 0 }
   const payScratch = { ptr: 0, cap: 0 }
   let closed = false
+
+  // Venom keys contain stable references and the exact byte values of
+  // embedded payloads. The browser owns only the device-local object maps.
+  function cacheKey(cmds, ip, layout = 0, vertex = 0, fragment = 0) {
+    const n = e.pe_gpu_cache_key(cmds.byteOffset + ip * 4, cmds[ip] >>> 16,
+      payScratch.ptr, payScratch.cap, layout, vertex, fragment, keyScratch.ptr, keyScratch.cap >>> 2)
+    if (!n) return null
+    return preferredFormat + '/' + new Uint32Array(e.memory.buffer, keyScratch.ptr, n).join(',')
+  }
 
   function getOrCreateShader(id, code, label, resMap, sKeyMap) {
     let entry = cache.shaders.get(code)
@@ -985,8 +776,13 @@ export function createGpuDriver(device, options = {}) {
     if (master) customModules.set(entry.obj, master[1])
   }
 
-  function getOrCreateBgl(id, entries, resMap, bKeyMap) {
-    const key = canonicalBglKey(entries)
+  function getOrCreateBgl(id, entries, resMap, bKeyMap, key) {
+    if (key === null) {
+      cache.stats.bglMisses++
+      resMap.set(id, device.createBindGroupLayout({ entries }))
+      bKeyMap.delete(id)
+      return
+    }
     let entry = cache.bindGroupLayouts.get(key)
     if (entry) {
       cache.stats.bglHits++
@@ -1001,7 +797,8 @@ export function createGpuDriver(device, options = {}) {
   }
 
   function getOrCreatePl(id, bglIds, resMap, bKeyMap, pKeyMap) {
-    const key = canonicalPlKey(bglIds, bKeyMap)
+    const ids = bglIds.map(id => bKeyMap.get(id))
+    const key = ids.includes(undefined) ? null : ids.join(',')
     if (key !== null) {
       let entry = cache.pipelineLayouts.get(key)
       if (entry) {
@@ -1055,7 +852,8 @@ export function createGpuDriver(device, options = {}) {
       }
       return out
     }
-    return { u, f, text, name, format, constants }
+    const identity = (layout, vertex, fragment) => cacheKey(cmds, at - 1, layout, vertex, fragment)
+    return { u, f, text, name, format, constants, identity }
   }
 
   function decodeWideLayout(r) {
@@ -1111,10 +909,10 @@ export function createGpuDriver(device, options = {}) {
       fragment.targets.push(target)
     }
     if (fragment.module) desc.fragment = fragment
-    const layoutKey = layout ? pKeyMap.get(layout) : 'auto'
+    const layoutKey = layout ? pKeyMap.get(layout) : 0
     const vsKey = sKeyMap.get(vs.modId)
     const fsKey = fragment.module ? sKeyMap.get(fs.modId) : null
-    const key = canonicalRenderPipelineKey(layoutKey, vsKey, fsKey, desc)
+    const key = r.identity(layoutKey, vsKey, fsKey)
     return { id, desc, key }
   }
 
@@ -1126,9 +924,9 @@ export function createGpuDriver(device, options = {}) {
       compute: { module: resMap.get(modId), entryPoint: text(), constants: constants() },
       label: text(),
     }
-    const layoutKey = layout ? pKeyMap.get(layout) : 'auto'
+    const layoutKey = layout ? pKeyMap.get(layout) : 0
     const csKey = sKeyMap.get(modId)
-    const key = canonicalComputePipelineKey(layoutKey, csKey, desc)
+    const key = r.identity(layoutKey, csKey)
     return { id, desc, key }
   }
 
@@ -1179,7 +977,7 @@ export function createGpuDriver(device, options = {}) {
       }
       case OP.WIDE_LAYOUT: {
         const { id, entries } = decodeWideLayout(r)
-        getOrCreateBgl(id, entries, resources, bglKeyById)
+        getOrCreateBgl(id, entries, resources, bglKeyById, r.identity())
         return
       }
       case OP.WIDE_RENDER_PIPELINE: {
@@ -1409,9 +1207,9 @@ export function createGpuDriver(device, options = {}) {
         depthCompare: COMPARE_OPS[(dflags >>> 1) & 0x7] ?? 'greater-equal',
       }
     }
-    const layoutKey = layoutId === 0 ? 'auto' : pKeyMap.get(layoutId)
+    const layoutKey = layoutId === 0 ? 0 : pKeyMap.get(layoutId)
     const sKey = sKeyMap.get(shaderId)
-    const key = canonicalRenderPipelineKey(layoutKey, sKey, sKey, desc)
+    const key = cacheKey(cmds, ip, layoutKey, sKey, sKey)
     return { id, desc, key, asyncFlag }
   }
 
@@ -1423,9 +1221,9 @@ export function createGpuDriver(device, options = {}) {
       layout: layoutId === 0 ? 'auto' : resMap.get(layoutId),
       compute: { module: resMap.get(shaderId), entryPoint },
     }
-    const layoutKey = layoutId === 0 ? 'auto' : pKeyMap.get(layoutId)
+    const layoutKey = layoutId === 0 ? 0 : pKeyMap.get(layoutId)
     const csKey = sKeyMap.get(shaderId)
-    const key = canonicalComputePipelineKey(layoutKey, csKey, desc)
+    const key = cacheKey(cmds, ip, layoutKey, csKey)
     return { id, desc, key, asyncFlag }
   }
 
@@ -1496,7 +1294,7 @@ export function createGpuDriver(device, options = {}) {
         case OP.CREATE_BIND_GROUP_LAYOUT: {
           const id = cmds[ip + 1], count = cmds[ip + 2]
           const entries = decodeClassicBglEntries(cmds, ip, count)
-          getOrCreateBgl(id, entries, resources, bglKeyById)
+          getOrCreateBgl(id, entries, resources, bglKeyById, cacheKey(cmds, ip))
           break
         }
         case OP.CREATE_PIPELINE_LAYOUT: {
@@ -1793,7 +1591,7 @@ export function createGpuDriver(device, options = {}) {
         if (free) {
           free.busy = true
           activeTiming = { frame: frameOpts.timingFrame, generation: timingGeneration, slot: free, used: 0, records: [],
-            custom: frameOpts.custom, spans: frameOpts.spans }
+            custom: frameOpts.custom, spans: frameOpts.spans, traceGeneration }
         }
       }
     }
@@ -1807,14 +1605,9 @@ export function createGpuDriver(device, options = {}) {
       }
       const res = replaySessionHeader(handle)
       if (frameOpts?.timingFrame) {
-        // Keep the last completed timestamps as of this draw, including when
-        // a frozen inspection is first read several live frames later.
-        const opts = frameOpts.shadowCamera
-        const view = opts?.liveView?.active && opts.liveView
-        const freeze = opts?.freezeShadowAttribution || view?.freezeShadows
-        const collect = opts?.shadowAttribution || view?.shadowHighlight || view?.overlays?.includes('shadowCasters')
-        if (!freeze && !collect) shadowPasses = null
-        else if (!freeze || !shadowPasses) shadowPasses = SUN_CASCADE_PASSES.map(name => latestPasses.get(name))
+        const opts = frameOpts.shadowCamera, view = opts?.liveView
+        e.pe_gpu_timing_inspect(meter, !!opts?.freezeShadowAttribution, !!opts?.shadowAttribution,
+          !!view?.active, !!view?.freezeShadows, !!view?.shadowHighlight, !!view?.overlays?.includes('shadowCasters'))
       }
       if (typeof frameOpts?.onAfterFrame === 'function') {
         frameOpts.onAfterFrame(frameTex)
@@ -1829,66 +1622,16 @@ export function createGpuDriver(device, options = {}) {
           tsEnc.copyBufferToBuffer(timing.slot.resolveBuf, 0, timing.slot.readBuf, 0, byteLen)
           device.queue.submit([tsEnc.finish()])
           timing.slot.readBuf.mapAsync(TS_READ_MODE, 0, byteLen).then(() => {
-            if (closed || timing.generation !== timingGeneration) {
+            try {
+              if (closed || timing.generation !== timingGeneration) return
+              const raw = new BigUint64Array(timing.slot.readBuf.getMappedRange(0, byteLen))
+              const labels = JSON.stringify({ labels: timing.records, custom: timing.custom?.map(p => p.id) })
+              withU8(e, raw, p => withU8(e, labels, (q, n) =>
+                e.pe_gpu_timing_submit(meter, timing.frame, p, raw.length, q, n,
+                  timing.spans && timing.traceGeneration === traceGeneration)))
+            } finally {
               try { timing.slot.readBuf.unmap() } catch {}
               timing.slot.busy = false
-              return
-            }
-            const raw = new BigUint64Array(timing.slot.readBuf.getMappedRange(0, byteLen))
-            let minStart = null
-            let maxEnd = null
-            const passMs = new Float32Array(10).fill(NaN)
-            passMs[1] = passMs[2] = 0
-            const intervals = timing.spans ? new Array(17) : null
-            let presentMs = 0
-            for (const rec of timing.records) {
-              const t0 = raw[rec.begin]
-              const t1 = raw[rec.end]
-              if (t1 >= t0 && t0 > 0n) {
-                if (minStart === null || t0 < minStart) minStart = t0
-                if (maxEnd === null || t1 > maxEnd) maxEnd = t1
-                const dtMs = Number(t1 - t0) * 1e-6
-                if (Number.isFinite(dtMs) && dtMs >= 0) {
-                  // Secondary cameras are encoded first. Count the primary pass once, as
-                  // in the fixed query slots used by the desktop renderer.
-                  if (rec.passIdx >= 0 && rec.passIdx < 10) passMs[rec.passIdx] = dtMs
-                  if (rec.passIdx === 9) presentMs = dtMs
-                  if (intervals && rec.passIdx >= 0) intervals[rec.passIdx] = { start: t0, duration: dtMs }
-                  if (rec.label && (latestPasses.get(rec.label)?.frame ?? 0) <= timing.frame) {
-                    latestPasses.set(rec.label, { frame: timing.frame, ms: dtMs })
-                  }
-                }
-              }
-            }
-            timing.slot.readBuf.unmap()
-            timing.slot.busy = false
-            if (minStart !== null && maxEnd !== null && maxEnd >= minStart) {
-              const start = timing.frame === lastTimedFrame + 1 && lastTimedEnd > minStart ? lastTimedEnd : minStart
-              const totalMs = Math.max(0, Number(maxEnd - start) * 1e-6)
-              if (timing.frame > lastTimedFrame) {
-                lastTimedFrame = timing.frame
-                lastTimedEnd = maxEnd
-              }
-              const row = new Float32Array(12)
-              row[0] = timing.frame
-              row[1] = totalMs
-              for (let k = 0; k < 10; k++) row[2 + k] = passMs[k]
-              if (intervals) {
-                const spans = new Float64Array(GPU_SPAN_WIDTH).fill(NaN)
-                spans[0] = timing.frame
-                spans[1] = Number(minStart) * 1e-6
-                intervals.forEach(({ start, duration }, i) => {
-                  spans[2 * i + 2] = Number(start - minStart) * 1e-6
-                  spans[2 * i + 3] = duration
-                })
-                if (timing.spans.length >= 512) timing.spans.splice(0,32)
-                timing.spans.push(spans)
-              }
-              if (gpuTimingRows.length >= 512) gpuTimingRows.splice(0,32)
-              gpuTimingRows.push(row)
-              if (presentMs > 0) {
-                latestPresent = { frame: timing.frame, presentMs, source: 'timestamp-query' }
-              }
             }
           }, () => {
             timing.slot.busy = false
@@ -1981,13 +1724,13 @@ export function createGpuDriver(device, options = {}) {
         case OP.CREATE_BIND_GROUP_LAYOUT: {
           const id = cmds[ip + 1], count = cmds[ip + 2]
           const entries = decodeClassicBglEntries(cmds, ip, count)
-          getOrCreateBgl(id, entries, scanRes, scanBglKey)
+          getOrCreateBgl(id, entries, scanRes, scanBglKey, cacheKey(cmds, ip))
           break
         }
         case OP.WIDE_LAYOUT: {
           const r = makeWideReaders(op, ip + 1, ip + words, cmds, f32, buf, payBase)
           const { id, entries } = decodeWideLayout(r)
-          getOrCreateBgl(id, entries, scanRes, scanBglKey)
+          getOrCreateBgl(id, entries, scanRes, scanBglKey, cacheKey(cmds, ip))
           break
         }
         case OP.CREATE_PIPELINE_LAYOUT: {
@@ -2036,11 +1779,13 @@ export function createGpuDriver(device, options = {}) {
   function close() {
     if (closed) return
     closed = true
+    e.pe_gpu_timing_close(meter)
     if (tsSlots) {
       for (const slot of tsSlots) releaseQuerySlot(slot)
       tsSlots = null
     }
     freeBytes(e, headerSlot.ptr, headerSlot.cap)
+    freeBytes(e, keyScratch.ptr, keyScratch.cap)
     freeBytes(e, cmdScratch.ptr, cmdScratch.cap)
     freeBytes(e, payScratch.ptr, payScratch.cap)
     for (const id of destroyable) {
@@ -2143,12 +1888,16 @@ export function createGpuDriver(device, options = {}) {
     }
   }
 
-  function drainGpuTimings() {
-    if (!gpuTimingRows.length) return new Float32Array(0)
-    const out = new Float32Array(gpuTimingRows.length * 12)
-    for (let i = 0; i < gpuTimingRows.length; i++) out.set(gpuTimingRows[i], i * 12)
-    gpuTimingRows.length = 0
-    return out
+  function drainTimings(read, Type) {
+    const count = read(meter, 0, 0) >>> 0
+    if (!count) return new Type(0)
+    const out = allocBytes(e, count * Type.BYTES_PER_ELEMENT, 16)
+    try {
+      const written = read(meter, out.ptr, count) >>> 0
+      return new Type(e.memory.buffer, out.ptr, written).slice()
+    } finally {
+      freeBytes(e, out.ptr, out.cap)
+    }
   }
 
   return {
@@ -2167,17 +1916,14 @@ export function createGpuDriver(device, options = {}) {
     },
     executeSessionFrame,
     hasTimestamps: () => hasTimestamps,
-    drainGpuTimings,
-    latestPresentTiming: () => latestPresent,
-    applyGpuTimings: report => applyGpuTimings(report, latestPasses, gpuTimingRows.at(-1), shadowPasses),
-    resetGpuTimings: () => {
-      timingGeneration++
-      latestPasses.clear()
-      shadowPasses = null
-      gpuTimingRows.length = 0
-      latestPresent = null
-      lastTimedFrame = 0
-      lastTimedEnd = 0n
+    drainGpuTimings: () => drainTimings(e.pe_gpu_timing_rows, Float32Array),
+    drainGpuSpans: () => drainTimings(e.pe_gpu_timing_spans, Float64Array),
+    latestPresentTiming: () => safeJsonParse(readStringExport('pe_gpu_timing_present', [meter]), null),
+    applyGpuTimings: report => applyGpuTimings(report, JSON.parse(readStringExport('pe_gpu_timing_report', [meter]))),
+    resetGpuTimings: (tracesOnly = false) => {
+      if (!tracesOnly) timingGeneration++
+      traceGeneration++
+      e.pe_gpu_timing_reset(meter, tracesOnly)
     },
     cacheStats: () => ({ ...cache.stats, inFlight: cache.inFlight.size }),
     materialTimes,
@@ -2749,7 +2495,6 @@ export class Renderer {
     this._uiLayerDrawn = false
     this._tilesFound = true
     this._vFormat = info.blockFormat ?? 0
-    this._spanRows = null
     if (this._scenePainter) bindProfileClock(activeWasm?.exports)
     this._readbackQueue = Promise.resolve()
     this._readbackDepth = 0
@@ -3048,7 +2793,7 @@ export class Renderer {
     const frameOpts = {
       timingFrame: this._filmShadows ? 0 : nextFrame,
       shadowCamera: this._lastDrawOpts,
-      spans: this._spanRows,
+      spans: this._instrumented,
       custom: this._game?._world?.game?.gpu?.passes,
       onAfterFrame: this._presentedArmed ? (tex) => {
         if (!tex) return
@@ -3197,19 +2942,12 @@ export class Renderer {
     }
   }
   timings() { return this._driver.drainGpuTimings() }
-  pass_spans() {
-    const rows = this._spanRows
-    if (!rows?.length) return new Float64Array(0)
-    const out = new Float64Array(rows.length * GPU_SPAN_WIDTH)
-    rows.forEach((row, i) => out.set(row, i * GPU_SPAN_WIDTH))
-    rows.length = 0
-    return out
-  }
-  span_width() { return GPU_SPAN_WIDTH }
+  pass_spans() { return this._driver.drainGpuSpans() }
+  span_width() { return requireWasm().exports.pe_gpu_timing_width() }
   instrument(enabled) {
     if (this._instrumented === Boolean(enabled)) return
     this._instrumented = Boolean(enabled)
-    this._spanRows = enabled ? [] : null
+    this._driver.resetGpuTimings(true)
   }
 
   setAntiAliasing(mode) {
