@@ -49,7 +49,10 @@ test "Metal timestamps sample the core and tagged screen passes without a CPU ti
                 let offset = 0u64
                 while offset < got.to_u64() {
                     assert read_u32_le(scratch, offset + 8u64) == 3u32
-                    offset += 16u64
+                    let whole = read_u32_le(scratch, offset + 4u64)
+                    let extra = read_u32_le(scratch, offset + 12u64)
+                    assert (whole == 0u32 && extra == 0u32) || (whole == 1u32 && extra == 16u32)
+                    offset += 16u64 + extra.to_u64()
                     for label in ["sky and forward", "pe-screen/83/12/draw", "present"] {
                         let size = read_u32_le(scratch, offset + 24u64).to_u64()
                         offset += 28u64
@@ -149,5 +152,63 @@ test "Metal scene hints require a pass boundary and leave eager submissions inta
         assert handoff.submitted == 1u64 && handoff.submit_ns > 0u64
         assert handoff.present_ns == 0u64
         assert WgpuRaw.context_poll_timeout(c.ctx, handoff.submitted, 30000u32) == 0i32
+    }
+}
+
+priv fn measured_tick(data: [u8], at: u64) -> u64 {
+    read_u32_le(data, at).to_u64() | (read_u32_le(data, at + 4u64).to_u64() << 32u64)
+}
+
+test "Metal timestamps span both submissions when the scene precedes window acquisition" {
+    if std.os.target_os() != 1u8 { return }
+    provide { WgpuRaw } {
+        let .Some(c) = Card.open(FEAT_TIMESTAMP_QUERY) else { assert false; return }
+        defer { WgpuRaw.context_destroy(c.ctx) }
+        if WgpuRaw.context_measure_gpu(c.ctx, 1u32) == 0u32 { return }
+        let pipe = c.compute("@compute @workgroup_size(64) fn main() {}", "main")?
+        c.run()
+
+        // Exercise the split used at OP_SCENE_READY on a headless device.
+        // The driver sends the first encoder before it creates the next.
+        let h = WgpuRaw.dawn_begin(c.ctx, 0u32)
+        assert h != 0u64
+        for (part, label) in [(4u32, "sky and forward"), (9u32, "present")] {
+            let bytes = std.bytes.of_str(label)
+            assert WgpuRaw.dawn_profile(h, part, 3u32, 0u32, 0u32, 1u32, bytes) == 0i32
+            assert WgpuRaw.dawn_begin_compute(h, bytes, 0u32, 0u32, 0u32) == 0i32
+            assert WgpuRaw.dawn_use_pipeline(h, 1u32, pipe.id) == 0i32
+            assert WgpuRaw.dawn_dispatch(h, 65535u32, 1u32, 1u32) == 0i32
+            assert WgpuRaw.dawn_end_pass(h, 1u32) == 0i32
+            if part == 4u32 { assert WgpuRaw.dawn_submit_scene(h) == 1i32 }
+        }
+        let completed = 0u32
+        let shown = 0u32
+        let errors = 0u32
+        assert WgpuRaw.dawn_submit(h, 0u32, mut completed, mut shown) == 1i32
+        let _ = WgpuRaw.dawn_finish(h, 1u32, mut errors)
+        assert errors == 0u32
+        assert WgpuRaw.context_poll_timeout(c.ctx, 0u64, 30000u32) == 0i32
+        let scratch = [0u8; 256]
+        let n = WgpuRaw.take_readback(c.ctx, 0xffff_ff01u32, mut scratch)
+        assert n > 32i64 && n <= 256i64
+        assert read_u32_le(scratch, 4u64) == 1u32
+        assert read_u32_le(scratch, 8u64) == 2u32
+        assert read_u32_le(scratch, 12u64) == 16u32
+        let start = measured_tick(scratch, 16u64)
+        let finish = measured_tick(scratch, 24u64)
+        assert start > 0u64 && finish > start
+        let at = 32u64
+        for part in [4u32, 9u32] {
+            assert at + 28u64 <= n.to_u64()
+            assert read_u32_le(scratch, at) == part
+            let before = measured_tick(scratch, at + 8u64)
+            let after = measured_tick(scratch, at + 16u64)
+            assert before > 0u64 && after >= before
+            // Drivers can overlap independent work within an encoder. The
+            // frame must still include the start of the scene submission.
+            if part == 4u32 { assert start <= before && finish >= before }
+            at += 28u64 + read_u32_le(scratch, at + 24u64).to_u64()
+        }
+        assert at == n.to_u64()
     }
 }

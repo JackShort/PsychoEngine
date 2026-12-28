@@ -199,7 +199,9 @@ struct Job {
     CommandEncoder &commands() {
         if (!encoder) {
             encoder = c.device.CreateCommandEncoder();
-            if (encoder && !recording && batch.empty() && c.detailed)
+            // A deferred window acquisition submits the scene and clears
+            // the batch. Keep its opening timestamp through the display pass.
+            if (encoder && !recording && batch.empty() && c.detailed && !bounded)
                 beginTimes();
         }
         return encoder;
