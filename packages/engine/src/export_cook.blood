@@ -570,7 +570,9 @@ pub fn project_asset_path_on_disk(project_dir: str, asset: AssetRecord) -> Resul
 
 /// Checks that every runtime-used asset has its immutable payload present in `.engine/blobs/<digest>`
 /// or `assets/data/<digest>.<format>`, matching `origin/main:crates/engine/src/assets.rs::check_sources`.
-pub fn check_project_asset_sources(project_dir: str, p: Project) -> Result<(), EngineFault> needs { std.sys.Fs } {
+pub fn check_project_asset_sources(
+    project_dir: str, p: Project, reader: Option<pe_plugin.ModelReader> = .None,
+) -> Result<(), EngineFault> needs { std.sys.Fs } {
     let gone = Vec.new<str>()
     let consumers = AssetUses.of(p)
     for i in 0u64..p.assets.len() {
@@ -578,6 +580,9 @@ pub fn check_project_asset_sources(project_dir: str, p: Project) -> Result<(), E
             if consumers.count(k) == 0u64 { continue }
             if project_asset_path_on_disk(project_dir, asset)? is .None {
                 gone.push("${k} (${asset.source})")
+            } else if packed_model_pin(asset) is .Some(pin) {
+                let model = renderer_asset_bytes(project_dir, k, asset, reader)?
+                verify_model_pin(pin, asset, model.view_of())?
             }
         }
     }
@@ -4144,4 +4149,47 @@ test "clusters_warning_json matches origin/main models_not_clustered parity" {
     } else {
         assert false
     }
+}
+
+/// A pose pin commits the original asset, its exact imported geometry and its
+/// rig. Check all three before exporting any simulation that consumes it.
+priv fn packed_model_pin(a: AssetRecord) -> Option<std.json.Value> {
+    if !a.settings_json.contains(world.POSE_BINDING_FIELD) { return .None }
+    let settings = object_value(a.settings_json)
+    let .Some(pin) = settings.get_view(world.POSE_BINDING_FIELD) else { return .None }
+    .Some(pin.to_owned())
+}
+
+fn verify_model_pin(pin: std.json.Value, a: AssetRecord, bytes: [u8]) -> Result<(), EngineFault> {
+    let model = art.ModelFile.read(bytes) catch {
+        e => return .Err(EngineFault.new("invalid_request", "cannot read the model of an animation pin: ${e}"))
+    }
+    let (mesh, rig) = art.model_mesh_ids(model)
+    if j_opt_str(pin, "sourceDigest") != .Some(a.digest.clone()) ||
+        j_opt_str(pin, "meshId") != .Some(mesh) || j_opt_str(pin, "rigId") != .Some(rig) {
+        return .Err(EngineFault.new("invalid_request", "stale animation pin on model asset"))
+    }
+    .Ok(())
+}
+
+fn check_model_pins_mem(
+    p: Project, blobs: pe_codec.SortedMap<Vec<u8>>, reader: Option<pe_plugin.ModelReader>,
+) -> Result<(), EngineFault> {
+    let uses: Option<AssetUses> = .None
+    for i in 0u64..p.assets.len() {
+        let a = p.assets.val(i)
+        let .Some(pin) = packed_model_pin(a) else { continue }
+        if uses is .None { uses = .Some(AssetUses.of(p)) }
+        let id = p.assets.keys_view()[i]
+        if uses is .Some(index) && index.count(id) == 0u64 { continue }
+        let .Some(raw) = lookup_mem_asset(blobs, id, a) else {
+            return .Err(EngineFault.new("missing_asset", "cannot read asset '${id}' at '${a.source}'"))
+        }
+        if pe_codec.digest(raw.view_of()) != a.digest {
+            return .Err(EngineFault.new("digest_mismatch", "digest mismatch for asset '${id}'"))
+        }
+        let model = if pe_plugin.model_exchange_format(a.format) { model_source_bytes(reader, a, move raw)? } else { move raw }
+        verify_model_pin(pin, a, model.view_of())?
+    }
+    .Ok(())
 }

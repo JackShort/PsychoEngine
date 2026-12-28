@@ -1369,3 +1369,40 @@ pub fn step(_state: str, input: str) -> Result<str, str> {
         assert crossing_mem.files.contains("app-${crossing_mem.build_id}/stream/manifests/p0_0_0.json")
     }
 }
+
+test "packed world checks source, rig and mesh of each referenced animation pin" {
+    let .Ok(raw) = test_make_vmd1_model() else { assert false; return }
+    let model = art.ModelFile.read(raw.view_of()) catch { _ => { assert false; return } }
+    let (mesh, rig) = art.model_mesh_ids(model)
+    let digest = pe_codec.digest(raw.view_of())
+    let p = Project.blank("bound", "Bound")
+    let blobs = pe_codec.SortedMap.new<Vec<u8>>()
+    let _ = blobs.insert("tower", raw.clone())
+    let visual = EntityDoc.new("clock", "Clock")
+    let _ = visual.components.insert("Visual", "{\"asset\":\"tower\"}")
+    p.scene.entities.push(move visual)
+    let pin = empty_object()
+    set_member(mut pin,"sourceDigest",text_value(digest))
+    set_member(mut pin,"meshId",text_value(mesh))
+    set_member(mut pin,"rigId",text_value(rig))
+    for key in ["", "meshId", "rigId", "sourceDigest"] {
+        let settings = empty_object()
+        let changed = object_value(pin.encode())
+        if key != "" { set_member(mut changed, key, text_value("old")) }
+        set_member(mut settings, world.POSE_BINDING_FIELD, move changed)
+        let a = AssetRecord {
+            id: "tower", format: "model", digest: digest.clone(), bytes: raw.len()
+            source: canonical_asset_source(digest, "model"), author: "Fixture", license: "MIT"
+            distribute: true, settings_json: settings.encode()
+        }
+        let _ = p.assets.insert("tower", move a)
+        let checked = check_model_pins_mem(p,blobs,.None)
+        if key == "" {
+            assert checked is .Ok(_)
+        } else {
+            assert checked is .Err(failure) && failure.message == "stale animation pin on model asset"
+        }
+    }
+    p.scene.entities.clear()
+    assert check_model_pins_mem(p,blobs,.None) is .Ok(_)
+}
