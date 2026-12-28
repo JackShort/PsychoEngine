@@ -1032,6 +1032,64 @@ test "rust_f51dca77f_differential_parity_sim_field_lights_sky_sh_clouds" {
     assert approx(rc.mean_transmittance(0.5f32), 0.6305656f32, 1.0e-5f32)
 }
 
+/// Captured from world::climate::light::Lookup in the Rust Wasm player.
+/// Check all four half-float channels. A one-ulp difference in the integrated
+/// air path can change which half a value rounds to on the horizon.
+@overflow(wrap)
+priv fn sky_texture_checksum(quality: SkyQuality, altitude: f32, sun: [f32; 3]) -> u32 {
+    let solver = SkySolver.new(quality)
+    let weather = world.Weather.default()
+    weather.sun = sun
+    let _ = solver.illuminate(SkyEnvironment.default(), weather, pe_math.Vec3.new(0.0f32, altitude, 0.0f32), 0.0f32, quality is .Offline)
+    let .Some(table) = solver.lookup else { return 0u32 }
+    let bytes = table.encode_rgba16f_bytes()
+    let hash = 2166136261u32
+    for b in bytes.view_of() { hash = (hash ^ b.to_u32()) * 16777619u32 }
+    hash
+}
+
+test "sky radiance uploads match Rust at noon, dusk, altitude and night" {
+    let day = world.Weather.default().sun
+    assert sky_texture_checksum(.Standard, 8.0f32, day) == 0x0dcee5c3u32
+    assert sky_texture_checksum(.Compact, 8.0f32, day) == 0xf8a94a82u32
+    assert sky_texture_checksum(.Offline, 8.0f32, day) == 0x8387ccafu32
+    assert sky_texture_checksum(.Standard, 0.0f32, [-0.64f32,-0.06f32,-0.49f32]) == 0x2e6e8b54u32
+    assert sky_texture_checksum(.Standard, 678.0f32, [0.26f32,0.8f32,0.39f32]) == 0xf1fdf36au32
+    assert sky_texture_checksum(.Compact, 1312.5f32, [0.0f32,-1.0f32,0.0f32]) == 0xd35d1745u32
+}
+
+test "cloud light reuses reference bins and invalidates on projection, weather and new radiance" {
+    let solver = SkySolver.new(.Standard)
+    let env = SkyEnvironment.default()
+    let weather = world.Weather.default()
+    let eye = pe_math.Vec3.new(0.0f32, 8.0f32, 16.0f32)
+    let first = solver.illuminate(env, weather, eye, 0.0f32, false)
+    let original = solver.diffuse_cache
+    assert original is .Some(c) && c.bands == first.sky_diffuse
+    weather.clouds += 0.0001f32
+    let held = solver.illuminate(env, weather, eye, 1.0f32, false)
+    assert held.sky_diffuse == first.sky_diffuse && held.ambient_color == first.ambient_color
+    assert solver.updates == 1u32 && solver.diffuse_cache == original
+
+    weather.clouds = 0.8f32
+    let changed = solver.illuminate(env, weather, eye, 2.0f32, false)
+    assert changed.sky_diffuse != first.sky_diffuse && solver.diffuse_cache != original
+    assert solver.updates == 1u32
+    env.drawn_light = true
+    let drawn = solver.illuminate(env, weather, eye, 3.0f32, false)
+    let high = solver.illuminate(env, weather, pe_math.Vec3.new(0.0f32, 600.0f32, 0.0f32), 3.0f32, false)
+    assert drawn.sky_diffuse != changed.sky_diffuse
+    assert high.sky_diffuse != drawn.sky_diffuse && solver.updates == 2u32
+    let fresh = SkySolver.new(.Standard)
+    let check = fresh.illuminate(env, weather, pe_math.Vec3.new(0.0f32, 600.0f32, 0.0f32), 3.0f32, false)
+    assert check.sky_diffuse == high.sky_diffuse && check.ambient_color == high.ambient_color
+
+    env.has_authored_sky = true
+    let clear = solver.illuminate(env, weather, eye, 4.0f32, false)
+    assert solver.diffuse_cache is .None
+    assert clear.sky_diffuse == [pe_math.Vec4.zero(); 9]
+}
+
 // ============================================================================
 // 13. `pkg/verify` Property-Based Tests (PBT)
 // ============================================================================

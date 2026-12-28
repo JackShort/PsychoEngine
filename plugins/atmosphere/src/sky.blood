@@ -63,7 +63,7 @@ pub fn sky_visible(o: world.AtmosphereOptics, h: f32, y: f32) -> f32 {
 @deterministic
 @inline
 priv fn vec3_ln(v: pe_math.Vec3) -> pe_math.Vec3 {
-    pe_math.Vec3.new(std.f32.ln(v.x), std.f32.ln(v.y), std.f32.ln(v.z))
+    pe_math.Vec3.new(pe_math.libm_log_f32(v.x), pe_math.libm_log_f32(v.y), pe_math.libm_log_f32(v.z))
 }
 
 // ============================================================================
@@ -122,6 +122,19 @@ pub fn Air.fits(a: Air, o: world.AtmosphereOptics) -> bool {
     a.optics == o
 }
 
+/// Preserve the two weighted products used by the reference sky. A
+/// difference form rounds a different way near half-float boundaries,
+/// even when the input radiances differ by only a few ulps.
+@deterministic @inline
+priv fn sky_mix(a: pe_math.Vec3, b: pe_math.Vec3, t: f32) -> pe_math.Vec3 {
+    a.scale(1.0f32 - t).add(b.scale(t))
+}
+
+@deterministic @inline
+priv fn sky_mix4(a: pe_math.Vec4, b: pe_math.Vec4, t: f32) -> pe_math.Vec4 {
+    a.scale(1.0f32 - t).add(b.scale(t))
+}
+
 @deterministic
 pub fn Air.transmission(a: Air, o: world.AtmosphereOptics, h: f32, y: f32) -> pe_math.Vec3 {
     let vis = sky_visible(o, h, y)
@@ -136,9 +149,9 @@ pub fn Air.transmission(a: Air, o: world.AtmosphereOptics, h: f32, y: f32) -> pe
     let ft = col_f - i.to_f32()
     let k0 = j * AIR_ANGLES + i
     let k1 = (j + 1u64) * AIR_ANGLES + i
-    let v0 = a.depth[k0].lerp(a.depth[k0 + 1u64], ft)
-    let v1 = a.depth[k1].lerp(a.depth[k1 + 1u64], ft)
-    let interp = v0.lerp(v1, row_f - j.to_f32())
+    let v0 = sky_mix(a.depth[k0], a.depth[k0 + 1u64], ft)
+    let v1 = sky_mix(a.depth[k1], a.depth[k1 + 1u64], ft)
+    let interp = sky_mix(v0, v1, row_f - j.to_f32())
     world.sky_exp(world.sky_exp(interp).neg()).scale(vis)
 }
 
@@ -226,7 +239,7 @@ priv fn SkyBeam.add_weighted(mut b: SkyBeam, seg: SkyBeam, t: pe_math.Vec3) {
 @deterministic
 @inline
 priv fn SkyBeam.lerp(a: SkyBeam, b: SkyBeam, t: f32) -> SkyBeam {
-    SkyBeam { ray: a.ray.lerp(b.ray, t), particles: a.particles.lerp(b.particles, t) }
+    SkyBeam { ray: sky_mix(a.ray, b.ray, t), particles: sky_mix(a.particles, b.particles, t) }
 }
 
 @deterministic
@@ -308,18 +321,18 @@ priv fn integrate_sky_row_exact(o: world.AtmosphereOptics, c: world.SkySpectrum,
         }
         out.transmittance = out.transmittance.mul(tr)
         out.incoming = out.incoming.add(seg.ray.add(seg.particles))
-        let inv_r = 1.0f32 / (o.planet_radius_m + h)
+        let radius = o.planet_radius_m + h
         for k in 0u64..3u64 {
             let qv = qs[k]
             if s.sun.y > -0.66f32 {
                 let mu = solar.mu(qv)
-                let local = pe_math.f32_clamp((s.sun.y * r + t * mu) * inv_r, -1.0f32, 1.0f32)
+                let local = pe_math.f32_clamp((s.sun.y * r + t * mu) / radius, -1.0f32, 1.0f32)
                 let e = s.solar_energy.mul(world.sky_transmission(o, c, h, local, light_steps))
                 out.sun[k].add_weighted(seg, e)
             }
             if s.moon.y > -0.66f32 && s.lunar_energy.max_element() > 1.0e-6f32 {
                 let mu = lunar.mu(qv)
-                let local = pe_math.f32_clamp((s.moon.y * r + t * mu) * inv_r, -1.0f32, 1.0f32)
+                let local = pe_math.f32_clamp((s.moon.y * r + t * mu) / radius, -1.0f32, 1.0f32)
                 let e = s.lunar_energy.mul(world.sky_transmission(o, c, h, local, light_steps))
                 out.moon[k].add_weighted(seg, e)
             }
@@ -352,18 +365,18 @@ priv fn integrate_sky_row_with_air(o: world.AtmosphereOptics, c: world.SkySpectr
         }
         out.transmittance = out.transmittance.mul(tr)
         out.incoming = out.incoming.add(seg.ray.add(seg.particles))
-        let inv_r = 1.0f32 / (o.planet_radius_m + h)
+        let radius = o.planet_radius_m + h
         for k in 0u64..3u64 {
             let qv = qs[k]
             if s.sun.y > -0.66f32 {
                 let mu = solar.mu(qv)
-                let local = pe_math.f32_clamp((s.sun.y * r + t * mu) * inv_r, -1.0f32, 1.0f32)
+                let local = pe_math.f32_clamp((s.sun.y * r + t * mu) / radius, -1.0f32, 1.0f32)
                 let e = s.solar_energy.mul(air.transmission(o, h, local))
                 out.sun[k].add_weighted(seg, e)
             }
             if s.moon.y > -0.66f32 && s.lunar_energy.max_element() > 1.0e-6f32 {
                 let mu = lunar.mu(qv)
-                let local = pe_math.f32_clamp((s.moon.y * r + t * mu) * inv_r, -1.0f32, 1.0f32)
+                let local = pe_math.f32_clamp((s.moon.y * r + t * mu) / radius, -1.0f32, 1.0f32)
                 let e = s.lunar_energy.mul(air.transmission(o, h, local))
                 out.moon[k].add_weighted(seg, e)
             }
@@ -449,7 +462,7 @@ pub fn SkyLookup.integrate(o: world.AtmosphereOptics, s: SkySource, q: SkyQualit
     }
 
     let albedo = pe_math.Vec3.from_array(o.ground_albedo)
-    let ground = s.direct.scale(pe_math.f32_max(s.primary.y, 0.0f32) * INV_PI)
+    let ground = s.direct.scale(pe_math.f32_max(s.primary.y, 0.0f32)).scale(INV_PI)
     let mean = average.add(ground.add(average).mul(albedo)).scale(0.5f32)
     let source_ms = pe_math.Vec3.zero()
     let (_, _, orders) = q.steps()
@@ -459,7 +472,8 @@ pub fn SkyLookup.integrate(o: world.AtmosphereOptics, s: SkySource, q: SkyQualit
     }
     let indirect = source_ms.mul(feedback)
     let airglow = pe_math.Vec3.new(0.003f32, 0.005f32, 0.010f32)
-        .scale((1.0f32 - world.sky_smooth(-0.25f32, 0.0f32, s.sun.y)) * pe_math.f32_min(o.night_gain / 18000.0f32, 2.0f32))
+        .scale(1.0f32 - world.sky_smooth(-0.25f32, 0.0f32, s.sun.y))
+        .scale(pe_math.f32_min(o.night_gain / 18000.0f32, 2.0f32))
 
     let w64 = width.to_u64()
     let pixels = Vec.with_capacity<pe_math.Vec4>(w64 * h64)
@@ -500,9 +514,9 @@ pub fn SkyLookup.sample(lk: SkyLookup, d: pe_math.Vec3, primary: pe_math.Vec3) -
     let j1 = if j + 1u32 < h { j + 1u32 } else { h - 1u32 }
     let fx = x - i.to_f32()
     let fy = y - j.to_f32()
-    let r0 = lk.pixels[(j * w + i).to_u64()].lerp(lk.pixels[(j * w + i1).to_u64()], fx)
-    let r1 = lk.pixels[(j1 * w + i).to_u64()].lerp(lk.pixels[(j1 * w + i1).to_u64()], fx)
-    r0.lerp(r1, fy)
+    let r0 = sky_mix4(lk.pixels[(j * w + i).to_u64()], lk.pixels[(j * w + i1).to_u64()], fx)
+    let r1 = sky_mix4(lk.pixels[(j1 * w + i).to_u64()], lk.pixels[(j1 * w + i1).to_u64()], fx)
+    sky_mix4(r0, r1, fy)
 }
 
 /// Packs `SkyLookup.pixels` into IEEE-754 `rgba16float` bytes (8 bytes/pixel) matching `dome/solver.rs`.
@@ -608,7 +622,7 @@ pub fn ResolvedClouds.drawn_cover(rc: ResolvedClouds) -> f32 {
         0.0f32, 1.0f32,
     )
     let threshold = (1.0f32 - place) * (0.82f32 - 0.27f32 * rc.erosion)
-    let opaque = 1.0f32 - std.f32.exp(-rc.density * (1.35f32 + 1.65f32 * rc.cloud_type) * 1.5f32)
+    let opaque = 1.0f32 - pe_math.libm_exp_f32(-rc.density * (1.35f32 + 1.65f32 * rc.cloud_type) * 1.5f32)
     world.sky_smooth(0.56f32, 0.0f32, threshold) * opaque
 }
 
@@ -618,8 +632,8 @@ pub fn ResolvedClouds.mean_transmittance(rc: ResolvedClouds, sin_elev: f32) -> f
     let path_factor = 1.0f32 / pe_math.f32_clamp(sin_elev, 0.12f32, 1.0f32)
     let tau = rc.coverage * rc.density * (0.42f32 + 0.55f32 * rc.cloud_type) * path_factor
         + rc.cirrus * 0.14f32 * path_factor
-    let direct_t = std.f32.exp(-tau)
-    let multi = 0.28f32 * pe_math.f32_clamp(rc.multi_scatter, 0.0f32, 2.0f32) * std.f32.exp(-tau * 0.24f32)
+    let direct_t = pe_math.libm_exp_f32(-tau)
+    let multi = 0.28f32 * pe_math.f32_clamp(rc.multi_scatter, 0.0f32, 2.0f32) * pe_math.libm_exp_f32(-tau * 0.24f32)
     pe_math.f32_clamp(direct_t + multi, 0.08f32, 1.0f32)
 }
 
@@ -671,7 +685,7 @@ pub fn project_cloud_diffuse(
     let mean_sun_t = clouds.mean_transmittance(s.primary.y)
     let overcast = clouds.overcast_factor()
     let ground_rad = ground_albedo.mul(
-        s.direct.scale(mean_sun_t * pe_math.f32_max(s.primary.y, 0.0f32) * INV_PI)
+        s.direct.scale(mean_sun_t).scale(pe_math.f32_max(s.primary.y, 0.0f32)).div(pe_math.Vec3.splat(SKY_PI))
             .add(lk.ambient.scale(1.0f32 - 0.22f32 * overcast)),
     )
     let sums: [pe_math.DVec3; 9] = [
@@ -691,8 +705,8 @@ pub fn project_cloud_diffuse(
             let clear = lk.sample(dir, s.primary).truncate()
             let slant = 1.0f32 / pe_math.f32_clamp(dir.y, 0.12f32, 1.0f32)
             let cum_alpha = clouds.coverage
-                * (1.0f32 - std.f32.exp(-clouds.density * (1.35f32 + 1.65f32 * clouds.cloud_type) * slant))
-            let cir_alpha = clouds.cirrus * (1.0f32 - std.f32.exp(-0.32f32 * slant))
+                * (1.0f32 - pe_math.libm_exp_f32(-clouds.density * (1.35f32 + 1.65f32 * clouds.cloud_type) * slant))
+            let cir_alpha = clouds.cirrus * (1.0f32 - pe_math.libm_exp_f32(-0.32f32 * slant))
             let alpha = pe_math.f32_clamp(cum_alpha + cir_alpha * (1.0f32 - cum_alpha), 0.0f32, 1.0f32)
             let mu = pe_math.f32_clamp(dir.dot(s.primary), -1.0f32, 1.0f32)
             let p2 = (0.5f32 + 0.5f32 * mu) * (0.5f32 + 0.5f32 * mu)
@@ -700,7 +714,7 @@ pub fn project_cloud_diffuse(
             let ph = 0.22f32
                 + 0.36f32 * pe_math.f32_clamp(clouds.multi_scatter, 0.0f32, 2.0f32)
                 + 0.38f32 * pe_math.f32_clamp(clouds.silver_lining, 0.0f32, 2.0f32) * p4
-            let cloud_sun = s.direct.scale(mean_sun_t * ph * (0.45f32 + 0.55f32 * dir.y))
+            let cloud_sun = s.direct.scale(mean_sun_t).scale(ph).scale(0.45f32 + 0.55f32 * dir.y)
             let cloud_amb = lk.ambient.scale(0.52f32 + 0.42f32 * dir.y).add(ground_rad.scale(0.24f32))
             let cloud_lit = cloud_sun.add(cloud_amb).scale(1.0f32 - 0.22f32 * overcast * (1.0f32 - dir.y))
             clear.scale(1.0f32 - alpha).add(cloud_lit.scale(alpha))
@@ -731,7 +745,7 @@ pub fn project_drawn_diffuse(
     let cover = clouds.drawn_cover()
     let through = clouds.mean_transmittance(s.primary.y)
     let ground_albedo = pe_math.Vec3.from_array(o.ground_albedo)
-    let sun = s.direct.scale(pe_math.f32_max(s.primary.y, 0.0f32) * INV_PI)
+    let sun = s.direct.scale(pe_math.f32_max(s.primary.y, 0.0f32)).div(pe_math.Vec3.splat(SKY_PI))
     let ground_rad = ground_albedo.mul(
         sun.scale(1.0f32 - cover * (1.0f32 - through))
             .add(lk.ambient.scale(1.0f32 - 0.22f32 * cover)),
@@ -752,10 +766,10 @@ pub fn project_drawn_diffuse(
             ground_rad
         } else {
             let clear = lk.sample(dir, s.primary).truncate()
-            let cloud = sun.scale(through * 0.24f32 * (0.45f32 + 0.55f32 * dir.y))
+            let cloud = sun.scale(through).scale(0.24f32).scale(0.45f32 + 0.55f32 * dir.y)
                 .add(lk.ambient.scale(0.52f32 + 0.42f32 * dir.y))
                 .add(ground_rad.scale(0.24f32))
-            let rad = clear.lerp(cloud, cover)
+            let rad = sky_mix(clear, cloud, cover)
             upper = upper.add(rad.scale(2.0f32 / n.to_f32()))
             rad
         }
@@ -791,6 +805,35 @@ pub struct SkyIllumination {
     pub source: SkySource
 }
 
+/// The reference groups nearby cloud settings into thousandths. Keep
+/// those bins, and distinguish the 64-direction and 256-direction models.
+/// The solver discards this entry whenever it replaces the radiance map.
+@derive(Copy, Eq)
+pub struct SkyDiffuseCache {
+    pub key: [i32; 8]
+    pub bands: [pe_math.Vec4; 9]
+    pub ambient: pe_math.Vec3
+}
+
+@deterministic @inline
+priv fn cloud_bin(value: f32) -> i32 {
+    std.f32.round(pe_math.f32_clamp(value, -10.0f32, 10.0f32) * 1000.0f32).to_i32()
+}
+
+@deterministic
+priv fn diffuse_key(drawn: bool, p: pe_math.Vec3, c: ResolvedClouds) -> [i32; 8] {
+    if drawn {
+        return [
+            1i32, cloud_bin(c.drawn_cover()), cloud_bin(c.mean_transmittance(p.y)),
+            cloud_bin(p.x), cloud_bin(p.y), cloud_bin(p.z), 0i32, 0i32,
+        ]
+    }
+    [
+        0i32, cloud_bin(c.coverage), cloud_bin(c.density), cloud_bin(c.cloud_type), cloud_bin(c.cirrus),
+        cloud_bin(c.multi_scatter + c.silver_lining * 0.25f32), cloud_bin(p.x * 0.5f32 + p.y), cloud_bin(p.z),
+    ]
+}
+
 /// Cached procedural sky solver uniting `Air`, `SkyLookup`, SH `sky_diffuse`, zenith/horizon feeds.
 pub struct SkySolver {
     pub quality: SkyQuality
@@ -799,6 +842,7 @@ pub struct SkySolver {
     pub cached_optics: Option<world.AtmosphereOptics>
     pub cached_source: Option<SkySource>
     pub cached_profile: SkyQuality = .Standard
+    pub diffuse_cache: Option<SkyDiffuseCache> = .None
     pub cache_reason: str = "initial"
     pub updates: u32
 }
@@ -856,20 +900,15 @@ pub fn SkySolver.illuminate(
                 solver.air = .Some(Air.new(optics))
             }
         }
-        let air_opt: Option<Air> = if use_air {
-            match solver.air {
-                .Some(a) => {
-                    let copy = Vec.with_capacity<pe_math.Vec3>(a.depth.len())
-                    for i in 0u64..a.depth.len() { copy.push(a.depth[i]) }
-                    .Some(Air { optics: a.optics, depth: move copy })
-                }
-                .None => .None
-            }
+        // Integration only reads the optical depths. Borrow the cache for
+        // live frames and use exact transmission for the offline profile.
+        let lk = if use_air {
+            SkyLookup.integrate(optics, lookup_src, profile, solver.air)
         } else {
-            .None
+            SkyLookup.integrate(optics, lookup_src, profile, .None)
         }
-        let lk = SkyLookup.integrate(optics, lookup_src, profile, air_opt)
         solver.lookup = .Some(move lk)
+        solver.diffuse_cache = .None
         solver.cached_optics = .Some(optics)
         solver.cached_source = .Some(lookup_src)
         solver.updates += 1u32
@@ -887,15 +926,22 @@ pub fn SkySolver.illuminate(
         let horiz_dir = world.sky_normalize_or(pe_math.Vec3.new(source.primary.x, 0.0f32, source.primary.z), pe_math.Vec3.unit_x())
         horizon = lk.sample(horiz_dir, source.primary)
         if resolved_clouds.sky_coupled {
-            if env.drawn_light {
-                let (sh, upper) = project_drawn_diffuse(lk, optics, source, resolved_clouds)
-                sky_diffuse = sh
-                ambient_color = upper
+            let key = diffuse_key(env.drawn_light, source.primary, resolved_clouds)
+            if solver.diffuse_cache is .Some(cached) && cached.key == key {
+                sky_diffuse = cached.bands
+                ambient_color = cached.ambient
             } else {
-                let sh = project_cloud_diffuse(lk, optics, source, resolved_clouds)
-                sky_diffuse = sh
-                let cloud_mean = sh[0u64].truncate().max(pe_math.Vec3.zero())
-                ambient_color = clear_ambient.lerp(cloud_mean, 0.72f32)
+                if env.drawn_light {
+                    let (sh, upper) = project_drawn_diffuse(lk, optics, source, resolved_clouds)
+                    sky_diffuse = sh
+                    ambient_color = upper
+                } else {
+                    let sh = project_cloud_diffuse(lk, optics, source, resolved_clouds)
+                    sky_diffuse = sh
+                    let cloud_mean = sh[0u64].truncate().max(pe_math.Vec3.zero())
+                    ambient_color = sky_mix(clear_ambient, cloud_mean, 0.72f32)
+                }
+                solver.diffuse_cache = .Some(SkyDiffuseCache { key, bands: sky_diffuse, ambient: ambient_color })
             }
         } else {
             ambient_color = clear_ambient
