@@ -35,6 +35,16 @@ return o;""" }}
     yield "if", True, surface("if p.uv.x < 0.5 { a = p.uv.x; } else { a = p.uv.y; }")
     yield "switch", True, surface("switch u32(p.uv.x) { case 0u: { a += 1.; } default: { a -= 1.; } }")
     yield "mask", True, {"material": {"mask": "return oe_checker(p.uv, 8.0);", "blend": "masked", "cutoff": 0.5, "twoSided": True}}
+    coating = {"onSurface": True, "blend": "translucent",
+               "surface": "var o = oe_surface(p); o.opacity = 0.5; return o;"}
+    yield "coating", True, {"material": coating}
+    for label, change in (
+        ("opaque", {"blend": "opaque"}), ("cutout", {"blend": "masked"}),
+        ("unlit", {"unlit": True}), ("separate-light", {"shading": {"family": "clearcoat"}}),
+        ("typed", {"onSurface": "true"}),
+    ):
+        yield "coating-" + label, False, {"material": {**coating, **change}}
+    yield "coating-no-hook", False, {"material": {"onSurface": True, "blend": "translucent"}}
     yield "vertex", True, {"material": {"vertex": "return VertexOutput(vec3f(0.1), vec3f(0., 1., 0.));", "maxDisplacementMeters": 0.4}}
     yield "vertex-bad", False, {"material": {"vertex": "return VertexOutput(vec3f(dpdx(1.)), vec3f(0.));", "maxDisplacementMeters": 0.2}}
     yield "calls", True, {

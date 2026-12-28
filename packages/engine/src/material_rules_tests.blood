@@ -92,3 +92,38 @@ test "an instance fits its parent, also when the parent changes" {
         assert saved.contains("\"shaderChecked\":true") && head_of(svc) != head
     }
 }
+
+test "surface layers share project restrictions and preserve inherited placement in inspection" {
+    let hook = r#""surface":"var o = oe_surface(p); o.opacity = 0.5; return o;""#
+    let valid = r#""blend":"translucent","onSurface":true"#
+    let material = "{${valid},${hook}}"
+    let checked = validated("{\"material\":${material}}")
+    assert checked.contains("\"valid\":true")
+    let invalid: [(str,str); 6] = [
+        ("{${hook},\"blend\":\"opaque\",\"onSurface\":true}", "translucent"),
+        ("{${hook},\"blend\":\"masked\",\"onSurface\":true}", "translucent"),
+        ("{${valid}}", "surface hook"),
+        ("{${hook},${valid},\"unlit\":true}", "unlit"),
+        ("{${hook},${valid},\"shading\":{\"family\":\"clearcoat\"}}", "shading"),
+        ("{\"onSurface\":1}", "true or false")
+    ]
+    for (own,why) in invalid {
+        let result = validated("{\"material\":${own}}")
+        assert result.contains("onSurface") && result.contains(why)
+    }
+    provide { std.sys.SystemFs } {
+        let .Some((svc, sid)) = yard_service() else { assert false; return }
+        let master = "{\"op\":\"material.set\",\"id\":\"slush\",\"material\":${material}}"
+        let inst = r#"{"op":"material.instance","id":"dark","instance":{"parent":"slush","unlit":false,"blend":"translucent"}}"#
+        assert changed_with(mut svc, sid, "${master},${inst}")
+        let head = head_of(svc)
+        let parent = read_with(mut svc, sid, "material.inspect", ",\"id\":\"slush\"")
+        let one = read_with(mut svc, sid, "material.inspect", ",\"id\":\"dark\"")
+        assert parent.contains("\"onSurface\":true") && one.contains("\"onSurface\":true")
+        for change in [r#""blend":"masked""#,r#""unlit":true"#,r#""shading":{"family":"clearcoat"}"#,r#""onSurface":false"#] {
+            let answer = read_with(mut svc, sid, "material.validate", ",\"instance\":{\"parent\":\"slush\",${change}}")
+            assert answer.contains("onSurface")
+        }
+        assert head_of(svc) == head
+    }
+}
