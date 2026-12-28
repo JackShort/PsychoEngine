@@ -951,3 +951,106 @@ test "packed animation clips parse precision and pack smoothly within skin error
         assert d <= 5e-4f32 + 1e-5f32
     }
 }
+
+/// Two placements with different slots. The changed mesh is named first
+/// by lexical order and placed second, just like a recook after an edit.
+priv fn draft_test_scene(
+    height: f32, mut shelf: pe_codec.SortedMap<Vec<u8>>
+) -> (str, u64, u64) fails { ArtError } {
+    let game = world.Game.default("drafts", "Drafts")
+    let t = world.Terrain.default()
+    t.form = .Void
+    game.terrain = .Some(move t)
+    let p = world.Project.new(move game, world.SceneData.new("main"))
+    let sources = pe_codec.SortedMap.new<Result<Vec<u8>, str>>()
+    for name in ["panels", "other"] {
+        let (vertices, indices) = lp_uv_grid(32u32, 24u32)
+        if name == "other" {
+            for i in 0u64..vertices.len() { vertices[i].pos[2u64] *= height }
+        }
+        let m = Model.none()
+        m.source = name.clone()
+        m.pieces.push(Piece { first: 0u32, count: indices.len().to_u32(), min: [-4.0f32, -3.0f32, -1.0f32], max: [4.0f32, 3.0f32, 1.0f32] })
+        let stream = VisualStream.new()
+        stream.vertices = move vertices
+        stream.indices = move indices
+        let mf = ModelFile { model: move m, stream: move stream, detail: VisualStream.new(), maps: [] }
+        let bytes = mf.write()
+        let _ = p.assets.insert(name.clone(), world.Asset {
+            digest: pe_codec.digest(bytes.view_of()), format: "model", source: "${name}.model"
+            license: "CC0-1.0", author: "", distribute: true, bytes: bytes.len(), settings: "{\"clustered\":true}", surface: .None
+        })
+        let _ = sources.insert(name.clone(), .Ok(move bytes))
+        let e = world.Entity.new(name, name)
+        let v = world.VisualSpec.default()
+        v.kind = "model"
+        v.asset = .Some(name.clone())
+        e.visual = .Some(move v)
+        p.scene.entities.push(move e)
+    }
+    let lib = world.MaterialLibrary {}
+    let scene = prepare_scene(p, sources, .None, lib)?
+    let keys = scene.draft_keys()
+    let hits = 0u64
+    for i in 0u64..keys.len() {
+        if shelf.get_view(keys[i]) is .Some(bytes) && scene.restore_draft(i, bytes.view_of()) { hits += 1u64 }
+    }
+    let todo = scene.make_drafts()
+    for i in todo {
+        let .Some(data) = scene.encode_draft(i) else { fail .InvalidData("draft missing") }
+        if data.len() <= 2u64 { fail .InvalidData("grid forest is empty") }
+        let _ = shelf.insert(keys[i].clone(), move data)
+    }
+    let cooked = finish_scene(p, sources, .None, lib, TerrainWater { water_y: p.game.environment.water_y }, false, move scene)?
+    if !cooked.faults.is_empty() || cooked.files.len() == 0u64 { fail .InvalidData("grid cook failed") }
+    let fingerprint = pe_codec.Blake3Hasher.new()
+    for i in 0u64..cooked.files.len() {
+        let .Some(bytes) = cooked.files.val_at_view(i) else { fail .InvalidData("file missing") }
+        fingerprint.update_str(cooked.files.key_at(i) ?? "")
+        fingerprint.update_u64_le(bytes.len())
+        fingerprint.update(bytes.view_of())
+    }
+    (fingerprint.finish_hex(), todo.len(), hits)
+}
+
+test "a cluster cook rebuilds only the edited model and repairs damaged forests" {
+    let shelf = pe_codec.SortedMap.new<Vec<u8>>()
+    let fresh = pe_codec.SortedMap.new<Vec<u8>>()
+    let .Ok((a, made, hits)) = try draft_test_scene(2.0f32, mut shelf) else { assert false; return }
+    assert made == 2u64 && hits == 0u64 && shelf.len() == 2u64
+    let .Ok((b, _, _)) = try draft_test_scene(3.0f32, mut fresh) else { assert false; return }
+    assert a != b
+    for h in [2.0f32, 3.0f32, 2.0f32] {
+        let .Ok((same, written, found)) = try draft_test_scene(h, mut shelf) else { assert false; return }
+        let changed = h == 3.0f32
+        assert same == (if changed { b } else { a })
+        assert written == (if changed { 1u64 } else { 0u64 })
+        assert found == 2u64 - written
+    }
+    for key in shelf.keys_cloned() {
+        let .Some(raw) = shelf.remove(key) else { assert false; return }
+        let _ = shelf.insert(key.clone(), raw.view_of()[0u64..(raw.len() / 2u64)].to_vec())
+    }
+    let .Ok((repaired, built, read)) = try draft_test_scene(2.0f32, mut shelf) else { assert false; return }
+    assert repaired == a && built == 2u64 && read == 0u64
+}
+
+test "cluster draft decoding refuses impossible counts, overflowing deltas and truncated lists" {
+    let huge = ArtWorkWriter.new()
+    huge.write_varint(std.u64.MAX)
+    assert cluster_draft_read(huge.bytes.view_of(), std.u64.MAX, 1u64) is .None
+    assert art_read_index_run(huge.bytes.view_of(), 0u64) is .Err(_)
+    let invalid = ArtWorkWriter.new()
+    for v in [1u64, 1u64, 0u64, 0u64, 1u64] { invalid.write_varint(v) }
+    push_f32_le(mut invalid.bytes, 1.25f32)
+    invalid.write_varint(std.u64.MAX)
+    assert cluster_draft_read(invalid.bytes.view_of(), 1u64, 1u64) is .None
+    assert art_read_index_run([1u8, 1u8], 0u64) is .Err(_)
+    assert art_read_index_run([2u8, 0u8], 0u64) is .Err(_)
+    let ids = [std.u32.MAX, 0u32, std.u32.MAX]
+    let encoded = ArtWorkWriter.new()
+    encoded.write_index_run(ids)
+    let .Ok((back, end)) = art_read_index_run(encoded.bytes.view_of(), 0u64) else { assert false; return }
+    assert end == encoded.bytes.len() && back.len() == 3u64
+    for i in 0u64..3u64 { assert back[i] == ids[i] }
+}

@@ -159,6 +159,7 @@ priv struct SceneKitchen {
     next_page: u32
     detail_page_limit: u64
     cluster_budget: ClusterBudget
+    drafts: ClusterDraftBatch
     usage: pe_codec.SortedMap<ClusterUse>
     dense: u64
     max_vertices: u64
@@ -209,6 +210,42 @@ fn cook_scene_core<W: LandscapeWater>(
     water: W,
     defer_finite: bool = false,
 ) -> CookedScene fails { ArtError } {
+    let scene = prepare_scene(p_in, sources, move looks_opt, library)?
+    finish_scene(p_in, sources, cell_patch, library, water, defer_finite, move scene)?
+}
+
+/// Staged scene. A disk-backed caller can restore forests at this boundary.
+/// No file capabilities or serialized data are needed for memory-only cooks.
+pub struct ScenePreparation {
+    kitchen: SceneKitchen
+    project: world.Project
+    placed: u64
+    look_keys: Vec<str>
+    look_places: Option<pe_codec.SortedMap<u32>>
+    files: pe_codec.SortedMap<Vec<u8>>
+    layers: Vec<MaterialLayer>
+}
+
+pub fn ScenePreparation.draft_keys(s: ScenePreparation) -> Vec<str> {
+    s.kitchen.drafts.keys(s.kitchen.models)
+}
+
+pub fn ScenePreparation.restore_draft(mut s: ScenePreparation, i: u64, bytes: [u8]) -> bool {
+    s.kitchen.drafts.restore(i, bytes)
+}
+
+pub fn ScenePreparation.make_drafts(mut s: ScenePreparation) -> Vec<u64> {
+    s.kitchen.drafts.build(s.kitchen.models)
+}
+
+pub fn ScenePreparation.encode_draft(s: ScenePreparation, i: u64) -> Option<Vec<u8>> {
+    s.kitchen.drafts.encode(i)
+}
+
+pub fn prepare_scene(
+    p_in: world.Project, sources: pe_codec.SortedMap<Result<Vec<u8>, str>>,
+    move looks_opt: Option<StreamCellLooks>, library: world.MaterialLibrary,
+) -> ScenePreparation fails { ArtError } {
     let p = p_in.clone_project()
     let placed = p.scene.entities.len()
     let look_keys = Vec.new<str>()
@@ -232,7 +269,9 @@ fn cook_scene_core<W: LandscapeWater>(
     let models = scene_models(p, sources, native)
     let layers = scene_maps(p, sources, mut models, mut files, mut faults)?
     let ClusterPlan { uses, dense, budget } = plan_clusters(p, library, models, limits)
+    let drafts = cluster_batch(models, uses, dense)
     let k = SceneKitchen {
+        drafts: move drafts
         models: move models, catalogue: Catalogue.new(), base: VisualStream.new()
         pages: [], next_page: SCENE_FIRST_DETAIL, detail_page_limit: limits.detail_pages
         cluster_budget: budget, usage: move uses, dense
@@ -240,6 +279,22 @@ fn cook_scene_core<W: LandscapeWater>(
         max_indices: min_u64(geom_limit.indices, std.u32.MAX.to_u64())
         shares: [], sources: [], known: pe_codec.SortedMap.new<u32>(), faults: move faults
     }
+    ScenePreparation {
+        kitchen: move k, project: move p, placed, look_keys: move look_keys, look_places: move look_places,
+        files: move files, layers: move layers
+    }
+}
+
+fn finish_scene<W: LandscapeWater>(
+    p_in: world.Project, sources: pe_codec.SortedMap<Result<Vec<u8>, str>>,
+    cell_patch: Option<CellTerrainPatch>, library: world.MaterialLibrary,
+    water: W, defer_finite: bool, move scene: ScenePreparation,
+) -> CookedScene fails { ArtError } {
+    let _ = scene.make_drafts()
+    let ScenePreparation { kitchen: k, project: p, placed, look_keys, look_places, files, layers } = move scene
+    let native = p.budgets().target != .Web
+    let limits = ClusterLimits.of(native)
+    let geom_limit = p.budgets().geometry
     let room = k.reserve_light(p,sources,library)?
     for i in 0u64..p.scene.entities.len() {
         let e = p.scene.entities[i]
@@ -1080,11 +1135,12 @@ fn SceneKitchen.add(mut k: SceneKitchen, move key: str, move made: SceneModel, f
             let count = usage.placements
             let page_start = k.next_page
             let staged = std.Map.new<u32, VisualStream>()
+            let drafts = k.drafts.ready.remove(model.source)
             let mf = ModelFile { model: move model, stream: move stream, detail: move detail, maps: [] }
             let res = cook_model_clusters(
                 PureQemMeshopt {}, settings_val, slot, count, k.base.indices.len().to_u32(), page_start,
                 k.max_vertices, k.max_indices, mut k.cluster_budget, mut mf, mut k.catalogue.groups, mut staged,
-                usage, k.dense,
+                usage, k.dense, move drafts,
             )
             let ModelFile { model: m2, stream: s2, detail: d2, .. } = move mf
             model = move m2; stream = move s2; detail = move d2

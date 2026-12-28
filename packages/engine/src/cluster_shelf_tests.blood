@@ -1,0 +1,85 @@
+namespace engine
+
+priv fn shelf_grid() -> Vec<u8> {
+    let st = art.VisualStream.new()
+    let n = 24u32
+    for y in 0u32..(n + 1u32) {
+        for x in 0u32..(n + 1u32) {
+            let u = x.to_f32() / n.to_f32()
+            let v = y.to_f32() / n.to_f32()
+            let at = pe_math.Vec3.new(u, v, u * v * 0.25f32)
+            st.vertices.push(art.ModelVertex.new(at, pe_math.Vec3.unit_z(), pe_math.Vec2.new(u, v)))
+        }
+    }
+    for y in 0u32..n {
+        for x in 0u32..n {
+            let a = y * (n + 1u32) + x
+            let b = a + 1u32
+            let c = a + n + 1u32
+            let d = c + 1u32
+            for i in [a,b,d,d,c,a] { st.indices.push(i) }
+        }
+    }
+    let m = art.Model.none()
+    m.source = "panels"
+    m.pieces.push(art.Piece { first: 0u32, count: st.indices.len().to_u32(), min: [0.0f32; 3], max: [1.0f32; 3] })
+    let file = art.ModelFile { model: move m, stream: move st, detail: art.VisualStream.new(), maps: [] }
+    file.write()
+}
+
+test "shelf: a cluster forest survives a placement edit and repairs a bad sealed part" {
+    provide { std.sys.SystemFs } {
+        let root = "/tmp/pe-forest-shelf-${std.perf.now_ns()}"
+        assert (try std.sys.Fs.make_dir_all("${root}/.engine")).is_ok()
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let g = world.Game.default("forest", "Forest")
+        let t = world.Terrain.default()
+        t.form = .Void
+        g.terrain = .Some(move t)
+        let p = world.Project.new(move g, world.SceneData.new("main"))
+        let e = world.Entity.new("model", "")
+        let v = world.VisualSpec.default()
+        v.kind = "model"
+        v.asset = .Some("panels")
+        e.visual = .Some(move v)
+        p.scene.entities.push(move e)
+        let bytes = shelf_grid()
+        let _ = p.assets.insert("panels", world.Asset {
+            digest: pe_codec.digest(bytes.view_of()), format: "model", source: "panels.model"
+            license: "CC0-1.0", author: "", distribute: true, bytes: bytes.len(), settings: "{\"clustered\":true}", surface: .None
+        })
+        let sources = pe_codec.SortedMap.new<Result<Vec<u8>, str>>()
+        let _ = sources.insert("panels", .Ok(move bytes))
+        let lib = world.MaterialLibrary {}
+        let parts = CookPartsShelf.of(root)
+        let .Ok(cold) = try cook_shelved_scene(mut parts, p, sources, .None, .None, lib) else { assert false; return }
+        assert cold.faults.is_empty() && parts.stores == 1u64 && parts.hits == 0u64
+        let key = parts.used[0u64].clone()
+        let path = "${root}/.engine/cook-parts/${key}"
+        let raw = std.sys.Fs.read(path) catch { _ => { assert false; return } }
+        assert raw.len() > SHELF_DIGEST_LEN + 2u64
+
+        // A change to a placement invalidates the whole scene, not the model.
+        p.scene.entities[0u64].transform.translation = [0.0f32, 2.0f32, 0.0f32]
+        let .Ok(warm) = try cook_shelved_scene(mut parts, p, sources, .None, .None, lib) else { assert false; return }
+        assert warm.faults.is_empty() && parts.stores == 1u64 && parts.hits == 1u64
+        let .Ok(plain) = try art.cook_player_scene(p, sources, pe_stock.DesktopPluginSet.static_water(p), .None, .None, lib) else { assert false; return }
+        let damaged = raw.clone()
+        damaged[SHELF_DIGEST_LEN] ^= 1u8
+        assert (try std.sys.Fs.write(path, damaged)).is_ok()
+        let .Ok(repaired) = try cook_shelved_scene(mut parts, p, sources, .None, .None, lib) else { assert false; return }
+        assert repaired.faults.is_empty() && parts.stores == 2u64 && parts.hits == 1u64
+        let same = std.sys.Fs.read(path) catch { _ => { assert false; return } }
+        assert pe_codec.digest(same.view_of()) == pe_codec.digest(raw.view_of())
+        assert plain.files.len() == warm.files.len() && plain.files.len() == repaired.files.len()
+        for i in 0u64..plain.files.len() {
+            let file = plain.files.key_at(i) ?? ""
+            let .Some(a) = plain.files.val_at_view(i) else { assert false; return }
+            let .Some(b) = warm.files.get_view(file) else { assert false; return }
+            let .Some(c) = repaired.files.get_view(file) else { assert false; return }
+            let hash = pe_codec.digest(a.view_of())
+            std.test.assert_eq(file, hash, pe_codec.digest(b.view_of()))
+            std.test.assert_eq(file, hash, pe_codec.digest(c.view_of()))
+        }
+    }
+}

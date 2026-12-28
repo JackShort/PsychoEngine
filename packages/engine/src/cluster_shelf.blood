@@ -1,0 +1,28 @@
+/// Reuse a model's forest across scenes, stream shells and levels. The
+/// shared budget and page order are still assigned by the current cook.
+namespace engine
+
+fn cook_shelved_scene(
+    mut shelf: CookPartsShelf,
+    project: world.Project,
+    sources: pe_codec.SortedMap<Result<Vec<u8>, str>>,
+    patch: Option<art.CellTerrainPatch>,
+    move looks: Option<art.StreamCellLooks>,
+    library: world.MaterialLibrary,
+) -> art.CookedScene needs { std.sys.Fs } fails { art.ArtError } {
+    let scene = art.prepare_scene(project, sources, move looks, library)?
+    if shelf.is_active() {
+        let keys = scene.draft_keys()
+        for i in 0u64..keys.len() {
+            if shelf.find(keys[i]) is .Some(body) {
+                let _ = scene.restore_draft(i, body.view_of())
+            }
+        }
+        let pending = scene.make_drafts()
+        for i in pending {
+            if scene.encode_draft(i) is .Some(bytes) { shelf.keep(keys[i], bytes.view_of()) }
+        }
+    }
+    art.cook_prepared_player_scene(project, sources, pe_stock.DesktopPluginSet.static_water(project),
+        patch, library, move scene)?
+}

@@ -570,6 +570,7 @@ pub fn art_read_varint(bytes: [u8], pos: u64) -> Result<(u64, u64), ArtError> {
     let i = pos
     while i < bytes.len() {
         let b = bytes[i]
+        if shift == 63u64 && b > 1u8 { return .Err(.InvalidFormat("varint overflow")) }
         acc |= (b & 127u8).to_u64() << shift
         i += 1u64
         if (b & 128u8) == 0u8 { return .Ok((acc, i)) }
@@ -582,13 +583,17 @@ pub fn art_read_varint(bytes: [u8], pos: u64) -> Result<(u64, u64), ArtError> {
 @deterministic
 pub fn art_read_index_run(bytes: [u8], pos: u64) -> Result<(Vec<u32>, u64), ArtError> {
     let (count, cur) = art_read_varint(bytes, pos)?
+    if count > bytes.len() - cur { return .Err(.Truncated("truncated index run")) }
     let out = Vec.with_capacity<u32>(count)
     let last: i64 = 0i64
     for _ in 0u64..count {
         let (zz, next_p) = art_read_varint(bytes, cur)?
         cur = next_p
+        // Deltas between two u32 indices fit in 33 zigzag bits.
+        if zz > 0x1fffffffeu64 { return .Err(.InvalidFormat("index delta overflow")) }
         let step: i64 = ((zz >> 1u64).to_i64()) ^ (-((zz & 1u64).to_i64()))
         last += step
+        if last < 0i64 || last > 4294967295i64 { return .Err(.InvalidFormat("index run out of range")) }
         out.push(last.to_u32())
     }
     .Ok((move out, cur))
