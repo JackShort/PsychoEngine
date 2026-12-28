@@ -75,9 +75,11 @@ fn PlayerFiles.add_runtime_sources(
         let file = names[i]
         // Only the game runs in a custom player. Both authoring entrypoints
         // dispatch GPU workers which are deliberately absent from the export.
+        // Browser gpu_* files implement the production Wasm graphics ABI.
         if !file.ends_with(".blood") || file=="author_main.blood" || file=="fluid_main.blood"
             || file=="web_plugins.blood"
-            || file=="desktop_plugins.blood" || file.starts_with("gpu_")
+            || (web && file=="network_client.blood" && !p.in_world.contains("pe-network"))
+            || file=="desktop_plugins.blood" || (!web && file.starts_with("gpu_"))
             || file.starts_with("preview_worker_") { continue }
         let .Some(bytes) = src.get_view(file) else { continue }
         let body = std.text.from_utf8_lossy(bytes.view_of()).replace("\r\n","\n")
@@ -102,7 +104,12 @@ fn PlayerFiles.add_runtime_sources(
         } else if (!web && file=="desktop_effects.blood") || (web && file=="web_effects.blood") {
             // The stock browser keeps plugin states boxed. Linked owns each
             // selected state directly in its heap-allocated slots vector.
-            if web { body = body.replace("let game = slot.view_of()[0u64]", "let game = slot") }
+            if web {
+                // Keep the pattern binding borrowed. Aliasing an indexed
+                // SimState to a local would duplicate all the live bodies.
+                body = body.replace("        let state = slot.view_of()\n", "")
+                    .replace("state[0u64].", "slot.")
+            }
             // Linked's slots and in_world both follow package name order.
             for effect in ["fluids", "destruction", "ocean"] {
                 let package_name = "pe-${effect}"
