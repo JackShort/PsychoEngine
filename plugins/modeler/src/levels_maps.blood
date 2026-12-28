@@ -17,25 +17,24 @@ priv fn level_open(piece:MeshPiece,middle:bool)->bool {
 
 priv fn level_baked(w:LevelWant)->bool {w.maps is .Some(_) || w.shell==.Some(true)}
 
-/// A second model.levels call can replace earlier maps. Copy only the
-/// streams still referenced by the original, finest pieces.
+/// A second model.levels call replaces the previous projected maps. Keep
+/// the original material prefix intact so every fine finish still resolves
+/// by its VMD1 map index, even if an earlier texture is no longer in use.
 priv fn level_original_maps(set:MeshSet)->(Vec<Vec<u8>>,u32) fails {pe_plugin.PluginError} {
-    let referenced=Vec.new<u32>()
+    let before=Vec.new<Vec<u8>>()
+    let next=0u32
     for p in set.pieces {
         let f=piece_finish(p,!set.maps.is_empty())
         for slot in [f.texture,f.emissive_map,f.relief_map,f.layer_map,f.compressed_map,f.stretched_map] {
-            if slot is .Some(id) && !referenced.contains(id) {referenced.push(id)}
+            if slot is .Some(id) {
+                if id.to_u64()>=set.maps.len() {fail pe_plugin.refused("bad_texture","Model texture $id is missing.","{}")}
+                next=std.num.max(next,id+1)
+            }
         }
     }
-    let before=Vec.new<Vec<u8>>()
-    let next=0u32
-    for stream in set.maps {
-        let spans=art.parse_material_stream(stream) catch {e=>fail pe_plugin.refused("bad_texture","Stored material stream: $e","{}")}
-        let keep=false
-        for span in spans {if referenced.contains(span.slot) {keep=true;break}}
-        if !keep {continue}
-        for span in spans {next=std.num.max(next,span.slot+1)}
-        before.push(stream.clone())
+    for i in 0..next.to_u64() {
+        let _=model_map_span(set.maps[i].view_of(),i.to_u32()) catch {e=>fail pe_plugin.refused("bad_texture","Stored material stream: $e","{}")}
+        before.push(set.maps[i].clone())
     }
     (move before,next)
 }

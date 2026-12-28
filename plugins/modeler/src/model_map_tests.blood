@@ -1,0 +1,44 @@
+namespace pe_modeler
+
+/// Independent imports encode each VMD1 texture with its own slot zero.
+/// The two colours deliberately disagree so a multiply-by-glow error
+/// cannot look like a correct sample.
+priv fn map_source(rgb:[u8;3])->Vec<u8> fails {art.ArtError} {
+    let edge=64u32
+    let color=Vec.new<u8>()
+    let mask=Vec.new<u8>()
+    for i in 0..(edge*edge).to_u64() {
+        for c in rgb {color.push(c)}
+        color.push(255u8)
+        for c in [128u8,128u8,255u8,0u8] {mask.push(c)}
+    }
+    let spec=art.SurfaceEncodeSpec{slot:0u32,flags:art.MAT_FLAG_MODEL,texture_edge:512u32,force_virtual:false,relief:false}
+    art.vt_encode_surface_stream(spec,edge,edge,color,mask)?
+}
+
+test "model_mapped_level separates imported paint and emission with equal packet slots" {
+    let lab=ModelerLab.new()
+    let first=cube_mesh_args_json("imported",0.5,"[]").replace("2,3,7,2,7,6,1,2,6,1,6,5,3,0,4,3,4,7","3,7,6,3,6,2,1,2,6,1,6,5,0,4,7,0,7,3")
+    let made=lab.call_json("model.mesh",first)
+    let .Some(bytes)=lab.blobs.get_cloned("${j_str(made,"digest")}.model") else {assert false;return}
+    let file=art.ModelFile.read(bytes)?
+    file.maps=[map_source([238u8,0u8,0u8])?,map_source([0u8,247u8,0u8])?]
+    file.model.pieces[0].material=art.Finish{texture:.Some(0u32),emissive_map:.Some(1u32),glow:[1.0f32;3]}
+    let set=mesh_set_from_model_file(file,0,true)
+    let tiles=bake_tiles(set)?
+    assert tiles.len()==2 && tiles[0].slot==0u32 && tiles[1].slot==1u32
+    let p=set.pieces[0]
+    let paint=bake_paint(p,p.triangles[0],Vec3.new(1.0f32,0.0f32,0.0f32),tiles)
+    assert paint.color.x>0.7f32 && paint.color.y<0.01f32
+    assert paint.glow.x<0.01f32 && paint.glow.y>0.7f32
+    let want=LevelWant{triangles:.Some(8),maps:.Some(512),shell:.Some(false)}
+    let result=cook_layers("imported",set,[want])?
+    let checked=art.ModelFile.read(result.bytes)?
+    assert checked.maps.len()==4
+    assert checked.maps[0]==file.maps[0] && checked.maps[1]==file.maps[1]
+    let .Some(own)=checked.model.pieces[0].level_materials[0] else {assert false;return}
+    assert own.texture==.Some(2u32) && own.emissive_map==.Some(3u32)
+    let high=mesh_set_from_model_file(checked,0,true)
+    let (kept,next)=level_original_maps(high)?
+    assert next==2u32 && kept.len()==2 && kept[0]==file.maps[0] && kept[1]==file.maps[1]
+}

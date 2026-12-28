@@ -2,15 +2,28 @@
 /// tangent-space material maps. Every primitive keeps its own texture slot.
 namespace pe_modeler
 
+/// A VMD1 finish names an entry in ModelFile.maps. Inside that entry all
+/// MAT1 resolutions belong to the same texture and may use a private slot,
+/// including zero in every independently imported stream.
+fn model_map_span(raw:[u8],slot:u32)->art.EncodedMaterialSpan fails {art.ArtError} {
+    let spans=art.parse_material_stream(raw)?
+    if spans.is_empty() {fail .InvalidData("a model texture without tiles")}
+    let best=spans[0]
+    for span in spans {
+        if span.slot!=best.slot || span.flags!=best.flags {fail .InvalidData("inconsistent tiles in one model texture")}
+        if span.edge>best.edge {best=span}
+    }
+    best.slot=slot
+    best
+}
+
 priv fn bake_tiles(set:MeshSet)->Vec<art.MaterialTile> fails {pe_plugin.PluginError} {
-    let tiles=Vec.new<art.MaterialTile>()
-    for raw in set.maps {
-        let spans=art.parse_material_stream(raw) catch {e=>fail pe_plugin.refused("bad_texture","Stored material stream: $e","{}")}
-        for span in spans {
-            if for s in spans {if s.slot==span.slot && s.edge>span.edge {break true}} else {false} {continue}
-            let tile=art.decode_material_tile(raw,span) catch {e=>fail pe_plugin.refused("bad_texture","Stored material tile: $e","{}")}
-            tiles.push(move tile)
-        }
+    let tiles=Vec.with_capacity<art.MaterialTile>(set.maps.len())
+    for i in 0..set.maps.len() {
+        let raw=set.maps[i].view_of()
+        let span=model_map_span(raw,i.to_u32()) catch {e=>fail pe_plugin.refused("bad_texture","Stored material stream: $e","{}")}
+        let tile=art.decode_material_tile(raw,span) catch {e=>fail pe_plugin.refused("bad_texture","Stored material tile: $e","{}")}
+        tiles.push(move tile)
     }
     tiles
 }
