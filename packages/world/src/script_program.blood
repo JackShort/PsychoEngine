@@ -269,62 +269,48 @@ pub fn Arcade.fill_script_seen_full<S>(a: Arcade, mut run: ScriptRun<S>, tick: u
         seen.tick = tick
         seen.seat = seat.to_u32()
     }
-    let pose_at = 0u64
-    let pose_n = a.poses.len()
-    let body_at = 0u64
-    let body_n = a.physics.entries.len()
+    // Both the script plan and Poses use lexicographic names. The position
+    // already known by a pose usually names the matching script row. Check
+    // the name as well for streamed levels, pools and partial scenes.
     for i in 0u64..n {
-        let id = run.plan.actors[i].id.clone()
-        let stirred = false
-        let parts: u32 = 0u32
-        while pose_at < pose_n {
-            let .Some(pk) = a.poses.key_at(pose_at) else { break }
-            if pe_codec.cmp_str_bytes(pk, id) is .Less { pose_at += 1u64 } else { break }
+        seen.stirs[i] = false
+        seen.parts[i] = 0u32
+    }
+    for place in 0u64..a.poses.len() {
+        let .Some(id) = a.poses.key_at(place) else { continue }
+        let row = a.poses.name_position(place)
+        let i = if row < n && run.plan.actors[row].id == id { row }
+            else if run.plan.names.get_cloned(id) is .Some(idx) { idx.to_u64() }
+            else { continue }
+        let .Some(p) = a.poses.val_at_view(place) else { continue }
+        let next_pose = pe.Pose { translation: p.at.translation, rotation: p.at.rotation, scale: p.at.scale }
+        seen.stirs[i] = seen.poses[i] != next_pose
+        seen.poses[i] = next_pose
+        let clip_word: u32 = match p.clip {
+            .Some(cname) if !cname.is_empty() => run.term(cname)
+            _ => pe.NONE
         }
-        let pose_match: Option<u64> = if pose_at < pose_n && a.poses.key_at(pose_at) is .Some(pk) && pk == id {
-            let found = pose_at
-            pose_at += 1u64
-            .Some(found)
-        } else {
-            .None
+        seen.looks[i] = pe.Look {
+            tint: p.tint, emission: p.emission, opacity: p.opacity, sort_offset: p.sort_offset
+            seconds: p.seconds, section_mask: p.section_mask, clip: clip_word, visible: p.visible
         }
-        if pose_match is .Some(pi) && a.poses.val_at_view(pi) is .Some(p) {
-            let next_pose = pe.Pose { translation: p.at.translation, rotation: p.at.rotation, scale: p.at.scale }
-            if seen.poses[i] != next_pose { stirred = true }
-            seen.poses[i] = next_pose
-            let clip_word: u32 = match p.clip {
-                .Some(cname) if !cname.is_empty() => run.term(cname)
-                _ => pe.NONE
-            }
-            seen.looks[i] = pe.Look {
-                tint: p.tint, emission: p.emission, opacity: p.opacity, sort_offset: p.sort_offset
-                seconds: p.seconds, section_mask: p.section_mask, clip: clip_word, visible: p.visible
-            }
-            if !(p.light is .None) { parts |= pe.ACTOR_LIGHT }
-            if !(p.emitter is .None) { parts |= pe.ACTOR_EMITTER }
+        if !(p.light is .None) { seen.parts[i] |= pe.ACTOR_LIGHT }
+        if !(p.emitter is .None) { seen.parts[i] |= pe.ACTOR_EMITTER }
+    }
+    // A static collider need not have a Driver or a presentation pose.
+    for be in a.physics.entries {
+        let .Some(idx) = run.plan.names.get_cloned(be.id) else { continue }
+        let i = idx.to_u64()
+        seen.parts[i] |= pe.ACTOR_BODY
+        let bp = be.pose
+        let sup = match bp.support { .Some(sid) => run.plan.names.get_cloned(sid) ?? pe.NONE, .None => pe.NONE }
+        seen.bodies[i] = pe.Body {
+            velocity: bp.velocity, angular_velocity: bp.angular_velocity
+            mass: be.body.mass, enabled: bp.enabled, sleeping: bp.sleeping, grounded: bp.grounded, support: sup
         }
-        while body_at < body_n && pe_codec.cmp_str_bytes(a.physics.entries[body_at].id, id) is .Less {
-            body_at += 1u64
+        if bp.enabled && !bp.sleeping && (bp.velocity != [0.0f32; 3] || bp.angular_velocity != [0.0f32; 3]) {
+            seen.stirs[i] = true
         }
-        if body_at < body_n && a.physics.entries[body_at].id == id {
-            let bplace = body_at
-            body_at += 1u64
-            parts |= pe.ACTOR_BODY
-            let be = a.physics.entries[bplace]
-            let bp = be.pose
-            let sup = match bp.support { .Some(sid) => run.plan.names.get_cloned(sid) ?? pe.NONE, .None => pe.NONE }
-            seen.bodies[i] = pe.Body {
-                velocity: bp.velocity, angular_velocity: bp.angular_velocity
-                mass: be.body.mass, enabled: bp.enabled, sleeping: bp.sleeping, grounded: bp.grounded, support: sup
-            }
-            if bp.enabled && !bp.sleeping {
-                if bp.velocity != [0.0f32, 0.0f32, 0.0f32] || bp.angular_velocity != [0.0f32, 0.0f32, 0.0f32] {
-                    stirred = true
-                }
-            }
-        }
-        seen.parts[i] = parts
-        seen.stirs[i] = stirred
     }
 
     // Contacts (with interned `other_a/b` for non-actor bodies like `@terrain` and `surface_a/b` terms)
@@ -1084,7 +1070,7 @@ pub fn CompiledProgramModule.step_with_plugins<S: pe.Program, P: PluginSet + std
     m.run.measure_calls = a.metrics.enabled
     a.fill_script_seen_full(mut m.run, tick, seat, mut m.seen)
     let arc_in = std.mem.replace(mut a, Arcade.bare(Physics.default(), Terrain.default(), -1000.0f32, SdkStore.new("")))
-    let dummy_plugins = PluginSet.copy_without_tables(plugins)
+    let dummy_plugins = PluginSet.placeholder(plugins)
     let plug_in = std.mem.replace(mut plugins, move dummy_plugins)
     let world_in = CompiledArcadeWorld { arcade: move arc_in, plugins: move plug_in, tick, seed }
     let (back, step_res) = m.run.step<S, CompiledArcadeWorld<P>>(move world_in, mut m.seen)
@@ -1143,7 +1129,7 @@ pub fn CompiledProgramModule.reload<S: pe.Program, P: PluginSet + std.Storable>(
 
     a.fill_script_seen_full(mut m.run, tick, seat, mut m.seen)
     let arc_in = std.mem.replace(mut a, Arcade.bare(Physics.default(), Terrain.default(), -1000.0f32, SdkStore.new("")))
-    let dummy_plugins = PluginSet.copy_without_tables(plugins)
+    let dummy_plugins = PluginSet.placeholder(plugins)
     let plug_in = std.mem.replace(mut plugins, move dummy_plugins)
     let world_in = CompiledArcadeWorld { arcade: move arc_in, plugins: move plug_in, tick, seed }
     let (back, why) = m.run.reload<S, CompiledArcadeWorld<P>>(move plan, move program, move world_in, mut m.seen)
@@ -1154,6 +1140,11 @@ pub fn CompiledProgramModule.reload<S: pe.Program, P: PluginSet + std.Storable>(
     m.saved_root_len = root.len()
     m.saved_json = move saved
     .Ok(())
+}
+
+/// A linked game's private state remains in memory. Seek by replaying its tape.
+pub fn CompiledProgramModule.recording_only<S: pe.Program>(m: CompiledProgramModule<S>) -> bool {
+    m.run.program.recording_only()
 }
 
 /// The full committed state including owner streams, timers, pending messages and bindings.

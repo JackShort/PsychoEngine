@@ -528,3 +528,49 @@ pub fn step(state: str, input: str) -> Result<str, str> {
     assert replayed.billboard == .Some(bb) && replayed.light is .Some(lamp) && lamp.flicker == light.flicker
     assert run.seek(3u32) == .Ok(at_three)
 }
+
+test "an axial billboard preserves its anchor and direction across save and restore" {
+    let .Ok(b) = Billboard.from_json(r#"{"axis":[3,2,-1],"anchor":0.2,"sortCenter":0.5,"sortClearance":0.8}"#) else { assert false; return }
+    assert b.axis == .Some([3.0f32, 2.0f32, -1.0f32])
+    let patch = ActorChange.none()
+    patch.billboard = .Some(.Some(b))
+    let pose = ActorPose.new(Presentation.default())
+    assert pose.change(patch) is .Ok(_)
+    let text = JsonBuf.with_capacity(256u64)
+    push_actor_pose_json(mut text, pose, 0.0f32)
+    let value = std.json.Value.parse(text.into_str()) catch { _ => std.json.Value.Null }
+    let .Some(saved) = value.get_view("billboard") else { assert false; return }
+    assert Billboard.from_value(saved.to_owned()) == .Ok(b)
+    for invalid in [
+        r#"{"axis":[0,0,0]}"#, r#"{"axis":[1,2]}"#, r#"{"axis":"up"}"#,
+        r#"{"axis":[1,2,3],"roll":0.5}"#, r#"{"axis":[1e32,0,0]}"#
+    ] { assert Billboard.from_json(invalid) is .Err(_) }
+    assert Billboard.from_json(r#"{"axis":null,"roll":0.5}"#) == .Ok(Billboard { roll: 0.5f32 })
+}
+
+test "a light edit can set, preserve and clear flicker" {
+    let p = ActorPose.new(Presentation.default())
+    p.light = .Some(LightSpec.default())
+    let edit = ActorChange.none()
+    edit.light_json = .Some(r#"{"flicker":{"amount":0.4,"rate":9,"sway":0.23}}"#)
+    assert p.change(edit) is .Ok(_)
+    let expected = FlickerSpec { amount: 0.4f32, rate: 9.0f32, sway: 0.23f32 }
+    assert p.light is .Some(lamp) && lamp.flicker == .Some(expected)
+    edit.light_json = .Some(r#"{"lumens":1600}"#)
+    assert p.change(edit) is .Ok(_)
+    assert p.light is .Some(next) && next.flicker == .Some(expected) && next.lumens == 1600.0f32
+    for invalid in [
+        r#"{"amount":1.1,"rate":1}"#, r#"{"amount":0.5}"#, r#"{"amount":0.4,"rate":0}"#,
+        r#"{"amount":0.4,"rate":2,"sway":20}"#, r#"{"amount":1,"rate":1,"extra":1}"#, "true"
+    ] {
+        edit.light_json = .Some("{\"lumens\":2,\"flicker\":${invalid}}")
+        assert p.change(edit) is .Err(_)
+        assert p.light is .Some(old) && old.flicker == .Some(expected) && old.lumens == 1600.0f32
+    }
+    edit.light_json = .Some(r#"{"flicker":null}"#)
+    assert p.change(edit) is .Ok(_)
+    assert p.light is .Some(quiet) && quiet.flicker is .None
+    let text = JsonBuf.with_capacity(256u64)
+    push_actor_pose_json(mut text, p, 0.0f32)
+    assert !text.into_str().contains("flicker")
+}

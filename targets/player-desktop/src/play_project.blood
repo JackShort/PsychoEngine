@@ -1190,11 +1190,11 @@ pub fn desktop_project_game_scripts(proj: world.Project) -> Result<pe_script.Gam
 pub fn start_desktop_compiled_game(
     proj: world.Project,
     seed: u32,
-) -> Result<world.Run<world.CompiledProgramModule<pe_script.GameLibrary>, pe_stock.DesktopPluginSet>, str>
+) -> Result<world.Run<world.CompiledProgramModule<DesktopProgram>, pe_stock.DesktopPluginSet>, str>
 needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsafe } {
     let lib = desktop_library(proj)?
     let script_src = proj.scripts.get_cloned(proj.game.rules) ?? ""
-    match world.Run.start_compiled_with<pe_script.GameLibrary, pe_stock.DesktopPluginSet>(proj, script_src, move lib, pe_stock.DesktopPluginSet.new(), seed) {
+    match world.Run.start_compiled_with<DesktopProgram, pe_stock.DesktopPluginSet>(proj, script_src, move lib, pe_stock.DesktopPluginSet.new(), seed) {
         .Ok(r) => .Ok(move r)
         .Err(issues) => .Err(std.text.join(issue_lines(issues), "; "))
     }
@@ -1204,7 +1204,7 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsaf
 /// `ProjectScriptModule` ONLY for legacy `step(state: str, input: str)` scripts).
 pub struct DesktopCompiledBridge {
     pub simulation: str
-    pub module: world.CompiledProgramModule<pe_script.GameLibrary>
+    pub module: world.CompiledProgramModule<DesktopProgram>
     pub initial_save: str
     pub last_save: str
 }
@@ -1218,7 +1218,7 @@ pub fn DesktopCompiledBridge.open(
 needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsafe } {
     let lib = desktop_library(proj)?
     let methods = world.plugin_script_methods<pe_stock.DesktopPluginSet>(plugins)
-    let module = world.CompiledProgramModule.start<pe_script.GameLibrary>(proj, move lib, move methods, seed)?
+    let module = world.CompiledProgramModule.start<DesktopProgram>(proj, move lib, move methods, seed)?
     let initial_save = module.saved_state()
     .Ok(DesktopCompiledBridge {
         module: move module
@@ -1261,6 +1261,9 @@ priv fn step_desktop_compiled_tick(
 ) -> Result<(), str> {
     if run.state.result is .Some(_) { return .Err("match_finished") }
     if run.simulation != cb.simulation { return .Err("The loaded program does not match the active recording") }
+    if cb.module.recording_only() {
+        return run.step_recorded(mut cb.module)
+    }
     let next = run.state.tick + 1u32
     let commands = run.inputs.at_tick(next)
     let rollback = run.state.play.clone_but_poses()
@@ -1289,7 +1292,7 @@ priv fn step_desktop_compiled_tick(
         .Ok(frame) => {
             let result: Result<(),str> = .Ok(())
             if !run.state.play.runtime.frozen("scripts") {
-                result = cb.module.step_with_plugins<pe_script.GameLibrary,pe_stock.DesktopPluginSet>(
+                result = cb.module.step_with_plugins<DesktopProgram,pe_stock.DesktopPluginSet>(
                     mut run.state.play,mut staged,next,run.state.player,run.state.seed,mut frame.events,mut finish)
                 if result is .Ok(_) {
                     ran = true

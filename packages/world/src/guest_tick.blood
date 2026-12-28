@@ -56,3 +56,90 @@ pub fn Run.publish_guest_tick<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>,
     r.commit_stepped(tick, commands, move step)
     r.cross_program()
 }
+
+/// Keep the previous frame for rollback. Changes to persistent actor slots
+/// already retain their old values for interpolation, so the transaction can
+/// use those same entries as an undo log.
+priv fn Arcade.before_recorded(mut a: Arcade) -> Arcade {
+    a.runtime.new_actor_materials.clear()
+    let slots = std.mem.replace(mut a.runtime.actor_materials, pe_codec.SortedMap.new<ActorMaterialSlots>())
+    let previous = std.mem.replace(mut a.runtime.previous_actor_materials, pe_codec.SortedMap.new<ActorMaterialSlots>())
+    let saved = a.tick_checkpoint(false)
+    a.runtime.actor_materials = move slots
+    saved.runtime.previous_actor_materials = move previous
+    move saved
+}
+
+priv fn Arcade.undo_recorded(mut a: Arcade, mut saved: Arcade) {
+    saved.physics.rebuild_shapes()
+    a.poses.roll_back()
+    std.mem.swap(mut saved.poses, mut a.poses)
+    std.mem.swap(mut saved.sound_sources, mut a.sound_sources)
+    let previous = a.runtime.previous_actor_materials
+    for i in 0u64..previous.len() {
+        let _ = a.runtime.actor_materials.insert(previous.keys_view()[i].clone(), previous.val(i).clone_slots())
+    }
+    for id in a.runtime.new_actor_materials { let _ = a.runtime.actor_materials.remove(id) }
+    std.mem.swap(mut saved.runtime.actor_materials, mut a.runtime.actor_materials)
+}
+
+/// Native and browser players use this same tick for built-in games. The
+/// engine stages plugins and poses while the program owns its typed state.
+/// A report is published only after all game commands have been accepted.
+pub fn Run.step_recorded<M: GameplayModule, P: PluginSet + std.Storable, S: pe.Program + ProgramFork>(
+    mut run: Run<M, P>, mut module: CompiledProgramModule<S>,
+) -> Result<(), str> {
+    if run.state.result is .Some(_) { return .Err("match_finished") }
+    run.hand_progress()
+    let next = run.state.tick + 1u32
+    let commands = run.inputs.at_tick(next)
+    let rollback = run.state.play.before_recorded()
+    run.state.play.metrics = run.profile.begin()
+    let old_state = run.module.snapshot_state_json()
+    let staged = PluginSet.copy_without_tables(run.plugins)
+    PluginSet.move_tables(mut staged, mut run.plugins)
+    PluginSet.swap_walk(mut staged, mut run.walk)
+    let finish: Option<MatchEnd> = .None
+    let ran = false
+    let stepped: Result<SimStep, str> = match run.state.begin_linked_guest_tick(mut staged, commands.view_of()) {
+        .Err(why) => .Err(move why)
+        .Ok(frame) => {
+            let result: Result<(), str> = .Ok(())
+            if !run.state.play.runtime.frozen("scripts") {
+                result = module.step_with_plugins<S, P>(
+                    mut run.state.play, mut staged, next, run.state.player, run.state.seed, mut frame.events, mut finish)
+                if result is .Ok(_) {
+                    ran = true
+                    match module.saved_world_state() {
+                        .Err(why) => result = .Err(move why)
+                        .Ok(state) => {
+                            if run.module.restore_state_json(state) is .Err(err) { result = .Err(err.message()) }
+                        }
+                    }
+                }
+            }
+            match move result {
+                .Err(why) => .Err(move why)
+                .Ok(_) => run.state.finish_guest_tick(mut staged, move frame)
+            }
+        }
+    }
+    PluginSet.swap_walk(mut staged, mut run.walk)
+    match move stepped {
+        .Err(why) => {
+            if ran { module.rollback_compiled_program() }
+            let _ = run.module.restore_state_json(old_state)
+            run.state.play.undo_recorded(mut rollback)
+            run.state.play = move rollback
+            PluginSet.move_tables(mut run.plugins, mut staged)
+            run.paused_error = .Some(why.clone())
+            .Err(move why)
+        }
+        .Ok(step) => {
+            run.plugins = move staged
+            if ran { module.commit_compiled_program() }
+            if finish is .Some(ended) { run.state.result = .Some(move ended) }
+            run.publish_guest_tick(commands.view_of(), move step)
+        }
+    }
+}

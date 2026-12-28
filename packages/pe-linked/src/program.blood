@@ -1,0 +1,101 @@
+/// One implementation for both players. A project can select only code
+/// linked by the person building the player, with the same source digest.
+namespace pe_linked
+
+pub fn requested(source: str) -> bool { source.contains("// @linked ") }
+
+pub fn accepts(project: world.Project, source: str) -> Result<bool, str> {
+    if !requested(source) { return .Ok(false) }
+    if DIRECTIVE.is_empty() || project.game.id != GAME || project.game.rules != RULES {
+        return .Err("this player was not built for the requested linked game")
+    }
+    let binding = project.scripts.get_cloned(project.game.rules) ?? source.clone()
+    if binding.trim() != DIRECTIVE || !source.contains(DIRECTIVE) {
+        return .Err("the linked game has changed, rebuild the player and project together")
+    }
+    .Ok(true)
+}
+
+pub struct Program {
+    priv inner: pe.BuiltIn<Source>
+}
+
+pub fn Program.new() -> Program {
+    Program { inner: pe.BuiltIn.new<Source>(Source.new()) }
+}
+
+impl pe.Program for Program {
+    fn recording_only(_p: Program) -> bool { true }
+    fn enter(mut p: Program, move l: pe.Lent) -> i64 { p.inner.enter(move l) }
+    fn stopped(_p: Program) -> str { "" }
+    fn keep(mut p: Program) -> u64 { p.inner.keep() }
+    fn back(mut p: Program, kept: u64) -> bool { p.inner.back(kept) }
+    fn forget(mut p: Program, kept: u64) { p.inner.forget(kept) }
+    fn close(mut p: Program) { p.inner.close() }
+}
+
+impl world.ProgramFork for Program {
+    fn fork_program(p: Program) -> Program {
+        Program { inner: pe.BuiltIn.new<Source>(p.inner.game.clone()) }
+    }
+    fn drop_fork(mut p: Program) { p.inner.close() }
+}
+
+impl world.ProgramWorker for Program {
+    fn worker_program(_p: Program) -> Result<Program, str> { .Ok(Program.new()) }
+}
+
+/// The native route runner, live player and browser use the same script
+/// methods and simulation identity for a game compiled into the player.
+pub fn for_run<M: world.GameplayModule, P: world.PluginSet>(
+    project: world.Project, run: world.Run<M, P>,
+) -> Result<world.CompiledProgramModule<Program>, str> {
+    let methods = world.plugin_script_methods(run.plugins)
+    world.CompiledProgramModule.start<Program>(project, Program.new(), move methods, run.state.seed)
+}
+
+pub fn for_play<M: world.GameplayModule, P: world.PluginSet>(
+    project: world.Project, source: str, started: bool, mut run: world.Run<M, P>,
+) -> Result<Vec<world.CompiledProgramModule<Program>>, str> {
+    if !accepts(project, source)? { return .Ok([]) }
+    if !started { return .Err("the linked project could not start as a game") }
+    let module = for_run(project, run)?
+    run.simulation = project.program_identity()
+    .Ok([move module])
+}
+
+/// Seek from the opening, preserving queued inputs and the horizon. A failed
+/// replay cannot replace the accepted session or its private game state.
+pub fn seek<M: world.GameplayModule, P: world.PluginSet + std.Storable>(
+    project: world.Project, mut run: world.Run<M, P>,
+    mut linked: Vec<world.CompiledProgramModule<Program>>, target: u32,
+) -> Result<str, str> {
+    if linked.is_empty() { return run.seek(target) }
+    if target > run.horizon { return .Err("seek_past_horizon") }
+    if target == run.state.tick && run.paused_error is .None { return .Ok(run.digest()) }
+    let next = run.fork_empty()?
+    next.inputs = run.inputs.clone_tape()
+    next.horizon = run.horizon
+    let module = for_run(project, next)?
+    while next.state.tick < target && next.state.result is .None {
+        next.step_recorded(mut module)?
+    }
+    next.state.play.poses.jumped()
+    run = move next
+    linked = [move module]
+    .Ok(run.digest())
+}
+
+pub fn restore<M: world.GameplayModule, P: world.PluginSet + std.Storable>(
+    project: world.Project, mut run: world.Run<M, P>,
+    mut linked: Vec<world.CompiledProgramModule<Program>>, recording: world.SavedRecording,
+) -> Result<(), str> {
+    if linked.is_empty() { return run.restore(recording) }
+    let replay = run.replay(recording)?
+    let module = for_run(project, replay.run())?
+    while !replay.advance_recorded(mut module, 256u32)? {}
+    let restored = replay.finish()?
+    run = move restored
+    linked = [move module]
+    .Ok(())
+}

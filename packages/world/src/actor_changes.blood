@@ -198,6 +198,13 @@ fn Arcade.carry_out_camera(mut a: Arcade) {
 /// run does not depend on which script ran first. Propagates parent-child `locals` transforms
 /// immediately afterwards (`origin/main:crates/world/src/arcade.rs::propagate_transforms`).
 fn Arcade.carry_out_actors(mut a: Arcade, tick: u32 = 0u32) -> Result<(), str> {
+    a.physics.begin_actor_motion()
+    let result = a.apply_actor_motion(tick)
+    a.physics.end_actor_motion()
+    move result
+}
+
+priv fn Arcade.apply_actor_motion(mut a: Arcade, tick: u32) -> Result<(), str> {
     let wishes = std.mem.replace(mut a.wishes, TickWishes.new())
     let order = Vec.with_capacity<u64>(wishes.actors.len())
     let names = Vec.with_capacity<str>(wishes.actors.len())
@@ -374,7 +381,7 @@ fn Arcade.change_actor(mut a: Arcade, actor: u64, c: ActorChange) -> Result<(), 
     }
     pose.change(pose_change)?
     if c.materials_json is .Some(mj) {
-        apply_actor_materials_json(mut a.runtime.actor_materials, id, mj)?
+        apply_actor_materials_json(mut a.runtime, id, mj)?
     }
     let at = pose.at
     let visible = pose.visible
@@ -462,9 +469,7 @@ fn ActorPose.change(mut p: ActorPose, c: ActorChange) -> Result<(), str> {
     if c.section_mask is .Some(v) { p.section_mask = v }
     if c.emission is .Some(v) { p.emission = v }
     if c.opacity is .Some(v) { p.opacity = v }
-    if p.billboard is .Some(b) && !b.is_valid() {
-        return .Err("invalid billboard anchor, roll, sortCenter or clearance")
-    }
+    if p.billboard is .Some(b) { b.validate()? }
     if !p.is_valid() { return .Err("invalid dynamic transform, material or animation value") }
     .Ok(())
 }
@@ -528,13 +533,13 @@ priv fn apply_emitter_edit_json(mut p: ActorPose, json_text: str) -> Result<(), 
 }
 
 priv fn apply_actor_materials_json(
-    mut map: pe_codec.SortedMap<ActorMaterialSlots>,
+    mut rt: ArcadeRuntime,
     actor_id: str,
     json_text: str,
 ) -> Result<(), str> {
     let v = std.json.Value.parse(json_text) catch { std.json.Bad { .. } => return .Err("invalid materials edit JSON") }
     let .Object { keys, values } = v else { return .Err("materials must be an object") }
-    let cur = match map.get_view(actor_id) { .Some(s) => s.clone_slots(), .None => ActorMaterialSlots { slots: pe_codec.SortedMap.new<MaterialOverride>() } }
+    let cur = match rt.actor_materials.get_view(actor_id) { .Some(s) => s.clone_slots(), .None => ActorMaterialSlots { slots: pe_codec.SortedMap.new<MaterialOverride>() } }
     for i in 0u64..keys.len() {
         let slot = keys[i]
         if !valid_material_slot(slot) { return .Err("invalid material slot ${slot}") }
@@ -565,7 +570,17 @@ priv fn apply_actor_materials_json(
         }
         let _ = cur.slots.insert(slot.clone(), move ov)
     }
-    let _ = map.insert(actor_id.clone(), move cur)
+    let before = rt.actor_materials.insert(actor_id.clone(), move cur)
+    if !rt.previous_actor_materials.contains(actor_id) {
+        let old = match move before {
+            .Some(prior) => move prior
+            .None => {
+                rt.new_actor_materials.push(actor_id.clone())
+                ActorMaterialSlots { slots: pe_codec.SortedMap.new<MaterialOverride>() }
+            }
+        }
+        let _ = rt.previous_actor_materials.insert(actor_id.clone(), move old)
+    }
     .Ok(())
 }
 

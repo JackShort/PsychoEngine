@@ -10,7 +10,7 @@ import tempfile
 
 
 ROOT = Path(__file__).resolve().parents[1]
-PACKAGES = ("pe-math pe-codec pe-gpu-abi pe-play pe-plugin pe-walk test-plugin unwrap "
+PACKAGES = ("pe-math pe-codec pe-gpu-abi pe-play pe-linked pe-plugin pe-walk test-plugin unwrap "
             "art world sound interface render pe-stage").split()
 PLUGINS = ("ocean atmosphere vfx cloth fluids vegetation audio character-animation "
            "vehicles destruction crowds navigation npc ui network").split()
@@ -84,6 +84,9 @@ def build(root, database, output, threaded, compiler):
         stage = Path(resources.enter_context(tempfile.TemporaryDirectory(prefix="pe-player-web-stage.")))
         pending = Path(resources.enter_context(tempfile.TemporaryDirectory(dir=output.parent, prefix=".player-web.")))
         prepare(root, stage)
+        if os.environ.get("PE_LINK_GAME"):
+            from link_game import configured
+            configured().install(stage)
         wasm = pending / "player_bg.wasm"
         adapter = pending / "player.js"
         shutil.copyfile(root / "web/player.mjs", adapter)

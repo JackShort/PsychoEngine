@@ -27,12 +27,13 @@ priv const HELD_DEPTH: u32 = 64u32
 pub fn BreakableModels.of(project: world.Project) -> BreakableModels {
     let out = BreakableModels { models: WreckModels.new(), faults: Vec.new<ModelFault>() }
     let known = Vec.new<KnownTable>()
-    let rows = pe_codec.SortedMap.new<u64>()
+    let rows = std.Map.new<str, u64>()
     for i in 0u64..project.scene.entities.len() {
         let e = project.scene.entities[i]
         let .Some(text) = e.plugin_data.get_cloned(COMP_BREAKABLE) else { continue }
-        // Only a scene in which something breaks needs them.
-        if rows.is_empty() { rows = rows_of_entities(project) }
+        // Top-level breakables already have their transform here. Only a
+        // parent chain needs a scene index, and we never iterate its keys.
+        if e.parent is .Some(_) && rows.is_empty() { rows = rows_of_entities(project) }
         match try read_breakable(project, e, text, rows, mut known, out.models) {
             .Ok(def) => {
                 if def.traits.remove_after_ticks > 0u32 { out.models.removes_sleepers = true }
@@ -44,14 +45,14 @@ pub fn BreakableModels.of(project: world.Project) -> BreakableModels {
     out
 }
 
-priv fn rows_of_entities(project: world.Project) -> pe_codec.SortedMap<u64> {
-    let out = pe_codec.SortedMap.with_capacity<u64>(project.scene.entities.len())
+priv fn rows_of_entities(project: world.Project) -> std.Map<str, u64> {
+    let out = std.Map.new<str, u64>()
     for i in 0u64..project.scene.entities.len() { let _ = out.insert(project.scene.entities[i].id.clone(), i) }
     out
 }
 
 priv fn read_breakable(
-    project: world.Project, e: world.Entity, text: str, rows: pe_codec.SortedMap<u64>, mut known: Vec<KnownTable>, models: WreckModels,
+    project: world.Project, e: world.Entity, text: str, rows: std.Map<str, u64>, mut known: Vec<KnownTable>, models: WreckModels,
 ) -> WreckDef fails { DestructionError } {
     let traits = BreakableComponent.from_json(parse_json_str(text)?)?
     let place = place_of_pieces(project, e, traits.model, rows)?
@@ -74,20 +75,20 @@ priv fn read_breakable(
 /// From the model of the pieces to the entity, with the scale of the entity and of what holds it. Its
 /// place and turn come from the game.
 priv fn place_of_pieces(
-    project: world.Project, e: world.Entity, model: str, rows: pe_codec.SortedMap<u64>,
+    project: world.Project, e: world.Entity, model: str, rows: std.Map<str, u64>,
 ) -> pe_math.Mat4 fails { DestructionError } {
     let shown: Option<pe_math.Mat4> = match e.visual {
         .Some(v) => part_with_pieces(v, pe_math.Mat4.identity(), model)
         .None => .None
     }
     let .Some(local) = shown else { fail destr_err("its Visual needs a part of form broken that shows ${model}") }
-    let place = local
-    let next = rows.get_cloned(e.id)
-    for _ in 0u32..HELD_DEPTH {
+    let place = pe_math.Mat4.from_scale(pe_math.Vec3.from_array(e.transform.scale)).mul_mat4(local)
+    let next: Option<u64> = match e.parent { .Some(id) => rows.lookup(id), .None => .None }
+    for _ in 1u32..HELD_DEPTH {
         let .Some(row) = next else { break }
         let holder = project.scene.entities[row]
         place = pe_math.Mat4.from_scale(pe_math.Vec3.from_array(holder.transform.scale)).mul_mat4(place)
-        next = match holder.parent { .Some(id) => rows.get_cloned(id), .None => .None }
+        next = match holder.parent { .Some(id) => rows.lookup(id), .None => .None }
     }
     place
 }

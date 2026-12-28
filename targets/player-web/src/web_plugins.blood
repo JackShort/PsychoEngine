@@ -632,10 +632,20 @@ impl pe_plugin.WaterField for WebPluginSet {
 
 impl world.PluginSet for WebPluginSet {
     fn start(
+        like: WebPluginSet,
+        project: world.Project,
+        seed: u32,
+        terrain: world.Terrain,
+    ) -> Result<WebPluginSet, Vec<world.Issue>> {
+        world.PluginSet.start_with_bodies(like, project, seed, terrain, world.Physics.default())
+    }
+
+    fn start_with_bodies(
         _like: WebPluginSet,
         project: world.Project,
         seed: u32,
         terrain: world.Terrain,
+        physics: world.Physics,
     ) -> Result<WebPluginSet, Vec<world.Issue>> {
         let issues = Vec.new<world.Issue>()
         let roll = world.PluginRoll.new()
@@ -668,7 +678,7 @@ impl world.PluginSet for WebPluginSet {
                     5u64  => { s.slots[0u64].vfx = start_plugin_box<pe_vfx.SimState, WebPluginSet, pe_vfx.Sim<WebPluginSet>>(pe_vfx.Sim {}, project, seed, terrain, mut issues) }
                     6u64  => { s.slots[0u64].vehicles = start_plugin_box<pe_vehicles.SimState, WebPluginSet, pe_vehicles.Sim<WebPluginSet>>(pe_vehicles.Sim {}, project, seed, terrain, mut issues) }
                     7u64  => { s.slots[0u64].cloth = start_plugin_box<pe_cloth.SimState, WebPluginSet, pe_cloth.Sim<WebPluginSet>>(pe_cloth.Sim {}, project, seed, terrain, mut issues) }
-                    8u64  => { s.slots[0u64].navigation = start_plugin_box<pe_navigation.SimState, WebPluginSet, pe_navigation.Sim<WebPluginSet>>(pe_navigation.Sim {}, project, seed, terrain, mut issues) }
+                    8u64  => { s.slots[0u64].navigation = match pe_navigation.start_on<WebPluginSet>(project, seed, terrain, physics, mut issues) { .Some(n) => .Some(std.Box.new(move n)), .None => .None } }
                     9u64  => { s.slots[0u64].npc = start_plugin_box<pe_npc.SimState, WebPluginSet, pe_npc.Sim<WebPluginSet>>(pe_npc.Sim {}, project, seed, terrain, mut issues) }
                     10u64 => { s.slots[0u64].crowds = start_plugin_box<pe_crowds.SimState, WebPluginSet, pe_crowds.Sim<WebPluginSet>>(pe_crowds.Sim {}, project, seed, terrain, mut issues) }
                     11u64 => { s.slots[0u64].animation = start_plugin_box<pe_animation.SimState, WebPluginSet, pe_animation.Sim<WebPluginSet>>(pe_animation.Sim {}, project, seed, terrain, mut issues) }
@@ -698,6 +708,8 @@ impl world.PluginSet for WebPluginSet {
         if !s.slots.is_empty() { kept.slots[0u64].navigation = clone_box_state(s.slots[0u64].navigation) }
         move kept
     }
+
+    fn placeholder(_s: WebPluginSet) -> WebPluginSet { WebPluginSet.new() }
 
     fn copy_without_tables(s: WebPluginSet) -> WebPluginSet {
         let out_slots = Vec.new<WebPluginSlots>()
@@ -759,6 +771,13 @@ impl world.PluginSet for WebPluginSet {
         let .Some(ctx) = std.hot.try_box_take<WebTypedCall>(slot) else { return }
         std.mem.swap(mut s, mut ctx.plugins)
         let _ = std.hot.try_box_put<WebTypedCall>(slot, move ctx)
+    }
+
+    fn opening_walk(s: WebPluginSet, project: world.Project, terrain: world.Terrain, water_y: f32, physics: world.Physics) -> Result<world.WalkGround, str> {
+        if !s.slots.is_empty() && s.slots[0u64].navigation is .Some(n) {
+            if n.view_of()[0u64].opening_mesh(project, terrain, water_y, physics) is .Some(walk) { return .Ok(move walk) }
+        }
+        world.WalkGround.of_level(project, terrain, water_y, physics, s)
     }
 
     fn walk_level(s: WebPluginSet, project: world.Project, terrain: world.Terrain, water_y: f32, physics: world.Physics) -> Result<world.WalkGround, str> {
