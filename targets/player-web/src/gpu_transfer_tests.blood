@@ -1,0 +1,42 @@
+namespace pe_player_web
+
+test "GPU transfer windows follow packet cursor and preserve the header only once" {
+    let out = [0u32; 2]
+    let full = art.BACKDROP_DECODED.to_u32()
+    let strip = pe_render.SKY_ROWS * art.BACKDROP_ROW.to_u32()
+    let magic = art.BACKDROP_HEADER.to_u32()
+    assert pe_gpu_upload_window(true, full, 0u32, mut out)
+    assert out == [0u32, magic + strip]
+    assert pe_gpu_upload_window(true, full, pe_render.SKY_ROWS, mut out)
+    assert out == [magic + strip, magic + strip * 2u32]
+    assert pe_gpu_upload_window(true, full, art.BACKDROP_HEIGHT.to_u32() - 1u32, mut out)
+    assert out == [full - art.BACKDROP_ROW.to_u32(), full]
+    assert pe_gpu_upload_window(true, full, art.BACKDROP_HEIGHT.to_u32(), mut out)
+    assert out == [0u32, 0u32]
+    assert pe_gpu_upload_window(true, full + 1u32, 0u32, mut out)
+    assert out == [0u32, 0u32]
+    let part = pe_render.TEXTURE_SLICE.to_u32()
+    let first = part + art.PREPARED_HEADER_BYTES.to_u32()
+    assert pe_gpu_upload_window(false, first + 80u32, 0u32, mut out)
+    assert out == [0u32, first]
+    assert pe_gpu_upload_window(false, first + 80u32, first, mut out)
+    assert out == [first, first + 80u32]
+    assert pe_gpu_upload_window(false, std.u32.MAX, std.u32.MAX - 2u32, mut out)
+    assert out == [std.u32.MAX - 2u32, std.u32.MAX]
+    assert pe_gpu_upload_window(false, 4u32, 5u32, mut out)
+    assert out == [0u32, 0u32]
+}
+
+test "GPU transfer routes only current staging, keeping outstanding captures and painter ring slots separate" {
+    let ids = [0u32; 6]
+    assert pe_gpu_readback_ids(mut ids)
+    for id in ids { assert pe_gpu_readback_route(id, false, true) == 1u32 }
+    assert pe_gpu_readback_route(ids[0], true, true) == 1u32
+    assert pe_gpu_readback_route(ids[1], true, false) == 2u32
+    assert pe_gpu_readback_route(ids[2], true, true) == 1u32
+    assert pe_gpu_readback_route(pe_render.DIAG_READBACK_BASE, false, true) == 1u32
+    assert pe_gpu_readback_route(pe_render.DIAG_READBACK_BASE, true, false) == 1u32
+    assert pe_gpu_readback_route(pe_render.DIAG_READBACK_BASE, true, true) == 2u32
+    assert pe_gpu_readback_route(pe_render.DIAG_GEO_READBACK_BASE, true, true) == 1u32
+    assert pe_gpu_readback_route(1u32, true, true) == 0u32
+}
