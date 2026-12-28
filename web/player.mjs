@@ -6151,9 +6151,14 @@ export function radial(x, y, deadzone = 0.17) {
 }
 
 export function rumbleEffect(strong = 0, weak = 0, ticks = 1) {
-  const motor = x => Number.isFinite(x) ? Math.max(0, Math.min(1, x)) : 0
-  const duration = Number.isNaN(+ticks) ? 1 : Math.max(1, Math.min(300, +ticks))
-  return Float64Array.of(motor(+strong), motor(+weak), Math.round(duration * 1000 / 60))
+  const e = requireWasm().exports
+  const slot = allocBytes(e, 24, 16)
+  try {
+    guardWasmCall(() => e.pe_rumble_effect(Number(strong), Number(weak), Number(ticks), slot.ptr, 3))
+    return new Float64Array(e.memory.buffer, slot.ptr, 3).slice()
+  } finally {
+    freeBytes(e, slot.ptr, slot.cap)
+  }
 }
 
 // The browser batches a poll of Gamepad objects and marshals device events.
