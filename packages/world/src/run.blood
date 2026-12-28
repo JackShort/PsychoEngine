@@ -193,7 +193,7 @@ pub struct RunSnapshot<P> {
     pub digest: str
 }
 
-pub fn RunSnapshot.clone_snap<P: PluginSet>(sn: RunSnapshot<P>) -> RunSnapshot<P> {
+pub fn RunSnapshot.clone_snap<P: PluginSet + std.Storable>(sn: RunSnapshot<P>) -> RunSnapshot<P> {
     RunSnapshot {
         state: sn.state.clone_state()
         plugins: PluginSet.duplicate(sn.plugins)
@@ -312,7 +312,7 @@ pub struct Run<M, P> {
 }
 
 /// A run without plugins
-pub fn Run.new<M: GameplayModule>(move initial_state: SimState, move module: M, simulation_id: str) -> Result<Run<M, NoPlugins>, str> {
+pub fn Run.new<M: GameplayModule + std.Storable>(move initial_state: SimState, move module: M, simulation_id: str) -> Result<Run<M, NoPlugins>, str> {
     Run.with_plugins(move initial_state, move module, NoPlugins {}, simulation_id)
 }
 
@@ -329,10 +329,10 @@ pub fn gameplay_identity<M: GameplayModule>(simulation_id: str, module: M) -> st
     pe_codec.digest(sim_b)
 }
 
-/// A run with plugins that have started already
-pub fn Run.with_plugins<M: GameplayModule, P: PluginSet>(
+priv fn Run.assemble<M: GameplayModule, P: PluginSet + std.Storable>(
     move initial_state: SimState,
     move module: M,
+    move initial_module: M,
     move plugins: P,
     simulation_id: str,
 ) -> Result<Run<M, P>, str> {
@@ -341,7 +341,6 @@ pub fn Run.with_plugins<M: GameplayModule, P: PluginSet>(
         initial_state.play.water_records = PluginSet.surface_records(plugins)
     }
     let init_copy = initial_state.clone_state()
-    let mod_copy = module.clone_module()
     // Rewinding to zero must restore mutable tables such as the navigation
     // mesh's repair queue. Only a transient tick can borrow the live tables.
     let set_copy = PluginSet.copy_for_checkpoint(plugins)
@@ -357,7 +356,7 @@ pub fn Run.with_plugins<M: GameplayModule, P: PluginSet>(
         receipts: Vec.new<Receipt>()
         cache: Vec.new<SeekPoint<P>>()
         module: move module
-        initial_module: move mod_copy
+        initial_module: move initial_module
         plugins: move plugins
         initial_plugins: move set_copy
         walk: WalkGround.none()
@@ -372,11 +371,22 @@ pub fn Run.with_plugins<M: GameplayModule, P: PluginSet>(
     })
 }
 
+/// A run with plugins that have started already
+pub fn Run.with_plugins<M: GameplayModule + std.Storable, P: PluginSet + std.Storable>(
+    move initial_state: SimState,
+    move module: M,
+    move plugins: P,
+    simulation_id: str,
+) -> Result<Run<M, P>, str> {
+    let mod_copy = module.clone_module()
+    Run.assemble(move initial_state, move module, move mod_copy, move plugins, simulation_id)
+}
+
 /// Builds a `Run` directly from an authored `Project` and its compiled script/source bytes,
 /// storing the authored `template` for live hand-editing `swap_scene` / `BakeSettled` (`8aa169cd5`)
 /// and script bytes for `mentions` (`342480d83`). It asks for nothing that a game needs and starts no
 /// plugin, so a game starts with `Run.start`.
-pub fn Run.from_project<M: GameplayModule>(
+pub fn Run.from_project<M: GameplayModule + std.Storable>(
     project: Project,
     script_source: str,
     move module: M,
@@ -387,7 +397,7 @@ pub fn Run.from_project<M: GameplayModule>(
 /// Starts the game of a project in a build without plugins. It needs what a scene to look at can do
 /// without: `game.play` with the state that the script starts with, and a camera. A project that names
 /// a plugin does not start.
-pub fn Run.start<M: GameplayModule>(
+pub fn Run.start<M: GameplayModule + std.Storable>(
     project: Project,
     script_source: str,
     move module: M,
@@ -402,7 +412,7 @@ pub fn Run.start<M: GameplayModule>(
 
 /// Build the opening window once. Plugins must bake their tables against
 /// the same scoped ground that physics and presentation use on tick zero.
-fn opening_runtime<P: PluginSet>(project: Project, like: P, seed: u32) -> Result<(Arcade, P), Vec<Issue>> {
+fn opening_runtime<P: PluginSet + std.Storable>(project: Project, like: P, seed: u32) -> Result<(Arcade, P), Vec<Issue>> {
     let arc = match Arcade.from_project(project) {
         .Ok(play) => move play
         .Err(why) => return .Err([Issue { path: "game", message: why }])
@@ -413,7 +423,7 @@ fn opening_runtime<P: PluginSet>(project: Project, like: P, seed: u32) -> Result
 
 /// Start the plugins on the opening ground. The first refresh supplies the
 /// bodies, poses and validated level placements.
-pub fn Run.start_with<M: GameplayModule, P: PluginSet>(
+pub fn Run.start_with<M: GameplayModule + std.Storable, P: PluginSet + std.Storable>(
     project: Project,
     script_source: str,
     move module: M,
@@ -432,7 +442,7 @@ pub fn Run.start_with<M: GameplayModule, P: PluginSet>(
 /// A static editor scene can be viewed before a game is authored. Keep
 /// plugin validation and startup identical in both paths. A playable project
 /// must use its actual script and simulation, including failures.
-pub fn Run.preview_with<M: GameplayModule, P: PluginSet>(
+pub fn Run.preview_with<M: GameplayModule + std.Storable, P: PluginSet + std.Storable>(
     project: Project,
     script_source: str,
     move module: M,
@@ -464,9 +474,42 @@ pub fn Run.start_compiled<S: pe.Program + ProgramFork>(
     }
 }
 
+/// Starts a compiled typed `pe.Frame` game from a pre-forked `(program, initial_program)` pair.
+pub fn Run.start_compiled_with_initial<S: pe.Program + ProgramFork, P: PluginSet + std.Storable>(
+    project: Project,
+    script_source: str,
+    move program: S,
+    move initial_program: S,
+    like: P,
+    seed: u32,
+) -> Result<Run<CompiledProgramModule<S>, P>, Vec<Issue>> {
+    let .Some(_) = project.game.play else { return .Err([Issue { path: "game", message: "project requires game.play" }]) }
+    let .Some(lens) = project.opening_lens() else { return .Err([Issue { path: "game", message: "a scripted world needs an opening Camera" }]) }
+    if !lens.is_valid() { return .Err([Issue { path: "game", message: "camera requires distinct eye and target and FOV 5–155 degrees" }]) }
+    let (arc, plugins) = opening_runtime(project, like, seed)?
+    let methods = plugin_script_methods(plugins)
+    let methods_init = plugin_script_methods(plugins)
+    let module = match CompiledProgramModule.start<S>(project, move program, move methods, seed) {
+        .Ok(m) => move m
+        .Err(why) => { initial_program.drop_fork(); return .Err([Issue { path: "scripts", message: why }]) }
+    }
+    let init_module = match CompiledProgramModule.start<S>(project, move initial_program, move methods_init, seed) {
+        .Ok(m) => move m
+        .Err(why) => { module.close(); return .Err([Issue { path: "scripts", message: why }]) }
+    }
+    match run_of_pair<CompiledProgramModule<S>, P>(project, script_source, move module, move init_module, move plugins, move arc, seed) {
+        .Ok(run) => {
+            run.is_game = true
+            run.simulation = project.program_identity()
+            .Ok(move run)
+        }
+        .Err(why) => .Err([Issue { path: "game", message: why }])
+    }
+}
+
 /// Starts a compiled typed `pe.Frame` game in a build with plugins (`CompiledProgramModule<S>` + `P`).
 /// Wires `ScriptPlan`, `ScriptRun<S>`, plugin methods, `Arcade`, and `WalkGround` into a full `world.Run`.
-pub fn Run.start_compiled_with<S: pe.Program + ProgramFork, P: PluginSet>(
+pub fn Run.start_compiled_with<S: pe.Program + ProgramFork, P: PluginSet + std.Storable>(
     project: Project,
     script_source: str,
     move program: S,
@@ -482,7 +525,8 @@ pub fn Run.start_compiled_with<S: pe.Program + ProgramFork, P: PluginSet>(
         .Ok(m) => move m
         .Err(why) => return .Err([Issue { path: "scripts", message: why }])
     }
-    match run_of<CompiledProgramModule<S>, P>(project, script_source, move module, move plugins, move arc, seed) {
+    let init_module = module.clone_module()
+    match run_of_pair<CompiledProgramModule<S>, P>(project, script_source, move module, move init_module, move plugins, move arc, seed) {
         .Ok(run) => {
             run.is_game = true
             run.simulation = project.program_identity()
@@ -536,7 +580,7 @@ pub struct GuestLevel<P> {
     prior: Option<(SimState, WalkGround, P)>
 }
 
-pub fn Run.begin_guest_level<M: GameplayModule, P: PluginSet>(
+pub fn Run.begin_guest_level<M: GameplayModule, P: PluginSet + std.Storable>(
     mut r: Run<M, P>,
 ) -> Result<GuestLevel<P>, str> {
     if r.state.result is .Some(_) { return .Err("match_finished") }
@@ -550,7 +594,7 @@ pub fn Run.begin_guest_level<M: GameplayModule, P: PluginSet>(
     }
 }
 
-pub fn Run.finish_guest_level<M: GameplayModule, P: PluginSet>(
+pub fn Run.finish_guest_level<M: GameplayModule, P: PluginSet + std.Storable>(
     mut r: Run<M, P>, move level: GuestLevel<P>, move result: Result<(), str>,
 ) -> Result<(), str> {
     if move level.prior is .Some((previous, walk, plugins)) {
@@ -570,7 +614,7 @@ pub fn Run.finish_guest_level<M: GameplayModule, P: PluginSet>(
 /// Polls pending level transitions before `next_tick` (`origin/main:crates/world/src/run/levels.rs::step_level`).
 /// When a transition activates on `next_tick`, returns a rollback checkpoint `(SimState, WalkGround, P)`
 /// so a failing tick leaves the prior level completely intact.
-priv fn Run.prepare_due_level_transition<M: GameplayModule, P: PluginSet>(
+priv fn Run.prepare_due_level_transition<M: GameplayModule, P: PluginSet + std.Storable>(
     mut r: Run<M, P>,
     next_tick: u32,
 ) -> Result<Option<(SimState, WalkGround, P)>, str> {
@@ -633,7 +677,6 @@ pub fn Run.step_compiled<S: pe.Program + ProgramFork, P: PluginSet + std.Storabl
 
     let staged_play = r.state.play.stage_tick(PluginSet.tracks_actor_writes(r.plugins), PluginSet.tracks_body_writes(r.plugins))
     staged_play.metrics = move observation
-    let staged_mod = r.module.clone_module()
     let staged_set = PluginSet.copy_without_tables(r.plugins)
     PluginSet.move_tables(mut staged_set, mut r.plugins)
     PluginSet.swap_walk(mut staged_set, mut r.walk)
@@ -653,7 +696,7 @@ pub fn Run.step_compiled<S: pe.Program + ProgramFork, P: PluginSet + std.Storabl
             } else if staged_play.runtime.frozen("scripts") {
                 .Ok(())
             } else {
-                staged_mod.step_with_plugins<S, P>(
+                r.module.step_with_plugins<S, P>(
                     mut staged_play, mut staged_set, next_tick, r.state.player, r.state.seed, mut events, mut finish_out,
                 )
             }
@@ -667,16 +710,16 @@ pub fn Run.step_compiled<S: pe.Program + ProgramFork, P: PluginSet + std.Storabl
                     .Ok(_) => match staged_play.stream_project(r.template, mut staged_set, next_tick, mut events) {
                         .Ok(change) => {
                             delta = move change
-                            staged_mod.commit_compiled_program()
+                            r.module.commit_compiled_program()
                             .Ok(move finish_out)
                         }
                         .Err(why) => {
-                            staged_mod.rollback_compiled_program()
+                            r.module.rollback_compiled_program()
                             .Err(move why)
                         }
                     }
                     .Err(why) => {
-                        staged_mod.rollback_compiled_program()
+                        r.module.rollback_compiled_program()
                         .Err(move why)
                     }
                     }
@@ -686,7 +729,6 @@ pub fn Run.step_compiled<S: pe.Program + ProgramFork, P: PluginSet + std.Storabl
     }
     PluginSet.swap_walk(mut staged_set, mut r.walk)
     if ended is .Err(why) {
-        staged_mod.drop_fork()
         r.state.play.reject_tick(mut staged_play)
         PluginSet.move_tables(mut r.plugins, mut staged_set)
         if level_rollback is .Some((saved_state, saved_walk, saved_plugins)) {
@@ -709,8 +751,6 @@ pub fn Run.step_compiled<S: pe.Program + ProgramFork, P: PluginSet + std.Storabl
     staged_play.record_emitters(next_tick)
     let progress = staged_play.progress.take_returned()
     r.state.play = move staged_play
-    r.module.drop_fork()
-    r.module = move staged_mod
     let old_set = std.mem.replace(mut r.plugins, move staged_set)
     r.retire_plugins(move old_set)
     r.state.tick = next_tick
@@ -757,8 +797,7 @@ pub fn Run.seek_compiled<S: pe.Program + ProgramFork, P: PluginSet + std.Storabl
             r.restore_cached(r.cache.len() - 1u64)?
         } else {
             r.state = r.initial.clone_state()
-            r.module.drop_fork()
-            r.module = r.initial_module.clone_module()
+            r.module.reset_from(r.initial_module)
             let start = PluginSet.duplicate(r.initial_plugins)
             r.go_back_to(start)
             r.events.clear()
@@ -788,19 +827,18 @@ pub fn Run.fork_compiled<S: pe.Program + ProgramFork, P: PluginSet + std.Storabl
     let forked_mod = r.module.clone_module()
     let forked_tape = r.inputs.clone_tape()
     forked_tape.cut(tick)
-    let child = Run.with_plugins(
-        r.initial.clone_state(), r.initial_module.clone_module(), PluginSet.duplicate(r.initial_plugins), r.simulation,
+    let child = Run.assemble(
+        r.initial.clone_state(), move forked_mod, r.initial_module.clone_module(), PluginSet.duplicate(r.initial_plugins), r.simulation,
     )?
     child.simulation = r.simulation.clone()
-    child.copy_programs_from(r)
+    child.interventions = [e.clone_edit() for e in r.interventions]
+    child.applied_interventions = r.applied_interventions
     child.truncate_interventions()
     child.state = move forked_state
     child.state.play.poses.jumped()
     child.plugins = PluginSet.duplicate(r.plugins)
     child.is_game = r.is_game
     child.walk = r.walk.duplicate()
-    child.module.drop_fork()
-    child.module = move forked_mod
     child.inputs = move forked_tape
     child.template = r.template()
     let ccode = Vec.with_capacity<u8>(r.script_code.len())
@@ -853,7 +891,7 @@ pub fn Run.close_fork<S: pe.Program + ProgramFork, P: PluginSet>(
     r.initial_module.drop_fork()
 }
 
-priv fn start_of<M: GameplayModule, P: PluginSet>(
+priv fn start_of<M: GameplayModule + std.Storable, P: PluginSet + std.Storable>(
     project: Project,
     script_source: str,
     move module: M,
@@ -870,7 +908,34 @@ priv fn start_of<M: GameplayModule, P: PluginSet>(
     .Ok(move run)
 }
 
-priv fn run_of<M: GameplayModule, P: PluginSet>(
+priv fn run_of_pair<M: GameplayModule, P: PluginSet + std.Storable>(
+    project: Project,
+    script_source: str,
+    move module: M,
+    move initial_module: M,
+    move plugins: P,
+    move arc: Arcade,
+    seed: u32,
+) -> Result<Run<M, P>, str> {
+    module.bind_project(project, script_source)
+    PluginSet.refresh(mut plugins, arc.terrain, arc.physics, arc.poses)?
+    let walk = PluginSet.opening_walk(plugins, project, arc.terrain, arc.water_y, arc.physics)?
+    if walk.is_there() {
+        arc.navigation = .Some(pe_walk.NavAgents.new())
+        if project.game.play is .Some(p) { arc.walk_settings = p.navigation_json.clone() }
+    }
+    let sim = SimState.new(move arc, seed, project.game.tick_limit, 0u8)
+    let r = Run.assemble(move sim, move module, move initial_module, move plugins, project.simulation_identity())?
+    r.walk = move walk
+    r.template = .Some(project.clone_project())
+    let sb: [u8] = script_source
+    let code = Vec.with_capacity<u8>(sb.len())
+    for i in 0u64..sb.len() { code.push(sb[i]) }
+    r.script_code = move code
+    .Ok(move r)
+}
+
+priv fn run_of<M: GameplayModule + std.Storable, P: PluginSet + std.Storable>(
     project: Project,
     script_source: str,
     move module: M,
@@ -1034,7 +1099,7 @@ pub fn Run.input<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>, move cmd: Co
     r.enqueue(move cmd)
 }
 
-pub fn Run.step<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>) -> Result<(), str> {
+pub fn Run.step<M: GameplayModule, P: PluginSet + std.Storable>(mut r: Run<M, P>) -> Result<(), str> {
     if r.paused_error is .Some(why) { return .Err(why.clone()) }
     r.hand_progress()
     if !(r.state.result is .None) { return .Err("match_finished") }
@@ -1077,7 +1142,7 @@ pub fn Run.step<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>) -> Result<(),
 
 /// Publishes one completed step's events, receipts, progress, horizon, and periodic checkpoint
 /// snapshot (`Run.step` and `Run.take_ahead` share this path verbatim).
-fn Run.commit_stepped<M: GameplayModule, P: PluginSet>(
+fn Run.commit_stepped<M: GameplayModule, P: PluginSet + std.Storable>(
     mut r: Run<M, P>,
     next_tick: u32,
     cmds: [Command],
@@ -1219,7 +1284,7 @@ pub fn Run.release_all_evictions<M: GameplayModule, P: PluginSet>(mut r: Run<M, 
     states
 }
 
-pub fn Run.step_n<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>, ticks: u32) -> Result<u32, str> {
+pub fn Run.step_n<M: GameplayModule, P: PluginSet + std.Storable>(mut r: Run<M, P>, ticks: u32) -> Result<u32, str> {
     for _ in 0u32..ticks {
         if !(r.state.result is .None) { break }
         r.step()?
@@ -1241,7 +1306,7 @@ pub fn Run.digest_u64<M: GameplayModule, P: PluginSet>(r: Run<M, P>) -> u64 {
     digest_prefix_u64(r.digest())
 }
 
-pub fn Run.save_snapshot<M: GameplayModule, P: PluginSet>(r: Run<M, P>) -> RunSnapshot<P> {
+pub fn Run.save_snapshot<M: GameplayModule, P: PluginSet + std.Storable>(r: Run<M, P>) -> RunSnapshot<P> {
     let rules = r.module.snapshot_state_json()
     let digest = r.state.digest(rules, PluginSet.states(r.plugins), r.module.snapshot_is_compiled())
     let state = r.state.clone_state()
@@ -1257,7 +1322,7 @@ pub fn Run.save_snapshot<M: GameplayModule, P: PluginSet>(r: Run<M, P>) -> RunSn
     }
 }
 
-pub fn Run.restore_snapshot<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>, snap: RunSnapshot<P>) -> Result<str, str> {
+pub fn Run.restore_snapshot<M: GameplayModule, P: PluginSet + std.Storable>(mut r: Run<M, P>, snap: RunSnapshot<P>) -> Result<str, str> {
     let point = SeekPoint {
         state: snap.state.clone_state(), actors: .None, opening_layout: false
         plugins: PluginSet.duplicate(snap.plugins), rules: snap.rules.clone()
@@ -1268,15 +1333,15 @@ pub fn Run.restore_snapshot<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>, s
     .Ok(r.digest())
 }
 
-fn Run.install_point<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>, move snap: SeekPoint<P>) -> Result<(), str> {
+fn Run.install_point<M: GameplayModule, P: PluginSet + std.Storable>(mut r: Run<M, P>, move snap: SeekPoint<P>) -> Result<(), str> {
     if snap.state.play.history is .Some(history) && !history.fits(snap.state.tick) {
         return .Err("the births of particles do not fit the state")
     }
-    let restored_mod = r.module.clone_module()
-    if restored_mod.restore_state_json(snap.rules) is .Err(e) {
+    let saved_rules = r.module.snapshot_state_json()
+    if r.module.restore_state_json(snap.rules) is .Err(e) {
+        let _ = r.module.restore_state_json(saved_rules)
         return .Err(e.message())
     }
-    r.module = move restored_mod
     let old_state = std.mem.replace(mut r.state, move snap.state)
     r.retire_state(move old_state)
     r.applied_interventions = snap.applied_interventions
@@ -1290,7 +1355,7 @@ fn Run.install_point<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>, move sna
 }
 
 /// The plugins as they were at another tick of this run. Their tables stay.
-priv fn Run.go_back_to<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>, then: P) {
+priv fn Run.go_back_to<M: GameplayModule, P: PluginSet + std.Storable>(mut r: Run<M, P>, then: P) {
     let next = PluginSet.duplicate(then)
     PluginSet.move_tables(mut next, mut r.plugins)
     r.plugins = move next
@@ -1397,7 +1462,7 @@ pub fn Run.nearest<M: GameplayModule, P: PluginSet>(r: Run<M, P>, tick: u32) -> 
 
 /// Resets a run back to tick 0 with a new `seed` and `seat`, dropping all recorded inputs,
 /// snapshots, events, receipts, and pending progress (`origin/main:crates/world/src/run.rs::reset`).
-pub fn Run.reset<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>, seed: u32, seat: u8) -> Result<(), str> {
+pub fn Run.reset<M: GameplayModule, P: PluginSet + std.Storable>(mut r: Run<M, P>, seed: u32, seat: u8) -> Result<(), str> {
     let st = r.initial.clone_state()
     st.seed = seed
     st.player = seat
@@ -1405,8 +1470,7 @@ pub fn Run.reset<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>, seed: u32, s
     r.initial.player = seat
     r.state = move st
     r.state.play.poses.jumped()
-    r.module.drop_compiled_fork()
-    r.module = r.initial_module.clone_module()
+    r.module.reset_from(r.initial_module)
     r.module.on_reset_seed(seed)
     let start = PluginSet.duplicate(r.initial_plugins)
     r.go_back_to(start)
@@ -1425,7 +1489,7 @@ pub fn Run.reset<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>, seed: u32, s
 
 /// Creates a fresh run of the same game at tick 0 with an empty input tape
 /// (`origin/main:crates/world/src/run.rs::fork_empty`).
-pub fn Run.fork_empty<M: GameplayModule, P: PluginSet>(r: Run<M, P>) -> Result<Run<M, P>, str> {
+pub fn Run.fork_empty<M: GameplayModule + std.Storable, P: PluginSet + std.Storable>(r: Run<M, P>) -> Result<Run<M, P>, str> {
     let plugins = PluginSet.duplicate(r.initial_plugins)
     let tables = PluginSet.duplicate(r.plugins)
     PluginSet.move_tables(mut plugins, mut tables)
@@ -1439,13 +1503,20 @@ pub fn Run.fork_empty<M: GameplayModule, P: PluginSet>(r: Run<M, P>) -> Result<R
     for i in 0u64..r.script_code.len() { ccode.push(r.script_code[i]) }
     child.script_code = move ccode
     child.step_budget = r.step_budget
-    child.rewind_program(.None)
+    child.seek_interventions(.None)
+    child.rewind_parameters(.None)
+    if !child.program_epochs.is_empty() {
+        child.applied_programs = 0u64
+        child.template = .Some(child.program_epochs[0u64].previous.clone_project())
+        child.script_code = child.program_epochs[0u64].previous_code.clone()
+        child.simulation = child.program_epochs[0u64].stamp.source.clone()
+    }
     .Ok(move child)
 }
 
 /// Fast deterministic replay of a single already-committed tick (`<= r.horizon`) during `seek`.
 /// Matches `Ahead.prepare_one` + `commit_stepped` without rollback staging copies or pose undo logs.
-priv fn Run.step_replay_fast<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>) -> Result<(), str> {
+priv fn Run.step_replay_fast<M: GameplayModule, P: PluginSet + std.Storable>(mut r: Run<M, P>) -> Result<(), str> {
     if r.paused_error is .Some(why) { return .Err(why.clone()) }
     r.hand_progress()
     if !(r.state.result is .None) { return .Err("match_finished") }
@@ -1489,7 +1560,7 @@ priv fn Run.step_replay_fast<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>) 
 
 /// Seeks deterministically to any tick `<= horizon` using the nearest checkpoint + exact replay,
 /// returning the reached tick without computing an unneeded full-world digest (`origin/main:crates/world/src/run.rs::seek`).
-pub fn Run.seek_tick<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>, target_tick: u32) -> Result<u32, str> {
+pub fn Run.seek_tick<M: GameplayModule, P: PluginSet + std.Storable>(mut r: Run<M, P>, target_tick: u32) -> Result<u32, str> {
     if target_tick > r.horizon { return .Err("seek_past_horizon") }
     if target_tick == r.state.tick && (r.paused_error is .None) { return .Ok(r.state.tick) }
 
@@ -1504,8 +1575,7 @@ pub fn Run.seek_tick<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>, target_t
         } else {
             let old_state = std.mem.replace(mut r.state, r.initial.clone_state())
             r.retire_state(move old_state)
-            r.module.drop_compiled_fork()
-            r.module = r.initial_module.clone_module()
+            r.module.reset_from(r.initial_module)
             let start = PluginSet.duplicate(r.initial_plugins)
             r.go_back_to(start)
             r.events.clear()
@@ -1531,13 +1601,13 @@ pub fn Run.seek_tick<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>, target_t
 
 /// Seeks deterministically to any tick `<= horizon` using the nearest checkpoint + exact replay
 /// (`origin/main:crates/world/src/run.rs::seek`).
-pub fn Run.seek<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>, target_tick: u32) -> Result<str, str> {
+pub fn Run.seek<M: GameplayModule, P: PluginSet + std.Storable>(mut r: Run<M, P>, target_tick: u32) -> Result<str, str> {
     let _ = r.seek_tick(target_tick)?
     .Ok(r.digest())
 }
 
 /// Forks an independent deterministic `Run<M, P>` branched at `tick` (dropping future inputs after `tick`).
-pub fn Run.fork<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>, tick: u32) -> Result<Run<M, P>, str> {
+pub fn Run.fork<M: GameplayModule + std.Storable, P: PluginSet + std.Storable>(mut r: Run<M, P>, tick: u32) -> Result<Run<M, P>, str> {
     let saved_tick = r.state.tick
     let _ = r.seek(tick)?
     let forked_state = r.state.clone_state()

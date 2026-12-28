@@ -264,7 +264,7 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
 /// Executes any pre-loaded or built-in compiled `pe.Program` (`S: pe.Program + world.ProgramFork`)
 /// inside `world.Run<world.CompiledProgramModule<S>, world.NoPlugins>` for `ticks` 60 Hz ticks,
 /// returning structured `ScriptRunOutput` with before/after states, fuel steps, and deterministic digests.
-pub fn execute_compiled_program_run<S: pe.Program + world.ProgramFork>(
+pub fn execute_compiled_program_run<S: pe.Program + world.ProgramFork + std.Storable>(
     args: ScriptRunArgs,
     proj_opt: Option<world.Project>,
     source: str,
@@ -276,9 +276,10 @@ pub fn execute_compiled_program_run<S: pe.Program + world.ProgramFork>(
     ticks: u32,
 ) -> Result<ScriptRunOutput, engine.EngineFault> {
     let world_proj = typed_script_project_or_default(args, proj_opt, source)
-    let run = match world.Run.start_compiled<S>(world_proj, source, move program, world_proj.game.seed) {
+    let initial_program = program.fork_program()
+    let run = match world.Run.start_compiled_with_initial<S, world.NoPlugins>(world_proj, source, move program, move initial_program, world.NoPlugins {}, world_proj.game.seed) {
         .Ok(r) => move r
-        .Err(why) => return .Err(engine.EngineFault.new("sim_error", why))
+        .Err(issues) => return .Err(engine.EngineFault.new("sim_error", world.all_reasons(issues)))
     }
     let digest_before = run.digest()
     let state_before = run.module.snapshot_state_json()

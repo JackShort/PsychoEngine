@@ -27,7 +27,7 @@ priv fn Run.is_own_recording<M: GameplayModule, P: PluginSet>(r: Run<M, P>, rec:
 }
 
 /// Builds a fresh run at tick 0 with `rec.seed`, `rec.seat`, and all inputs of `rec` queued verbatim.
-priv fn Run.loaded<M: GameplayModule, P: PluginSet>(r: Run<M, P>, rec: SavedRecording) -> Result<Run<M, P>, str> {
+priv fn Run.loaded<M: GameplayModule + std.Storable, P: PluginSet + std.Storable>(r: Run<M, P>, rec: SavedRecording) -> Result<Run<M, P>, str> {
     if rec.inputs.len() > r.input_capacity()
         || rec.version != ENGINE_API
         || !r.can_replay_programs(rec)
@@ -49,14 +49,14 @@ priv fn Run.loaded<M: GameplayModule, P: PluginSet>(r: Run<M, P>, rec: SavedReco
 /// Begins replaying `rec` in chunks without mutating `r`.
 /// Accepts recordings from this simulation, cross-version recordings whose inputs produce the same
 /// full `digest` or player-visible `seen`, and digest-less journal recordings of this simulation.
-pub fn Run.replay<M: GameplayModule, P: PluginSet>(r: Run<M, P>, rec: SavedRecording) -> Result<Replay<M, P>, str> {
+pub fn Run.replay<M: GameplayModule + std.Storable, P: PluginSet + std.Storable>(r: Run<M, P>, rec: SavedRecording) -> Result<Replay<M, P>, str> {
     r.replay_with_kept(rec, .None)
 }
 
 /// Begins replaying `rec` optionally accelerating from a saved `kept` snapshot of the same run.
 /// A `kept` snapshot at `rec.ticks` spares the entire replay (`spared() == true`); an earlier `kept`
 /// snapshot spares all ticks up to `kept.state.tick` and falls back to tick 0 if it fails to fit.
-pub fn Run.replay_with_kept<M: GameplayModule, P: PluginSet>(
+pub fn Run.replay_with_kept<M: GameplayModule + std.Storable, P: PluginSet + std.Storable>(
     r: Run<M, P>,
     rec: SavedRecording,
     kept: Option<RunSnapshot<P>>,
@@ -115,13 +115,13 @@ pub fn Run.replay_with_kept<M: GameplayModule, P: PluginSet>(
 }
 
 /// Joins multi-part journal recordings via `joined_recording` and opens a `Replay` over them.
-pub fn Run.replay_parts<M: GameplayModule, P: PluginSet>(r: Run<M, P>, parts: [SavedRecording]) -> Result<Replay<M, P>, str> {
+pub fn Run.replay_parts<M: GameplayModule + std.Storable, P: PluginSet + std.Storable>(r: Run<M, P>, parts: [SavedRecording]) -> Result<Replay<M, P>, str> {
     let .Some(whole) = joined_recording(parts) else { return .Err("empty_recording_parts") }
     r.replay(whole)
 }
 
 /// Parses `origin/main`-format recording JSON text and opens a `Replay`.
-pub fn Run.replay_text<M: GameplayModule, P: PluginSet>(r: Run<M, P>, text: str) -> Result<Replay<M, P>, str> {
+pub fn Run.replay_text<M: GameplayModule + std.Storable, P: PluginSet + std.Storable>(r: Run<M, P>, text: str) -> Result<Replay<M, P>, str> {
     let rec = read_recording(text)?
     r.replay(rec)
 }
@@ -149,7 +149,7 @@ priv fn Replay.fits<M: GameplayModule, P: PluginSet>(rp: Replay<M, P>) -> Result
 
 /// Plays on until the recorded end or until `stop(current_tick)` returns `true` (checked after each tick).
 /// Returns `Ok(true)` once at the end, `Ok(false)` when paused early by `stop`.
-pub fn Replay.advance<M: GameplayModule, P: PluginSet>(mut rp: Replay<M, P>, stop: |u32| -> bool) -> Result<bool, str> {
+pub fn Replay.advance<M: GameplayModule + std.Storable, P: PluginSet + std.Storable>(mut rp: Replay<M, P>, stop: |u32| -> bool) -> Result<bool, str> {
     if rp.failed is .Some(err) { return .Err(err.clone()) }
     let end = if rp.recording.ticks < rp.run.state.limit { rp.recording.ticks } else { rp.run.state.limit }
     while true {
@@ -189,7 +189,7 @@ pub fn Replay.advance<M: GameplayModule, P: PluginSet>(mut rp: Replay<M, P>, sto
 }
 
 /// Advances the replay by at most `max_ticks` ticks (useful for fixed-budget chunked loading).
-pub fn Replay.advance_n<M: GameplayModule, P: PluginSet>(mut rp: Replay<M, P>, max_ticks: u32) -> Result<bool, str> {
+pub fn Replay.advance_n<M: GameplayModule + std.Storable, P: PluginSet + std.Storable>(mut rp: Replay<M, P>, max_ticks: u32) -> Result<bool, str> {
     if max_ticks == 0u32 {
         let end = if rp.recording.ticks < rp.run.state.limit { rp.recording.ticks } else { rp.run.state.limit }
         return .Ok(rp.run.state.tick >= end || !(rp.run.state.result is .None))
@@ -206,7 +206,7 @@ pub fn Replay.swap_execution<M: GameplayModule + std.Storable, P: PluginSet + st
 }
 
 /// Advances the replay by a single tick.
-pub fn Replay.advance_one<M: GameplayModule, P: PluginSet>(mut rp: Replay<M, P>) -> Result<bool, str> {
+pub fn Replay.advance_one<M: GameplayModule + std.Storable, P: PluginSet + std.Storable>(mut rp: Replay<M, P>) -> Result<bool, str> {
     rp.advance(|_t: u32| -> bool { true })
 }
 
@@ -238,12 +238,12 @@ pub fn Replay.run<M: GameplayModule, P: PluginSet>(rp: Replay<M, P>) -> view Run
 }
 
 /// Restores `r` from a same-version recording, leaving `r` untouched on any error.
-pub fn Run.restore<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>, rec: SavedRecording) -> Result<(), str> {
+pub fn Run.restore<M: GameplayModule + std.Storable, P: PluginSet + std.Storable>(mut r: Run<M, P>, rec: SavedRecording) -> Result<(), str> {
     r.restore_observed(rec, |_run: Run<M, P>| -> Result<(), str> { .Ok(()) })
 }
 
 /// Restores `r` while invoking `see` on every committed tick from 0 to `rec.ticks`.
-pub fn Run.restore_observed<M: GameplayModule, P: PluginSet>(
+pub fn Run.restore_observed<M: GameplayModule + std.Storable, P: PluginSet + std.Storable>(
     mut r: Run<M, P>,
     rec: SavedRecording,
     see: |Run<M, P>| -> Result<(), str>,
@@ -268,7 +268,7 @@ pub fn Run.restore_observed<M: GameplayModule, P: PluginSet>(
 /// Restores `r` without replaying from a saved snapshot at the end of `rec`, along with its
 /// committed `events` and `receipts`, retaining the restored state as a seek anchor
 /// (`origin/main:crates/world/src/run.rs::restore_from`).
-pub fn Run.restore_from<M: GameplayModule, P: PluginSet>(
+pub fn Run.restore_from<M: GameplayModule + std.Storable, P: PluginSet + std.Storable>(
     mut r: Run<M, P>,
     rec: SavedRecording,
     snap: RunSnapshot<P>,
@@ -303,7 +303,7 @@ pub fn Run.restore_from<M: GameplayModule, P: PluginSet>(
 
 /// Restores `r` from any compatible version's recording (matching `digest` or `seen`),
 /// leaving `r` completely untouched on any mismatch or error.
-pub fn Run.restore_across<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>, rec: SavedRecording) -> Result<(), str> {
+pub fn Run.restore_across<M: GameplayModule + std.Storable, P: PluginSet + std.Storable>(mut r: Run<M, P>, rec: SavedRecording) -> Result<(), str> {
     let rp = r.replay(rec)?
     while !rp.advance(|_t: u32| -> bool { false })? {}
     r = rp.finish()?
@@ -311,7 +311,7 @@ pub fn Run.restore_across<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>, rec
 }
 
 /// Restores `r` from multi-part journal recordings (joined via `joined_recording`).
-pub fn Run.restore_parts<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>, parts: [SavedRecording]) -> Result<(), str> {
+pub fn Run.restore_parts<M: GameplayModule + std.Storable, P: PluginSet + std.Storable>(mut r: Run<M, P>, parts: [SavedRecording]) -> Result<(), str> {
     let rp = r.replay_parts(parts)?
     while !rp.advance(|_t: u32| -> bool { false })? {}
     r = rp.finish()?
@@ -319,14 +319,14 @@ pub fn Run.restore_parts<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>, part
 }
 
 /// Parses `origin/main`-format recording text and restores `r` across versions.
-pub fn Run.restore_text<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>, text: str) -> Result<(), str> {
+pub fn Run.restore_text<M: GameplayModule + std.Storable, P: PluginSet + std.Storable>(mut r: Run<M, P>, text: str) -> Result<(), str> {
     let rec = read_recording(text)?
     r.restore_across(rec)
 }
 
 /// Linked games retain typed state in the playback session, never in the
 /// recording. The normal Replay.finish still verifies the resulting digest.
-pub fn Replay.advance_recorded<M: GameplayModule, P: PluginSet + std.Storable, S: pe.Program + ProgramFork>(
+pub fn Replay.advance_recorded<M: GameplayModule + std.Storable, P: PluginSet + std.Storable, S: pe.Program + ProgramFork>(
     mut rp: Replay<M, P>, mut module: CompiledProgramModule<S>, max_ticks: u32,
 ) -> Result<bool, str> {
     if rp.failed is .Some(err) { return .Err(err.clone()) }

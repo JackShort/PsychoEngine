@@ -92,7 +92,7 @@ priv fn same_body_definitions(now: Physics, opening: Physics) -> bool {
     true
 }
 
-pub fn Run.cache_point<M: GameplayModule, P: PluginSet>(r: Run<M, P>) -> SeekPoint<P> {
+pub fn Run.cache_point<M: GameplayModule, P: PluginSet + std.Storable>(r: Run<M, P>) -> SeekPoint<P> {
     let actors = actor_changes(r.state.play.sdk, r.initial.play.sdk)
     let layout = same_pose_layout(r.state.play.poses, r.initial.play.poses)
     let poses: Option<PoseArchive> = if layout { r.state.play.poses.archive() } else { .None }
@@ -112,7 +112,7 @@ pub fn Run.cache_point<M: GameplayModule, P: PluginSet>(r: Run<M, P>) -> SeekPoi
 
 /// Used only by forks with the same opening. The copy still owns its changed
 /// rows, so eviction of any other checkpoint is independent of this one.
-pub fn SeekPoint.clone_point<P: PluginSet>(sn: SeekPoint<P>) -> SeekPoint<P> {
+pub fn SeekPoint.clone_point<P: PluginSet + std.Storable>(sn: SeekPoint<P>) -> SeekPoint<P> {
     SeekPoint {
         state: sn.state.clone_state(), actors: sn.actors.clone(), opening_layout: sn.opening_layout, poses: sn.poses.clone()
         previous: sn.previous.clone()
@@ -133,7 +133,7 @@ priv fn clone_match_end_opt(res: Option<MatchEnd>) -> Option<MatchEnd> {
     }
 }
 
-pub fn Run.restore_cached<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>, index: u64) -> Result<(), str> {
+pub fn Run.restore_cached<M: GameplayModule, P: PluginSet + std.Storable>(mut r: Run<M, P>, index: u64) -> Result<(), str> {
     if index >= r.cache.len() { return .Err("no cached checkpoint at that index") }
     // Validate everything read-only before allocating or transferring live storage.
     let sn_state = r.cache[index].state
@@ -153,8 +153,9 @@ pub fn Run.restore_cached<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>, ind
             return .Err("checkpoint does not fit the opening bodies")
         }
     }
-    let restored_mod = r.module.clone_module()
-    if restored_mod.restore_state_json(r.cache[index].rules) is .Err(e) {
+    let saved_rules = r.module.snapshot_state_json()
+    if r.module.restore_state_json(r.cache[index].rules) is .Err(e) {
+        let _ = r.module.restore_state_json(saved_rules)
         return .Err(e.message())
     }
 
@@ -245,7 +246,6 @@ pub fn Run.restore_cached<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>, ind
 
     let next_plugins = PluginSet.duplicate(r.cache[index].plugins)
     PluginSet.move_tables(mut next_plugins, mut r.plugins)
-    r.module = move restored_mod
     let old_state = std.mem.replace(mut r.state, move next_state)
     r.retire_state(move old_state)
     r.applied_interventions = r.cache[index].applied_interventions

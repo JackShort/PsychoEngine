@@ -258,7 +258,7 @@ pub fn SweepReport.to_json(r: SweepReport) -> str {
 }
 
 /// Runs deterministic counterfactual sweep variants branched off `base_run_id` (`run.sweep`).
-pub fn RunnerHost.run_sweep<M: world.GameplayModule>(
+pub fn RunnerHost.run_sweep<M: world.GameplayModule + std.Storable>(
     mut host: RunnerHost<M>,
     session_id: str,
     base_run_id: str,
@@ -275,84 +275,110 @@ pub fn RunnerHost.run_sweep<M: world.GameplayModule>(
     }
 
     let hooks = host.world_hooks
-    host.runs.with_val_mut_arg(idx, hooks, |mut mr: ManagedRun<M>, move hk: Option<WorldPluginHooks>| -> Result<SweepReport, EngineFault> {
-        let base_digest = mr.run.digest()
-        let outcomes = Vec.with_capacity<SweepVariantOutcome>(specs.len())
-        let total_ticks: u64 = 0u64
+    let runs = std.mem.replace(mut host.runs, pe_codec.SortedMap.new<ManagedRun<M>>())
+    let (keys, vals) = move runs.into_parts()
+    let report = run_sweep_on(mut vals[idx], base_run_id, specs, hooks)
+    host.runs = pe_codec.SortedMap.from_sorted(move keys, move vals)
+    report
+}
 
-        for i in 0u64..specs.len() {
-            let sp = specs[i]
-            let variant_handle = 0u64
-            let variant_run = match sp.seed_override {
-                .Some(new_seed) => {
-                    // The same start with another seed
-                    let st = mr.run.initial.clone_state()
-                    st.seed = new_seed
-                    st.play.external_native_states_json = ""
-                    match world.Run.new(move st, mr.run.initial_module.clone_module(), "sweep:${sp.name}") {
-                        .Ok(r) => {
-                            r.template = mr.run.template()
-                            r.script_code = mr.run.script_code.clone()
-                            if hk is .Some(h) && r.template() is .Some(fp) && h.has_active(fp) {
-                                if h.call_open_session(fp, new_seed, r.state.play) is .Ok((opened, init_s)) {
-                                    variant_handle = opened
-                                    if !init_s.is_empty() {
-                                        r.state.play.external_native_states_json = init_s.clone()
-                                        r.initial.play.external_native_states_json = move init_s
-                                    }
+priv fn run_sweep_on<M: world.GameplayModule + std.Storable>(
+    mut mr: ManagedRun<M>,
+    base_run_id: str,
+    specs: [SweepVariantSpec],
+    hk: Option<WorldPluginHooks>,
+) -> Result<SweepReport, EngineFault> {
+    let base_digest = mr.run.digest()
+    let outcomes = Vec.with_capacity<SweepVariantOutcome>(specs.len())
+    let total_ticks: u64 = 0u64
+
+    for i in 0u64..specs.len() {
+        let sp = specs[i]
+        let variant_handle = 0u64
+        let res_outcome = match sp.seed_override {
+            .Some(new_seed) => {
+                // The same start with another seed
+                let st = mr.run.initial.clone_state()
+                st.seed = new_seed
+                st.play.external_native_states_json = ""
+                let vr = match world.Run.new(move st, mr.run.initial_module.clone_module(), "sweep:${sp.name}") {
+                    .Ok(r) => {
+                        r.template = mr.run.template()
+                        r.script_code = mr.run.script_code.clone()
+                        if hk is .Some(h) && r.template() is .Some(fp) && h.has_active(fp) {
+                            if h.call_open_session(fp, new_seed, r.state.play) is .Ok((opened, init_s)) {
+                                variant_handle = opened
+                                if !init_s.is_empty() {
+                                    r.state.play.external_native_states_json = init_s.clone()
+                                    r.initial.play.external_native_states_json = move init_s
                                 }
                             }
-                            move r
                         }
-                        .Err(e) => return .Err(EngineFault.new("sim_error", e))
+                        move r
                     }
+                    .Err(e) => return .Err(EngineFault.new("sim_error", e))
                 }
-                .None => {
-                    let cvec = Vec.new<EngineCompiledSession>()
-                    match fork_project_run_live(mut mr.run, sp.fork_tick, hk, mr.plugin_handle, mut cvec) {
-                        .Ok((r, fh)) => {
-                            variant_handle = fh
-                            move r
-                        }
-                        .Err(e) => return .Err(EngineFault.new("sim_error", e))
-                    }
+                finish_sweep_variant(mut vr, sp, hk, mut variant_handle, base_digest)
+            }
+            .None => {
+                let cvec = Vec.new<EngineCompiledSession>()
+                let pair = match fork_project_run_live(mut mr.run, sp.fork_tick, hk, mr.plugin_handle, mut cvec) {
+                    .Ok(p) => move p
+                    .Err(e) => return .Err(EngineFault.new("sim_error", e))
                 }
+                let (r, fh) = move pair
+                variant_handle = fh
+                finish_sweep_variant(mut r, sp, hk, mut variant_handle, base_digest)
             }
-            for ci in 0u64..sp.extra_inputs.len() {
-                let _ = variant_run.input(sp.extra_inputs[ci].clone_cmd())
-            }
-            let cvec = Vec.new<EngineCompiledSession>()
-            let step_res = step_project_run_n_live(mut variant_run, sp.advance_ticks, hk, mut variant_handle, mut cvec)
-            if variant_handle != 0u64 {
-                if hk is .Some(h) { h.call_close_session(variant_handle) }
-            }
-            let end_tick = match step_res {
-                .Ok(t) => t
-                .Err(e) => return .Err(EngineFault.new("sim_error", e))
-            }
-            let d = variant_run.digest()
-            let won = match variant_run.state.result { .Some(me) => me.winner == .Some(0u8), .None => false }
-            let ended = variant_run.state.result is .Some(_)
-            total_ticks += end_tick.to_u64()
-            outcomes.push(SweepVariantOutcome {
-                name: sp.name.clone()
-                fork_tick: sp.fork_tick
-                end_tick
-                digest: d.clone()
-                won
-                ended
-                events: variant_run.events.len()
-                diverged_from_base: d != base_digest
-            })
         }
+        let (end_tick, outcome) = match move res_outcome {
+            .Ok(v) => move v
+            .Err(e) => return .Err(move e)
+        }
+        total_ticks += end_tick.to_u64()
+        outcomes.push(move outcome)
+    }
 
-        .Ok(SweepReport {
-            base_run_id: base_run_id.clone()
-            base_digest
-            variants: move outcomes
-            total_simulated_ticks: total_ticks
-        })
+    .Ok(SweepReport {
+        base_run_id: base_run_id.clone()
+        base_digest
+        variants: move outcomes
+        total_simulated_ticks: total_ticks
     })
+}
+
+priv fn finish_sweep_variant<M: world.GameplayModule + std.Storable>(
+    mut variant_run: world.Run<M, world.NoPlugins>,
+    sp: SweepVariantSpec,
+    hk: Option<WorldPluginHooks>,
+    mut variant_handle: u64,
+    base_digest: str,
+) -> Result<(u32, SweepVariantOutcome), EngineFault> {
+    for ci in 0u64..sp.extra_inputs.len() {
+        let _ = variant_run.input(sp.extra_inputs[ci].clone_cmd())
+    }
+    let cvec = Vec.new<EngineCompiledSession>()
+    let step_res = step_project_run_n_live(mut variant_run, sp.advance_ticks, hk, mut variant_handle, mut cvec)
+    if variant_handle != 0u64 {
+        if hk is .Some(h) { h.call_close_session(variant_handle) }
+    }
+    let end_tick = match step_res {
+        .Ok(t) => t
+        .Err(e) => return .Err(EngineFault.new("sim_error", e))
+    }
+    let d = variant_run.digest()
+    let won = match variant_run.state.result { .Some(me) => me.winner == .Some(0u8), .None => false }
+    let ended = variant_run.state.result is .Some(_)
+    .Ok((end_tick, SweepVariantOutcome {
+        name: sp.name.clone()
+        fork_tick: sp.fork_tick
+        end_tick
+        digest: d.clone()
+        won
+        ended
+        events: variant_run.events.len()
+        diverged_from_base: d != base_digest
+    }))
 }
 
 // ---------------------------------------------------------------------------
@@ -510,7 +536,7 @@ fn run_has_active_behaviors<M: world.GameplayModule, P: world.PluginSet>(run: wo
 
 /// Steps one tick of a `VenomScriptModule` run (used by `route.play`), executing hydrated Pure-Venom
 /// SDK behaviors deterministically before `run.step()` with atomic rollback on any failure.
-fn step_venom_run_one<P: world.PluginSet>(mut run: world.Run<world.VenomScriptModule, P>) -> Result<(), str> {
+fn step_venom_run_one<P: world.PluginSet + std.Storable>(mut run: world.Run<world.VenomScriptModule, P>) -> Result<(), str> {
     if run.module.has_sdk_hooks() || !run_has_active_behaviors(run) {
         return run.step()
     }
@@ -538,7 +564,7 @@ fn step_venom_run_one<P: world.PluginSet>(mut run: world.Run<world.VenomScriptMo
 }
 
 /// Steps `ticks` ticks of a `VenomScriptModule` run (used by `route.play`), stopping early on match end.
-fn step_venom_run_n<P: world.PluginSet>(mut run: world.Run<world.VenomScriptModule, P>, ticks: u32) -> Result<u32, str> {
+fn step_venom_run_n<P: world.PluginSet + std.Storable>(mut run: world.Run<world.VenomScriptModule, P>, ticks: u32) -> Result<u32, str> {
     if run.module.has_sdk_hooks() || !run_has_active_behaviors(run) {
         return run.step_n(ticks)
     }
@@ -1068,11 +1094,11 @@ fn run_has_active_scripts_with_hooks<M: world.GameplayModule>(
 /// real compiled `pe.Frame` `GameLibrary` scripts (falling back to `VenomScriptModule` ONLY for legacy
 /// `step(state: str, input: str)` scripts), Pure-Venom SDK behaviors, and streamed levels/nav, with
 /// atomic rollback on any failure.
-fn step_project_run_one<M: world.GameplayModule>(mut run: world.Run<M, world.NoPlugins>) -> Result<(), str> {
+fn step_project_run_one<M: world.GameplayModule + std.Storable>(mut run: world.Run<M, world.NoPlugins>) -> Result<(), str> {
     step_project_run_one_with_hooks(mut run, .None)
 }
 
-pub fn step_project_run_one_with_hooks<M: world.GameplayModule>(
+pub fn step_project_run_one_with_hooks<M: world.GameplayModule + std.Storable>(
     mut run: world.Run<M, world.NoPlugins>,
     hooks: Option<WorldPluginHooks>,
 ) -> Result<(), str> {
@@ -1088,7 +1114,7 @@ pub fn step_project_run_one_with_hooks<M: world.GameplayModule>(
 /// Steps one tick using and preserving a persistent live boxed `PluginSet` session handle
 /// (`plugin_handle`) so non-serialized runtime plugin state (e.g. `pe_walk.MeshKeeper`) survives
 /// across ticks identically to `world.Run<M, P>`.
-pub fn step_project_run_one_live<M: world.GameplayModule>(
+pub fn step_project_run_one_live<M: world.GameplayModule + std.Storable>(
     mut run: world.Run<M, world.NoPlugins>,
     hooks: Option<WorldPluginHooks>,
     mut plugin_handle: u64,
@@ -1554,7 +1580,7 @@ priv fn rollback_live_step<M: world.GameplayModule>(
     .Err(why.clone())
 }
 
-fn step_project_run_one_impl<M: world.GameplayModule>(
+fn step_project_run_one_impl<M: world.GameplayModule + std.Storable>(
     mut run: world.Run<M, world.NoPlugins>,
     hooks: Option<WorldPluginHooks>,
     mut plugin_handle: u64,
@@ -1855,7 +1881,7 @@ fn step_project_run_one_impl<M: world.GameplayModule>(
             captured_queries: ""
         }
         run.lend_walk(mut walk)
-        let script_tick = run.state.step(cmds.view_of(), mut step_mod, mut hooked_plugins, mut walk, run.step_budget)
+        let script_tick = run.state.step_staged(cmds.view_of(), mut step_mod, mut hooked_plugins, mut walk, run.step_budget, .None)
         run.lend_walk(mut walk)
         match script_tick {
             .Ok(step_out) => {
@@ -3756,11 +3782,11 @@ priv fn beh_call_frame_method(
     .Ok(std.json.Value.Null)
 }
 
-fn step_project_run_n<M: world.GameplayModule>(mut run: world.Run<M, world.NoPlugins>, ticks: u32) -> Result<u32, str> {
+fn step_project_run_n<M: world.GameplayModule + std.Storable>(mut run: world.Run<M, world.NoPlugins>, ticks: u32) -> Result<u32, str> {
     step_project_run_n_with_hooks(mut run, ticks, .None)
 }
 
-pub fn step_project_run_n_with_hooks<M: world.GameplayModule>(
+pub fn step_project_run_n_with_hooks<M: world.GameplayModule + std.Storable>(
     mut run: world.Run<M, world.NoPlugins>,
     ticks: u32,
     hooks: Option<WorldPluginHooks>,
@@ -3774,7 +3800,7 @@ pub fn step_project_run_n_with_hooks<M: world.GameplayModule>(
 
 /// Steps `ticks` ticks of `run`, automatically compiling & loading the native `pe_script.GameLibrary`
 /// for typed `pe.Frame` projects and keeping the handle open across all `ticks` iterations.
-pub fn step_project_run_compiled_n<M: world.GameplayModule>(
+pub fn step_project_run_compiled_n<M: world.GameplayModule + std.Storable>(
     mut run: world.Run<M, world.NoPlugins>,
     ticks: u32,
     hooks: Option<WorldPluginHooks>,
@@ -3792,7 +3818,7 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe_script.GameDlRaw, std.Unsaf
     res
 }
 
-fn step_project_run_n_with_session<M: world.GameplayModule>(
+fn step_project_run_n_with_session<M: world.GameplayModule + std.Storable>(
     mut run: world.Run<M, world.NoPlugins>,
     ticks: u32,
     hooks: Option<WorldPluginHooks>,
@@ -3810,7 +3836,7 @@ fn step_project_run_n_with_session<M: world.GameplayModule>(
 }
 
 /// Steps `ticks` ticks preserving a persistent live boxed `PluginSet` handle across every tick.
-pub fn step_project_run_n_live<M: world.GameplayModule>(
+pub fn step_project_run_n_live<M: world.GameplayModule + std.Storable>(
     mut run: world.Run<M, world.NoPlugins>,
     ticks: u32,
     hooks: Option<WorldPluginHooks>,
@@ -3827,11 +3853,11 @@ pub fn step_project_run_n_live<M: world.GameplayModule>(
     .Ok(run.state.tick)
 }
 
-fn seek_project_run<M: world.GameplayModule>(mut run: world.Run<M, world.NoPlugins>, target_tick: u32) -> Result<str, str> {
+fn seek_project_run<M: world.GameplayModule + std.Storable>(mut run: world.Run<M, world.NoPlugins>, target_tick: u32) -> Result<str, str> {
     seek_project_run_with_hooks(mut run, target_tick, .None)
 }
 
-pub fn seek_project_run_with_hooks<M: world.GameplayModule>(
+pub fn seek_project_run_with_hooks<M: world.GameplayModule + std.Storable>(
     mut run: world.Run<M, world.NoPlugins>,
     target_tick: u32,
     hooks: Option<WorldPluginHooks>,
@@ -3840,7 +3866,7 @@ pub fn seek_project_run_with_hooks<M: world.GameplayModule>(
     seek_project_run_with_session(mut run, target_tick, hooks, mut compiled_vec)
 }
 
-fn seek_project_run_with_session<M: world.GameplayModule>(
+fn seek_project_run_with_session<M: world.GameplayModule + std.Storable>(
     mut run: world.Run<M, world.NoPlugins>,
     target_tick: u32,
     hooks: Option<WorldPluginHooks>,
@@ -3854,7 +3880,7 @@ fn seek_project_run_with_session<M: world.GameplayModule>(
     res
 }
 
-fn seek_project_run_live<M: world.GameplayModule>(
+fn seek_project_run_live<M: world.GameplayModule + std.Storable>(
     mut run: world.Run<M, world.NoPlugins>,
     target_tick: u32,
     hooks: Option<WorldPluginHooks>,
@@ -3876,7 +3902,7 @@ fn seek_project_run_live<M: world.GameplayModule>(
             if hooks is .Some(h) { h.call_close_session(plugin_handle) }
             plugin_handle = 0u64
             run.state = run.initial.clone_state()
-            run.module = run.initial_module.clone_module()
+            run.module.reset_from(run.initial_module)
             run.events.clear()
             run.events.push(world.SimEvent.new(0u32, "match.started", ""))
             run.receipts.clear()
@@ -3904,7 +3930,7 @@ fn seek_project_run_live<M: world.GameplayModule>(
                 }
                 .None => {
                     run.state = run.initial.clone_state()
-                    run.module = run.initial_module.clone_module()
+                    run.module.reset_from(run.initial_module)
                     run.events.clear()
                     run.events.push(world.SimEvent.new(0u32, "match.started", ""))
                     run.receipts.clear()
@@ -3935,11 +3961,11 @@ fn seek_project_run_live<M: world.GameplayModule>(
     .Ok(run.digest())
 }
 
-fn fork_project_run<M: world.GameplayModule>(mut run: world.Run<M, world.NoPlugins>, tick: u32) -> Result<world.Run<M, world.NoPlugins>, str> {
+fn fork_project_run<M: world.GameplayModule + std.Storable>(mut run: world.Run<M, world.NoPlugins>, tick: u32) -> Result<world.Run<M, world.NoPlugins>, str> {
     fork_project_run_with_hooks(mut run, tick, .None)
 }
 
-pub fn fork_project_run_with_hooks<M: world.GameplayModule>(
+pub fn fork_project_run_with_hooks<M: world.GameplayModule + std.Storable>(
     mut run: world.Run<M, world.NoPlugins>,
     tick: u32,
     hooks: Option<WorldPluginHooks>,
@@ -3954,7 +3980,7 @@ pub fn fork_project_run_with_hooks<M: world.GameplayModule>(
 
 /// Forks `run` at `tick` together with an independent live boxed `PluginSet` session handle,
 /// without mutating or corrupting the parent's live `plugin_handle`.
-fn fork_project_run_live<M: world.GameplayModule>(
+fn fork_project_run_live<M: world.GameplayModule + std.Storable>(
     mut run: world.Run<M, world.NoPlugins>,
     tick: u32,
     hooks: Option<WorldPluginHooks>,

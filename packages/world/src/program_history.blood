@@ -19,7 +19,7 @@ pub struct ProgramEpoch<M, P> {
     checkpoint: RunSnapshot<P>
 }
 
-fn ProgramEpoch.duplicate<M: GameplayModule, P: PluginSet>(entry: ProgramEpoch<M, P>) -> ProgramEpoch<M, P> {
+fn ProgramEpoch.duplicate<M: GameplayModule + std.Storable, P: PluginSet + std.Storable>(entry: ProgramEpoch<M, P>) -> ProgramEpoch<M, P> {
     ProgramEpoch {
         stamp: entry.stamp.clone(), previous: entry.previous.clone_project(), previous_code: entry.previous_code.clone(),
         next: entry.next.clone_project(), next_code: entry.next_code.clone(), next_module: entry.next_module.clone_module(),
@@ -29,7 +29,7 @@ fn ProgramEpoch.duplicate<M: GameplayModule, P: PluginSet>(entry: ProgramEpoch<M
 
 /// Record a migration after the candidate program, its script owners, and its
 /// plugin changes all succeeded together. A new branch supersedes later edits.
-pub fn Run.remember_program<M: GameplayModule, P: PluginSet>(
+pub fn Run.remember_program<M: GameplayModule + std.Storable, P: PluginSet + std.Storable>(
     mut r: Run<M, P>, move previous: Project, move old_code: Vec<u8>, move stamp: RecordingEpoch,
 ) {
     let .Some(next) = r.template() else { return }
@@ -51,7 +51,7 @@ pub fn Run.epoch_stamps<M, P>(r: Run<M, P>) -> Vec<RecordingEpoch> {
     [e.stamp.clone() for e in r.program_epochs]
 }
 
-pub fn Run.copy_programs_from<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>, other: Run<M, P>) {
+pub fn Run.copy_programs_from<M: GameplayModule + std.Storable, P: PluginSet + std.Storable>(mut r: Run<M, P>, other: Run<M, P>) {
     r.program_epochs = [e.duplicate() for e in other.program_epochs]
     r.applied_programs = other.applied_programs
     r.interventions = [e.clone_edit() for e in other.interventions]
@@ -75,19 +75,19 @@ pub fn Run.rewind_program<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>, che
         r.template = .Some(r.program_epochs[0u64].previous.clone_project())
         r.script_code = r.program_epochs[0u64].previous_code.clone()
         r.simulation = r.program_epochs[0u64].stamp.source.clone()
-        r.module = r.initial_module.clone_module()
+        r.module.reset_from(r.initial_module)
     } else {
         let edit = r.program_epochs[applied - 1u64]
         r.template = .Some(edit.next.clone_project())
         r.script_code = edit.next_code.clone()
         r.simulation = edit.stamp.target.clone()
-        r.module = edit.next_module.clone_module()
+        r.module.reset_from(edit.next_module)
     }
 }
 
 /// A migrated checkpoint is reusable only for the original pre-state and
 /// program identity. Recheck both sides, including timers, queues and plugins.
-pub fn Run.cross_program<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>) -> Result<(), str> {
+pub fn Run.cross_program<M: GameplayModule, P: PluginSet + std.Storable>(mut r: Run<M, P>) -> Result<(), str> {
     while r.applied_programs < r.program_epochs.len() {
         let i = r.applied_programs
         if r.program_epochs[i].stamp.tick != r.state.tick { break }
@@ -95,7 +95,7 @@ pub fn Run.cross_program<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>) -> R
             return .Err("pre-migration state mismatch")
         }
         let snap = r.program_epochs[i].checkpoint.clone_snap()
-        r.module = r.program_epochs[i].next_module.clone_module()
+        r.module.reset_from(r.program_epochs[i].next_module)
         let actual = r.restore_snapshot(snap)?
         if actual != r.program_epochs[i].stamp.after { return .Err("post-migration state mismatch") }
         r.simulation = r.program_epochs[i].stamp.target.clone()
