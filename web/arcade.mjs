@@ -635,7 +635,7 @@ function configure(data){
   readSlots()
   input=new PlayerInput(canvas,config.controls||{},prefs,{pause,notice,back,accept,key:keyboard,pad:padChanged})
   display=new Display(ui,prefs,input)
-  audio=new Mixer(config.audio,prefs,build,(caption,ms)=>display.caption(caption,ms),data.audioModule)
+  audio=new Mixer({base:config.audio},prefs,build,(caption,ms)=>display.caption(caption,ms),data.audioModule,game.budgets)
   const mixer=audio
   mixer.graphLoad?.then(()=>{if(mixer.occlusion)post('acoustics',{config:mixer.occlusion})})
   bindSettings()
@@ -685,12 +685,11 @@ function changed(data){
   hud=data.hud
   const event=plan('status',{phase:mode,paused:replay?.paused,all:data.all,busy:!!(operation||replay?.seek),
     hidden:document.hidden,tick:hud.tick,last:lastAuto,ended:!!hud.outcome})
-  if(event.jump){cameraArm=undefined;audio?.jump(data.events||[],hud.tick,data.acoustics)}
+  if(event.jump){cameraArm=undefined;audio?.state(hud.tick,data.listener?{...hud.play,camera:data.listener}:hud.play,data.events,true,data.acoustics)}
   if(!event.update)return
   display.update(hud.play)
   if(event.sound){
-    audio.update(hud.tick,data.listener?{...hud.play,camera:data.listener}:hud.play)
-    audio.events(data.events||[],hud.tick,data.acoustics)
+    audio.state(hud.tick,data.listener?{...hud.play,camera:data.listener}:hud.play,data.events,false,data.acoustics)
     input?.haptics.events(data.events,hud.tick,{live:event.haptics})
   }
   if(event.result)result()

@@ -57,7 +57,7 @@ pub struct Bundle {
     files: BTreeMap<String, Pin>,
 }
 
-pub(crate) fn hex(bytes: &[u8]) -> String {
+pub fn hex(bytes: &[u8]) -> String {
     use std::fmt::Write;
     Sha256::digest(bytes)
         .iter()

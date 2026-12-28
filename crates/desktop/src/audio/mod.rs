@@ -1,15 +1,10 @@
 //! Native sound output. `engine` is the software mixer, `desk` carries the
 //! game's changes to it and its frames to the device, `mixer` decides what
 //! plays, `graphs` hosts the engine's own sound bank. None of it feeds the simulation: sound follows published state.
-pub mod desk;
-pub mod dsp;
-pub mod engine;
-pub mod graphs;
-pub mod mixer;
+pub use render::playback::{desk, engine, mixer};
+#[cfg(test)]
+use render::playback::{dsp, streamed};
 pub mod occlusion;
-pub mod streamed;
-pub mod tables;
-pub mod ticks;
 #[cfg(test)]
 mod load_tests;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};

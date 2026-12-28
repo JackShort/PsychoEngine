@@ -6,15 +6,23 @@ use super::desk::{Desk, Knob, Turn};
 use super::dsp::Convolver;
 use super::engine::{BUSES, Clip, Engine, SOURCE_RATE, Stream};
 use super::mixer::{Decoded, Library, Meta, Mixer, REACH, Sustained, addressable_limit, bus_index, clamp, spatial, vector};
-use render::SoundBank;
+use crate::audio::SoundBank;
 use serde_json::{Map, Value, json};
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
     sync::{Arc, mpsc::Receiver},
-    time::Instant,
+
 };
 
 const PER_TICK: u64 = 800;
+
+#[cfg(not(target_arch="wasm32"))]
+fn audio_time() -> f64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_secs_f64() * 1000.
+}
+#[cfg(target_arch="wasm32")]
+fn audio_time() -> f64 { crate::timestamp() }
 
 /// Everything the loader thread hands to the mixer.
 pub struct Prepared {
@@ -42,11 +50,11 @@ fn sample_read_limits(limits: &Value) -> (usize, usize) {
 }
 
 fn synthesize(config: &Value, budgets: &Value, library: &Library, rate: f64) -> Result<Prepared, String> {
-    let start = Instant::now();
+    let start = audio_time();
     let text = config.to_string();
-    let mut bank = SoundBank::new(&text)?;
+    let mut bank = SoundBank::new(&text).map_err(super::fault)?;
     if !budgets.is_null() {
-        bank.limit_samples(&budgets.to_string())?;
+        bank.limit_samples(&budgets.to_string()).map_err(super::fault)?;
     }
     let mut plan = parse(&bank.inspect())?;
     if plan["rate"].as_f64() != Some(SOURCE_RATE) || plan["samplesPerTick"].as_u64() != Some(PER_TICK) {
@@ -70,7 +78,7 @@ fn synthesize(config: &Value, budgets: &Value, library: &Library, rate: f64) -> 
         for id in ids {
             let bytes = library.sample_within(&id, remaining.min(largest))?;
             remaining -= bytes.len();
-            bank.bind_sample(&id, &bytes)?;
+            bank.bind_sample(&id, &bytes).map_err(super::fault)?;
             if streaming.contains(&id) {
                 files.push((id, bytes));
             }
@@ -85,8 +93,8 @@ fn synthesize(config: &Value, budgets: &Value, library: &Library, rate: f64) -> 
             continuous = true;
             continue;
         }
-        let pcm = bank.clip(id)?;
-        let info = parse(&bank.clip_info(id)?)?;
+        let pcm = bank.clip(id).map_err(super::fault)?;
+        let info = parse(&bank.clip_info(id).map_err(super::fault)?)?;
         let frames = info["frames"].as_u64().unwrap_or(0) as usize;
         if pcm.len() != frames * 2 || graph["frames"].as_u64() != Some(frames as u64) || frames == 0 {
             return Err(format!("Incomplete graph {id}"));
@@ -103,26 +111,26 @@ fn synthesize(config: &Value, budgets: &Value, library: &Library, rate: f64) -> 
     // exists without a continuous graph and takes the clips baked here.
     let spatial = !plan["graphMix"]["spatial"].is_null();
     let stream = if continuous || spatial {
-        let mut bank = SoundBank::new(&text)?;
+        let mut bank = SoundBank::new(&text).map_err(super::fault)?;
         for (id, bytes) in &files {
-            bank.bind_sample(id, bytes)?;
+            bank.bind_sample(id, bytes).map_err(super::fault)?;
         }
         if spatial {
             for (id, clip, _) in &clips {
-                bank.bind_clip(id, &clip.data)?;
+                bank.bind_clip(id, &clip.data).map_err(super::fault)?;
             }
         }
         Some(bank)
     } else {
         None
     };
-    Ok(Prepared { plan, clips, zone, stream, config: text, milliseconds: start.elapsed().as_secs_f64() * 1000. })
+    Ok(Prepared { plan, clips, zone, stream, config: text, milliseconds: audio_time() - start })
 }
 /// Compile the graph bank once, off the main and output threads.
 pub fn load(config: Value, budgets: &Value, library: Library, rate: f64) -> Receiver<Result<Prepared, String>> {
     let (tx, rx) = std::sync::mpsc::channel();
     let budgets = budgets.clone();
-    std::thread::spawn(move || {
+    super::prepare(move || {
         let _ = tx.send(synthesize(&config, &budgets, &library, rate));
     });
     rx
@@ -259,7 +267,7 @@ impl Graphs {
         if let Some(o) = clean.as_object_mut() {
             o.remove("clockTick");
         }
-        self.play(m, e, cue, &clean, when, None);
+        self.play(m, e, cue, &clean, when, event["sourceElapsed"].as_u64());
     }
     fn policy(&self) -> &Value {
         &self.plan["graphMix"]
@@ -323,7 +331,8 @@ impl Graphs {
             t = self.ticks.time(tick as i64, e.soon(), !event["cue"].is_null()).unwrap_or(when);
         }
         let shifted = t + event["offsetSamples"].as_f64().unwrap_or(0.) / SOURCE_RATE;
-        ((e.now() + 0.002).max(shifted) * SOURCE_RATE).round() / SOURCE_RATE
+        let onset = if self.lead == 0 { shifted } else { (e.now() + 0.002).max(shifted) };
+        (onset * SOURCE_RATE).round() / SOURCE_RATE
     }
     fn reserve_with(&mut self, m: &mut Mixer, e: &mut Desk, priority: f64, t: f64, cue: &str) -> bool {
         let limit = self.policy()["voices"].as_u64().map_or(usize::MAX, addressable_limit);
@@ -681,7 +690,8 @@ impl Graphs {
             "continuous":continuous,"samples":self.plan["samples"],
             "clips":self.clips.iter().map(|(id,(_,info))|{let mut row=info.clone();row["id"]=json!(id);row}).collect::<Vec<_>>(),
             "reverb":if self.room{json!({"zone":self.zone,"send":e.report.zone,"target":self.last_send,"impulseBytes":self.plan["impulseBytes"]})}else{Value::Null},
-            "active":voices,"meters":null,"scope":"peak after device limiting","physicalOutput":"unmeasured"})
+            "active":voices,"meters":{"master":{"peak":e.report.loudest,"clipped":e.report.clipped}},
+            "scope":"peak after device limiting","physicalOutput":"unmeasured"})
     }
 }
 

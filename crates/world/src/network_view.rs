@@ -5,6 +5,7 @@
 //! preserving byte-identical digests, build fingerprints, and v1 recordings when unused.
 pub mod wire;
 pub mod datagram;
+pub mod envelope;
 pub mod patch;
 pub mod predict;
 pub mod replica;

@@ -155,6 +155,7 @@ impl Game {
             preview_params: self.preview_params.clone(),
             sequence: self.sequence.clone(),
             rearranged: None,
+            capture_captions: None,
         })
     }
 }

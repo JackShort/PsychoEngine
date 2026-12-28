@@ -12,6 +12,9 @@ pub use gpu_policy::GpuPolicy;
 /// Headless GPU baker for programmable `MaterialAsset` and `MaterialInstance` assets.
 pub mod material_bake;
 mod audio;
+#[cfg(not(target_arch="wasm32"))]
+pub mod bundle;
+pub mod playback;
 #[doc(hidden)]
 pub mod dome;
 /// Volumetric cloud render-host contract and dormant 1x1 stand-in.
@@ -209,6 +212,7 @@ pub struct Game{
     sequence:Option<world::sequence::SequencePlayer>,
     /// What the last change of the scene moved or painted, if that was all it did.
     pub(crate) rearranged:Option<world::rearranged::Rearranged>,
+    capture_captions:Option<Box<playback::captions::Captions>>,
 }
 impl Game{
     /// Begin the next ticks beside this thread. See `world::Run::begin_ahead`.
@@ -298,7 +302,7 @@ impl Game{
         let project=Project::from_text(project).map_err(err)?;
         let mut run=Run::new_with_navigation(&project,code,project.game.seed,PLAYER_NONE,tiles).map_err(err)?;
         run.warm().map_err(err)?;
-        let mut game=Game{renderer_epoch:scene_epoch(),base_revision:String::new(),shell_source:Default::default(),project,run,metrics:Vec::new(),monitoring:false,spans:vec![],preview_params:Default::default(),sequence:None,rearranged:None};
+        let mut game=Game{renderer_epoch:scene_epoch(),base_revision:String::new(),shell_source:Default::default(),project,run,metrics:Vec::new(),monitoring:false,spans:vec![],preview_params:Default::default(),sequence:None,rearranged:None,capture_captions:None};
         game.sync_level()?;
         Ok(game)
     }
@@ -704,6 +708,7 @@ mod param_preview_tests {
             preview_params: Default::default(),
             sequence: None,
             rearranged: None,
+            capture_captions: None,
         };
         let initial_rec = game.save();
         game.set_param_preview_value("fuse.progress", json!(0.75)).unwrap();
@@ -757,6 +762,7 @@ mod param_preview_tests {
             preview_params: Default::default(),
             sequence: None,
             rearranged: None,
+            capture_captions: None,
         };
         let digest_before = game.digest();
         let raw = game

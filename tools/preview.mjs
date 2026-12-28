@@ -108,9 +108,6 @@ async function loadScene(q){
         return route.fulfill({body:manifest,contentType:'application/json'})
       }
       const file=Object.hasOwn(files,name)&&files[name]
-      if(!file&&(name==='audio.mjs'||name==='audio-graphs.mjs')){
-        return route.fulfill({body:fs.readFileSync(path.join(engineRoot,'web',name)),contentType:'text/javascript'})
-      }
       if(!file||file.path!=='app-'+build+'/'+name||name.includes('..'))return route.abort()
       try {
         await deliver(route,name,file.type)
@@ -205,7 +202,7 @@ function installLevels(compact){
 async function openInterface({options,size,app,tick,profile}){
   const digest=g.digest()
   const {presentation}=await (await fetch(app+'/manifest.json')).json()
-  window.host=await interfaceHost({r,g,read:fetchItem,world,presentation,size,options,audio:'./'+app+'/audio.mjs',profile})
+  window.host=await interfaceHost({r,g,read:fetchItem,world,presentation,size,options,profile})
   window.interfaceTo=to=>host.advance(to,async t=>{t?g.advance(1):g.seek(0)},t=>previewStep('interface',t,tick))
   await interfaceTo(tick)
   if(g.digest()!==digest)throw Error('Replay for the interface reached another state')
@@ -217,7 +214,7 @@ async function pose({tick,recording}){
   return g.digest()
 }
 // The camera `spec` of a view at the game's tick.
-function lensOf(spec){
+function lensOf(spec,listener=false){
   const cameras=world.scene.entities.filter(e=>e.components.Camera)
   let cam
   if(spec==null||spec==='$game')cam=JSON.parse(g.game_camera(1))
@@ -232,6 +229,7 @@ function lensOf(spec){
      Math.hypot(...eye.map((x,i)=>x-target[i]))<.001||!Number.isFinite(fov)||fov<1||fov>=179||!Number.isFinite(roll))
     throw Error('Use distinct eye and target vectors with three numbers and a field of view in degrees')
   const lens={eye,target,fov,roll}
+  if(listener)lens.cut=!!cam.cut
   // What a camera may set beyond its pose, passed on as the player does.
   for(const key of ['nearMeters','farMeters','viewmodelFov','viewmodelNearMeters','viewmodel','grade','optics','filmLights','up'])
     if(cam[key]!=null)lens[key]=cam[key]
@@ -314,170 +312,19 @@ function wavHeader(samples){
   return h
 }
 async function renderClipAudio({spec,tick,samples,recording,build,app}){
-  const prerollTicks=tick<=1800?tick:300
-  const baseTick=tick-prerollTicks
-  const offset=prerollTicks*800
-  const totalSamples=offset+samples
-  const targetEndTick=tick+Math.ceil(samples/800)
-  const maxTick=recording?Math.min(targetEndTick,recording.ticks):targetEndTick
-  await replayTo(recording,baseTick)
-  const [{soundtrack},{audioConfig,Mixer,heard=camera=>camera},{presentation}]=await Promise.all([
-    import('./'+app+'/mix.mjs'),
-    import('./'+app+'/audio.mjs'),
-    fetch(app+'/manifest.json').then(r=>r.json())
-  ])
-  const baseAudio=audioConfig(world.game.play?.audio,presentation?.audio)||{}
-  const cameras=world.scene.entities.filter(e=>e.components.Camera)
-  const resolveLens=()=>{
-    let cam
-    if(spec==null||spec==='$game')cam=JSON.parse(g.game_camera(1))
-    if(!cam&&typeof spec==='object'&&spec!==null)cam=spec
-    if(!cam){
-      const c=spec==null?cameras[0]:cameras.find(e=>e.id===spec)
-      if(!c)throw Error('Unknown camera '+spec)
-      cam={...c.components.Camera,eye:c.components.Transform.translation}
-    }
-    return {eye:cam.eye,target:cam.target,fov:cam.fov??48,roll:cam.roll??0,cut:!!cam.cut}
-  }
-  // What a player's probe measures beside the game, tick by tick: the walls
-  // before each 3D sound, and where the zones tied to an entity stand.
-  let probe
-  if(baseAudio.graphMix?.spatial||baseAudio.graphMix?.zones?.some(z=>z.entity)){
-    const m=new Mixer(baseAudio,{sound:true,volume:1},build)
-    await m.graphLoad
-    if(m.errors.length)throw Error('Occlusion: '+m.errors.join(', '))
-    const [{Occlusion},{SoundProbe}]=await Promise.all([import('./'+app+'/audio-graphs.mjs'),import('./'+app+'/player.js')])
-    if(m.occlusion)probe=new Occlusion(SoundProbe,m.occlusion)
-  }
-  const rooms=[]
-  const acoustics=[]
-  const listeners=[]
-  const events=[]
-  const seenCooldown=new Map()
-  const cursors=new Map()
-  let eventCursor=0
-  if(baseTick>0){
-    const prior=JSON.parse(g.events(0))
-    for(const e of prior){
-      if(e.tick>=baseTick)break
-      eventCursor++
-      if(e.kind!=='audio')continue
-      try{
-        const d=JSON.parse(e.detail)
-        if(d?.cursor){
-          if(d.cursor.playing)cursors.set(d.cursor.instance,d.cursor)
-          else cursors.delete(d.cursor.instance)
-        }
-      }catch{}
-    }
-  }
-  const flushCursor=(inst,endSample)=>{
-    const row=cursors.get(inst)
-    if(!row||!row.playing)return
-    const startTick=Math.max(baseTick,row.tick)
-    const startSample=(startTick-baseTick)*800
-    const untilSample=Math.min(endSample,totalSamples)
-    if(untilSample<=startSample||startSample>=totalSamples)return
-    const elapsedTicks=startTick-row.tick
-    const rate=row.rate||1
-    const srcRate=row.sourceRate||48000
-    const pos=(row.sourceSample||0)+(row.sourceFraction||0)+elapsedTicks*srcRate/60*rate
-    const wrapped=row.loop&&row.frames>0?((pos%row.frames)+row.frames)%row.frames:pos
-    if(!row.loop&&row.frames>0&&wrapped>=row.frames)return
-    const whole=Math.floor(wrapped)
-    const frac=wrapped-whole
-    events.push({
-      id:'cursor-'+inst+'-'+row.generation+'-'+row.revision+'-'+startSample,
-      cue:row.cue,sample:startSample,untilSample,tick:row.tick,
-      cursor:{...row,sourceSample:whole,sourceFraction:frac,rate}
-    })
-  }
-  let shown=performance.now()
-  for(let t=baseTick;t<=maxTick;t++){
-    if(performance.now()-shown>250){
-      await previewStep('listen',t-baseTick,maxTick-baseTick)
-      shown=performance.now()
-    }
-    if(t>baseTick){
-      g.advance(1)
-      if(g.tick()!==t)break
-    }
-    const lens=resolveLens()
-    const play=JSON.parse(g.hud()).play
-    const tension=typeof play?.tension==='number'?Math.max(0,Math.min(1,play.tension)):0
-    const ear=heard(lens,play?.soundFrame)
-    const sample=(t-baseTick)*800
-    const batch=JSON.parse(g.events(eventCursor))
-    eventCursor+=batch.length
-    const measured=probe?.measure(g,lens.eye,batch)||[]
-    if(probe?.error)throw Error('Occlusion: '+probe.error)
-    for(const {voice,obstruction} of measured)if(voice!=null&&sample<totalSamples)acoustics.push({voice,sample,obstruction})
-    const place=measured.find(r=>r.rooms)
-    if(place)rooms.push({sample,rooms:place.rooms})
-    listeners.push({
-      sample,
-      eye:ear.eye,target:ear.target,roll:ear.roll,
-      cut:t===baseTick||ear.cut||!!place?.cut,tension,...(place?.room&&{room:place.room})
-    })
-    for(let idx=0;idx<batch.length;idx++){
-      const e=batch[idx]
-      const mapped=baseAudio.events&&Object.hasOwn(baseAudio.events,e.kind)?baseAudio.events[e.kind]:null
-      if(e.kind!=='audio'&&!mapped)continue
-      let data
-      if(e.kind==='audio'){
-        try{data=JSON.parse(e.detail)}catch{continue}
-      }else if(typeof mapped==='string'){
-        data={cue:mapped}
-      }else if(mapped&&typeof mapped==='object'){
-        const spacing=mapped.minTicks||0
-        const prev=seenCooldown.get(e.kind)
-        if(prev!=null&&e.tick-prev<spacing)continue
-        seenCooldown.set(e.kind,e.tick)
-        data={...mapped}
-        delete data.minTicks
-      }else continue
-      if(!data||typeof data!=='object')continue
-      if(data.cursor){
-        const inst=data.cursor.instance
-        const curSample=(e.tick-baseTick)*800
-        if(cursors.has(inst))flushCursor(inst,curSample)
-        if(data.cursor.playing)cursors.set(inst,data.cursor)
-        else cursors.delete(inst)
-        continue
-      }
-      const delta=Number.isInteger(data.offsetSamples)&&data.offsetSamples>=0&&data.offsetSamples<800?data.offsetSamples:0
-      const sample=(e.tick-baseTick)*800+delta
-      if(sample<0||sample>=totalSamples)continue
-      const clean={...data}
-      delete clean.offsetSamples
-      clean.id='ev-'+e.tick+'-'+(eventCursor-batch.length+idx)
-      clean.tick=e.tick
-      clean.sample=sample
-      if(e.voice!=null){
-        clean.voice=e.voice
-        clean.obstruction=measured.find(r=>r.voice===e.voice)?.obstruction
-      }
-      events.push(clean)
-    }
-  }
-  probe?.free()
-  for(const inst of cursors.keys())flushCursor(inst,totalSamples)
-  events.sort((a,b)=>a.sample-b.sample)
-  const send=async interleaved=>{
-    const pcm16=new Int16Array(interleaved.length)
-    for(let i=0;i<interleaved.length;i++){
-      const v=interleaved[i]
-      pcm16[i]=Math.max(-32768,Math.min(32767,Math.round(v*32768)))
-    }
-    const res=await fetch('/__mix_chunk',{method:'POST',body:pcm16.buffer})
-    if(!res.ok)throw Error('Failed to write preview audio chunk')
-  }
-  const report=await soundtrack(
-    {samples,offset,events,listeners,audio:{},rooms,acoustics},
-    baseAudio,build,send,
+  const {recordPreview}=await import('./'+app+'/mix.mjs')
+  return recordPreview(
+    {tick,samples,recordingTicks:recording?.ticks},
+    {base:world.game.play?.audio,budgets:world.game.budgets},
+    build,g,
+    first=>replayTo(recording,first),
+    ()=>lensOf(spec,true),
+    async bytes=>{
+      const res=await fetch('/__mix_chunk',{method:'POST',body:bytes})
+      if(!res.ok)throw Error('Failed to write preview audio chunk')
+    },
     (done,total)=>previewStep('audio',done,total)
   )
-  return {...report,eventCount:events.length,listenerCount:listeners.length,prerollTicks}
 }
 // Each series gets its own command stream and temporal state. A second
 // view of a fixed tick must not generate a second simulation advance.

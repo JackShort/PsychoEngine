@@ -2,6 +2,7 @@
 //! decision changes spatial targets and optional layers. The fixed tick clock,
 //! projection and interface are independent of these changes.
 mod relief;
+mod grid;
 mod web_display;
 pub use crate::cadence::Cadence;
 use relief::{Relief, Window};

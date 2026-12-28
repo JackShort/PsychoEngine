@@ -123,7 +123,7 @@ test('skipped draws acknowledge only the simulation ticks that consumed input', 
   assert.deepEqual(worker.messages.pop(),{type:'skip',sequence:2,tick:0})
   assert.deepEqual(controls,[])
   await frame(3,3/60)
-  assert.deepEqual(worker.messages.pop(),{type:'skip',sequence:3,tick:3})
+  assert.deepEqual(worker.messages.pop(),{type:'skip',sequence:3,tick:3,inputTick:1})
   assert.deepEqual(controls,[{lookX:-.4,lookDX:.5},{lookX:-.4}])
 })
 

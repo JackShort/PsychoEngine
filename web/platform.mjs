@@ -4,7 +4,7 @@ import {PadHub,Haptics,ActionQueue,PlayCursor,XrInput,afterRules,playerBindings,
 import {Mixer,audioConfig} from './audio.mjs'
 import {Saves,States,Loading,told} from './storage.mjs'
 import {Progress,Keeper} from './progress.mjs'
-import {connectDisplay,Resolution,Cadence,GraphicsSettings,GRAPHICS_OPTIONS,QUALITY_MODES,shadowCacheBudget,sceneSize,outputPreference,ANTI_ALIASING_MODES} from './resolution.mjs'
+import {connectDisplay,deviceProfile,Resolution,Cadence,GraphicsSettings,GRAPHICS_OPTIONS,QUALITY_MODES,shadowCacheBudget,sceneSize,outputPreference,ANTI_ALIASING_MODES} from './resolution.mjs'
 import {phone,webgpuIssue,failureText,watchViewport,outputOptions,storeOutput,watchRange} from './support.mjs'
 import {Stereo,support as headsetSupport,anchorDiegetic,buildXrHandsPreview} from './xr.mjs'
 const byId=s=>document.getElementById(s)
@@ -16,7 +16,7 @@ function preference(key){
   try{return localStorage.getItem(key)}catch{return null}
 }
 const preferred=preference('game.renderer.profile')
-const resolveProfile=choice=>['mobile','compact','standard','high','ultra'].includes(choice)?choice:phone()?'mobile':innerWidth<740||navigator.hardwareConcurrency<=4?'compact':'standard'
+const resolveProfile=choice=>deviceProfile(choice,phone(),innerWidth,navigator.hardwareConcurrency)
 let qualityChoice=['auto','mobile','compact','standard','high','ultra'].includes(preferred)?preferred:'auto'
 let profile=resolveProfile(qualityChoice)
 const resolution=new Resolution(profile,Number(preference('game.renderer.resolution')))
@@ -328,7 +328,7 @@ function prepareOutput(){
   if(!prefs.sound||document.hidden||!globalThis.AudioContext?.prototype.setSinkId)return
   closeQuietOutput()
   try{
-    const ctx=quietOutput=new AudioContext({latencyHint:'interactive',sinkId:{type:'none'}})
+    const ctx=quietOutput=new AudioContext({sampleRate:48000,latencyHint:'interactive',sinkId:{type:'none'}})
     if(ctx.sinkId?.type!=='none'){closeQuietOutput();return}
     if(ctx.state==='running')quieting=ctx.suspend().catch(()=>{if(quietOutput===ctx)closeQuietOutput()})
   }catch{closeQuietOutput()} // Some devices require activation before creation.
@@ -350,7 +350,7 @@ function sound(gesture=true){
       activatingOutput=ctx
       Promise.resolve(ready).then(()=>ctx.setSinkId('')).catch(()=>{
         if(audio.ctx!==ctx)return
-        audio.stop();audio.ctx=null
+        audio.disconnect();audio.ctx=null
         ctx.close().catch(()=>{})
       }).finally(()=>{
         if(activatingOutput!==ctx)return
@@ -913,9 +913,7 @@ function receive({data:d}){
    case 'state':
       hud=d.hud
       if(d.all)cameraArm=undefined
-      if(d.all)audio?.jump(d.events||[],hud.tick,d.acoustics)
-      audio?.update(hud.tick,d.listener?{...hud.play,camera:d.listener}:hud.play||{})
-      if(!d.all)audio?.events(d.events||[],hud.tick,d.acoustics)
+      audio?.state(hud.tick,d.listener?{...hud.play,camera:d.listener}:hud.play,d.events,!!d.all,d.acoustics)
       haptics.events(d.events,hud.tick,{live:deviceState().haptic,all:!!d.all});break
    case 'statistics':{
       if(phase==='playing'||phase==='replay'){
@@ -1097,11 +1095,7 @@ function step(time,eyes,after=false){
 // The worker draws at the headset layer's size, within the texture limit,
 // and resolves the scene within a budget like the page's.
 function headsetShape([w,h]){
- const k=Math.min(1,16384/w,16384/h)
- const width=Math.max(64,Math.round(w*k)),height=Math.max(48,Math.round(h*k))
- const low=profile==='compact'||profile==='mobile'
- const s=Math.min(1,Math.sqrt((low?1.3e6:16e6)/(width*height)))
- return {width,height,resolveWidth:Math.max(64,Math.round(width*s)),resolveHeight:Math.max(48,Math.round(height*s))}
+ return sceneSize(w,h,1,profile,'auto',undefined,true)
 }
 function settleStereo(sequence,image){
  if(stereoWait&&stereoWait.sequence===sequence){stereoWait.resolve(image||null);stereoWait=null}
@@ -1290,14 +1284,22 @@ export function inspect(){
 try{
  const unsupported=webgpuIssue(surface)
  if(unsupported)throw unsupported
- view=size()
  const canvas=surface.transferControlToOffscreen()
  worker=new Worker(new URL('./runtime.mjs',import.meta.url),{type:'module'})
- worker.addEventListener('message',afterRules(receive,fatal,connectDisplay))
+ worker.addEventListener('message',afterRules(receive,fatal,bindings=>{
+   connectDisplay(bindings)
+   profile=resolveProfile(qualityChoice)
+   resolution.retarget(profile)
+   cadence.retarget(profile)
+   view=size()
+   actions()
+ }))
  worker.addEventListener('error',e=>fatal(e.message||'Runtime stopped'))
- actions()
  headsetSupport().then(s=>{xr={...xr,supported:s.immersive,binding:s.webgpuBinding}})
- send('init',{canvas,build,width:view.width,height:view.height,resolveWidth:view.resolveWidth,resolveHeight:view.resolveHeight,quality:profile,scale:view.scale,antiAliasing,renderer:outputOptions()},[canvas])
+ send('init',{canvas,build,displayInputs:{
+   w:Math.max(64,innerWidth),h:Math.max(48,innerHeight),dpr:devicePixelRatio,choice:qualityChoice,
+   mobile:phone(),cores:navigator.hardwareConcurrency,mode:outputResolution,fixed:Number(resolution.mode)
+ },antiAliasing,renderer:outputOptions()},[canvas])
  // Moving to a display with another range changes what auto presents.
  watchRange(output=>{if(output.output==='auto'&&ready){busy=true;send('output',{output})}})
  requestAnimationFrame(loop)

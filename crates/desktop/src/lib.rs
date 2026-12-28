@@ -5,7 +5,7 @@
 mod audio;
 mod awake;
 mod backdrop;
-mod bundle;
+use render::bundle;
 mod clipboard;
 mod closing;
 mod console;

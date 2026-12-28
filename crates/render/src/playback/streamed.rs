@@ -74,8 +74,9 @@ impl Playhead {
     }
 }
 
-#[cfg(test)]
-pub(super) mod tests {
+#[cfg(any(test,feature="playback-tests"))]
+#[doc(hidden)]
+pub mod tests {
     use super::*;
     use codec::{ADPCM_HEADER as HEADER, ADPCM_MOVES as MOVES, ADPCM_STEPS as STEPS};
     const BLOCK: usize = codec::ADPCM_BLOCK as usize;
@@ -241,6 +242,6 @@ pub(super) mod tests {
         ] {
             assert!(stream_info(&bad).is_err());
         }
-        assert!(super::super::mixer::decode_pcm(&file, 1 << 24, 180).is_err());
+        assert!(super::super::mixer::decode_pcm(&file, 1 << 24, 180.).is_err());
     }
 }

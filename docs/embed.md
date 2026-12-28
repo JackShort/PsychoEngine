@@ -152,6 +152,8 @@ In a mount, the worker automatically steps a playing sequence once per scheduled
 
 Status contains the current `sample` when loaded, and as `subtitle` the [line](cutscenes.md#subtitles) of the frame. It is a text, one for each language, or null. The page draws it. Samples include track values and arrays of `cues`, `markers` and `triggers`. Mounted hosts receive `onEvent({type:'sequence', frame, seconds, cues, markers, triggers, finished})` when a step crosses events or finishes playback. Seeking and reading status do not dispatch these events. The host decides how to present cues.
 
+A loop includes the destination frame and excludes the starting frame. When a step crosses frame zero, each event list follows playback order, including in reverse. Events sharing a frame keep their authored order. Each authored row appears at most once per step, even if a large step spans multiple revolutions. For example, with markers at frames 0, 1, 4 and 9 in a ten-frame loop, a forward step from 8.5 to 1.5 reports 9, 0 and 1. A reverse step from 1.5 to 8.5 reports 1, 0 and 9 unless the destination shot mutes reverse events.
+
 ## Verification
 
 Run `./scripts/with-env node --test tests/unit/embed.test.mjs` for the bridge, worker dispatch and lifecycle tests. No test drives an embedded game in a real browser any more, so check device recovery, resizing and a quality change by hand after a change to them.

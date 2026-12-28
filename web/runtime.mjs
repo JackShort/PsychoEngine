@@ -676,6 +676,10 @@ async function start(data) {
   wasm = initSync({module})
   frameClock=new FrameClock(bindings)
   streamPolicy=new StreamPolicy(bindings)
+  if(data.displayInputs){
+    const {bootDisplay}=await import('./resolution.mjs')
+    ;({width,height,resolveWidth,resolveHeight,profile:quality,scale}=bootDisplay(bindings,data.displayInputs))
+  }
   startTicks(bindings,module,wasm.memory)
   // The original single-seat interface needs its first display size before
   // the page can receive the worker's compiled module. Use the same rules.
@@ -711,7 +715,7 @@ async function start(data) {
   const terrain = planar?new Float32Array():g.terrain()
   const initial = JSON.parse(g.hud())
   const landmarks = source.scene.entities.filter(e=>e.components.Prop || e.components.Collider || e.components.Camera)
-  const audioModule=source.game.play?.audio?.graphs||manifest.presentation?.audio?.graphs?module:undefined
+  const audioModule=module
   const mapping=interfacePack?resolveControls({},true):undefined
   send('world',{game:source.game,mapping,presentation:manifest.presentation,player:module,audioModule,initial,terrain,landmarks,simulation:JSON.parse(g.status()).simulation},[terrain.buffer])
   progress(.66,planar?'Preparing sprites':'Preparing lighting')
@@ -1243,7 +1247,7 @@ async function handle(data) {
     case 'acoustics':
       // Sound plays without occlusion if this cannot start.
       occlusion?.free()
-      try{occlusion=new (await import('./audio-graphs.mjs')).Occlusion(SoundProbe,data.config)}
+      try{occlusion=new (await import('./audio.mjs')).Occlusion(SoundProbe,data.config)}
       catch{occlusion=null}
       return
     case 'retryDetail': {
@@ -1401,10 +1405,8 @@ const readWorker=new URL(import.meta.url).search===readerURL.search
 let ticks,tickRuntime,tickWorker,pageWorker,discardWorker
 let queuedThrough=0
 const drawWorkers=[]
-function startDrawWorkers(bindings,module,memory){
+function startDrawWorkers(bindings,module,memory,count){
   if(!bindings.pe_prepare_run || drawWorkers.length)return
-  // Leave cores for the presenter, the simulation, the browser and streaming.
-  const count=Math.min(4,Math.floor(navigator.hardwareConcurrency/2)-1)
   for(let i=0;i<count;i++){
     let worker
     try{
@@ -1419,7 +1421,9 @@ function startDrawWorkers(bindings,module,memory){
   }
 }
 function startTicks(bindings,module,memory){
-  if(!bindings.pe_cpu_run||tickWorker||navigator.hardwareConcurrency<2)return
+  if(!bindings.pe_cpu_run||tickWorker)return
+  const plan=streamPolicy.e.pe_worker_plan(navigator.hardwareConcurrency||0)
+  if(!(plan&1))return
   try{
     tickWorker=new Worker(new URL('./runtime.mjs?simulation',import.meta.url),{type:'module',name:'PsychoEngine simulation'})
     const failed=()=>{
@@ -1432,9 +1436,9 @@ function startTicks(bindings,module,memory){
     tickWorker.postMessage({op:'tick-worker',module,memory})
     tickRuntime=bindings
     ticks=new bindings.PendingTick()
-    startDrawWorkers(bindings,module,memory)
-    if(bindings.pe_discard_run && navigator.hardwareConcurrency>=4)startDiscard(module,memory)
-    if(bindings.pe_page_run && navigator.hardwareConcurrency>=4)startPages(module,memory)
+    startDrawWorkers(bindings,module,memory,plan>>>3)
+    if(bindings.pe_discard_run && (plan&2))startDiscard(module,memory)
+    if(bindings.pe_page_run && (plan&4))startPages(module,memory)
   }catch{
     tickWorker?.terminate()
     ticks=null

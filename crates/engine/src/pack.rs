@@ -392,7 +392,7 @@ pub(crate) fn export_incremental_with_options(p:&Project,project_dir:&Path,dest:
    check_notice_link(&template,"{{APP}}",true)?;
    for file in ["arcade.html","platform.html"]{files.remove(file);}
    if portable{
-       files.retain(|name,_|matches!(name.as_str(),NOTICES|"platform.mjs"|"resolution.mjs"|"input.mjs"|"storage.mjs"|"progress.mjs"|"audio.mjs"|"audio-graphs.mjs"|"audio-worklet.mjs"|"audio-utf8.mjs"|"runtime.mjs"|"presentation.mjs"|"pipelines.mjs"|"embed.mjs"|"transfer.mjs"|"levels.mjs"|"keep.mjs"|"player.js"|"player_bg.wasm"|"materials.mjs"|"support.mjs"|"xr.mjs"));
+       files.retain(|name,_|matches!(name.as_str(),NOTICES|"platform.mjs"|"resolution.mjs"|"input.mjs"|"storage.mjs"|"progress.mjs"|"audio.mjs"|"audio-graphs.mjs"|"audio-worklet.mjs"|"runtime.mjs"|"presentation.mjs"|"pipelines.mjs"|"embed.mjs"|"transfer.mjs"|"levels.mjs"|"keep.mjs"|"player.js"|"player_bg.wasm"|"materials.mjs"|"support.mjs"|"xr.mjs"));
        let main=files.remove("platform.mjs").context("missing portable player")?;
        files.insert("main.mjs".into(),main);
    }else{
@@ -403,14 +403,7 @@ pub(crate) fn export_incremental_with_options(p:&Project,project_dir:&Path,dest:
        for file in ["platform.mjs","resolution.mjs","xr.mjs"]{files.remove(file);}
    }
    let audio=crate::audio::linked(p, &crate::audio::effective(p))?;
-   // Under graphMix.spatial the stream also plays positional clips.
-   if !audio["graphs"].as_object().is_some_and(|m|m.values().any(|g|g["continuous"]==true))&&!audio["graphMix"]["spatial"].is_object(){
-       files.remove("audio-worklet.mjs");
-       files.remove("audio-utf8.mjs");
-   }
-   if audio["graphs"].as_object().is_none_or(|m|m.is_empty()){
-       files.remove("audio-graphs.mjs");
-   }
+   // File voices, presets and graphs all use the same output transport.
    let folder=cook_folder::CookFolder::new(&std::env::temp_dir())?;
    let temp=folder.path();
    let kept=super::project::Pages::default();

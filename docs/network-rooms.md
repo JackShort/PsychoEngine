@@ -39,12 +39,12 @@ The handshake still reports `engine-local-v1` (adding `"mode": "projected"` only
 
 Under `mode: "projected"`, the server emits per-seat input acknowledgment cursors on both JSON projected deltas (`ackSeq`, `lastAckSeq`, `ackTick`) and `0xB1` binary deltas (via optional tail flag `FLAG_ACK_SEQ = 1 << 7`, appended after `commits` only when present so legacy decoders see bit-identical frames).
 
-In `web/network.mjs`, `ProjectedPredictor` (wired automatically into `NetworkPeer` when `mode === "projected"`) keeps local movement responsive even at 80–150 ms RTT:
+The [compiled predictor](../crates/world/src/network_view/predict.rs) runs inside the player. `NetworkPeer` creates it automatically for a projected room. `ProjectedPredictor` is the browser adapter for that predictor and the player’s read-only collision queries.
 
-1. **Bounded ring buffer:** Unacknowledged local inputs `(seq, tick, dt, input, predictedPose)` are stored in a bounded ring buffer (`maxPending = 128`).
-2. **Immediate local prediction:** `peer.send(...)` advances the local seat's visual pose immediately from local axes (`moveX`, `moveY`/`moveZ`, `jump`, `sprint`, or a custom `stepFn`) before the network receipt returns.
-3. **Authoritative reconciliation & smooth damping:** When a projected delta arrives with `ackSeq`, inputs `<= ackSeq` are dropped and the authoritative entity pose is compared against the predicted pose at `ackSeq`. On divergence beyond `epsilon`, remaining unacknowledged inputs (`> ackSeq`) are replayed on top of the authoritative pose. Small visual error offsets (`<= snapThreshold`) are absorbed into `errorOffset` and exponentially decayed over subsequent animation frames (`peer.stepPrediction(dt)`) instead of hard-teleporting; large teleports snap immediately.
-4. **Telemetry:** `peer.prediction` exposes `{pendingInputs, lastAckSeq, reconciliations, mispredictions, maxErrorM, smoothingOffsetM}` (also surfaced in `session.mjs` `inspect()`).
+1. The predictor keeps up to `maxPending` inputs, defaulting to 128. Each entry records the sequence, tick, elapsed time, local controls and predicted pose.
+2. `peer.send(...)` moves the local visual pose before the receipt arrives. The packaged client uses the built-in movement rules. An embedding can supply a custom `stepFn` through the SDK.
+3. When `ackSeq` arrives, the predictor compares the confirmed pose with the prediction for that sequence. It retires acknowledged inputs and replays the remaining ones when the error exceeds `epsilon`. `peer.stepPrediction(dt)` eases corrections up to `snapThreshold`. Larger corrections snap immediately.
+4. Inspect `peer.prediction` or `inspect().prediction` for `pendingInputs`, `lastAckSeq`, `reconciliations`, `mispredictions`, `maxErrorM` and `smoothingOffsetM`.
 
 ## Spatial server sharding & cross-cell actor handoff
 
@@ -77,7 +77,7 @@ Large persistent worlds using `cells.stream` cell boxes can partition authoritat
 - **Hysteresis & authenticated handoff:** Each shard monitors seated actors against its core box expanded by `hysteresisCells` (preventing rapid boundary ping-pong). Crossing past the hysteresis margin into a neighboring shard's core exports an atomic `ActorHandoff` bundle (actor/entity ID, seat, cell-local and world pose, velocity, authoritative state/SDK component payload, `nextSeq`, `ackSeq`, handle generation, `handoffTick`, `expiresTick`, SHA-256 content digest) signed with RFC 2104 **HMAC-SHA256** (`shd1_...` token) and pushes `{kind: "handoff", shard, url, wsUrl, datagram, handoffToken, handoffTick, nextSeq}` to the migrating client.
 - **Destination import & replay protection:** Destination shards verify the HMAC-SHA256 tag in constant time, content digest, target shard ID, sealed build, and expiry tick, rejecting tampered, expired, wrong-shard, or duplicate-replayed tokens while allowing idempotent network retries carrying the matching `attempt` key.
 - **Read-only border ghosts:** Adjacent shards export and ingest read-only `GhostEntity` snapshots for entities inside neighboring `ghostBorderCells` rings. Ghosts merge into `TickSlab` (never overwriting locally authoritative entities) so players approaching a seam see neighboring-shard actors before crossing.
-- **Browser client handoff:** Receiving `{kind: "handoff", ...}` in `web/network.mjs` redirects the WebSocket (and rebinds WebTransport datagrams if advertised), authenticates via `handoff_accept`, fetches the destination baseline while preserving local visual smoothness, replays unacknowledged local inputs from `nextSeq`, and increments `peer.handoffs`.
+- The [compiled room client](../crates/render/src/network_client/membership.rs) checks the destination, accepts the handoff and selects the inputs to replay from `nextSeq`. The browser reconnects the WebSocket and rebinds WebTransport when advertised. The peer fetches the new baseline and updates `peer.handoffs`.
 
 ## Live room hot-patching
 
@@ -93,7 +93,7 @@ Running rooms can apply deterministic, synchronized non-structural patches (`net
 - **Upfront atomic validation:** A `HotPatch` carries `patchId`, monotonically increasing `version`, future `applyTick > currentTick`, optional SHA-256 `digest`, and any combination of updated Psychoscript `scriptSource` / `scriptBytecodeB64`, `tuning` parameter overrides, and non-structural `tables` patches. Scripts are compiled and preflight-checked in the Psychoscript VM *before* scheduling; invalid scripts, bad digests, or past ticks are rejected atomically with zero mutation to the running room.
 - **Games with libraries or behaviors:** `scriptSource` replaces the game script and is linked with the libraries and behaviors that `game.play.sdk` names. A sealed build contains those only in compiled form, so a room opened from one refuses the source and names the missing script. Send the `orders.psbc` of a build of the changed game as `scriptBytecodeB64` instead. It holds the whole program, within the 256 KiB of a patch. A program that the running match cannot take over is refused when it is scheduled, unless other patches are due before it.
 - **Journaled determinism & standby parity:** Accepted schedules are recorded in the room journal (and preserved across ring-journal checkpoints), so standby replicas and restarted hosts apply the exact same patch at `applyTick` and arrive at the identical world digest.
-- **Peer delivery & verification:** Scheduling broadcasts `{kind: "hotpatch", ...}` to all connected peers, and active applied/pending patches are included in `sync` / `sync_projected` baselines for late-joining and reconnecting peers. `web/network.mjs` verifies the canonical SHA-256 digest before activating tuning/table overrides at `applyTick`, reporting acceptance or mismatch rejection telemetry via `hotpatch_ack`.
+- A `hotpatch` broadcast and the `sync` or `sync_projected` baseline both feed the compiled player. It verifies the canonical SHA-256 digest, schedules tuning and table changes for `applyTick` and returns acceptance or rejection through `hotpatch_ack`.
 
 ### Limitations
 
@@ -329,7 +329,10 @@ Unix signal handling comes from the `signal` feature of `tokio`, which adds `sig
 
 ## Tests
 
+Build the native host and matching WebAssembly player before running the Node checks. The browser tests use the installed bindings, including the compiled seat controller, transport, page model, event cursor and scene planner.
+
 ```sh
+./scripts/build.sh
 ./scripts/with-env cargo test --locked -p world --lib network_view
 ./scripts/with-env cargo test --locked -p pe-network --lib room
 ./scripts/with-env cargo test --locked -p pe-network --lib relevancy
@@ -351,7 +354,6 @@ Unix signal handling comes from the `signal` feature of `tokio`, which adds `sig
 The end-to-end suite starts real engine processes to exercise server-projected replication, redaction, parent-before-child ordering, `0xB1` binary deltas, multi-room `pe host` routing and `SIGTERM` drain, live failover datagram rebind, and networked 3D spatial audio worklet + occlusion wiring:
 
 ```sh
-./scripts/build.sh
 ./scripts/with-env node tests/e2e/network-projected.mjs
 ```
 

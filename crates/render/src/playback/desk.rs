@@ -129,7 +129,7 @@ impl Ring {
         [f32::from_bits((bits >> 32) as u32), f32::from_bits(bits as u32)]
     }
     /// How far the ring has been dropped for a cut.
-    #[cfg(test)]
+    #[cfg(any(test,feature="playback-tests"))]
     pub fn dropped(&self) -> usize {
         self.skip.load(Acquire)
     }
@@ -339,6 +339,8 @@ pub struct StreamState {
 pub struct Report {
     pub peak: f32,
     pub loudest: f32,
+    /// Channels over full scale after device limiting.
+    pub clipped: u64,
     pub reduction: f32,
     pub callbacks: u64,
     pub master: f32,
@@ -570,7 +572,7 @@ pub fn open(engine: Engine) -> (Desk, Booth) {
 }
 impl Booth {
     /// Take what the game has sent.
-    fn take(&mut self) {
+    pub(super) fn take(&mut self) {
         while let Some(batch) = self.batches.take() {
             for command in *batch {
                 match command {
@@ -621,6 +623,17 @@ impl Booth {
         self.engine.render(out, channels);
         self.tell();
     }
+    pub(super) fn packet(&mut self, out: &mut [f32], channels: usize, taps: bool, guest: Option<&mut Booth>) {
+        self.take();
+        if let Some(other) = guest {
+            other.take();
+            self.engine.packet(out, channels, taps, Some(&mut other.engine));
+            other.tell();
+        } else {
+            self.engine.packet(out, channels, taps, None);
+        }
+        self.tell();
+    }
     /// Mix on a thread of its own, until `Mixing` is dropped. It runs when this returns. A busy
     /// computer can take 100 ms to give a new thread its first turn. A device that found nothing
     /// meanwhile would have the mix keep further ahead for the rest of the game.
@@ -654,7 +667,7 @@ impl Booth {
     }
     /// Mix one part if one is due. Otherwise only take what the game sent, and say how long
     /// nothing will be due unless somebody asks.
-    pub(super) fn round(&mut self) -> Option<Duration> {
+    pub fn round(&mut self) -> Option<Duration> {
         let shared = self.shared.clone();
         let ring = &shared.ring;
         let pace = shared.pace.load(Acquire);

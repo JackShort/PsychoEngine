@@ -5,7 +5,7 @@
 use super::desk::{Command, Knob, Report, StreamState, VoiceState};
 use super::dsp::{Biquad, Convolver, Limiter, Param, normalization, pan};
 use super::streamed::Playhead;
-use render::SoundBank;
+use crate::audio::SoundBank;
 use std::{collections::VecDeque, f32::consts::TAU, sync::Arc};
 
 pub const BUSES: [&str; 5] = ["music", "ambient", "effects", "dialogue", "ui"];
@@ -266,7 +266,7 @@ impl Stream {
                     return;
                 }
                 Err(e) => {
-                    self.error = Some(e);
+                    self.error = Some(super::fault(e));
                     return;
                 }
             }
@@ -318,6 +318,8 @@ pub struct Engine {
     pub peak: f32,
     /// Largest output sample since the engine was created.
     pub loudest: f32,
+    /// Channels over full scale after device limiting.
+    pub clipped: u64,
     pub callbacks: u64,
     /// Voices that have come to their end since someone last took these.
     pub ended: Vec<u64>,
@@ -326,6 +328,14 @@ pub struct Engine {
 }
 
 impl Engine {
+    pub(super) fn clear_output(&mut self) {
+        self.ready.clear();
+        self.limiter = Limiter::new(self.rate as f32);
+        self.room.clear();
+        if let Some(zone) = &mut self.zone {
+            zone.clear();
+        }
+    }
     pub fn new(rate: f64, reverb: f32) -> Self {
         // The same generator and decay as the page, so both rooms share a response.
         let length = Self::noise_frames(rate);
@@ -367,6 +377,7 @@ impl Engine {
             placed: std::array::from_fn(|_| buffer()),
             peak: 0.,
             loudest: 0.,
+            clipped: 0,
             callbacks: 0,
             ended: vec![],
             late: 0,
@@ -468,6 +479,7 @@ impl Engine {
         Report {
             peak: self.peak,
             loudest: self.loudest,
+            clipped: self.clipped,
             reduction: self.limiter.reduction,
             callbacks: self.callbacks,
             master: self.master.value,
@@ -616,9 +628,8 @@ impl Engine {
             out_r[i] += r;
         }
     }
-    fn quantum(&mut self) {
+    fn sources(&mut self) {
         let n = QUANTUM;
-        let rate = self.rate as f32;
         for lane in self.lanes.iter_mut().chain(&mut self.placed) {
             lane[0].fill(0.);
             lane[1].fill(0.);
@@ -641,14 +652,36 @@ impl Engine {
         });
         voices.append(&mut self.voices);
         self.voices = voices;
+    }
+    fn quantum(&mut self, mut guest: Option<&mut Engine>) {
+        let n = QUANTUM;
+        let rate = self.rate as f32;
+        self.sources();
+        // A preview owns its sources and stream clock only. Join them before
+        // sends, faders, placement, ducking and the one device limiter.
+        if let Some(other) = guest.as_deref_mut() {
+            other.sources();
+            for (dst, src) in self.lanes.iter_mut().chain(&mut self.placed)
+                .zip(other.lanes.iter().chain(&other.placed))
+            {
+                for ch in 0..2 {
+                    for (x, y) in dst[ch].iter_mut().zip(&src[ch]) {
+                        *x += *y;
+                    }
+                }
+            }
+        }
         let (mut room_l, mut room_r) = (vec![0f32; n], vec![0f32; n]);
         let (mut zone_l, mut zone_r) = (vec![0f32; n], vec![0f32; n]);
         let (mut mix_l, mut mix_r) = (vec![0f32; n], vec![0f32; n]);
         for i in 0..n {
             let frame = self.frame + i as u64;
-            let duck = self.duck.tick(frame, rate);
+            let mut duck = self.duck.tick(frame, rate);
+            if let Some(other) = guest.as_deref_mut() {
+                duck = duck.min(other.duck.tick(other.frame + i as u64, rate));
+            }
             let send = self.zone_send.tick(frame, rate);
-            for (b, lane) in self.lanes.iter().enumerate() {
+            for (b, lane) in self.lanes.iter_mut().enumerate() {
                 let gain = self.bus[b].tick(frame, rate);
                 let (mut l, mut r) = (lane[0][i] * gain, lane[1][i] * gain);
                 let mut placed = [self.placed[b][0][i] * gain, self.placed[b][1][i] * gain];
@@ -666,8 +699,12 @@ impl Engine {
                     zone_l[i] += l * send;
                     zone_r[i] += r * send;
                 }
-                mix_l[i] += l + placed[0];
-                mix_r[i] += r + placed[1];
+                // Retain this block's post-fader dry samples for device taps,
+                // including the unconsumed tail of a short packet.
+                lane[0][i] = l + placed[0];
+                lane[1][i] = r + placed[1];
+                mix_l[i] += lane[0][i];
+                mix_r[i] += lane[1][i];
             }
         }
         self.room.process(&mut room_l, &mut room_r);
@@ -686,16 +723,25 @@ impl Engine {
             self.peak = self.peak.max(l.abs()).max(r.abs());
             self.ready.push_back([l, r]);
         }
+        if self.peak > 1. {
+            self.clipped += self.ready.iter().rev().take(n).flatten().filter(|x| x.abs() > 1.).count() as u64;
+        }
         self.loudest = self.loudest.max(self.peak);
         self.frame += n as u64;
+        if let Some(other) = guest {
+            other.frame += n as u64;
+        }
     }
     /// Fill interleaved device frames. Extra channels stay silent and a
     /// single channel carries the average.
     pub fn render(&mut self, out: &mut [f32], channels: usize) {
+        self.packet(out, channels, false, None)
+    }
+    pub(super) fn packet(&mut self, out: &mut [f32], channels: usize, taps: bool, mut guest: Option<&mut Engine>) {
         self.callbacks += 1;
         for frame in out.chunks_mut(channels) {
             if self.ready.is_empty() {
-                self.quantum();
+                self.quantum(guest.as_deref_mut());
             }
             let [l, r] = self.ready.pop_front().unwrap_or_default();
             frame.fill(0.);
@@ -704,6 +750,13 @@ impl Engine {
             } else {
                 frame[0] = l;
                 frame[1] = r;
+                if taps {
+                    let i = QUANTUM - self.ready.len() - 1;
+                    for (pair, lane) in frame[2..].chunks_exact_mut(2).zip(&self.lanes) {
+                        pair[0] = lane[0][i];
+                        pair[1] = lane[1][i];
+                    }
+                }
             }
         }
     }

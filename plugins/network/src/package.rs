@@ -87,7 +87,7 @@ fn cooked(name: &str) -> bool {
         || gpu_file(name)
         || matches!(
             name,
-            "audio.mjs" | "audio-graphs.mjs" | "audio-worklet.mjs" | "audio-utf8.mjs" | "input.mjs" | "interface.pui" | "credits.txt"
+            "audio.mjs" | "audio-graphs.mjs" | "audio-worklet.mjs" | "input.mjs" | "interface.pui" | "credits.txt"
             | NOTICES | "ubuntu-font-license.txt" | "hack-font-license.txt"
         )
         || name

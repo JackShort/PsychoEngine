@@ -472,17 +472,9 @@ pub(crate) fn encode_binary_media(
 }
 
 pub(crate) fn decode_binary_media(raw: &[u8]) -> Option<(u32, u16, &str, &[u8])> {
-    if raw.len() < 8 {
-        return None;
-    }
-    let req_id = u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]);
-    let status = u16::from_be_bytes([raw[4], raw[5]]);
-    let mime_len = u16::from_be_bytes([raw[6], raw[7]]) as usize;
-    if raw.len() < 8 + mime_len {
-        return None;
-    }
-    let mime = std::str::from_utf8(&raw[8..8 + mime_len]).ok()?;
-    Some((req_id, status, mime, &raw[8 + mime_len..]))
+    let (req_id, status, offset) = world::network_view::envelope::media_header(raw, raw.len())?;
+    let mime = std::str::from_utf8(&raw[8..offset]).ok()?;
+    Some((req_id, status, mime, &raw[offset..]))
 }
 
 #[derive(Debug)]

@@ -1,54 +1,35 @@
 // One optional local presentation for an invited peer. Only NetworkPeer
 // advances simulation time. Asset loading can hold a frame, never a host tick.
-import * as Player from './player.js'
+import {networkBindings} from './network.mjs'
 import {compileLater,pipelineBatch} from './pipelines.mjs'
 
-const extent=(value,fallback)=>{
-  const size=value??fallback
-  if(!Number.isSafeInteger(size)||size<64||size>16384)throw Error('Choose a canvas dimension from 64 through 16384 pixels')
-  return size
-}
-const scaleValue=value=>{
-  if(!Number.isFinite(value)||value<.5||value>2)throw Error('Choose a rendering scale from 0.5 through 2')
-  return value
+function plan(op,values){
+  const result=JSON.parse(networkBindings().pe_net_query('scene',JSON.stringify({...values,op})))
+  if(result?.error)throw Error(result.error)
+  return result
 }
 const decode=bytes=>new TextDecoder().decode(bytes)
 const empty=new Uint8Array()
-function indexOf(bytes){
-  const index=JSON.parse(decode(bytes))
-  const paths=Object.values(index.scenes||{})
-  if(index.version!==1||!paths.length||paths.length>4096||index.scenes[index.initial]!==''||
-      new Set(paths).size!==paths.length||paths.some(s=>s!==''&&!/^levels\/[0-9a-f]{20}\/$/.test(s)))
-    throw Error('The level index is invalid.')
-  return index.scenes
-}
-// The foundation, whose other files its page lists, one after the other.
-async function foundation(read,[page]){
-  if(!page?.parts?.length)return read('scenery/foundation.mesh')
-  const files=[{name:'foundation',bytes:page.bytes},...page.parts]
-  const out=new Uint8Array(files.reduce((sum,file)=>sum+file.bytes,0))
-  let end=0
-  // Each goes to its place as soon as it is there, so that they don't all wait beside the whole.
-  await Promise.all(files.map(async({name,bytes})=>{
-    const place=out.subarray(end,end+=bytes),file=await read('scenery/'+name+'.mesh')
+export async function readRemoteFoundation(read,base){
+  if(base.direct)return read(base.direct)
+  const out=new Uint8Array(base.bytes)
+  await Promise.all(base.files.map(async({name,bytes,path,offset})=>{
+    const file=await read(path)
     if(file.length!==bytes)throw Error('Incomplete file • '+name)
-    place.set(file)
+    out.set(file,offset)
   }))
   return out
 }
 async function bundle(get,folder,compact,sky){
   const read=name=>get(folder+name)
   const graph=decode(await read('scenery.json'))
-  const {materials=[],pages=[],backgroundWidth}=JSON.parse(graph)
-  const [base,coarse,dome]=await Promise.all([foundation(read,pages),
-    materials.length?read('materials/coarse.mat'):empty,sky?read('world.sky'):empty])
+  const request=plan('bundle',{folder,compact,sky:!!sky,graph:JSON.parse(graph)})
+  const [base,coarse,dome]=await Promise.all([readRemoteFoundation(read,request.base),
+    request.coarse?read(request.coarse):empty,request.dome?read(request.dome):empty])
   const fine=[],chunks=[]
-  for(const item of materials)fine.push(await read('materials/'+item.slot+'-'+(compact?256:512)+'.mat'))
-  for(const page of pages)if(page.id!==0)chunks.push([page.id,await read('scenery/'+page.name+'.mesh')])
-  const detail=compact?[]:materials.filter(layer=>layer.detailEdge).map(layer=>({
-    slot:layer.slot,edge:layer.detailEdge,path:folder+'materials/'+layer.slot+'-'+layer.detailEdge+'.mat'}))
-  if(!compact&&sky&&backgroundWidth)detail.push({background:true,path:folder+'background.sky'})
-  return {base,coarse,dome,graph,fine,chunks,detail}
+  for(const path of request.fine)fine.push(await read(path))
+  for(const item of request.chunks)chunks.push([item.id,await read(item.path)])
+  return {base,coarse,dome,graph,fine,chunks,detail:request.detail}
 }
 function install(gpu,b){
   for(const bytes of b.fine)gpu.materials(bytes)
@@ -85,18 +66,15 @@ export class NetworkView{
   get loading(){return !!this.#loading}
   get closed(){return this.#closed}
   static async create(peer,canvas,get,scene,{width,height,resolveWidth,resolveHeight,scale=1,compact=true,portable=false,planar=false}={}){
-    width=extent(width,canvas.width);height=extent(height,canvas.height)
-    if(resolveWidth!==undefined)resolveWidth=extent(resolveWidth,width)
-    if(resolveHeight!==undefined)resolveHeight=extent(resolveHeight,height)
-    scale=scaleValue(scale)
-    canvas.width=width;canvas.height=height
-    const levels=scene.game.play?.levels?indexOf(await get('levels.json')):null
+    const Player=networkBindings()
+    const size=plan('size',{width,height,resolveWidth,resolveHeight,scale,canvasWidth:canvas.width,canvasHeight:canvas.height})
+    canvas.width=width=size.width
+    canvas.height=height=size.height
+    const levels=scene.game.play?.levels?plan('index',{index:JSON.parse(decode(await get('levels.json')))}).scenes:null
     const header=levels?JSON.parse(peer.game.levelHeader()):null
-    if(levels&&!Object.hasOwn(levels,header.scene))throw Error('The active level was not packaged.')
-    const environment=header?.environment??scene.game.environment
+    const start=plan('setup',{levels,header,environment:scene.game.environment,entities:scene.scene.entities,portable,planar})
     const [b,ui]=await Promise.all([
-      planar?null:bundle(get,levels?levels[header.scene]:'',compact,environment.sky?.asset),
-      portable?get('interface.pui'):null])
+      start.planar?null:bundle(get,start.folder,compact,start.sky),start.ui?get(start.ui):null])
     if(typeof canvas.transferControlToOffscreen==='function')canvas=canvas.transferControlToOffscreen()
     const gpu=planar?await Player.PlanarRenderer.connect(canvas,compact,width,height):
       await Player.Renderer.connect(canvas,peer.game,b.graph,b.base,compact,width,height,scale,undefined,resolveWidth,resolveHeight,undefined,pipelineBatch())
@@ -118,8 +96,7 @@ export class NetworkView{
       view.#get=get
       view.#compact=compact
       view.#detail=b?.detail??[]
-      const fallback=scene.scene.entities.find(e=>e.components.Camera&&!e.parent&&(!header||header.ids.includes(e.id)))
-      if(fallback)view.#camera={...fallback.components.Camera,eye:fallback.components.Transform?.translation??[0,10,15]}
+      view.#camera=start.camera
       return view
     }catch(error){
       gpu.free()
@@ -128,7 +105,6 @@ export class NetworkView{
   }
   #desired(){return JSON.parse(this.#peer.game.levelStatus()).id}
   async #switch(id){
-    if(!Object.hasOwn(this.#levels,id))throw Error('The destination is missing from this package.')
     const game=this.#peer.game
     const header=JSON.parse(game.levelHeader())
     const b=await bundle(this.#get,this.#levels[id],this.#compact,header.environment.sky?.asset)
@@ -152,16 +128,16 @@ export class NetworkView{
   // Return false while holding the previous valid image. A failed load is
   // reported to the host page and can be retried on the next sync.
   ready(){
-    if(this.closed)throw Error('The network view has been detached')
-    if(!this.#levels)return true
-    if(this.#loading)return false
-    if(this.#fault){
+    const id=this.#levels&&!this.#closed&&!this.#loading?this.#desired():null
+    const action=plan('ready',{closed:this.#closed,loading:this.loading,levels:!!this.#levels,
+      fault:!!this.#fault,resident:this.#resident,desired:id,included:!!this.#levels&&Object.hasOwn(this.#levels,id)})
+    if(action==='ready')return true
+    if(action==='wait')return false
+    if(action==='fault'){
       const problem=this.#fault
       this.#fault=null
       throw problem
     }
-    const id=this.#desired()
-    if(id===this.#resident)return true
     this.#loading=this.#switch(id).catch(e=>{this.#fault=e}).finally(()=>{
       this.#loading=null
       if(this.#closed)this.#dispose()
@@ -169,12 +145,10 @@ export class NetworkView{
     return false
   }
   resize(width,height,scale=this.#scale,resolveWidth,resolveHeight){
-    if(this.closed||this.loading)throw Error('Wait until the view is ready before resizing.')
-    this.#canvas.width=extent(width)
-    this.#canvas.height=extent(height)
-    if(resolveWidth!==undefined)resolveWidth=extent(resolveWidth,width)
-    if(resolveHeight!==undefined)resolveHeight=extent(resolveHeight,height)
-    this.#scale=scaleValue(scale)
+    const size=plan('size',{unavailable:this.closed||this.loading,width,height,resolveWidth,resolveHeight,scale})
+    this.#canvas.width=size.width
+    this.#canvas.height=size.height
+    this.#scale=size.scale
     this.#renderer.resize(width,height,scale,resolveWidth,resolveHeight)
     this.#cut=true
   }
@@ -186,45 +160,43 @@ export class NetworkView{
     // A texture pool too small for every layer names what to load now. The
     // rest waits at the end of the queue for its turn.
     const goals=this.#renderer.materialGoals?.()??[]
-    if(goals.length&&!item.background&&!goals[item.slot]){queue.push(item);return}
-    const {slot,edge,path}=item
+    const {slot,path}=item
+    const step=plan('detail',{item:{slot,edge:item.edge,background:item.background},tracked:!!goals.length,
+      wanted:!!goals[slot],resident:item.background?null:this.#renderer.residentMaterials()[slot]})
+    if(step.action==='defer'){queue.push(item);return}
+    if(step.action==='skip')return
     this.#detailBusy=true
     try{
-      if(item.background){
+      if(step.action==='background'){
         if(!item.data){
           const bytes=await this.#get(path)
           if(this.closed||this.loading||this.#detail!==queue)return
-          item.data=Player.prepare_background(bytes)
+          item.data=networkBindings().prepare_background(bytes)
         }
         item.offset=this.#renderer.backgroundSlice(item.data,item.offset??0)
         if(item.offset)queue.push(item)
         return
       }
-      if(this.#renderer.residentMaterials()[slot]>=edge)return
       const bytes=await this.#get(path)
       if(this.closed||this.loading||this.#detail!==queue)return
       this.#renderer.materials(bytes)
       // It can lose its place later, so a small pool keeps asking.
-      if(goals.length)queue.push(item)
+      if(step.repeat)queue.push(item)
     }catch{
-      if(this.#detail===queue)this.#detailMissing.push(item.background?{background:true}:{slot,edge})
+      if(this.#detail===queue)this.#detailMissing.push(step.missing)
     }finally{this.#detailBusy=false}
   }
   draw({camera,alpha=1,cut=false,interface:ui}={}){
     if(!this.ready())return false
-    if(!Number.isFinite(alpha)||alpha<0||alpha>1)throw Error('Interpolation must be within [0, 1]')
     const peer=this.#peer
     const actor=peer.game
     const tick=actor.tick()
-    const lens=camera??JSON.parse(actor.game_camera(alpha))??this.#camera
-    const corrected=peer.revision!==this.#revision
-    const changed=this.#cut||tick<this.#lastTick||corrected||cut||Boolean(lens?.cut&&tick!==this.#lastTick)
-      ||!camera&&!!JSON.parse(actor.missed_cuts?.(this.#lastTick)||'null')?.camera
-    const opts={...lens,alpha,seconds:Math.max(0,tick-1+alpha)/60,scale:this.#scale,
-      cut:changed,clearGi:this.#cut||corrected||tick<this.#lastTick,live:true}
+    const {options}=plan('draw',{camera,alpha,requested:cut,scale:this.#scale,tick,last:this.#lastTick,
+      revision:peer.revision,previous:this.#revision,cut:this.#cut,fallback:this.#camera,
+      scripted:camera?null:JSON.parse(actor.game_camera(alpha)),missed:!camera&&!!JSON.parse(actor.missed_cuts?.(this.#lastTick)||'null')?.camera})
     this.#feedback=null
     if(ui)this.#renderer.interface_frame(JSON.stringify(ui))
-    if(!this.#renderer.draw(actor,JSON.stringify(opts)))return false
+    if(!this.#renderer.draw(actor,JSON.stringify(options)))return false
     if(!this.#completing&&this.#renderer.laterPipeline()!==undefined){
       const owner=this.#renderer
       this.#completing=true

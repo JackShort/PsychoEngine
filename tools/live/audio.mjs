@@ -5,13 +5,10 @@ import {createHash} from 'node:crypto'
 import {registerGameTap} from './audio-worklet.mjs'
 import {installGameAudio} from './audio-page.mjs'
 
-export function audioHook(manifest){
-  const player=manifest.files['player_bg.wasm']
+export function audioHook(){
   const worklet='('+registerGameTap.toString()+')()'
   return '\n;('+installGameAudio.toString()+')(\n'+
-    '()=>typeof audio!=="undefined"?audio:null,'+
-    'import.meta.url,'+JSON.stringify(worklet)+','+
-    JSON.stringify({sha256:player?.sha256,worklet:!!manifest.files['audio-worklet.mjs']})+')\n'
+    '()=>typeof audio!=="undefined"?audio:null,'+JSON.stringify(worklet)+')\n'
 }
 
 export function audioHost(page,config){
@@ -21,7 +18,7 @@ export function audioHost(page,config){
     let media
     if(args.candidate){
       const {preview,bytes,sha256}=args.candidate
-      if(!/^aud_[a-f0-9]{32}$/.test(preview)||bytes>8*1024*1024)throw Error('Invalid preview')
+      if(!/^aud_[a-f0-9]{32}$/.test(preview)||!Number.isSafeInteger(bytes)||bytes<=0||bytes>128*1024*1024)throw Error('Invalid preview')
       const file=path.join(path.dirname(config.socket),preview)
       const raw=await fs.readFile(file)
       if(raw.byteLength!==bytes||createHash('sha256').update(raw).digest('hex')!==sha256)

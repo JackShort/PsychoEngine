@@ -3,6 +3,15 @@
 use serde_json::{Value, json};
 use wasm_bindgen::prelude::*;
 use world::network_view::{datagram, patch, predict, replica, wire};
+mod events;
+mod link;
+mod membership;
+mod scene;
+mod seat;
+mod page;
+mod replay;
+mod session;
+mod view;
 
 fn row(text: &str) -> Result<Value, JsError> {
     serde_json::from_str(text).map_err(|e| JsError::new(&e.to_string()))
@@ -94,6 +103,10 @@ fn verify(v: &Value) -> Value {
 pub fn pe_net_query(op: &str, text: &str) -> Result<String, JsError> {
     let v = row(text)?;
     Ok(match op {
+        "page" => page::query(&v).to_string(),
+        "scene" => scene::query(&v).to_string(),
+        "room" => membership::query(&v).to_string(),
+        "link" => link::query(&v).to_string(),
         "canonical" => patch::canonical_json(&v),
         "digest" => patch::digest(&v),
         "verify" => verify(&v).to_string(),

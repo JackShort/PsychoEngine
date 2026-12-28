@@ -385,3 +385,23 @@ mod tests {
         assert_eq!(pe_stream_upload_ms(false, false), 2.);
     }
 }
+
+/// Packed worker counts for the player host. Low bits are simulation,
+/// retirement and page reads, then the draw-preparation pool size.
+/// A missing concurrency report cannot promise a dedicated worker.
+#[wasm_bindgen]
+pub fn pe_worker_plan(cores: u32) -> u32 {
+    if cores < 2 {
+        return 0;
+    }
+    let background = if cores >= 4 { 6 } else { 0 };
+    let preparation = (cores / 2 - 1).min(4);
+    1 | background | (preparation << 3)
+}
+
+#[test]
+fn worker_plan_keeps_headroom_for_presentation() {
+    for (cores, plan) in [(0,0), (1,0), (2,1), (3,1), (4,15), (8,31), (10,39), (u32::MAX,39)] {
+        assert_eq!(pe_worker_plan(cores),plan);
+    }
+}

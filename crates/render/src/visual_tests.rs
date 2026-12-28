@@ -447,6 +447,7 @@ fn live_cells_place_shared_models_that_survive_rebases_and_leave_with_their_cell
         preview_params: Default::default(),
         sequence: None,
         rearranged: None,
+        capture_captions: None,
     };
     let play = game.run.state.play.as_ref().unwrap();
     assert!(play.camera.cut && play.views[0].cut && play.render_targets["cctv"].cut);

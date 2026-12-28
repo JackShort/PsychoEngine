@@ -299,6 +299,19 @@ pub struct Convolver {
     quiet: usize,
 }
 impl Convolver {
+    /// Discard the old timeline without rebuilding the room response.
+    pub(super) fn clear(&mut self) {
+        for flags in &mut self.loud {
+            flags.fill(false);
+        }
+        for buffer in self.frame.iter_mut().chain(&mut self.ready) {
+            buffer.fill(0.);
+        }
+        self.cursor = 0;
+        self.fill = 0;
+        self.quiet = usize::MAX / 2;
+    }
+
     /// `channels` is 2 (left and right responses) or 4 (true stereo), with
     /// `impulse` interleaved by frame.
     pub fn new(impulse: &[f32], channels: usize, scale: f32) -> Self {
@@ -503,7 +516,11 @@ impl Limiter {
         let [dl, dr] = std::mem::replace(&mut self.delay[self.cursor], [l, r]);
         self.cursor = (self.cursor + 1) % self.delay.len();
         let gain = linear(self.reduction) * self.makeup;
-        (dl * gain, dr * gain)
+        // A short transient may have left the detector by the time it
+        // reaches the output. Keep the stereo ratio when bounding that pair.
+        let peak = dl.abs().max(dr.abs());
+        let linked = if peak * gain > 1. { 1. / peak } else { gain };
+        (dl * linked, dr * linked)
     }
 }
 
@@ -663,6 +680,24 @@ mod tests {
         assert!((l[610] - 1.).abs() < 1e-3 && (r[620] + 1.).abs() < 1e-3);
         assert!(l.iter().enumerate().all(|(i, v)| i == 610 || v.abs() < 1e-3));
     }
+    #[test]
+    fn isolated_transients_preserve_the_stereo_image_at_the_ceiling() {
+        for rate in [8000., 44100., 48000., 96000.] {
+            let mut limiter = Limiter::new(rate);
+            let mut audible = 0;
+            for n in 0..2048 {
+                let x = if n == 0 { 5. } else { 0. };
+                let (l, r) = limiter.run(-0.25 * x, x);
+                if r != 0. {
+                    assert!(r > 0.999 && r <= 1.);
+                    assert_eq!(l, -0.25 * r);
+                    audible += 1;
+                }
+            }
+            assert_eq!(audible, 1);
+        }
+    }
+
     #[test]
     fn the_limiter_tames_a_full_scale_signal_and_lifts_a_quiet_one() {
         let mut limiter = Limiter::new(48000.);

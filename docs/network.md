@@ -48,11 +48,17 @@ For games that initialize local controls through menus, pass `seatMenus` as a li
 
 ### Game package and runtime
 
+The packaged game uses the [compiled Rust player](../crates/render/src/network_client.rs) for the network client and simulation. The browser supplies device events, a clock, timers, sockets, asset transfers, the canvas and audio output. It also presents the lobby and the session dialog. The player decides what those controls can do.
+
+- The [seat controller](../crates/render/src/network_client/seat.rs) filters the game's checked action map by the assigned axes and `ui` permission. It releases held controls on focus changes, limits queued interface events and waits at six unconfirmed submissions. A spectator can inspect the roster and change the camera. Claiming an open seat installs the server's new map before input resumes.
+- The [room client](../crates/render/src/network_client/membership.rs) checks roster updates, reservations, reconnects, migration and shard handoffs. The server has final authority over seat ownership, input order and the clock. Reconnecting invalidates the previous invitation.
+- The [page controller](../crates/render/src/network_client/page.rs) chooses prediction, polling, readiness, camera and recovery actions. The browser carries those actions out through the platform APIs. The compiled player also tracks committed events and filters duplicate deliveries across corrections.
+
 `network.export` writes an opt-in local network package under a fresh `dist/` directory. It pins the source build and seat layout, adds the browser runtime and copies the cooked player, world, bytecode, renderer assets, portable interface, audio, credits and, if the build has them, the [finished path tiles](streaming.md#precomputing-named-cells) of a streamed world. A peer asks its host for those tiles only when the world has a `navigationCacheKib`, and bakes its own when the host has none. It excludes authoring credentials, invitations, project source and the host executable. `network.verify` checks the manifest against its local export receipt and checks the listed file digests. Reuse the package with another compatible room by passing its project-relative path to `network.listen` as `package`. A different build, seat layout or shell needs a separate directory. Serve this package through the local host. The ordinary static export remains independent.
 
-The packaged browser uses the game's compiled HUD, camera and checked action bindings. It accepts keyboard, pointer and mapped gamepad input. Authored touch controls use the same interface command path. Any seat with `ui: true` can send interface events; the server merges `uiEvents` from all such seats in seat order and tags each event with its originating `seat` index. The portable model exposes `seat`, `client`, `slot`, `generation`, `status`, `confirmed`, `serverTick`, `caption` and a small recent event list under `network`. The browser also announces committed captions in an accessible live region. Session actions affect the local view. The client cannot load an arbitrary save, restart the room or change the host clock.
+The packaged interface accepts keyboard, pointer and mapped gamepad input. Authored touch controls use the same interface command path. Any seat with `ui: true` can send interface events; the server merges `uiEvents` from all such seats in seat order and tags each event with its originating `seat` index. The portable model exposes `seat`, `client`, `slot`, `generation`, `status`, `confirmed`, `serverTick`, `caption` and a small recent event list under `network`. The browser also announces committed captions in an accessible live region. Session actions affect the local view. The client cannot load an arbitrary save, restart the room or change the host clock.
 
-Committed events have stable IDs. Each newly verified event is delivered through the document's `network-event` custom event once, even if prediction is corrected. Its detail includes the game event, ID and recovery indicator. The ordinary mixer plays the game's audio cues. Procedural graph sounds play in the audio worklet as in single-player, so a bank with `graphMix.spatial` is heard in 3D with occlusion. See [Spatial audio](spatial-audio.md). The optional `effects` map adds a caption or a game cue to a named event. Use the exact committed kind. For example, a game script that emits `release` produces `game.release` on the wire. Labels accept `durationMs` from 250 to 5,000. The audio mixer and captions skip transients more than 12 ticks old. A returning client still receives their committed event IDs. New players start at the current baseline without replaying historical sounds.
+Committed events have stable IDs. Each newly verified event is delivered through the document's `network-event` custom event once, even if prediction is corrected. Its detail includes the game event, ID and recovery indicator. The compiled mixer plays the game's audio cues. A bank with `graphMix.spatial` uses the predicted world for occlusion and the confirmed tick for playback. The audio worklet supplies the resulting stereo samples to the device. See [Spatial audio](spatial-audio.md). The optional `effects` map adds a caption or a game cue to a named event. Use the exact committed kind. For example, a game script that emits `release` produces `game.release` on the wire. Labels accept `durationMs` from 250 to 5,000. The audio mixer and captions skip transients more than 12 ticks old. A returning client still receives their committed event IDs. New players start at the current baseline without replaying historical sounds.
 
 Import `inspect` from `./network-session.mjs` for a read-only browser report. It includes controls, interface semantics, clock, acknowledgment, speculative and confirmed ticks, renderer metrics, event counts, recovery, audio scheduling and errors. It excludes invitations. When a client outpaces its prediction allowance the status bar displays **Catching up**. A failed exchange offers a retry. A disconnected player sees the reservation deadline in host ticks.
 
@@ -207,6 +213,8 @@ pe --session "$SESSION" network.listen \
 
 ## Browser transport
 
+Serve `network.mjs` alongside the matching `player.js` and `player_bg.wasm`. An HTTP or HTTPS import initializes the player before the lobby or invitation form opens. The same WebAssembly instance handles transport decisions and game calls. The adapter passes sockets, buffers and timers across this boundary.
+
 `network.listen` takes an existing room, a `clients` array and optional `ttlSeconds` from 5 to 900. Open its local URL separately for each browser peer. Give each page only that client's invitation and the returned handshake. The host retains control of `network.advance`. An invitation expires when the room closes, the session ends, the client reconnects with a new generation, or the listener reaches its deadline.
 
 ```js
@@ -218,6 +226,21 @@ const ack = await peer.sync()
 const pose = peer.actor("copilot", 0.5)
 peer.close()
 ```
+
+For a Node test or an embedding that has already initialized the player, call `connectNetwork(player, module)` before constructing a transport. This uses the public bindings and the same compiled module that the game loads. The following setup assumes the three files are in the same folder.
+
+```js
+import {readFileSync} from "node:fs"
+import * as player from "./player.js"
+import {connectNetwork} from "./network.mjs"
+
+const bytes = readFileSync(new URL("./player_bg.wasm", import.meta.url))
+const module = new WebAssembly.Module(bytes)
+player.initSync({module})
+connectNetwork(player, module)
+```
+
+The player owns datagram fragmentation and reassembly, retries, replica baselines and prediction. `NetSession` keeps each peer's command history and replay state separate. The browser uses `WebSocket`, `WebTransport` or `fetch` to deliver the selected messages. See the [live peer tests](../tests/e2e/network-projected.mjs) for a Node client attached to a local listener.
 
 The browser SDK also accepts a transport object with an asynchronous `exchange(message)` method instead of an invitation. The provided adapter posts JSON to the same origin. The local HTTP service exposes the player simulation, its sealed world and bytecode, and the peer protocol. It accepts `input`, `sync`, `disconnect` and `rejoin`. Implement `media(name)` for a custom renderer source and `authorize(invitation)` for credential rotation. Call `await peer.disconnect()` to reserve a seat and `await peer.reconnect()` before expiry. It cannot modify source, deliver arbitrary files, set the server clock or run authoring commands. The SDK starts with rendering disabled. A verified package enables rendering automatically.
 
@@ -259,11 +282,11 @@ const after = view.report()
 view.close()
 ```
 
-Use `draw({camera,alpha,cut})` to override the game camera, set sub-tick interpolation from 0 to 1, or signal a discontinuity. Correction invalidates previous image history. The view never advances time or emits game commands. Read `displayed`, `confirmed`, `predicted`, `corrections` and the renderer statistics from `view.report()`. Use `view.resize(width,height,scale)` to set dimensions from 64 to 4096 and internal scale from 0.5 to 1. `compact` defaults to true and uses 256-pixel material tiles. Standard loads 512 first and can then stream [optional 1K or 2K material pairs](material-detail.md).
+Use `draw({camera,alpha,cut})` to override the game camera, set sub-tick interpolation from 0 to 1, or signal a discontinuity. Correction invalidates previous image history. The view never advances time or emits game commands. Read `displayed`, `confirmed`, `predicted`, `corrections` and the renderer statistics from `view.report()`. Use `view.resize(width,height,scale)` to set dimensions from 64 to 16,384 pixels and internal scale from 0.5 to 2, subject to device limits. `compact` defaults to true and uses 256-pixel material tiles. Standard loads 512 first and can then stream [optional 1K or 2K material pairs](material-detail.md).
 
 The view loads the active level before its first draw. This traffic appears in `peer.traffic.mediaBytes`. On a level change, `view.ready()` returns false while the renderer prepares the destination using a private simulation copy. The last complete image stays visible. Read `view.level` for the resident scene. A packaged game requests `portable:true` and uses the compiled interface. The bare SDK leaves input, interface, audio and presentation pacing to its caller. Use a fresh canvas when reattaching after closing a view.
 
-For an army game, `peer.attach(canvas,{clearance:true})` enables the exported [CameraClearance helper](../web/network-render.mjs). It samples the near view ray against terrain and approximate upright actor bounds, lifts the eye by up to 5.5 metres and eases it down in simulation time. It leaves the target and world intact. It does not test arbitrary scenery triangles. The packaged browser enables this helper for formations.
+When `draw` receives no camera override, the compiled view selects the game camera or the scene fallback. A camera cut or corrected replica revision resets the relevant temporal history on the next draw.
 
 ## Persistence and limits
 

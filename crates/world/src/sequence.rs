@@ -716,6 +716,38 @@ impl SequenceSample {
     }
 }
 
+/// Keep the direction and number of boundaries traversed before wrapping.
+/// A sample contains each authored row at most once, even for a step spanning
+/// many revolutions. Stable sorting preserves author order at equal frames.
+struct SequenceCrossings {
+    from: f64,
+    to: f64,
+    turns: i32,
+}
+
+impl SequenceCrossings {
+    fn crossed(&self, frame: u32) -> bool {
+        let x = f64::from(frame);
+        match self.turns {
+            0 if self.to > self.from => x > self.from && x <= self.to,
+            0 => x >= self.to && x < self.from,
+            1 => x > self.from || x <= self.to,
+            -1 => x < self.from || x >= self.to,
+            _ => true,
+        }
+    }
+
+    fn collect<T: Clone>(&self, items: &[T], frame: impl Fn(&T) -> u32) -> Vec<T> {
+        let mut rows: Vec<_> = items.iter().filter(|item| self.crossed(frame(item))).cloned().collect();
+        if self.turns > 0 {
+            rows.sort_by_key(|item| (f64::from(frame(item)) <= self.from, frame(item)));
+        } else if self.turns < 0 {
+            rows.sort_by_key(|item| (f64::from(frame(item)) >= self.from, std::cmp::Reverse(frame(item))));
+        }
+        rows
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct SequencePlayer {
     pub sequence: Sequence,
@@ -913,10 +945,17 @@ impl SequencePlayer {
             return Err("sequence dt must be between 0 and 10 seconds".into());
         }
         let end = self.sequence.end_frame() as f64;
-        let prev = self.frame;
+        let mut prev = self.frame;
+        let mut turns = 0;
         if self.playing && dt_seconds > 0.0 && self.rate != 0.0 && end > 0.0 {
+            // An explicit seek to the end and a seek to zero are the same
+            // starting instant on a loop. Do not refire the event at zero.
+            if self.looping && prev == end {
+                prev = 0.0;
+            }
             let mut next = prev + dt_seconds * self.sequence.fps_f64() * self.rate;
             if self.looping {
+                turns = (next / end).floor() as i32;
                 next = next.rem_euclid(end);
             } else if next >= end {
                 next = end;
@@ -931,36 +970,14 @@ impl SequencePlayer {
         self.sync_run(run, &pre)?;
         let mut sample = self.evaluate(project, run, self.frame)?;
 
-        // Collect events crossed during this step
-        if (self.frame - prev).abs() > 1e-12 {
-            let forward = self.frame > prev;
-            let muted = self
-                .sequence
-                .active_views(self.frame)
-                .first()
-                .is_some_and(|(s, _)| s.mute_events);
-            let crossed = |f: u32| {
-                let x = f as f64;
-                if forward {
-                    x > prev && x <= self.frame
-                } else {
-                    !muted && x >= self.frame && x < prev
-                }
-            };
-            for cue in &self.sequence.cues {
-                if crossed(cue.frame) {
-                    sample.cues.push(cue.clone());
-                }
-            }
-            for marker in &self.sequence.markers {
-                if crossed(marker.frame) {
-                    sample.markers.push(marker.clone());
-                }
-            }
-            for trig in &self.sequence.triggers {
-                if crossed(trig.frame) {
-                    sample.triggers.push(trig.clone());
-                }
+        if turns != 0 || (self.frame - prev).abs() > 1e-12 {
+            let reverse = turns < 0 || (turns == 0 && self.frame < prev);
+            let muted = reverse && self.sequence.active_views(self.frame).first().is_some_and(|(s, _)| s.mute_events);
+            if !muted {
+                let span = SequenceCrossings { from: prev, to: self.frame, turns };
+                sample.cues = span.collect(&self.sequence.cues, |c| c.frame);
+                sample.markers = span.collect(&self.sequence.markers, |m| m.frame);
+                sample.triggers = span.collect(&self.sequence.triggers, |t| t.frame);
             }
         }
         self.last_sample = Some(sample.clone());
@@ -1032,6 +1049,44 @@ mod tests {
         p.scripts.insert(p.game.rules.clone(), src.into());
         let run = Run::new(&p, &cook_rules(src).unwrap(), 17, 0).unwrap();
         (p, run)
+    }
+
+    #[test]
+    fn realtime_sequence_loop_crosses_the_seam_once_in_playback_order() {
+        let (project, mut run) = test_world();
+        let seq = serde_json::from_value(json!({
+            "version":1, "fps":[10,1], "shots":[{"id":"walk","range":[0,10],"camera":"game"}],
+            "markers":[{"frame":0,"label":"A"},{"frame":1,"label":"B"},{"frame":4,"label":"C"},{"frame":9,"label":"D"}],
+            "cues":[{"frame":0,"cue":"one"},{"frame":9,"cue":"nine"},{"frame":0,"cue":"two"}],
+            "triggers":[{"frame":1,"name":"explosion"},{"frame":9,"name":"explosion"}]
+        })).unwrap();
+        let mut player = SequencePlayer::load(&project, seq).unwrap();
+        player.set_looping(true);
+        player.play();
+        for (start, rate, dt, stop, markers, cues, triggers) in [
+            (8.5, 1., 0.3, 1.5, "DAB", "nine,one,two", vec![9, 1]),
+            (1.5, -1., 0.3, 8.5, "BAD", "one,two,nine", vec![1, 9]),
+            (0., 1., 1., 0., "BCDA", "nine,one,two", vec![1, 9]),
+            (0., -1., 1., 0., "DCBA", "nine,one,two", vec![9, 1]),
+            (1., 1., 2., 1., "CDAB", "nine,one,two", vec![9, 1]),
+            (9., 1., 0.1, 0., "A", "one,two", vec![]),
+            (0., -1., 0.1, 9., "D", "nine", vec![9]),
+            (10., 1., 0.1, 1., "B", "", vec![1]),
+            (4., 0., 1., 4., "", "", vec![]),
+        ] {
+            player.seek_frame(&project, &mut run, start).unwrap();
+            player.set_speed(rate).unwrap();
+            let sample = player.step(&project, &mut run, dt).unwrap();
+            assert_eq!(player.frame, stop);
+            assert_eq!(sample.markers.iter().map(|m| m.label.as_str()).collect::<String>(), markers);
+            assert_eq!(sample.cues.iter().map(|c| c.cue.as_str()).collect::<Vec<_>>().join(","), cues);
+            assert_eq!(sample.triggers.iter().map(|t| t.frame).collect::<Vec<_>>(), triggers);
+        }
+        player.sequence.shots[0].mute_events = true;
+        player.set_speed(-1.).unwrap();
+        player.seek_frame(&project, &mut run, 1.5).unwrap();
+        let muted = player.step(&project, &mut run, 0.3).unwrap();
+        assert!(muted.cues.is_empty() && muted.markers.is_empty() && muted.triggers.is_empty());
     }
 
     #[test]

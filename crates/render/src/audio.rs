@@ -108,6 +108,7 @@ impl SoundBank {
 /// game and never changes it, so replays are unaffected.
 #[wasm_bindgen]
 pub struct SoundProbe {
+    cues: LiveCues,
     bank: Bank,
     probe: Option<audio::Probe>,
     rooms: Option<audio::RoomTracker>,
@@ -122,12 +123,26 @@ impl SoundProbe {
         let audio = world::parse_json(config).map_err(err)?;
         let bank = Bank::compile(&audio).map_err(err)?;
         let (probe, rooms) = (audio::Probe::live(&bank), audio::RoomTracker::new(bank.zones()));
-        Ok((probe.is_some() || rooms.is_some()).then_some(Self { bank, probe, rooms, tick: 0 }))
+        Ok((probe.is_some() || rooms.is_some()).then_some(Self { bank, probe, rooms, tick: 0, cues: LiveCues::new(&audio) }))
+    }
+    /// Route events in the compiled player alongside the physics state. Only the
+    /// labels need to cross back to the event stream on the host.
+    #[wasm_bindgen(js_name=measureEvents)]
+    pub fn measure_events(&mut self, game: &super::Game, text: &str) -> JsResult<String> {
+        let mut query: Value = world::parse_json(text).map_err(err)?;
+        let eye: [f64; 3] = serde_json::from_value(query["eye"].take()).map_err(err)?;
+        let clock = query["clock"].as_u64().and_then(|v| u32::try_from(v).ok());
+        let events = query["events"].as_array_mut().map_or(&mut [][..], Vec::as_mut_slice);
+        let rows = self.measure_batch(game, eye, events, clock)?;
+        let labels = events.iter().enumerate()
+            .filter_map(|(i,e)| Some((i,e.get("voice")?.as_str()?))).collect::<Vec<_>>();
+        Ok(json!({"labels":labels,"rows":rows,"voices":self.cues.voices}).to_string())
     }
     /// The game went to another time by a load, a seek or a new run. The next
     /// `measure` then brings every sound of this run so far, so nothing that
     /// was followed before goes on.
     pub fn jump(&mut self) {
+        self.cues.last_cue.clear();
         self.probe = audio::Probe::live(&self.bank);
         self.rooms = audio::RoomTracker::new(self.bank.zones());
     }
@@ -225,5 +240,103 @@ mod tests {
         past.push(hum(990, "loaded"));
         probe.jump();
         assert_eq!(heard(&mut probe, 1000, Value::Array(past)), ["loaded"]);
+    }
+}
+
+use serde_json::{Map, Value, json};
+use std::collections::HashMap;
+
+impl SoundProbe {
+    pub fn measure_batch(&mut self, game:&super::Game, eye:[f64;3], events:&mut [Value], clock:Option<u32>) -> JsResult<Value> {
+        let sounds = self.cues.route(events);
+        let [x,y,z]=eye.map(|n| n as f32);
+        let text = self.measure(game, x, y, z, &sounds.to_string(), clock)?;
+        world::parse_json(&text).map_err(err)
+    }
+}
+
+struct LiveCues {
+    voices:u64,
+    mapped:Map<String, Value>,
+    last_cue:HashMap<String, i64>,
+}
+fn truthy(v: &Value) -> bool {
+    !(v.is_null() || *v == false || *v == 0 || *v == "")
+}
+
+
+impl LiveCues {
+    fn new(audio:&Value)->Self{
+        Self { voices:0, mapped:audio["events"].as_object().cloned().unwrap_or_default(), last_cue:HashMap::new() }
+    }
+    fn route(&mut self, events:&mut [Value])->Value {
+        let mut sounds = vec![];
+        for e in events.iter_mut() {
+            let kind = e["kind"].as_str().unwrap_or_default().to_string();
+            let mapping = if kind != "audio" { self.mapped.get(&kind) } else { None };
+            if kind != "audio" && mapping.is_none() {
+                continue;
+            }
+            let packet = match mapping {
+                Some(mapping) => {
+                    let Some(rest) = mapping.as_object() else {
+                        continue;
+                    };
+                    if let Some(min) = rest.get("minTicks").and_then(Value::as_f64) {
+                        let tick = e["tick"].as_i64().unwrap_or(0);
+                        let last = self.last_cue.get(&kind).copied();
+                        if last.is_some_and(|last| tick >= last && ((tick - last) as f64) < min) {
+                            continue;
+                        }
+                        self.last_cue.insert(kind.clone(), tick);
+                    }
+                    let mut rest = rest.clone();
+                    rest.remove("minTicks");
+                    Value::Object(rest)
+                }
+                None => match &e["detail"] {
+                    Value::String(text) => match serde_json::from_str::<Value>(text) {
+                        Ok(v) => v,
+                        Err(_) => continue,
+                    },
+                    other => other.clone(),
+                },
+            };
+            if !packet.is_object() || truthy(&packet["cursor"]) {
+                continue;
+            }
+            if truthy(&packet["cue"]) && truthy(&packet["at"]) {
+                e["voice"] = json!(format!("v{}", self.voices));
+                self.voices += 1;
+            }
+            let mut sound = json!({"tick":e["tick"],"packet":packet});
+            if let Some(voice) = e.get("voice") {
+                sound["voice"] = voice.clone();
+            }
+            sounds.push(sound);
+        }
+        Value::Array(sounds)
+    }
+}
+
+#[cfg(test)]
+mod probe_tests {
+    use super::*;
+    #[test]
+    fn clocks_and_mapping_label_only_real_positional_sounds() {
+        let mut c=LiveCues::new(&json!({"events":{"hit":{"cue":"shot","at":[1,2,3],"minTicks":5}}}));
+        let mut e=vec![
+            json!({"kind":"hit","tick":12}),json!({"kind":"hit","tick":13}),
+            json!({"kind":"audio","tick":14,"detail":{"cue":"x","at":[1,2,3],"cursor":"loop"}}),
+            json!({"kind":"audio","tick":15,"detail":r#"{"cue":"x","at":[0,1,2]}"#}),
+            json!({"kind":"hit","tick":17})];
+        let rows = c.route(&mut e);
+        assert_eq!(rows.as_array().unwrap().len(),3);
+        assert_eq!(e[0]["voice"],"v0");
+        assert!(e[1]["voice"].is_null());
+        assert!(e[2]["voice"].is_null());
+        assert_eq!(e[3]["voice"],"v1");
+        assert_eq!(e[4]["voice"],"v2");
+        assert!(rows[0]["packet"]["minTicks"].is_null());
     }
 }

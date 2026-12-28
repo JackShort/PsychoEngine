@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import {createHash} from 'node:crypto'
 import {
   connectNetwork,
+  WebSocketTransport,
   splitFrame,
   Reassembly,
   NetworkPeer,
@@ -649,9 +650,6 @@ console.log('network-prediction-sharding.test.mjs: all assertions passed')
 // (no 30ms/33fps throttle, full ratio, scale 1.0).
 // ---------------------------------------------------------------------------
 {
-  const fs = await import('node:fs')
-  const vm = await import('node:vm')
-  const netSrc = fs.readFileSync(new URL('../../web/network.mjs', import.meta.url), 'utf8')
   // Exercise the actual game codec, including both sides of its bound.
   assert.equal(splitFrame(1,new Uint8Array(64000)).length,64)
   assert.equal(splitFrame(1,new Uint8Array(64001)),null)
@@ -677,37 +675,105 @@ console.log('network-prediction-sharding.test.mjs: all assertions passed')
     assert.deepEqual(multi.accept(p[1]), buf)
   }
 
-  // network-render.mjs: 16384 extent and >32 scenes up to 4096.
-  const nrSrc = fs.readFileSync(new URL('../../web/network-render.mjs', import.meta.url), 'utf8')
-  const nrStart = nrSrc.indexOf('const extent=')
-  const nrEnd = nrSrc.indexOf('async function bundle(', nrStart)
-  assert.ok(nrStart >= 0 && nrEnd > nrStart)
-  const {extent, indexOf} = vm.runInNewContext(
-    nrSrc.slice(nrStart, nrEnd) + ';({extent, indexOf})', {TextDecoder, Uint8Array}
-  )
-  assert.equal(extent(16384), 16384)
-  assert.throws(() => extent(16385), /16384/)
-  const scenes = {s0: ''}
-  for (let i = 1; i < 64; i++) scenes['s' + i] = `levels/${i.toString(16).padStart(20, '0')}/`
-  const encoded = new TextEncoder().encode(JSON.stringify({version: 1, initial: 's0', scenes}))
-  assert.equal(Object.keys(indexOf(encoded)).length, 64)
+  // The same compiled client validates the package and chooses each draw.
+  const render=(op,details={})=>{
+    const result=JSON.parse(player.pe_net_query('scene',JSON.stringify({op,...details})))
+    if(result?.error)throw Error(result.error)
+    return result
+  }
+  assert.deepEqual(render('size',{width:16384,height:64,scale:2}),{width:16384,height:64,scale:2})
+  assert.throws(()=>render('size',{width:16385,height:64,scale:2}),/16384/)
+  assert.throws(()=>render('size',{width:16384,height:64,scale:2.1}),/scale/)
+  const scenes={s0:''}
+  for(let i=1;i<64;i++)scenes['s'+i]='levels/'+i.toString(16).padStart(20,'0')+'/'
+  const index={version:1,initial:'s0',scenes}
+  assert.equal(Object.keys(render('index',{index}).scenes).length,64)
+  assert.throws(()=>render('index',{index:{...index,scenes:{...scenes,s64:scenes.s3}}}),/level index/)
+  // The network player has the list of the page alone. A wrong length
+  // would shift every later file.
+  const {readRemoteFoundation}=await import('../../web/network-render.mjs')
+  const foundation=(read,[page])=>readRemoteFoundation(read,render('foundation',{page}))
+  const one=new Uint8Array([5])
+  const page={id:0,bytes:1,parts:[{name:'foundation-aa',bytes:3},{name:'foundation-bb',bytes:2}]}
+  const lengths={foundation:1,'foundation-aa':3,'foundation-bb':2},of=name=>name.slice('scenery/'.length,-'.mesh'.length)
+  const read=async name=>new Uint8Array(lengths[of(name)]).fill(lengths[of(name)])
+  assert.deepEqual([...await foundation(read,[page])],[1,3,3,3,2,2])
+  assert.equal(await foundation(async()=>one,[{bytes:1}]),one)
+  lengths['foundation-aa']=2
+  await assert.rejects(foundation(read,[page]),/Incomplete file • foundation-aa/)
+  const graph={pages:[page,{id:3,name:'hills'}],materials:[{slot:2,detailEdge:1024}],backgroundWidth:2048}
+  const request=render('bundle',{graph,folder:scenes.s1,compact:false,sky:true})
+  assert.deepEqual(request.fine,['materials/2-512.mat'])
+  assert.deepEqual(request.chunks,[{id:3,path:'scenery/hills.mesh'}])
+  assert.deepEqual(request.detail,[{slot:2,edge:1024,path:scenes.s1+'materials/2-1024.mat'},
+    {background:true,path:scenes.s1+'background.sky'}])
+  const item=request.detail[0]
+  assert.equal(render('detail',{item,tracked:true,wanted:false,resident:256}).action,'defer')
+  assert.equal(render('detail',{item,tracked:true,wanted:true,resident:1024}).action,'skip')
+  assert.equal(render('detail',{item,tracked:true,wanted:true,resident:256}).repeat,true)
+  const draw={camera:null,scripted:{fov:50},fallback:{fov:75},alpha:.5,scale:1,tick:31,last:30,revision:5,previous:5}
+  assert.deepEqual(render('draw',draw).options,{fov:50,alpha:.5,scale:1,seconds:30.5/60,cut:false,clearGi:false,live:true})
+  assert.equal(render('draw',{...draw,missed:true}).options.cut,true)
+  assert.equal(render('draw',{...draw,missed:true,camera:{fov:20}}).options.cut,false)
+  assert.equal(render('draw',{...draw,revision:6}).options.clearGi,true)
+  assert.throws(()=>render('draw',{...draw,alpha:-1}),/Interpolation/)
 
-  // web/network/session.mjs: no 30ms 33fps throttle, no 1280x960 cap, scale 1.0.
-  const sessSrc = fs.readFileSync(new URL('../../web/network/session.mjs', import.meta.url), 'utf8')
-  assert.ok(!sessSrc.includes('now-lastFrame<30'), 'hardcoded 30ms / 33fps throttle must be removed')
-  const sStart = sessSrc.indexOf('function size(){')
-  const sEnd = sessSrc.indexOf('function clockLabel(){', sStart)
-  assert.ok(sStart >= 0 && sEnd > sStart)
-  const sizeFn = vm.runInNewContext(sessSrc.slice(sStart, sEnd) + ';size', {
-    el: () => ({clientWidth: 1920, clientHeight: 1080}),
-    devicePixelRatio: 2,
-    getComputedStyle: () => ({}),
-    settings: {scale: 1},
-    viewport: null,
-    resize: true,
-  })
-  const sz = sizeFn()
-  assert.deepEqual({...sz}, {width: 3840, height: 2160, resolveWidth: 3840, resolveHeight: 2160, scale: 1})
+}
+{
+  // Multiplayer policy runs in the same player as the peer and scene.
+  const page=(op,fields={})=>JSON.parse(player.pe_net_query('page',JSON.stringify({op,...fields})))
+  assert.deepEqual(page('size',{width:1920,height:1080,ratio:2}).size,
+    {width:3840,height:2160,resolveWidth:3840,resolveHeight:2160,scale:1})
+  assert.equal(page('size',{width:12000,height:12000,ratio:4}).size.width,16384)
+  const context={phase:'playing',mode:'projected',serverTick:24,tick:24,push:true,clock:'running'}
+  const pace=(overrides={},time={})=>page('cadence',{context:{...context,...overrides},now:4110,last:4106,...time})
+  assert.deepEqual(pace(),{frame:true,sample:true,sync:true,ping:true,initial:300,interval:300,result:false,smoothing:.004,predict:26})
+  assert.equal(pace({spectator:true}).predict,undefined)
+  assert.equal(pace({spectator:true}).sample,false)
+  assert.equal(pace({push:false}).interval,28)
+  assert.equal(pace({push:false,clock:'paused'}).align,true)
+  assert.equal(pace({push:false,clock:'paused'}).interval,76)
+  assert.equal(pace({clock:'paused',pending:1}).predict,26)
+  assert.equal(pace({},{syncing:true,last:300}).sync,false)
+  assert.equal(pace({},{last:300}).smoothing,.1)
+  assert.equal(pace({},{ping:4090}).ping,false)
+  assert.equal(pace({phase:'lobby'}).frame,false)
+  const phase=(phase,flags={},extras={})=>page('phase',{context:{phase,...flags},peer:true,view:true,...extras})
+  assert.equal(phase('reserved',{disconnected:true}).recover,'reconnect')
+  assert.equal(phase('error',{},{failed:'leaving'}).recover,'leave')
+  assert.equal(phase('error',{},{peer:false}).recover,'reload')
+  assert.equal(phase('playing',{spectator:true}).ready,false)
+  assert.equal(phase('playing',{spectator:true}).claim,true)
+  const status=page('status',{context:{tick:43,phase:'lobby',spectator:true,clock:'queued'},
+    roster:{dedicated:true,maxSpectators:1,spectators:[{}]},code:'R',ids:['a','b']})
+  assert.equal(status.lobby,'In progress · Tick 43 · R · Dedicated server')
+  assert.equal(status.clock,'Spectating · Playing')
+  assert.ok(status.poll&&status.watch&&status.full&&status.camera)
+  assert.equal(page('clock',{context:{loading:true,status:'degraded'}}),'Loading scene')
+  assert.equal(page('camera',{method:'cycle',ids:['a','b'],current:'b'}).id,'a')
+  assert.equal(page('camera',{method:'select',ids:['a','b'],id:'c'}),null)
+  const command=(name,data,extras={})=>page('command',{name,data,...extras})
+  const lens={eye:[0,0,0],target:[0,0,1],fov:40}
+  assert.deepEqual(command('camera',{id:'a',cut:true},{cameras:{a:lens}}),{action:'camera',id:'a',cut:true,lens})
+  assert.equal(command('camera',{lens:{...lens,fov:165}}).action,'invalid')
+  assert.equal(command('camera',{lens:{...lens,target:[0,0,.000001]}}).action,'invalid')
+  assert.deepEqual(command('settings',{scale:3,reducedMotion:1,other:true},{settings:page('settings')}).fields,{scale:3})
+  assert.equal(command('save',{}).action,'unavailable')
+  assert.equal(page('keyboard',{context,code:'F2'}),'menu')
+  assert.equal(page('keyboard',{context,code:'F2',dialog:true}),'resume')
+  assert.equal(page('keyboard',{context,code:'BracketRight'}),null)
+  assert.equal(page('keyboard',{context:{...context,spectator:true},code:'BracketLeft'}),'cycle')
+  assert.equal(page('menu',{node:'start',item:{interactive:true}}).events[0].source,'accessibility')
+  assert.ok(page('menu',{node:'start',item:{disabled:true},now:500,until:1000}).wait)
+  assert.match(page('menu',{node:'start',now:1001,until:1000}).error,/activate start/)
+  assert.deepEqual(page('menu',{packet:{commands:[{kind:'platform',name:'save'}]}}).cameras,[])
+  assert.equal(page('message',{text:'Oops peer_'+'f'.repeat(32)+' – spec_'+'0'.repeat(32)}),'Oops [invitation] – [invitation]')
+  assert.equal(page('message',{text:'😀'.repeat(300)}).length,360)
+  assert.equal(page('transport',{info:{transport:'ws'}}).wsUrl,'./ws')
+  assert.equal(page('transport',{override:' ws://room/ ',active:'ws://other'}).wsUrl,'ws://room/')
+  assert.deepEqual(page('boot',{supported:true,kind:'local-network-game',schema:1,code:' x ',saved:' A ',relay:'ws://A'}),
+    {code:'x',name:'A',address:'ws://A',remote:true,open:'join'})
+  assert.match(page('boot',{supported:true}).error,/Unsupported/)
 }
 console.log('PASS lifted datagram fragments/reassembly, network-render extent/scenes, and session uncapped sizing/FPS')
 
@@ -834,3 +900,356 @@ for (const [kib, served] of [[1024, true], [1024, false], [0, true], [undefined,
   assert.deepEqual(opened, Array(2).fill(kib > 0 && served ? files['navigation.tiles'] : null))
 }
 console.log('PASS a peer opens its worlds with the finished path tiles of the host')
+
+// The committed log, summaries and label clock belong to the real player.
+// A rolling duplicate window covers baseline recovery and replays.
+{
+  const model=new player.NetEvents(JSON.stringify({ping:{label:{en:'Ping',fr:'Écho'},durationMs:250}}))
+  const call=(op,payload=null)=>JSON.parse(model.command(op,JSON.stringify(payload)))
+  const event=i=>({id:'ev'+i,recovered:i===12,event:{kind:'ping',id:'local',tick:i,detail:'box'}})
+  assert.equal(call('begin',100),0)
+  const rows=Array.from({length:100},(_,i)=>event(i))
+  const first=call('consume',{tick:100,rows})
+  assert.equal(first.batch.length,100)
+  assert.deepEqual(first.batch[0],{id:'ev0',kind:'ping',tick:0,detail:'box'})
+  assert.equal(first.plan[12].recovered,true)
+  assert.equal(first.plan[87].label,undefined)
+  assert.equal(first.plan[88].duration,250)
+  assert.equal(first.plan[88].label.fr,'Écho')
+  assert.equal(call('recent').length,32)
+  const report=call('report')
+  assert.equal(report.recent.length,96)
+  assert.equal(report.recent[0].id,'ev4')
+  assert.equal(report.summaryOverflow,68)
+  assert.equal(report.byKind.ping,100)
+  assert.equal(report.labels,12)
+  assert.equal(report.lateLabels,88)
+  assert.throws(()=>call('begin',99),/host replaced the committed event log/)
+  assert.equal(call('begin',101),100)
+  assert.deepEqual(call('recent'),[])
+  assert.deepEqual(call('consume',{tick:101,rows:[event(3)]}).batch,[])
+  assert.equal(call('report').duplicates,1)
+  call('caption',{text:'ü'.repeat(251),now:100})
+  assert.equal(call('text',1899),'ü'.repeat(240))
+  assert.equal(call('text',1900),'')
+  call('caption',{text:'new',ms:30,now:1950})
+  assert.equal(call('text',1979),'new')
+  assert.equal(call('text',1980),'')
+  for(let start=100;start<8193;start+=128){
+    const length=Math.min(128,8193-start)
+    call('begin',start+length+1)
+    call('consume',{tick:start,rows:Array.from({length},(_,i)=>event(i+start))})
+  }
+  assert.equal(call('consume',{tick:9000,rows:[event(1),event(0)]}).batch.length,1)
+  assert.equal(call('report').duplicates,2)
+  model.free()
+}
+// The same ABI drives both hosts. A stale push cannot rewind a newer seat,
+// and a baseline may retain unsent input while discarding acknowledged work.
+{
+  const session=new player.NetSession()
+  const run=(op,value=null)=>JSON.parse(session.command(op,JSON.stringify(value)))
+  try{
+    const context={client:'g',network:'a',seat:1,generation:4,mode:'projected',
+      tick:80,serverTick:90,ack:5,sequence:7,local:10,requested:105,pending:[3,6,7,null]}
+    const snapshot={seat:1,generation:4,ackSeq:6,from:79,to:81,next:6,serverTick:82,
+      state:{play:{camera:'inner',name:'station'},camera:'wide'},
+      entities:[{id:'z',at:[0,1,2],rotation:[0,0,0,1],components:['t']},{id:'a',at:[1,1,1],rotation:[0,0,0,1]}],
+      events:[{id:'e',tick:80,kind:'rain',detail:'wet'}]}
+    const send=(op,change={},extra={})=>run(op,{context,snapshot:{...snapshot,...change},...extra})
+    assert.equal(send('push',{to:72}).action,'ignore')
+    assert.equal(send('push',{generation:3}).action,'ignore')
+    assert.equal(send('push',{to:73,baseline:true}).action,'apply')
+    assert.deepEqual(send('push',{to:80,status:2}),{action:'refresh',fields:{serverTick:90,status:2}})
+    const first=send('project',{baseline:true},{predictor:{id:'z',ready:false}})
+    assert.equal(first.motion.reset,true)
+    assert.deepEqual(first.pending,[2,3])
+    assert.deepEqual(run('replicated'),['z','a'])
+    assert.equal(first.fields.sequence,7)
+    assert.equal(first.events.length,1)
+    const second=send('project',{to:82,entities:[{id:'z',at:[2,5,8],rotation:[0,0,0,-1],components:null}],removed:['a']})
+    assert.equal(second.events.length,0)
+    assert.deepEqual(run('entities')[0].components,['t'])
+    assert.deepEqual(run('replicated'),['z'])
+    assert.deepEqual(run('actor',{id:'z',alpha:.5}),{translation:[1,3,5],rotation:[0,0,0,1]})
+    assert.deepEqual(run('hud',{mode:'projected',hud:{cap:10,play:{camera:'original',hint:'x'}}}),
+      {cap:10,play:{camera:'wide',hint:'x',name:'station'}})
+    assert.equal(send('project',{to:79}),null)
+    const rewind=send('project',{to:77,rewound:true,ackSeq:1,next:2},{context:{...context,rebase:true}})
+    assert.equal(rewind.fields.ack,1)
+    assert.equal(rewind.fields.sequence,2)
+    const ids=['e','late'], events=[{}, {kind:'wave'}]
+    assert.deepEqual(run('events',{ids,events,start:8,recovered:true}),
+      {next:10,rows:[{id:'late',event:{kind:'wave'},recovered:true}]})
+    assert.throws(()=>run('events',{ids,events:[],start:8}),/Committed event count mismatch/)
+    const lock={...context,mode:'lockstep'}
+    assert.equal(send('push',{from:82,to:85},{context:lock}).action,'sync')
+    assert.deepEqual(send('push',{to:80,clock:{tick:80},status:'live'},{context:lock}),
+      {action:'refresh',fields:{serverTick:90,clock:{tick:80},status:'live'}})
+    const make=(version,applyTick)=>{
+      const patch={patchId:'patch-'+version,version,applyTick,tuning:{speed:version},tables:{team:{[version]:version}}}
+      return {...patch,digest:computeHotPatchDigest(patch)}
+    }
+    const p1=make(1,30),p2=make(2,30),p3=make(3,40)
+    for(const patch of [p3,p2,p1,p2])assert.equal(run('patch',{patch,tick:7,ack:true}).send.ok,true)
+    assert.deepEqual(run('patches').pending.map(p=>p.version),[1,2,3])
+    assert.equal(run('rollback',{patchId:p3.patchId}).status,'rolled_back')
+    assert.deepEqual(run('due',29),[])
+    assert.deepEqual(run('due',31).map(p=>p.version),[1,2])
+    assert.deepEqual(run('patches').activeTables,{team:{1:1,2:2}})
+    assert.equal(run('patches').activeTuning.speed,2)
+    assert.equal(run('patch',{patch:{...p2,tuning:{}},tick:31,ack:true}).send.ok,false)
+    assert.equal(run('patches').rejected,1)
+  }finally{session.free()}
+}
+
+// A small instrumented Game ABI. Digests and events are provided by fixtures,
+// so this only exercises the client's invocation order and repair choices.
+{
+  const handshake={...STUB_HANDSHAKE,mode:'lockstep'}
+  const base={protocol:'engine-local-v1',handshake,client:'p',network:'arena',seat:1,generation:1,
+    slot:{axes:['x']},mode:'lockstep',role:'player',maxPrediction:4,status:'running'}
+  const opened=[]
+  class Playback {
+    at=0; end=0; commands=[]; eventsAt=[]; restores=0; seeks=[]; trims=[]; copied=false; stopped=null
+    constructor(){opened.push(this)}
+    tick(){return this.at}
+    digest(){return this.at===this.stopped?'local-drift':'c'+this.at}
+    ended(){return false}
+    horizon(){return this.end}
+    seek(tick){this.seeks.push(tick);this.at=tick;this.stopped=null;return this.at}
+    ledger(){return '{"play":{"controls":{"x":800,"carry":1000,"y":-300}}}'}
+    controls(text){this.trims.push(JSON.parse(text));this.end=this.at;return this.at}
+    command(text){this.commands.push(JSON.parse(text))}
+    advance(n){this.at+=n;this.end=Math.max(this.at,this.end);return this.at}
+    save(){return JSON.stringify({at:this.at})}
+    restore(text){this.at=this.end=JSON.parse(text).at;this.restores++;this.stopped=null}
+    status(){return '{"events":0}'}
+    events(start){this.eventsAt.push(start);return this.at===1?'[{"kind":"step"}]':'[]'}
+    levelStatus(){return '{"pending":{"at":5}}'}
+    free(){}
+  }
+  const snapshot=(from,to,ack=0)=>({...base,from,to,serverTick:to,next:ack+1,ack,digest:'c'+to,
+    commits:Array.from({length:to-from},(_,i)=>{const tick=i+from+1;return {
+      tick,digest:'c'+tick,commands:[{id:'script-'+tick,tick}],events:tick===1?['step.1']:[]}})})
+  const link={frame:{...snapshot(0,0),recording:{at:0}},async exchange(msg){
+    return msg.op==='input'?{sequence:msg.sequence,requestedTick:msg.tick,tick:0}:structuredClone(this.frame)
+  }}
+  const world=JSON.parse(STUB_WORLD)
+  world.game.play.levels={}
+  const peer=await NetworkPeer.connect(link,handshake,{player:{Game:Playback},world,code:new Uint8Array()})
+  const [verified,visible]=opened
+  try{
+    await peer.send({x:.6,uiEvents:[{target:'ready',seat:0}]},1)
+    visible.stopped=2
+    assert.equal(peer.predict(10),4)
+    assert.equal(peer.pending,1)
+    assert.deepEqual(visible.commands[0],{action:'input',id:'net-1',seat:0,tick:1,
+      input:{x:.6,y:-.3,carry:1,uiEvents:[{target:'ready',seat:1}]}})
+    link.frame=snapshot(0,2,1)
+    await peer.sync()
+    assert.equal(peer.pending,0)
+    assert.deepEqual(peer.corrections,[{firstTick:2,restoreTick:2,from:4,ack:1}])
+    assert.deepEqual(visible.seeks,[0])
+    assert.deepEqual(visible.trims,[{x:.8,y:-.3,carry:1}])
+    assert.equal(peer.reconciliation.branches,1)
+    assert.equal(peer.reconciliation.correctionTicks,2)
+    assert.equal(peer.reconciliation.rewindTicks,4)
+    assert.equal(peer.tick,2)
+    assert.equal(visible.tick(),4)
+    assert.deepEqual(verified.eventsAt,[0,1])
+    assert.equal(peer.events.length,1)
+    assert.equal(peer.align(),2)
+    link.frame=snapshot(1,4,1)
+    await peer.sync()
+    assert.equal(peer.reconciliation.forwardTicks,2)
+    assert.equal(peer.reconciliation.commits,4)
+    assert.equal(peer.predict(9),4)
+    assert.equal(visible.restores,1)
+    link.frame=snapshot(7,9,1)
+    await assert.rejects(peer.sync(),/Missing snapshot interval/)
+    link.frame={...snapshot(4,5,1),commits:[{tick:8,digest:'c8',commands:[],events:[]}]}
+    await assert.rejects(peer.sync(),/Commit sequence gap/)
+    assert.equal(peer.tick,4)
+    link.frame={...snapshot(4,7,1),recording:{at:7}}
+    await peer.sync()
+    assert.equal(peer.tick,7)
+    assert.equal(visible.restores,2)
+    visible.seek=()=>{throw Error('seek unavailable')}
+    peer.predict(9)
+    assert.equal(peer.align(),7)
+    assert.equal(peer.reconciliation.branchFallbacks,1)
+    assert.equal(visible.restores,3)
+  }finally{peer.close()}
+}
+
+// Fixed path, packet and timing policy is compiled with the player. The socket
+// mock checks that binary media and push callbacks share that exact policy.
+{
+  const link=(op,options={})=>JSON.parse(player.pe_net_query('link',JSON.stringify({op,...options})))
+  const key='peer_'+'5'.repeat(32)
+  const prefix='levels/'+'a'.repeat(20)+'/'
+  assert.equal(link('invitation',{key}).key,key)
+  assert.equal(link('invitation',{key,last:'other',ready:true}).rebind,true)
+  assert.match(link('invitation',{key:key+'x'}).error,/private invitation/)
+  for(const name of ['actors/test.act','materials/skin_0.mat','world.sky','scenery/house.0.mesh']){
+    assert.equal(link('path',{media:true,name:prefix+name}).path,'media/'+prefix+name)
+    assert.equal(link('path',{media:true,name}).path,'media/'+name)
+  }
+  for(const name of ['actors/.act','materials/body.bmp','levels/short/world.sky',prefix+'interface.pui','scenery/x/y.mesh']){
+    assert.equal(link('path',{media:true,name}).error,'Unknown renderer asset')
+  }
+  const url='https://example.invalid/room'
+  const value=Array(32).fill(5)
+  const certificate=Buffer.from(value).toString('base64')
+  assert.deepEqual(link('pins',{url,certificateHashes:[certificate]}),[{algorithm:'sha-256',value}])
+  assert.deepEqual(link('pins',{url,certificateHashes:[certificate.slice(0,-1)]}),[{algorithm:'sha-256',value}])
+  assert.equal(link('pins',{url,certificateHashes:['bad']}),null)
+  assert.equal(link('pins',{url,certificateHashes:Array(5).fill(certificate)}),null)
+  assert.equal(link('frame',{size:8,prefix:[0,0,0,1,0,200,0,1]}),null)
+  assert.equal(link('frame',{size:9,prefix:[0,0,0,1,0,200,0,1]}).offset,9)
+  const handoff={wsUrl:'https://example.invalid/play',handoffToken:'shd1_sample',shard:'lobby'}
+  assert.equal(handoffTargetOf(handoff).wsUrl,'wss://example.invalid/play')
+  assert.equal(handoffTargetOf({...handoff,wsUrl:'https://u:p@example.invalid/play'}),null)
+  const retry={home:'a',url:'b',target:'b',now:10,until:15,datagram:null,primary:null,alternate:null}
+  assert.equal(link('reach',{...retry,turn:1}).next,false)
+  assert.equal(link('reach',{...retry,turn:1,pinned:true}).next,true)
+  assert.deepEqual(link('reach',{...retry,now:15}),{stop:true,restore:true})
+  assert.deepEqual(link('reach',{...retry,now:16,pinned:true}),{stop:true,restore:false})
+  for(const [fast,fallback] of [[4,80],[40,120],[210,400]]){
+    const request=link('packet',{kind:'request',message:{op:'input'},id:7,invitation:key,ready:true,fast})
+    assert.equal(request.fallback,fallback)
+    assert.deepEqual(JSON.parse(request.wire),{type:'req',message:{op:'input'},id:7,invitation:key})
+  }
+  assert.equal(link('packet',{kind:'request',message:{op:'sync'},ready:true}).fallback,undefined)
+  assert.equal(link('packet',{kind:'heartbeat',now:4050,heard:549}).drop,true)
+  assert.deepEqual(JSON.parse(link('packet',{kind:'heartbeat',now:4050,heard:550}).wire),{type:'ping',t:4050})
+  const original=globalThis.WebSocket
+  let socket
+  class Wire {
+    static OPEN=1
+    readyState=1
+    listeners={}
+    constructor(){socket=this;queueMicrotask(()=>this.listeners.open())}
+    addEventListener(type,handler){this.listeners[type]=handler}
+    close(){}
+    reply(frame){this.listeners.message({data:typeof frame==='object'&&!(frame instanceof ArrayBuffer)?JSON.stringify(frame):frame})}
+    send(raw){
+      const {type,id,t,message}=JSON.parse(raw)
+      if(type==='ping')return this.reply({type:'pong',t})
+      if(type==='media'){
+        const bytes=new Uint8Array(11)
+        new DataView(bytes.buffer).setUint32(0,id,false)
+        bytes.set([0,200,0,1,120,7,8],4)
+        return this.reply(bytes.buffer)
+      }
+      if(message?.reject)return this.reply({type:'res',id,status:503})
+      this.reply({type:'res',id,status:200,body:{ok:true}})
+    }
+  }
+  globalThis.WebSocket=Wire
+  try{
+    const wire=new WebSocketTransport(key,{url:'https://example.invalid/play'})
+    assert.equal(wire.url,'wss://example.invalid/play')
+    assert.deepEqual(await wire.exchange({op:'sync'}),{ok:true})
+    await assert.rejects(wire.exchange({op:'sync',reject:true}),error=>error.retryable===true)
+    assert.deepEqual(await wire.media('world.sky'),Uint8Array.of(7,8))
+    await assert.rejects(wire.asset('not-a-game'),/Unknown sealed simulation file/)
+    const seen=[]
+    wire.onpush=v=>seen.push(v)
+    wire.onbinarypush=b=>seen.push([...b])
+    wire.onroster=v=>seen.push(v)
+    socket.reply({type:'push',body:{kind:'roster'}})
+    socket.reply({type:'push',body:{kind:'update'}})
+    socket.reply(Uint8Array.of(0xb1,1,0).buffer)
+    assert.deepEqual(seen,[{kind:'roster'},{kind:'update'},[0xb1,1,0]])
+    assert.ok(await wire.ping()>=0)
+    assert.equal(wire.counters.mediaBytes,2)
+    assert.equal(wire.counters.binaryBytes,3)
+    assert.equal(wire.counters.pushes,2)
+    assert.equal(wire.counters.rosterPushes,1)
+    wire.close()
+  }finally{
+    if(original)globalThis.WebSocket=original
+    else delete globalThis.WebSocket
+  }
+}
+
+// Lobby and authority changes use the same compiled seat policy as gameplay.
+{
+  const run=(op,values)=>JSON.parse(player.pe_net_query('room',JSON.stringify({op,...values})))
+  const context={network:'red',client:'J',seat:1,generation:4,handshake:STUB_HANDSHAKE,authorize:true,
+    disconnected:true,redirect:true,serverTick:15,ack:4,sequence:6,local:12,requested:55,controller:true}
+  assert.deepEqual(run('lobby',{code:'  spot ',method:'info'}),{op:'lobby_info',code:'spot'})
+  assert.deepEqual(run('lobby',{code:'  spot ',method:'claim',current:STUB_HANDSHAKE,seat:0,name:'j'}),
+    {op:'lobby_claim',code:'spot',handshake:STUB_HANDSHAKE,seat:0,name:'j'})
+  assert.match(run('intent',{context,method:'ready'}).error,/Reconnect/)
+  assert.equal(run('intent',{context,method:'rejoin'}).op,'rejoin')
+  assert.match(run('renew',{context,info:{client:'J',seat:0,generation:5}}).error,/original seat/)
+  assert.deepEqual(run('renew',{context,info:{client:'J',seat:1,generation:5,invitation:'next'}}),
+    {generation:5,invitation:'next'})
+  const roster={seats:[{client:'A',ready:false},{client:'J',ready:true}],successor:null}
+  assert.deepEqual(run('roster',{context,info:{roster,tick:3}}),{serverTick:15,roster,successor:null,ready:true})
+  assert.equal(run('push',{context,info:{network:'other',kind:'migrate'}}),'ignore')
+  assert.equal(run('push',{context,info:{network:'red',kind:'migrate'}}),'migrate')
+  assert.equal(run('retry',{retryable:true,turn:0}),'retry')
+  assert.equal(run('retry',{retryable:true,turn:1,successor:true,redirect:true}),'migrate')
+  assert.equal(run('retry',{retryable:true,turn:1,successor:true,redirect:true,migrating:true}),'fail')
+  const pending=[{sequence:5,input:{a:1}},{sequence:6,input:{b:1}},{input:{c:1}}]
+  const target={shard:'blue',nextSeq:6,handoffToken:'shd1_test'}
+  assert.deepEqual(run('pending',{pending,next:6}),[1])
+  assert.deepEqual(run('handoff',{context,target,pending,attempt:'a'}).replay,[{op:'input',input:{b:1}}])
+  assert.deepEqual(run('moved',{context,target,accepted:{accepted:true,nextSeq:5,ackSeq:2,invitation:'other'}}),
+    {fields:{shard:'blue',sequence:6,ack:4},local:12,invitation:'other'})
+  assert.match(run('resent',{context,sequence:5,strict:true,accepted:{sequence:4,requestedTick:60}}).error,/receipt/)
+  const entities=['z','a','x'].map(id=>({id,components:{Camera:{fov:40},Transform:{translation:[0,1,2]}}}))
+  const projected=run('description',{game:{name:'Game'},entities,ids:['a','z']})
+  assert.deepEqual(projected.cameras.map(([id])=>id),['z','a'])
+}
+
+// Device events share InputRules with local play. Ownership, modal capture
+// and backpressure are specific to a multiplayer seat.
+{
+  const seat=new player.NetSession()
+  const context={active:true,focused:true,controller:true,clock:'running',seat:1,pending:0}
+  const ask=(op,fields={})=>JSON.parse(seat.command('seat_'+op,JSON.stringify({context,...fields})))
+  try{
+    const map={look:true,sensitivity:1,cursor:'captured',bindings:[{id:'x'},{id:'foreign'}]}
+    const config=ask('configure',{map,slot:{axes:['x'],ui:true}})
+    assert.deepEqual(config.map.bindings,[{id:'x'}])
+    assert.equal(config.cursor,'visible')
+    const route=event=>ask('queue',{event,active:true})
+    for(let i=0;i<97;i++)route({type:'pointermove',id:4,dx:i})
+    assert.deepEqual(ask('drain'),[{source:'device',type:'pointermove',id:4,dx:96}])
+    for(let i=0;i<96;i++)route({type:'key',key:'Space'})
+    assert.equal(route({type:'pointermove',id:4}),null)
+    assert.equal(route({type:'key',key:'Enter'}).reset,true)
+    assert.deepEqual(ask('drain').map(e=>e.type),['cancel','key'])
+    assert.equal(ask('haptic',{cue:{seat:0,strength:1}}),null)
+    assert.deepEqual(ask('haptic',{cue:{seat:1,strong:.5},recovered:true}),{cue:{strong:.5},live:false})
+    const commands=[{kind:'input',name:'x',value:.25},{kind:'input',name:'unknown',value:1},
+      {kind:'platform',name:'cursor',data:{mode:'default'}},{kind:'platform',name:'axis',data:{name:'x',value:3}},
+      ...Array.from({length:17},(_,i)=>({kind:'event',event:{i}}))]
+    const events=[{type:'pointermove',device:'touch',dx:1,dy:-2},{type:'pointerdown',device:'touch'},
+      {type:'pointerup',device:'mouse'}]
+    const feedback=ask('feedback',{packet:{commands,input:[false,true,true]},events})
+    assert.deepEqual(feedback.actions,[{action:'button',index:2,pointer:false,down:false},
+      {action:'cursor',mode:'visible'},{action:'axis',level:1,name:'x'}])
+    assert.equal(feedback.withheld,2)
+    assert.equal(feedback.commands,21)
+    assert.equal(ask('poll',{context:{...context,pending:6}}).sample,false)
+    assert.deepEqual(ask('poll').aim,{lookX:.059,lookY:.118})
+    assert.equal(ask('poll').aim,undefined)
+    const submit=()=>ask('submit',{active:true,levels:{x:1,foreign:2}})
+    const first=submit()
+    assert.deepEqual(first.levels,{x:1})
+    assert.equal(first.input.x,.25)
+    assert.equal(first.input.uiEvents.length,16)
+    assert.deepEqual(submit().input,{x:1})
+    assert.equal(submit(),null)
+    assert.equal(ask('feedback',{packet:{modal:true}}).reset,true)
+    assert.equal(ask('poll').live,false)
+    assert.equal(ask('drain')[0].type,'cancel')
+    assert.equal(ask('poll',{context:{...context,spectator:true}}).sample,false)
+  }finally{seat.free()}
+}
