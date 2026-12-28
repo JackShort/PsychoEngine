@@ -1,4 +1,5 @@
 """ER-161. Verify that the frozen simulation controls raster and path-traced meshes."""
+import re
 import sys
 
 from engine_fixture import ROOT, fixture
@@ -6,6 +7,30 @@ from destruction_pause import prepare
 
 sys.path.insert(0, str(ROOT / "tests/e2e"))
 from output_switch import png
+
+
+def verify_chip_faces():
+    """The first vertex supplies the correct flat normal for each face."""
+    base = ROOT / "plugins/destruction"
+    render = (base / "src/render.blood").read_text()
+    table = render.split("pub const CHIP_INDICES:", 1)[1].split("= [", 1)[1].split("]", 1)[0]
+    indices = list(map(int, re.findall(r"(\d+)u16", table)))
+    assert len(indices) == 36, indices
+    for name in ("shaders/fragmentDraw.wgsl", "src/shader_files.blood"):
+        source = (base / name).read_text()
+        payload = source.split("var faces = array<vec3u, 12>(", 1)[1].split(");", 1)[0]
+        faces = [tuple(map(int, re.findall(r"(\d+)u", tri))) for tri in re.findall(r"vec3u\(([^)]+)\)", payload)]
+        assert len(faces) == 12 and all(len(f) == 3 for f in faces), (name, faces)
+        edges = set()
+        for i, corners in enumerate(faces):
+            selected = indices[3 * i:3 * i + 3]
+            assert selected[0] == i, (name, i, selected)
+            assert tuple(faces[j][0] for j in selected) == corners, (name, i, selected, corners)
+            for edge in zip(corners, corners[1:] + corners[:1]):
+                assert edge not in edges, (name, edge)
+                edges.add(edge)
+        assert all((b, a) in edges for a, b in edges), (name, edges)
+        print(name, "verified twelve shared faces and 36 directed edges")
 
 
 def verify(p, revision, trace):
@@ -40,6 +65,7 @@ def verify(p, revision, trace):
 
 
 if __name__ == "__main__":
+    verify_chip_faces()
     with fixture("destruction-geometry") as (project, _):
         revision = prepare(project)
         for trace in (False, True):
