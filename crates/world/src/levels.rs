@@ -522,7 +522,7 @@ pub fn preflight(p: &Project) -> Result<()> {
 /// Ownership changes can affect collision, AI and camera state even when all
 /// body definitions are unchanged. Bind the layout to replays and hot reloads.
 pub(crate) fn layout_signature(p: &Project) -> Option<String> {
-    config(p)?;
+    let plan = config(p)?;
     let ids = p
         .scene
         .entities
@@ -537,5 +537,35 @@ pub(crate) fn layout_signature(p: &Project) -> Option<String> {
             )
         })
         .collect::<Vec<_>>();
-    Some(crate::fingerprint(&(&p.game.id, &p.game.environment, ids)))
+    let layout = crate::fingerprint(&(&p.game.id, &p.game.environment, ids));
+    let Some(stream) = plan.cells.as_ref().and_then(|grid| grid.stream.as_ref()) else {
+        return Some(layout);
+    };
+    let prefabs: Set<_> = stream.stamps.iter().map(|s| s.prefab.as_str()).collect();
+    if prefabs.is_empty() {
+        return Some(layout);
+    }
+    // Stamps store names in the level plan. Their actual bodies and parent
+    // transforms live in the prefab catalog and can change independently.
+    // Expand each referenced tree once, including nested overrides, without
+    // materializing a copy per cell or hashing unrelated workshop assets.
+    let graph = p.uses_scene_graph();
+    let mut sources = Vec::with_capacity(prefabs.len());
+    for name in prefabs {
+        let nodes = p.scene.expand_prefab(name).unwrap_or_default();
+        let mut parts = Vec::with_capacity(nodes.len());
+        for node in nodes {
+            let mut components = node.components;
+            let motion = crate::visual::signature(p, components.visual.as_ref());
+            components.visual = None;
+            components.decal = None;
+            components.gas = None;
+            if !graph {
+                components.light = None;
+            }
+            parts.push((node.path, node.parent, node.name, node.tags, components, motion));
+        }
+        sources.push((name, crate::fingerprint(&parts)));
+    }
+    Some(crate::fingerprint(&(layout, "stream-stamps.v1", sources)))
 }

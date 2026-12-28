@@ -1283,3 +1283,30 @@ fn a_stream_change_restarts_a_pending_walk_even_when_the_origin_cell_stays() {
     }
     panic!("did not resume the walk: {:?}", nav.report("hero"));
 }
+
+#[test]
+fn cached_walk_floors_follow_referenced_stamp_bodies() {
+    crate::register_sim();
+    let mut data = serde_json::to_value(walker("return {step(f){return {}}}", 5)).unwrap();
+    let stream = &mut data["game"]["play"]["levels"]["cells"]["stream"];
+    stream["budget"]["navigationCacheKib"] = json!(512);
+    stream["stamps"][0]["skipInitial"] = json!(false);
+    let source: Project = serde_json::from_value(data.clone()).unwrap();
+    let bytes = cooked::bake(&source).unwrap().unwrap();
+    let tile = |r: &Run| r.stream_world().unwrap().tile([0; 3]).unwrap().unwrap().digest().to_owned();
+    let before = tile(&run(&source));
+
+    data["scene"]["prefabs"]["unused"] = json!({"Body":{"kind":"static"}});
+    data["scene"]["prefabs"]["crate"]["Visual"]["color"] = json!("#ff00ff");
+    let painted: Project = serde_json::from_value(data.clone()).unwrap();
+    assert_eq!(painted.simulation_id(), source.simulation_id());
+
+    data["scene"]["prefabs"]["crate"]["Body"]["shape"]["halfExtents"][0] = json!(1.6);
+    let changed: Project = serde_json::from_value(data).unwrap();
+    let after = tile(&run(&changed));
+    assert_ne!(before, after);
+    let code = cook_rules(&sdk::link(&changed, &changed.scripts["main"]).unwrap()).unwrap();
+    let loaded = Run::new_with_navigation(&changed, &code, 17, 0, &bytes).unwrap();
+    assert_eq!(tile(&loaded), after);
+    assert_ne!(changed.simulation_id(), source.simulation_id());
+}
