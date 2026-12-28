@@ -180,6 +180,48 @@ impl Run {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn input(tick: u32, id: &str) -> Command {
+        Command { tick, id: id.into(), seat: 0, input: json!({}), action: Action::Input, ..Default::default() }
+    }
+
+    #[test]
+    fn replacement_input_does_not_compete_with_a_discarded_full_tick() {
+        let (p, code) = super::super::sharing_tests::game(false);
+        let mut run = Run::new(&p, &code, 9, 0).unwrap();
+        for i in 0..128 {
+            run.issue(input(2, &format!("old-{i}"))).unwrap();
+        }
+        assert_eq!(run.issue(input(2, "extra")).unwrap_err(), "too_many_orders");
+        run.advance(2).unwrap();
+        run.seek(1).unwrap();
+        // Rejects and duplicate deliveries leave the old future intact.
+        assert_eq!(run.issue(input(1, "invalid")).unwrap_err(), "invalid_input_tick");
+        assert_eq!(run.issue(input(3, "old-1")).unwrap_err(), "request_key_mismatch");
+        assert_eq!(run.issue(input(2, "old-1")).unwrap(), 2);
+        assert_eq!((run.horizon, run.inputs[&2].len()), (2, 128));
+        assert_eq!(run.issue(input(2, "replacement")).unwrap(), 2);
+        assert_eq!((run.horizon, run.inputs[&2].len()), (1, 1));
+        assert_eq!(run.issue(input(3, "old-1")).unwrap(), 3);
+        run.advance(2).unwrap();
+        assert_eq!(run.receipts.last().unwrap().id, "old-1");
+    }
+
+    #[test]
+    fn replacement_input_only_counts_retained_keys_at_capacity() {
+        let (p, code) = super::super::sharing_tests::game(false);
+        let mut run = Run::new(&p, &code, 9, 0).unwrap();
+        for i in 0..run.input_capacity() {
+            run.issue(input(1 + (i / 128) as u32, &format!("old-{i}"))).unwrap();
+        }
+        assert_eq!(run.issue(input(900, "extra")).unwrap_err(), "input_capacity");
+        run.advance(2).unwrap();
+        run.seek(1).unwrap();
+        assert_eq!(run.issue(input(900, "replacement")).unwrap(), 900);
+        assert_eq!(run.keys.len(), 129);
+        assert_eq!(run.inputs[&1].len(), 128);
+        assert_eq!(run.inputs[&900].len(), 1);
+    }
+
     /// Play, go back, play on in another way, seek, edit, copy and park in a mixed order. The text
     /// must always be what the plain way writes.
     #[test]

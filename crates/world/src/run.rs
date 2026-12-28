@@ -296,12 +296,18 @@ impl Run{
     if self.state.result.is_some(){return Err("match_finished".into())}
     if input.tick==0{input.tick=self.state.tick+1}
     if input.tick<=self.state.tick||input.tick>self.state.limit{return Err("invalid_input_tick".into())}
-    if self.keys.len()>=self.input_capacity(){return Err("input_capacity".into())}
-    let tick=input.tick;
-    if let Some(existing)=self.inputs.get(&tick){
-        if existing.len()+1>128{return Err("too_many_orders".into())}
+    // A new branch replaces every future order, including those on this
+    // tick. Check capacity before cutting so a rejected input is harmless.
+    let branching=self.state.tick<self.horizon;
+    let capacity=self.input_capacity();
+    if self.keys.len()>=capacity && (!branching || self.keys.values().filter(|&&t|t<=self.state.tick).count()>=capacity){
+        return Err("input_capacity".into())
     }
-    if self.state.tick<self.horizon{self.forget_future();}
+    let tick=input.tick;
+    if !branching && self.inputs.get(&tick).is_some_and(|rows|rows.len()>=128){
+        return Err("too_many_orders".into())
+    }
+    if branching{self.forget_future();}
     self.keys.insert(input.id.clone(),tick);
     self.inputs.push(input);Ok(tick)
  }
