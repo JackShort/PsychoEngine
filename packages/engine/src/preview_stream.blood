@@ -69,47 +69,10 @@ priv fn preview_pack_root(
 
     // A revision can be previewed before its first published build. The
     // scenery cooker owns page boundaries, cell ownership and geometry.
-    let root = "${work}/stream-preview"
     let cooked = cook_project_scenery_disk(project, source, true, svc.plugins.model_reader)?
     let world_text = project.played_json()
-    let bytes = std.bytes.of_str(world_text)
-    let build = short_digest(project.fingerprint(), 20u64)
-    let manifest = JsonOut.with_capacity(4096u64)
-    manifest.push_raw("{\"schema\":1,\"build\":")
-    manifest.push_str(build)
-    manifest.push_raw(",\"project\":")
-    manifest.push_str(project.game.id)
-    manifest.push_raw(",\"revision\":")
-    manifest.push_str(revision)
-    manifest.push_raw(",\"target\":\"native\",\"files\":{")
-    write_preview_stream_part(root, "world.json", bytes.view_of(), mut manifest)?
-    if cooked_navigation(project, world_text)? is .Some(tiles) {
-        manifest.push_byte(44u8)
-        write_preview_stream_part(root, world.WALK_FILE, tiles.view_of(), mut manifest)?
-    }
-    for i in 0u64..cooked.files.len() {
-        let .Some(name) = cooked.files.key_at(i) else { continue }
-        let .Some(data) = cooked.files.val_at_view(i) else { continue }
-        manifest.push_byte(44u8)
-        write_preview_stream_part(root, name, data.view_of(), mut manifest)?
-    }
-    manifest.push_raw("}}")
-    let raw = std.bytes.of_str(manifest.into_str())
-    write_export_file_disk(root, "manifest.json", raw.view_of())?
-    .Ok(.Some(root))
-}
-
-priv fn write_preview_stream_part(root: str, name: str, data: [u8], mut manifest: JsonOut) -> Result<(), EngineFault> needs { std.sys.Fs } {
-    write_export_file_disk(root, name, data)?
-    let entry = PackedFileEntry {
-        logical_path: name.clone(), delivery_path: name.clone()
-        sha256: pe_codec.sha256(data), blake3: pe_codec.digest(data)
-        raw_bytes: data.len(), transfer_bytes: data.len(), gzip_sha256: .None
-        brotli_bytes: .None, brotli_sha256: .None, brotli_direct: false, brotli_only: false
-        startup: is_startup_bundle_file(name, false), mime: mime_for_path(name)
-    }
-    manifest.push_str(name)
-    manifest.push_byte(58u8)
-    manifest.push_raw(entry.to_json())
-    .Ok(())
+    let navigation = cooked_navigation(project, world_text)?
+    let home = if svc.folder is .Some(folder) { folder.root.clone() } else { work.clone() }
+    let prepared = stage_preview_scenery(home, project.game.id, revision, world_text, navigation, cooked)?
+    .Ok(.Some(move prepared.root))
 }

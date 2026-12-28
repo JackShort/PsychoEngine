@@ -1,0 +1,97 @@
+namespace engine
+
+priv fn preview_page_cook(name: str, payload: [u8]) -> CookedSceneryResult {
+    let files = pe_codec.SortedMap.new<Vec<u8>>()
+    let _ = files.insert("scenery/foundation.mesh", std.bytes.of_str("foundation"))
+    let _ = files.insert("scenery/${name}", payload.to_vec())
+    let _ = files.insert("levels/other/scenery/${name}", payload.to_vec())
+    CookedSceneryResult {
+        files: move files, model_count: 2, material_layer_count: 0, page_count: 2,
+        has_sky: false, faults: [], lacks: [], is_native_target: true, target_name: "native"
+    }
+}
+
+test "preview pages survive another revision and recover deletion truncation and equal length damage" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess } {
+        let root = "/tmp/pe-shared-preview-${std.sys.Process.pid()}-${std.perf.now_ns()}"
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let (page, geometry) = art.Geometry.new().encode(32u32, "", 32u32)
+        let file = "${art.ScenePage.by_contents(move page).name}.mesh"
+        let cooked = preview_page_cook(file, geometry.view_of())
+        let dir = "${root}/.engine/preview-pages"
+        let path = "${dir}/${file}"
+        let .Ok(first) = stage_preview_scenery(root, "twins", "rev-a", "{}", .None, cooked) else { assert false; return }
+        assert first.changed
+        let .Ok(text) = (try std.sys.Fs.read("${first.root}/manifest.json")) else { assert false; return }
+        let .Ok(manifest) = (try art.PackManifest.read(first.root, text.view_of())) else { assert false; return }
+        for logical in ["scenery/${file}", "levels/other/scenery/${file}"] {
+            assert !(std.sys.Fs.exists("${first.root}/${logical}") catch { _ => true })
+            let .Ok(data) = (try manifest.load(logical)) else { assert false; return }
+            assert std.bytes.eq(geometry.view_of(), data.view_of())
+        }
+        assert (try manifest.load("scenery/foundation.mesh")).is_ok()
+        let .Ok(all) = (try std.sys.Fs.list(dir)) else { assert false; return }
+        assert all.len() == 1u64
+        let .Ok(created) = (try std.sys.Fs.stat(path)) else { assert false; return }
+        let .Ok(hit) = stage_preview_scenery(root, "twins", "rev-a", "{}", .None, cooked) else { assert false; return }
+        assert !hit.changed && hit.root == first.root
+        let .Ok(next) = stage_preview_scenery(root, "twins", "rev-b", "{}", .None, cooked) else { assert false; return }
+        assert next.changed && next.root != first.root
+        let .Ok(after) = (try std.sys.Fs.stat(path)) else { assert false; return }
+        assert created.modified.ns == after.modified.ns
+        for damage in 0u64..4u64 {
+            if damage == 0 { assert (try std.sys.Fs.remove(path)).is_ok() }
+            else if damage == 1 { assert (try std.sys.Fs.write(path, std.bytes.of_str("x"))).is_ok() }
+            else if damage == 2 { assert (try std.sys.Fs.write(path, Vec.filled<u8>(geometry.len(), 255u8))).is_ok() }
+            else { assert (try std.sys.Fs.remove_tree(dir)).is_ok() }
+            assert (try manifest.load("scenery/${file}")).is_err()
+            let .Ok(repaired) = stage_preview_scenery(root, "twins", "rev-a", "{}", .None, cooked) else { assert false; return }
+            assert repaired.changed && repaired.root == first.root
+            let .Ok(data) = (try manifest.load("scenery/${file}")) else { assert false; return }
+            assert std.bytes.eq(data.view_of(), geometry.view_of())
+        }
+        let wrong = preview_page_cook(file, "other contents")
+        assert stage_preview_scenery(root, "twins", "rev-b", "{}", .None, wrong).is_err()
+        assert (try manifest.load("scenery/${file}")).is_ok()
+    }
+}
+
+
+test "preview pages survive sweeps while listed and respect the age and stage bounds" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess } {
+        let root = "/tmp/pe-swept-preview-${std.sys.Process.pid()}-${std.perf.now_ns()}"
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let a = pe_codec.digest("first")
+        let first_file = "${a[0u64..32u64]}.mesh"
+        let b = pe_codec.digest("second")
+        let next_file = "foundation-${b[0u64..32u64]}.mesh"
+        let first = preview_page_cook(first_file, "first")
+        let next = preview_page_cook(next_file, "second")
+        let base = "${root}/.engine"
+        let pool = "${base}/preview-pages"
+        let path = "${pool}/${first_file}"
+        let old = std.time.Timestamp { ns: 1500000000000000000i64 }
+        let .Ok(stage) = stage_preview_scenery(root, "p", "one", "{}", .None, first) else { assert false; return }
+        assert (try std.sys.Fs.set_times(path, .Omit, .At { value: old })).is_ok()
+        assert stage_preview_scenery(root, "p", "two", "{}", .None, next).is_ok()
+        assert (std.sys.Fs.read_text(path) catch { _ => "" }) == "first"
+        assert stage_preview_scenery(root, "p", "one", "{}", .None, first).is_ok()
+        let .Ok(touched) = (try std.sys.Fs.lstat(path)) else { assert false; return }
+        assert touched.modified.ns > old.ns && touched.modified.ns % 3600000000000i64 == 0i64
+        assert (try std.sys.Fs.set_times(path, .Omit, .At { value: old })).is_ok()
+        let spare = "${pool}/01234567890123456789012345678901.mesh"
+        assert (try std.sys.Fs.write(spare, std.bytes.of_str("still arriving"))).is_ok()
+        for i in 0u64..18u64 {
+            let .Ok(latest) = stage_preview_scenery(root, "p", "test-${i}", "world-${i}", .None, next) else { assert false; return }
+            assert (std.sys.Fs.exists("${latest.root}/manifest.json") catch { _ => false })
+        }
+        for area in ["preview-stages", "preview-cache"] {
+            let .Ok(entries) = try std.sys.Fs.list("${base}/${area}") else { assert false; return }
+            assert entries.len() == 16u64
+        }
+        assert !(std.sys.Fs.exists(stage.root) catch { _ => true })
+        assert !(std.sys.Fs.exists(path) catch { _ => true })
+        assert (std.sys.Fs.read_text(spare) catch { _ => "" }) == "still arriving"
+        assert (std.sys.Fs.read_text("${pool}/${next_file}") catch { _ => "" }) == "second"
+    }
+}

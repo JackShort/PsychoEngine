@@ -1,0 +1,297 @@
+/// Stages are immutable. A named geometry page can be shared by independently
+/// prepared revisions and by several distinct models in one revision. Each
+/// request checks the actual data, including equal-length cache damage.
+namespace engine
+
+struct PreparedScenery {
+    root: str
+    changed: bool
+}
+
+priv struct PreviewPages {
+    root: str
+    pages: str
+    hour: i64
+    changed: bool
+    files: JsonOut
+    listed: pe_codec.SortedMap<bool>
+}
+
+priv fn preview_directory(root: str, rel: str) -> Result<str, EngineFault> needs { std.sys.Fs } {
+    let folder = root.clone()
+    for part in sanitize_rel_path(rel)?.split("/") {
+        folder = "${folder}/${part}"
+        if (try std.sys.Fs.lstat(folder)) is .Err(_) {
+            std.sys.Fs.make_dir_all(folder) catch {
+                _ => return .Err(EngineFault.new("io_error", "cannot create preview folder '${folder}'"))
+            }
+        }
+        let stat = std.sys.Fs.lstat(folder) catch {
+            _ => return .Err(EngineFault.new("io_error", "cannot read preview folder '${folder}'"))
+        }
+        if !(stat.kind is .Dir) {
+            return .Err(EngineFault.new("invalid_request", "preview files must stay in the project's folder"))
+        }
+    }
+    .Ok(move folder)
+}
+
+/// New and repaired files are installed atomically. Reusing a valid page
+/// does not change its timestamp or replace the file beneath another stage.
+fn ensure_preview_file(root: str, name: str, data: [u8]) -> Result<bool, EngineFault> needs { std.sys.Fs } {
+    let rel = sanitize_rel_path(name)?
+    let full = resolve_project_path(root, rel)?
+    if rsplit_once_byte(rel, 47u8) is .Some((parent, _)) {
+        let _ = preview_directory(root, parent)?
+    }
+    if (try std.sys.Fs.lstat(full)) is .Ok(info) {
+        if !(info.kind is .File) {
+            return .Err(EngineFault.new("invalid_request", "not a regular preview file: ${name}"))
+        }
+        if info.len == data.len() && (try std.sys.Fs.read(full)) is .Ok(have) && std.bytes.eq(have.view_of(), data) {
+            return .Ok(false)
+        }
+    }
+    if name == "manifest.json" {
+        std.sys.Fs.write_durable(full, data, .Stable) catch {
+            _ => return .Err(EngineFault.new("io_error", "cannot publish preview manifest '${full}'"))
+        }
+    } else {
+        std.sys.Fs.write_atomic(full, data) catch {
+            _ => return .Err(EngineFault.new("io_error", "cannot publish preview file '${full}'"))
+        }
+    }
+    .Ok(true)
+}
+
+priv fn PreviewPages.put(mut stage: PreviewPages, name: str, data: [u8]) -> Result<(), EngineFault> needs { std.sys.Fs } {
+    let shared = preview_page_cache_name(name)
+    let digest = pe_codec.digest(data)
+    let changed = if shared is .Some(leaf) {
+        if !preview_page_contents(leaf).starts_with(digest[0u64..32u64]) {
+            return .Err(EngineFault.new("verify_failed", "page ${name} does not match its content address"))
+        }
+        let _ = stage.listed.insert(leaf.clone(), true)
+        let fresh = ensure_preview_file(stage.pages, leaf, data)?
+        // Refresh an older reused page before publishing the index. A concurrent
+        // sweep that observed an earlier version will check the time again.
+        let path = "${stage.pages}/${leaf}"
+        let .Ok(info) = try std.sys.Fs.lstat(path) else {
+            return .Err(EngineFault.new("io_error", "cannot read preview page '${leaf}'"))
+        }
+        let stamp = info.modified.ns
+        if fresh || stamp % PREVIEW_HOUR != 0i64 || stamp < stage.hour.saturating_sub(PREVIEW_DAY / 2i64) {
+            let time = std.time.Timestamp { ns: stage.hour }
+            std.sys.Fs.set_times_nofollow(path, .Omit, .At { value: time }) catch {
+                _ => return .Err(EngineFault.new("io_error", "cannot refresh preview page '${leaf}'"))
+            }
+        }
+        fresh
+    } else {
+        ensure_preview_file(stage.root, name, data)?
+    }
+    stage.changed = stage.changed || changed
+    let entry = PackedFileEntry {
+        logical_path: name.clone(), delivery_path: name.clone()
+        sha256: pe_codec.sha256(data), blake3: digest
+        raw_bytes: data.len(), transfer_bytes: data.len(), gzip_sha256: .None
+        brotli_bytes: .None, brotli_sha256: .None, brotli_direct: false, brotli_only: false
+        startup: is_startup_bundle_file(name, false), mime: mime_for_path(name)
+    }
+    if name != "world.json" { stage.files.push_byte(44u8) }
+    stage.files.push_str(name)
+    stage.files.push_byte(58u8)
+    let row = entry.to_json()
+    if shared is .Some(_) {
+        stage.files.push_raw("{\"shared\":true,")
+        stage.files.push_raw(row[1u64..row.len()])
+    } else {
+        stage.files.push_raw(row)
+    }
+    .Ok(())
+}
+
+
+/// Include the actual cooked bytes, including native navigation, in the stage
+/// identity. A different player version or a newly resolved source has a
+/// different stage even when its project records have the same names.
+fn stage_preview_scenery(
+    home: str, project: str, revision: str, world_bytes: [u8],
+    navigation: Option<Vec<u8>>, cooked: CookedSceneryResult,
+) -> Result<PreparedScenery, EngineFault> needs { std.sys.Fs } {
+    let h = pe_codec.Blake3Hasher.new()
+    h.update_str("native-preview:2\n")
+    h.update_str(ENGINE_VERSION)
+    h.update_str(WIRE_FORMAT)
+    h.update_str(project)
+    h.update_str(pe_codec.digest(world_bytes))
+    if navigation is .Some(tiles) { h.update_str(pe_codec.digest(tiles.view_of())) }
+    for i in 0u64..cooked.files.len() {
+        let .Some(name) = cooked.files.key_at(i) else { continue }
+        let .Some(data) = cooked.files.val_at_view(i) else { continue }
+        h.update_u64_le(name.len())
+        h.update_str(name)
+        h.update_str(pe_codec.digest(data.view_of()))
+    }
+    let cook = short_digest(h.finish_hex(), 20u64)
+    h.update_str(revision)
+    let stage_id = "stage-${short_digest(h.finish_hex(), 20u64)}"
+    let base = preview_directory(home, ".engine")?
+    let area = if revision.is_empty() { "preview-looks" } else { "preview-stages" }
+    let dir = preview_directory(base, "${area}/${stage_id}")?
+    let pool = preview_directory(base, "preview-pages")?
+    let _ = try std.sys.Fs.set_times_nofollow(pool, .Omit, .Now)
+    let .Ok(clock) = try std.sys.Fs.lstat(pool) else {
+        return .Err(EngineFault.new("io_error", "cannot read preview page folder"))
+    }
+    let hour = clock.modified.ns - clock.modified.ns % PREVIEW_HOUR
+    let files = JsonOut.with_capacity(4096u64)
+    files.push_raw("{\"schema\":2,\"kind\":\"native-preview\",\"pages\":\"preview-pages\",\"version\":")
+    files.push_str(ENGINE_VERSION)
+    files.push_raw(",\"build\":")
+    files.push_str(stage_id)
+    files.push_raw(",\"project\":")
+    files.push_str(project)
+    files.push_raw(",\"revision\":")
+    files.push_str(revision)
+    files.push_raw(",\"target\":\"native\",\"files\":{")
+    let stage = PreviewPages {
+        root: dir.clone(), pages: pool, hour, changed: false,
+        files: move files, listed: pe_codec.SortedMap.new<bool>()
+    }
+    stage.put("world.json", world_bytes)?
+    if navigation is .Some(tiles) { stage.put(world.WALK_FILE, tiles.view_of())? }
+    for i in 0u64..cooked.files.len() {
+        let .Some(name) = cooked.files.key_at(i) else { continue }
+        let .Some(data) = cooked.files.val_at_view(i) else { continue }
+        stage.put(name, data.view_of())?
+    }
+    stage.files.push_raw("}}")
+    let raw = std.bytes.of_str(stage.files.into_str())
+    let catalog = preview_directory(base, "preview-cache/${cook}")?
+    let index = JsonOut.new()
+    index.push_str_list(stage.listed.keys_view())
+    let list = std.bytes.of_str(index.into_str())
+    let _ = ensure_preview_file(catalog, ".pages.json", list.view_of())?
+    let published = ensure_preview_file(dir, "manifest.json", raw.view_of())?
+    let _ = try std.sys.Fs.set_times_nofollow("${catalog}/.pages.json", .Omit, .Now)
+    let _ = try std.sys.Fs.set_times_nofollow("${dir}/manifest.json", .Omit, .Now)
+    if (published || stage.changed) && (try std.sys.Fs.lstat("${dir}/manifest.json")) is .Ok(info) {
+        prune_preview_pages(base, stage_id, cook, info.modified.ns)
+    }
+    .Ok(PreparedScenery { root: move dir, changed: published || stage.changed })
+}
+
+
+/// Retain the most recent sixteen stages and cooks. Only names generated by
+/// the preview writer take part. Keep unlisted pages for at least 25 hours so
+/// another process has time to install its index.
+priv const PREVIEW_HOUR: i64 = 3600000000000i64
+priv const PREVIEW_DAY: i64 = 25i64 * PREVIEW_HOUR
+
+priv struct PreviewIndex {
+    name: str
+    stamp: i64
+    size: u64
+    pages: Vec<str>
+}
+
+priv fn preview_index(text: str, cook: bool) -> Option<(Vec<str>, u64)> {
+    let .Ok(v) = try std.json.Value.parse(text) else { return .None }
+    let names = Vec.new<str>()
+    let bytes = text.len()
+    if cook {
+        let .List { items } = v else { return .None }
+        for i in 0u64..items.len() {
+            let .Some(leaf) = items[i].as_str() else { return .None }
+            if preview_page_cache_name(leaf) != .Some(leaf.clone()) { return .None }
+            names.push(leaf.clone())
+        }
+    } else {
+        if j_opt_str(v, "kind") != .Some("native-preview") { return .None }
+        let .Some(.Object { keys, values }) = v.get_view("files") else { return .None }
+        for i in 0u64..keys.len() {
+            if j_opt_bool(values[i], "shared", false) {
+                let .Some(leaf) = preview_page_cache_name(keys[i]) else { return .None }
+                names.push(leaf)
+            } else {
+                let .Ok(size) = j_opt_u64(values[i], "bytes", 0u64) else { return .None }
+                bytes = bytes.saturating_add(size)
+            }
+        }
+    }
+    .Some((move names, bytes))
+}
+
+priv fn preview_candidates(parent: str, cook: bool, protected_name: str) -> Option<Vec<PreviewIndex>> needs { std.sys.Fs } {
+    let list = Vec.new<PreviewIndex>()
+    if !(std.sys.Fs.exists(parent) catch { _ => return .None }) { return .Some(move list) }
+    let info = std.sys.Fs.lstat(parent) catch { _ => return .None }
+    if !(info.kind is .Dir) { return .None }
+    let entries = std.sys.Fs.list(parent) catch { _ => return .None }
+    for d in entries {
+        if !(d.kind is .Dir) { continue }
+        if cook {
+            if d.name.len() != 20u64 || !is_valid_build_id(d.name) { continue }
+        } else {
+            if d.name.len() != 26u64 || !d.name.starts_with("stage-") ||
+               !is_valid_build_id(d.name[6u64..26u64]) { continue }
+        }
+        let index = if cook { ".pages.json" } else { "manifest.json" }
+        let path = "${parent}/${d.name}/${index}"
+        let stat = std.sys.Fs.lstat(path) catch { _ => return .None }
+        if !(stat.kind is .File) || stat.len > 67108864u64 { return .None }
+        let text = std.sys.Fs.read_text(path) catch { _ => return .None }
+        let .Some((pages, size)) = preview_index(text, cook) else { return .None }
+        list.push(PreviewIndex { name: d.name.clone(), stamp: stat.modified.ns, size, pages: move pages })
+    }
+    list.sort_by(|a: PreviewIndex, b: PreviewIndex| -> Ordering {
+        if a.name == protected_name && b.name != protected_name { .Less }
+        else if b.name == protected_name && a.name != protected_name { .Greater }
+        else if a.stamp > b.stamp { .Less }
+        else if a.stamp < b.stamp { .Greater }
+        else { pe_codec.cmp_str_bytes(a.name, b.name) }
+    })
+    .Some(move list)
+}
+
+priv fn prune_preview_pages(base: str, stage: str, cook: str, now: i64) needs { std.sys.Fs } {
+    let listed = std.Set.new<str>()
+    let pool = "${base}/preview-pages"
+    let pages = std.sys.Fs.list(pool) catch { _ => return }
+    for area in ["preview-cache", "preview-looks", "preview-stages"] {
+        let parent = "${base}/${area}"
+        let protected_name = if area == "preview-cache" { cook } else { stage }
+        let .Some(indices) = preview_candidates(parent, area == "preview-cache", protected_name) else { return }
+        let counted = std.Set.new<str>()
+        let kept = 0u64
+        let total = 0u64
+        for i in 0u64..indices.len() {
+            let entry = indices[i]
+            let protect = entry.name == stage || entry.name == cook
+            if kept < 16u64 && total <= 8589934592u64 {
+                total = total.saturating_add(entry.size)
+                for leaf in entry.pages {
+                    if counted.contains(leaf) { continue }
+                    let _ = counted.insert(leaf.clone())
+                    if (try std.sys.Fs.lstat("${pool}/${leaf}")) is .Ok(page) && page.kind is .File {
+                        total = total.saturating_add(page.len)
+                    }
+                }
+            }
+            if !protect && (kept >= 16u64 || total > 8589934592u64) {
+                if (try std.sys.Fs.remove_tree("${parent}/${entry.name}")).is_ok() { continue }
+            }
+            for leaf in entry.pages { let _ = listed.insert(leaf.clone()) }
+            kept += 1u64
+        }
+    }
+    for file in pages {
+        if !(file.kind is .File) || listed.contains(file.name) || preview_page_cache_name(file.name) is .None { continue }
+        let path = "${pool}/${file.name}"
+        let stat = std.sys.Fs.lstat(path) catch { _ => continue }
+        if stat.kind is .File && stat.modified.ns < now.saturating_sub(PREVIEW_DAY) {
+            let _ = try std.sys.Fs.remove(path)
+        }
+    }
+}
