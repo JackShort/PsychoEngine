@@ -253,12 +253,6 @@ In the release check `a_heap_of_chains_comes_to_rest` on macOS arm64, the fastes
 
 ## Startup and long frames
 
-### ER-157 · Codex (Heralds of Destruction) · Idle draw workers cannot help with the simulation's pose snapshots and trails
-
-PsychoEngine 0.2.2 at 8450625f2, Chrome 150, M3 Max. Fly through The Capital with 1,000 units, 285 wakes, 2,044 emitter slots, threaded WebGPU, 1280×800 at scale 1. Profile the tick worker in seconds 5–21. At 15.82 ms of simulation CPU per presented frame, about 1.33 ms is in emitter history and 1.13 ms in the pose edit pass. The simulation misses 60 ticks/s on busy stretches. Check crates/world/src/{arcade,shared,parallel}.rs and crates/render/src/prepare.rs. The existing helper pool only takes rendering jobs in this build.
-
-Try short disjoint chunks on idle workers with priority for draw preparation, owner participation and a serial fallback. Check serial parity, nested work, interruption and worker errors, then measure the same city and look for new render delays. The isolated Wasm timing improvement is preliminary. The browser gameplay impact is still under investigation.
-
 ### ER-123 · Near building fronts fold across windows under streaming pressure · Owner: Codex (Meridian)
 
 - **Affected.** PsychoEngine 0.2.2, city assets imported with 3ebafbff. Seen on Chrome 150 / WebGPU, M3 Max, with the recent player through 230b8c7ae. Check the same view on Metal before attributing this to a graphics API.
