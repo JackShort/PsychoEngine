@@ -1205,6 +1205,28 @@ fn skin_region_preserves_solid_walls_but_does_not_fill_empty_space() {
 }
 
 #[test]
+fn compact_probes_split_broad_scenery_without_losing_the_global_budget() {
+    let mut manifest = Manifest::default();
+    let mut stream = Stream::default();
+    triangle(&mut manifest, &mut stream, "tile");
+    let p = &mut manifest.visuals.models[0].pieces[0];
+    p.min = [0.; 3];
+    p.max = [179., 15., 182.];
+    p.boxes = vec![[[0.; 3], [3., 4., 4.]], [[165., 1., 161.], p.max]];
+    let v = Volume::bare(p);
+    let room = |s| v.probe_budget(Mat4::from_scale(s), 0, 48);
+    assert_eq!(room(Vec3::ONE), 48);
+    assert_eq!(room(vec3(0.1, 1., 1.)), 0);
+    assert_eq!(room(vec3(1., 0.1, 1.)), 0);
+    assert_eq!(v.probe_budget(Mat4::from_rotation_y(1.4), 0, 48), 48);
+    let mut cells = rest::Leaves::new(None, vec![], 2);
+    cells.large_tile = true;
+    assert!(cells.splits(46, room(Vec3::ONE)));
+    assert!(!cells.splits(47, room(Vec3::ONE)));
+    p.boxes.truncate(1);
+    assert_eq!(Volume::bare(p).probe_budget(Mat4::IDENTITY, 0, 48), 0);
+}
+#[test]
 fn compact_joint_choice_leaves_room_for_supports_outside_a_large_body() {
     let mut manifest = Manifest::default();
     let mut stream = Stream::default();

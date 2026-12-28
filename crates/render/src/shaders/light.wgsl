@@ -364,18 +364,17 @@ fn probe_visibility(probe:Probe,v:vec3f,dst:f32)->f32{
     let m_yz=unpack2x16float(probe.vis.x);
     let ahead=v>=vec3f(0.);
     let mean=select(vec3f(pm.y,m_yz),vec3f(p_xy,pm.x),ahead);
-    // Rays spread around an axis, so the mean to a flat wall is 7/6 of its
-    // distance. In front of every wall the bound is one, whatever the second
-    // moment. Open cells are the common case.
-    let past=max(vec3f(0.),abs(v)*dst-mean*.857-.046);
+    // Both mean and lookup are projected onto the same three axes.
+    // Points in front of every wall need no second moment.
+    let past=max(vec3f(0.),abs(v)*dst-mean-.046);
     if all(past<=vec3f(0.)){return 1.;}
     let p2_xy=unpack2x16float(probe.vis.y);
     let pm2=unpack2x16float(probe.vis.z);
     let m2_yz=unpack2x16float(probe.vis.w);
     let second=select(vec3f(pm2.y,m2_yz),vec3f(p2_xy,pm2.x),ahead);
-    // The spread alone gives a flat wall a variance of .029 of the mean's
-    // square. The rest means the wall ends or steps, which softens the test.
-    let variance=max(vec3f(0.),second-1.02*mean*mean)+.012;
+    // The spread now measures actual variation at corners or edges.
+    // Keep the floor on variance for bias and half precision storage.
+    let variance=max(vec3f(0.),second-mean*mean)+.012;
     let bound=variance/(variance+past*past);
     let weight=min(bound.x,min(bound.y,bound.z));
     return weight*weight*weight;

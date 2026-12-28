@@ -53,6 +53,9 @@ pub(super) struct Leaves {
     split_planes: Vec<(usize, BoxProxy)>,
     /// The room that the split ones ask for. The largest number keeps it whole.
     pub count: usize,
+    /// Compact groups assume each fixed prop takes at most one proxy. Large
+    /// tiles use the ordered pass so they can honor the global split budget.
+    pub large_tile: bool,
 }
 impl Leaves {
     pub fn new(whole: Option<Leaf>, split: Vec<Leaf>, count: usize) -> Self {
@@ -62,6 +65,7 @@ impl Leaves {
             split_planes: split.iter().enumerate().filter_map(|(i, l)| Some((i, l.1?))).collect(),
             split: split.into_iter().map(|l| l.0).collect(),
             count,
+            large_tile: false,
         }
     }
     /// How many boxes and planes that are while it is whole, and while it is split.

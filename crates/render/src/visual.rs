@@ -338,6 +338,7 @@ struct Volume {
     bones: Vec<(usize, Bounds)>,
     occluders: Vec<(usize, Bounds, f32)>,
     compact_occluders: Vec<(usize, Bounds, f32)>,
+    rigid_cells: bool,
     coverage: f32,
     /// How the surfaces of a piece with holes in its texture fill it as one box, and each of its
     /// `boxes`.
@@ -628,12 +629,12 @@ fn mean_paint(vertices: &[ModelVertex], indices: &[u32]) -> Vec3 {
     if total > 0. { sum / total } else { Vec3::ONE }
 }
 impl Volume {
-    /// Enclosing an entire articulated structure blocks light under its
-    /// raised body. Keep the existing joint proxies for large skins even
-    /// when rigid scenery uses one box. Choose once from bind size and
-    /// world scale, independent of the camera, gait and turn angle.
+    /// One envelope around a tile of separate props buries probes in open
+    /// air. Use the cooked cells of broad, tall tiles and the largest joints
+    /// of articulated structures. Bind size and world scale keep the count
+    /// independent of eye position, turn angle and animation.
     fn probe_budget(&self, world: Mat4, ordinary: usize, available: usize) -> usize {
-        if ordinary == available || self.compact_occluders.len() < 2 {
+        if ordinary == available || (!self.rigid_cells && self.compact_occluders.len() < 2) {
             return ordinary;
         }
         let d = self.rest.hi - self.rest.lo;
@@ -642,6 +643,11 @@ impl Volume {
             world.y_axis.truncate().length_squared(),
             world.z_axis.truncate().length_squared(),
         ) * d * d;
+        // Small props, strips and flat ground stay cheap. Only envelopes
+        // enclosing several rows of probes on both horizontal axes qualify.
+        if self.rigid_cells {
+            return if span.x.min(span.z) >= 48. * 48. && span.y >= 3. * 3. { available } else { ordinary };
+        }
         // Require a body wide enough in every direction to surround an
         // entire street-level probe, excluding characters and thin props.
         if span.min_element() >= 6. * 6. { available } else { ordinary }
@@ -657,6 +663,7 @@ impl Volume {
             bones: vec![],
             occluders: vec![],
             compact_occluders: vec![],
+            rigid_cells: p.skin.is_none() && p.boxes.len() > 1 && p.material.vertex_layers.is_none(),
             coverage: 1.,
             fills: None,
             paint: Vec3::ONE,
@@ -2618,8 +2625,8 @@ impl Planner {
             self.gathered = std::mem::take(&mut self.gather_next).then(Vec::new);
         }
         // Beyond this a piece is one box, so that all who come later find room for theirs.
-        // Compact scenery uses one bounce proxy per piece. Only large
-        // articulated models may still split inside the available budget.
+        // Compact scenery retains splits only for large articulated bodies
+        // and tiles of props which enclose large regions of empty space.
         let available = proxy_limit.min(crate::lighting::SPLIT_PROXIES);
         let split_limit = if self.model_bias >= 2. { 0 } else { available };
         self.jobs.reset();
@@ -3392,7 +3399,9 @@ impl Planner {
                             leaf(solid, volume.filled(None, volume.rest, matrix, coverage), stand.as_ref().map(|s| (volume.rest, s)), None, false)
                         };
                         if !sheer {
-                            leaves = Some(rest::Leaves::new(whole, split, if divides { proxies } else { usize::MAX }));
+                            let mut light = rest::Leaves::new(whole, split, if divides { proxies } else { usize::MAX });
+                            light.large_tile = divides && volume.rigid_cells && volume.probe_budget(world, 0, 1) == 1;
+                            leaves = Some(light);
                         }
                         if saves && piece.skin.is_some() && let Some(kept) = &mut part.held {
                             kept.rows[i].leaves = leaves.take();

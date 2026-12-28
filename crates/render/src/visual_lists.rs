@@ -1147,7 +1147,8 @@ impl Lists {
         let [part] = root.parts.as_mut_slice() else { return false };
         let Some(kept) = &part.rest else { return false };
         let Some(bounds) = kept.fixed() else { return false };
-        if !part.shows() || part.form.is_some() || !kept.rows[0].ready {
+        if !part.shows() || part.form.is_some() || !kept.rows[0].ready
+            || kept.rows[0].leaves().is_some_and(|l| l.large_tile) {
             return false;
         }
         let (model, gpu) = (&env.catalog.models[part.slot], &models[part.slot]);
@@ -2515,7 +2516,10 @@ impl<'a> Reuse<'a> {
             let (bounds, seen) = kept.blow(env.wind, env.bends);
             let now = out.choose(env, &who, part, model, gpu.loaded, state, world, [bounds, seen], &[], true, *driven, None);
             kept.fit(base, if part.high { gpu.loaded.map(|page| (page, part.step)) } else { None }, now.traced_active);
-            holds = (0..model.pieces.len()).all(|i| now.hides(i) || kept.rows[i].holds(custom, part.program(i).flatten()));
+            holds = (0..model.pieces.len()).all(|i| now.hides(i) || (
+                kept.rows[i].holds(custom, part.program(i).flatten())
+                    && (env.split_limit != 0 || !kept.rows[i].leaves().is_some_and(|l| l.large_tile))
+            ));
             part.rest = Some(kept);
             if !holds {
                 break;

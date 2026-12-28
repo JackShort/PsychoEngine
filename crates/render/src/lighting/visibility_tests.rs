@@ -238,7 +238,7 @@ fn seen(o:vec3f,roof:bool)->Probe{
             let top=select(1e9,(3.2-o.y)/r.y,r.y<0.);
             hit=select(select(1e9,(-1.3-o.y)/r.y,r.y<0.),top,o.x+top*r.x>-8.3);
         }
-        let depth=min(vec3f(hit),1.5*vec3f(1.22,1.04,1.22));
+        let depth=min(abs(r)*hit,1.5*vec3f(1.22,1.04,1.22));
         let k=probe_weights(r);
         a+=k[0];b+=k[1];mu+=depth*k[0];mv+=depth*k[1];su+=depth*depth*k[0];sv+=depth*depth*k[1];
     }

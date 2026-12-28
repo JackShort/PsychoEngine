@@ -421,9 +421,11 @@ fn probe_weights(ray:vec3f)->array<vec3f,2>{
           textureStore(local_radiance,own.at,own.layer,vec4f(c,select(0.,1.,seen)));
           break;
        }
+       // Compare like distances. Each lobe stores depth along its own
+       // axis, so rays striking a flat wall agree even at a slant.
        // A ray inside a traced solid sees no light, and its short depth
        // keeps the probe from lighting points past that surface.
-       let reach=min(vec3f(hit.d+skip),limit);
+       let reach=min(abs(ray)*(hit.d+skip),limit);
        let depth=select(reach,reach*.2,hit.inside);
        if hit.inside{sum.enclosed+=select(BELOW,1u,hit.mesh);}
        else if skip>0.&&hit.d<.02{sum.enclosed++;}
@@ -473,6 +475,10 @@ fn probe_weights(ray:vec3f)->array<vec3f,2>{
     let rad_n=vec4f(all.color*inv,all.zz.r*slope.x);
     let x_n=vec4f(all.xx*slope.x,all.zz.g*slope.x);
     let y_n=vec4f(all.yy*slope.y,all.zz.b*slope.x);
+    // A flash resets radiance, but needlessly replacing the geometry
+    // with a handful of rays changes the probe weights on flat ground.
+    // Preserve depth at the same site. New cells still start instantly.
+    let depth_alpha=select(1.,min(.057,fresh),here&&held>0.);
     let plus_n=all.mu/a;let minus_n=all.mv/b;
     let plus2_n=all.su/a;let minus2_n=all.sv/b;
     var probe:Probe;
@@ -492,11 +498,11 @@ fn probe_weights(ray:vec3f)->array<vec3f,2>{
     );
     probe.sh1=vec4u(
         ramp2(prev.sh1.x,y_n.xy,blend),ramp2(prev.sh1.y,y_n.zw,blend),
-        ramp2(prev.sh1.z,plus_n.xy,blend),ramp2(prev.sh1.w,vec2f(plus_n.z,minus_n.x),blend),
+        ramp2(prev.sh1.z,plus_n.xy,depth_alpha),ramp2(prev.sh1.w,vec2f(plus_n.z,minus_n.x),depth_alpha),
     );
     probe.vis=vec4u(
-        ramp2(prev.vis.x,minus_n.yz,blend),ramp2(prev.vis.y,plus2_n.xy,blend),
-        ramp2(prev.vis.z,vec2f(plus2_n.z,minus2_n.x),blend),ramp2(prev.vis.w,minus2_n.yz,blend),
+        ramp2(prev.vis.x,minus_n.yz,depth_alpha),ramp2(prev.vis.y,plus2_n.xy,depth_alpha),
+        ramp2(prev.vis.z,vec2f(plus2_n.z,minus2_n.x),depth_alpha),ramp2(prev.vis.w,minus2_n.yz,depth_alpha),
     );
     next_field[id]=probe;
 }
