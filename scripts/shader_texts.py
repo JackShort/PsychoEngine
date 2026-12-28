@@ -57,7 +57,7 @@ def written(folders=FOLDERS, namespace="pe_render"):
 
 if __name__ == "__main__":
     files = [(OUT, written())]
-    for plugin in ("destruction",):
+    for plugin in ("destruction", "ocean"):
         folder = ROOT / "plugins" / plugin
         files.append((folder / "src/shader_files.blood",
                       written((("", f"plugins/{plugin}/shaders"),), f"pe_{plugin}")))

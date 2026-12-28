@@ -1,0 +1,2412 @@
+/// The shaders of the renderer without their comments. `scripts/shader_texts.py` writes this
+/// file from the `.wgsl` files. Change those, then run it.
+namespace pe_ocean
+
+pub const WGSL_BOUNDED_WATER: str = r#"
+
+
+
+@group(1) @binding(0) var<storage, read> hydro_records: array<vec4f>;
+@group(1) @binding(1) var sceneColor: texture_2d<f32>;
+@group(1) @binding(2) var depth_map: texture_depth_2d;
+@group(1) @binding(3) var oClamp: sampler;
+
+struct BoundedQuad {
+    @builtin(position) pos: vec4f,
+    @location(0) uv: vec2f,
+}
+
+@vertex fn vs_main(@builtin(vertex_index) i: u32) -> BoundedQuad {
+    let uv = vec2f(f32((i << 1u) & 2u), f32(i & 2u));
+    var o: BoundedQuad;
+    o.pos = vec4f(uv * vec2f(2.0, -2.0) + vec2f(-1.0, 1.0), 0.0, 1.0);
+    o.uv = uv;
+    return o;
+}
+
+fn source(uv: vec2f) -> vec3f {
+    return textureSampleLevel(sceneColor, oClamp, uv, 0.0).rgb;
+}
+
+fn z_at(uv: vec2f) -> f32 {
+    let p = vec2i(clamp(uv * f.screen.xy, vec2f(0.0), f.screen.xy - 1.0));
+    return textureLoad(depth_map, p, 0);
+}
+
+
+fn ssr_probe_gather(p: vec3f, r: vec3f, level: u32) -> vec4f {
+    let share = grid_weight(p, level);
+    if (share <= 0.001) { return vec4f(0.0); }
+    let dims = grid_dims(level);
+    let origin = grid_origin(level);
+    let shift = f.grid_shift[level].xyz & vec3u(0xffffu);
+    let u = (p + r * min(0.25, 0.2 * origin.w) - origin.xyz) / grid_spacing(level);
+    let b = clamp(u, vec3f(0.0), vec3f(dims.xyz) - 1.001);
+    let w = fract(b);
+    let lo = grid_wrap(vec3u(floor(b)), shift, dims);
+    let hi = grid_wrap(vec3u(floor(b)) + 1u, shift, dims);
+    var acc = vec4f(0.0);
+    for (var j = 0u; j < 4u; j++) {
+        let k = (vec2u(j) & vec2u(1u, 2u)) != vec2u(0u);
+        let row = grid_first(level) + dims.x * (select(lo.z, hi.z, k.y) + select(lo.y, hi.y, k.x) * dims.z);
+        let t = select(1.0 - w.yz, w.yz, k);
+        let sp = t.x * t.y;
+        let pa = field[row + lo.x];
+        if ((pa.pos.w & 1u) != 0u) {
+            acc += vec4f(grid_dir(pa, r) * sp * (1.0 - w.x), sp * (1.0 - w.x));
+        }
+        let pb = field[row + hi.x];
+        if ((pb.pos.w & 1u) != 0u) {
+            acc += vec4f(grid_dir(pb, r) * sp * w.x, sp * w.x);
+        }
+    }
+    if (acc.w < 0.001) { return vec4f(0.0); }
+    return vec4f(acc.xyz / acc.w, share * sat(acc.w * 2.0));
+}
+
+fn ssr_fallback(p: vec3f, r: vec3f, sky: vec3f) -> vec3f {
+    if (f.settings.w == 3u) { return sky; }
+
+    var probe = vec4f(0.0);
+    for (var i = 0u; i < 3u && probe.w < 0.999; i++) {
+        let next = ssr_probe_gather(p, r, select(1u - i, 2u, i == 2u));
+        let t = (1.0 - probe.w) * next.w;
+        probe = vec4f(probe.rgb + next.rgb * t, probe.w + t);
+    }
+    probe = vec4f(probe.rgb / max(probe.w, 0.001), probe.w);
+    if (probe.w <= 0.001) { return sky; }
+    let sky_vis = sat(0.18 + r.y * 0.85);
+    let combined = mix(probe.rgb, sky, sky_vis * 0.55);
+    return mix(sky, combined, probe.w);
+}
+
+fn reflected_hit(p: vec3f, dir: vec3f, limit: i32, px_pos: vec2f) -> vec4f {
+    let film = f.aux.x < 0.0;
+    let jitter = select(
+        0.5,
+        fract(52.9829189 * fract(dot(px_pos, vec2f(0.06711056, 0.00583715)))),
+        any(f.lens.yz != vec2f(0.0)),
+    );
+    var prev_off = 0.0;
+    var offset = select(0.12, 0.06, film) * (0.45 + 0.55 * jitter);
+    let steps = select(limit, limit * 2, film);
+    let near_z = camera_near();
+    let far_z = camera_far();
+    for (var i = 0; i < steps; i++) {
+        let pos = p + dir * offset;
+        let u = f.clip * vec4f(pos, 1.0);
+        let v = uv_for(u);
+        if (u.w <= max(0.12, near_z) || u.w > far_z || any(abs(v - 0.5) > vec2f(0.499))) { break; }
+        let z = z_at(v);
+        if (z > 0.0) {
+            let gap = u.w - camera_axial(z);
+            let thick = 0.145 + offset * 0.21;
+            if (gap >= 0.0 && gap < thick) {
+                var lo = prev_off;
+                var hi = offset;
+                var hit_uv = v;
+                var best_gap = gap;
+                for (var b = 0; b < 4; b++) {
+                    let mid = 0.5 * (lo + hi);
+                    let mu = f.clip * vec4f(p + dir * mid, 1.0);
+                    if (mu.w <= max(0.12, near_z)) { lo = mid; continue; }
+                    let mv = uv_for(mu);
+                    let mz = z_at(mv);
+                    let mg = mu.w - camera_axial(mz);
+                    if (mz > 0.0 && mg >= 0.0) { hi = mid; hit_uv = mv; best_gap = mg; } else { lo = mid; }
+                }
+                let edge_fade = sat((0.5 - max(abs(hit_uv.x - 0.5), abs(hit_uv.y - 0.5))) * 9.0);
+                let thick_fade = 1.0 - smoothstep(thick * 0.60, thick, best_gap);
+                return vec4f(source(hit_uv), edge_fade * thick_fade * 0.94);
+            }
+        }
+        prev_off = offset;
+        offset = select(offset * 1.26 + 0.115, offset * 1.11 + 0.055, film);
+    }
+    return vec4f(0.0);
+}
+
+fn reflected(p: vec3f, dir: vec3f, fallback: vec3f, limit: i32, px_pos: vec2f) -> vec3f {
+    let hit = reflected_hit(p, dir, limit, px_pos);
+    return mix(fallback, hit.rgb, hit.a);
+}
+
+
+
+
+
+struct HydroHit {
+    kind: u32,
+    distance: f32,
+    position: vec3f,
+    normal: vec3f,
+    velocity: vec3f,
+    edge: f32,
+    foam: f32,
+    wake: f32,
+    variance: f32,
+    coherence: f32,
+
+    shore: f32,
+}
+
+struct HydroShape {
+    height: f32,
+    gradient: vec2f,
+    rate: f32,
+    crest: f32,
+    edge: f32,
+}
+
+fn hydro_enabled() -> bool { return hydro_records[1].x > 0.5; }
+fn hydro_underwater() -> f32 { return hydro_records[1].y; }
+fn hydro_patch_offset() -> u32 { let o = u32(hydro_records[2].x); return select(4u, o, o >= 4u); }
+fn hydro_wave_offset() -> u32 { let o = u32(hydro_records[2].y); return select(124u, o, o >= 4u); }
+fn hydro_dry_offset() -> u32 { let o = u32(hydro_records[2].z); return select(188u, o, o >= 4u); }
+fn hydro_wake_offset() -> u32 { let o = u32(hydro_records[2].w); return select(224u, o, o >= 4u); }
+
+fn hydro_clipped(p: vec3f) -> bool {
+    let start = hydro_dry_offset();
+    let end = start + 3u * u32(hydro_records[0].z);
+    for (var k = start; k < end; k += 3u) {
+        let v = p - hydro_records[k].xyz;
+        let q = hydro_records[k + 2u];
+        let t = 2.0 * cross(q.xyz, v);
+        let local = v + q.w * t + cross(q.xyz, t);
+        if (all(abs(local) <= hydro_records[k + 1u].xyz)) { return true; }
+    }
+    return false;
+}
+
+fn hydro_wake(xz: vec2f, body: f32) -> f32 {
+    let start = hydro_wake_offset();
+    let end = start + 2u * u32(hydro_records[0].w);
+    var result = 0.0;
+    for (var k = start; k < end; k += 2u) {
+        let w = hydro_records[k + 1u];
+        if (w.w != body) { continue; }
+        let data = hydro_records[k];
+        let rel = xz - data.xy;
+        let along = -dot(rel, data.zw);
+        if (along < -w.x || along > w.y) { continue; }
+        let side = abs(dot(rel, vec2f(-data.w, data.z)));
+        let trail = max(0.0, along);
+        let edge = abs(side - (w.x * 0.65 + trail * 0.32));
+        let arm = 1.0 - smoothstep(0.0, 0.14 + w.x * 0.32 + trail * 0.055, edge);
+        let froth = 1.0 - smoothstep(0.0, w.x * 1.25 + trail * 0.13, side);
+        let fade = smoothstep(-w.x, 0.0, along) * (1.0 - smoothstep(0.0, w.y, trail));
+        result = max(result, min(1.0, arm + froth * 0.48) * fade * w.z);
+    }
+    return result;
+}
+
+struct HydroBand {
+    projection: vec3f,
+    pixel: f32,
+    variance: f32,
+    resolved: f32,
+    spread: f32,
+}
+
+fn hydro_wave_gain(wxy: vec2f, projection: vec3f, ray: vec3f, pixel: f32) -> f32 {
+    let wave = vec3f(wxy.x, 0.0, wxy.y);
+    let k = (wave - projection * dot(wave, ray)) * pixel;
+    return exp(-dot(k, k) * (1.0 / 12.0));
+}
+
+fn hydro_band(header: vec4f, slope: vec2f, ray: vec3f, signed_cos: f32, pixel: f32) -> HydroBand {
+    let normal = vec3f(-slope.x, 1.0, -slope.y);
+    let incidence = select(signed_cos, select(-1e-6, 1e-6, signed_cos >= 0.0), abs(signed_cos) < 1e-6);
+    let projection = normal / incidence;
+    var band = HydroBand(projection, pixel, 0.0, 0.0, 0.0);
+    let start = hydro_wave_offset() + 2u * u32(header.y);
+    let count = u32(header.z);
+    for (var j = 0u; j < count; j++) {
+        let w = hydro_records[start + 2u * j];
+        let gain = hydro_wave_gain(w.xy, projection, ray, pixel);
+        let power = 0.5 * w.z * w.z * dot(w.xy, w.xy);
+        band.variance += (1.0 - gain * gain) * power;
+        if (header.x == 1.0) {
+            let phase = length(w.xy) * abs(pixel / incidence);
+            let visible = gain * gain * power;
+            band.resolved += visible;
+            band.spread += visible * smoothstep(0.045, 0.275, phase);
+        }
+    }
+    return band;
+}
+
+fn hydro_profile(q: vec2f, header: vec4f, span: vec4f, params: vec4f, band: HydroBand, ray: vec3f) -> HydroShape {
+    let v = q - span.xy;
+    var result: HydroShape;
+    result.height = params.x;
+    result.edge = 1e6;
+    if (header.x == 2.0) {
+        let local = vec2f(dot(v, params.zw), dot(v, vec2f(-params.w, params.z))) / span.zw;
+        let r = length(local);
+        result.edge = select((1.0 - r) * length(v) / max(r, 1e-6), min(span.z, span.w), r <= 1e-6);
+    }
+    if (header.x == 3.0) {
+        let u = dot(v, span.zw) * params.w;
+        let x = clamp(u, 0.0, 1.0);
+        result.edge = params.z - length(v - x * span.zw);
+        let ends = (u32(header.w) >> 5u) & 3u;
+        if ((ends & 1u) != 0u) { result.edge = min(result.edge, u * length(span.zw)); }
+        if ((ends & 2u) != 0u) { result.edge = min(result.edge, (1.0 - u) * length(span.zw)); }
+        result.height += params.y * x;
+        if (u >= 0.0 && u <= 1.0) { result.gradient = span.zw * (params.y * params.w); }
+    }
+    let start = hydro_wave_offset() + 2u * u32(header.y);
+    let end = start + 2u * u32(header.z);
+    let mean = result.height;
+    for (var k = start; k < end; k += 2u) {
+        let w = hydro_records[k];
+        let a = dot(q, w.xy) + (w.w * f.eye.w + hydro_records[k + 1u].x);
+        let amplitude = w.z * hydro_wave_gain(w.xy, band.projection, ray, band.pixel);
+        let term = amplitude * cos(a);
+        result.height += amplitude * sin(a);
+        result.gradient += w.xy * term;
+        result.rate += term * w.w;
+    }
+    result.crest = result.height - mean;
+    return result;
+}
+
+fn hydro_trace_window(origin: vec3f, ray: vec3f, limit: f32, pixel_angle: f32, first: f32) -> HydroHit {
+    var hit: HydroHit;
+    hit.distance = limit;
+    let inv = 1.0 / select(ray, vec3f(1e-9), abs(ray) < vec3f(1e-9));
+    let patch_start = hydro_patch_offset();
+    let end = patch_start + 5u * u32(hydro_records[0].x);
+    for (var k = patch_start; k < end; k += 5u) {
+        let header = hydro_records[k];
+        let span = hydro_records[k + 1u];
+        let params = hydro_records[k + 2u];
+        let flow = hydro_records[k + 3u];
+        let footprint = hydro_records[k + 4u];
+        let low = params.x + min(0.0, params.y) - flow.w;
+        let high = params.x + max(0.0, params.y) + flow.w;
+        let a = (vec3f(footprint.x, low, footprint.y) - origin) * inv;
+        let b = (vec3f(footprint.z, high, footprint.w) - origin) * inv;
+        let l = min(a, b);
+        let h = max(a, b);
+        let nearT = max(max(0.0005, first), max(l.x, max(l.y, l.z)) - 0.001);
+        let farT = min(hit.distance, min(h.x, min(h.y, h.z)) + 0.001);
+        if (nearT > farT) { continue; }
+
+        let tag = u32(header.w);
+        let shore = 1.0 - f32((tag >> 7u) & 255u) / 255.0;
+        if (header.x == 4.0) {
+            let n = normalize(vec3f(-span.w, 0.0, span.z));
+            let side = dot(ray, n);
+            if (abs(side) < 1e-6) { continue; }
+            let t = dot(span.xy - origin.xz, n.xz) / side;
+            if (t < nearT || t > farT || t >= hit.distance) { continue; }
+            let p = origin + ray * t;
+            let u = dot(p.xz - span.xy, span.zw) * params.w;
+            if (u < 0.0 || u > 1.0 || p.y < low || p.y > high || hydro_clipped(p)) { continue; }
+            let nFace = select(n, -n, side > 0.0);
+            let edge = min(u, 1.0 - u) * length(span.zw);
+            let foam = 0.35 + 0.65 * (1.0 - smoothstep(0.0, 1.0, p.y - low));
+            hit = HydroHit(4u, t, p, nFace, flow.xyz, edge, foam, 0.0, 0.0, 1.0, shore);
+            continue;
+        }
+
+        var slope = vec2f(0.0);
+        if (header.x == 3.0) { slope = span.zw * (params.y * params.w); }
+        let projected = ray.y - dot(slope, ray.xz);
+        var t = (nearT + farT) * 0.5;
+        if (abs(projected) > 1e-6) {
+            t = clamp((params.x + dot(slope, origin.xz - span.xy) - origin.y) / projected, nearT, farT);
+        }
+        let band = hydro_band(header, slope, ray, projected, pixel_angle * t);
+        var p = origin + ray * t;
+        var shape = hydro_profile(p.xz, header, span, params, band, ray);
+        if (header.z > 0.0 || header.x == 3.0) {
+            for (var j = 0; j < 5; j++) {
+                let gap = p.y - shape.height;
+                let derivative = ray.y - dot(shape.gradient, ray.xz);
+                if (abs(gap) < 0.0003 || abs(derivative) < 0.00001) { break; }
+                let next = clamp(t - gap / derivative, nearT, farT);
+                if (abs(next - t) < 0.00001) { break; }
+                t = next;
+                p = origin + ray * t;
+                shape = hydro_profile(p.xz, header, span, params, band, ray);
+            }
+            if (abs(p.y - shape.height) > 0.002) {
+                var lT = nearT;
+                var left = origin + ray * lT;
+                var startGap = left.y - hydro_profile(left.xz, header, span, params, band, ray).height;
+                for (var j = 1; j <= 8; j++) {
+                    var rT = mix(nearT, farT, f32(j) * 0.125);
+                    let right = origin + ray * rT;
+                    var endGap = right.y - hydro_profile(right.xz, header, span, params, band, ray).height;
+                    if (startGap * endGap <= 0.0) {
+                        for (var iter = 0; iter < 9; iter++) {
+                            let ratio = clamp(abs(startGap) / max(1e-9, abs(startGap) + abs(endGap)), 0.125, 0.875);
+                            t = mix(lT, rT, ratio);
+                            p = origin + ray * t;
+                            shape = hydro_profile(p.xz, header, span, params, band, ray);
+                            let gap = p.y - shape.height;
+                            if (abs(gap) < 0.0003) { break; }
+                            if (gap * startGap > 0.0) { lT = t; startGap = gap; } else { rT = t; endGap = gap; }
+                        }
+                        break;
+                    }
+                    lT = rT;
+                    startGap = endGap;
+                }
+            }
+        }
+        if (t >= hit.distance || abs(p.y - shape.height) > 0.002 || shape.edge < 0.0 || hydro_clipped(p)) { continue; }
+        let n = normalize(vec3f(-shape.gradient.x, 1.0, -shape.gradient.y));
+        let velocity = flow.xyz + vec3f(0.0, shape.rate + dot(flow.xz, shape.gradient), 0.0);
+        let crest = smoothstep(0.55, 1.0, shape.crest / max(flow.w, 0.001));
+        let body_id = (tag & 31u) | ((tag >> 15u) << 5u);
+        let wake = hydro_wake(p.xz, f32(body_id));
+        let foam = max(wake, min(1.0, (1.0 - smoothstep(0.0, 0.85, shape.edge)) * 0.7 + crest * 0.3));
+        let coherence = sqrt(clamp(1.0 - band.spread / max(1e-12, band.resolved), 0.0, 1.0));
+        hit = HydroHit(u32(header.x), t, p, n, velocity, shape.edge, foam, wake, band.variance + band.spread, coherence, shore);
+    }
+    return hit;
+}
+
+
+
+
+
+fn water_ripples(uv: vec2f) -> vec3f {
+    let x = noise(uv * 2.7);
+    let y = noise(uv.yx * vec2f(4.22, 9.16) + vec2f(31.2, 17.8));
+    let z = noise(uv * 8.0 + 14.27);
+    return vec3f(x, y, z);
+}
+
+fn stream_noise(uv: vec2f, flow: vec2f) -> vec3f {
+    let phase = fract(0.31 * f.eye.w + noise(uv * 0.17));
+    let offset = fract(phase + 0.5);
+    let a = water_ripples(uv - flow * phase * 2.2);
+    let b = water_ripples(uv - flow * offset * 2.2 + 9.37);
+    return mix(a, b, abs(2.0 * phase - 1.0));
+}
+
+fn caustic_layer(p: vec2f, t: f32) -> f32 {
+    let q = p + vec2f(sin(p.y * 1.7 + t * 0.9), cos(p.x * 1.5 - t * 0.75)) * 0.42;
+    let a = abs(sin(q.x * 2.3 + t * 0.85) + cos(q.y * 2.1 - t * 0.72));
+    let b = abs(sin((q.x * 0.866 - q.y * 0.5) * 2.7 - t * 0.68) + cos((q.x * 0.5 + q.y * 0.866) * 2.5 + t * 0.91));
+    let ridge = 1.0 - sat(min(a, b) * 0.65);
+    return ridge * ridge * ridge;
+}
+
+fn water_caustics(world_p: vec3f, water_y: f32, t: f32, dist_filter: f32) -> f32 {
+    let col_depth = max(0.0, water_y - world_p.y);
+    if (col_depth <= 0.005 || f.sun.y <= 0.04 || dist_filter <= 0.01) { return 0.0; }
+    let proj = opening_place(world_p).xz - f.sun.xyz.xz * (col_depth / max(0.22, f.sun.y));
+    let c0 = caustic_layer(proj * 1.35 + vec2f(t * 0.18, -t * 0.13), t);
+    let c1 = caustic_layer(proj * 1.92 * mat2x2f(0.8, -0.6, 0.6, 0.8) + vec2f(-t * 0.15, t * 0.21) + 7.3, t * 1.17);
+    let net = sat((c0 + c1) * 0.62 + c0 * c1 * 1.4);
+    let shallow_ramp = smoothstep(0.02, 0.28, col_depth) * exp(-0.22 * col_depth);
+    return net * shallow_ramp * dist_filter;
+}
+
+fn foam_cells(q: vec2f, flow: vec2f) -> f32 {
+    let n0 = stream_noise(q * 1.6, flow);
+    let n1 = noise(q * 5.8 - flow * f.eye.w * 0.7 + vec2f(n0.x, n0.y) * 1.3);
+    return smoothstep(0.34, 0.82, n0.z * 0.55 + n0.y * 0.25 + n1 * 0.45);
+}
+
+fn submerged_medium(c: vec3f, dir: vec3f, depth: f32, immersion: f32) -> vec3f {
+    let sigma = vec3f(0.34, 0.115, 0.082);
+    let attenuation = exp(-sigma * depth);
+    let sky = exp(-0.072 * immersion) * (0.44 + 0.56 * sat(dir.y + 0.22)) * sky_factor();
+    let tint = max(vec3f(0.016, 0.086, 0.106), f.lake.rgb);
+    let sun_dot = sat(dot(dir, f.sun.xyz));
+    let shafts = pow(sun_dot, 10.0) * 0.24 + pow(sun_dot, 3.0) * 0.06;
+    let at = f.eye.xyz + dir * min(depth, 22.0);
+    let surface_y = f.eye.y + immersion;
+    let caustic = water_caustics(at, surface_y, f.eye.w, exp(-0.0035 * depth * depth)) * cloud_shadow(at);
+    let filaments = noise(opening_place(at).xz * 1.4 + vec2f(0.3, 0.48) * f.eye.w);
+    let lit_c = c * (vec3f(1.0) + sunlight() * (caustic * 0.55));
+    return lit_c * attenuation * (1.0 + 0.09 * filaments)
+        + (1.0 - attenuation) * sky * (tint + shafts * vec3f(0.24, 0.82, 1.0) * (0.55 + filaments));
+}
+
+fn shade_water(hit: HydroHit, dir: vec3f, d: f32, opaque: vec3f, uv: vec2f, immersion: f32) -> vec3f {
+    let sheet = hit.kind == 4u;
+    let submerged = immersion > 0.0 && !sheet;
+    let pos = hit.position;
+    let tilt = normalize(hit.normal * vec3f(hit.coherence, 1.0, hit.coherence));
+    let face = select(tilt, -tilt, dot(tilt, dir) > 0.0);
+    let tangent = normalize(cross(select(vec3f(0.0, 0.0, 1.0), vec3f(0.0, 1.0, 0.0), sheet), face));
+    let bitangent = cross(tangent, face);
+    let place = opening_place(pos);
+    let q = select(place.xz, vec2f(dot(place, tangent), place.y * 0.24), sheet);
+    let flow = select(hit.velocity.xz + vec2f(0.046, 0.086) * f.weather.x, vec2f(0.01, hit.velocity.y * 0.19), sheet);
+    let cosine = select(abs(dir.y), abs(dot(face, dir)), sheet || hit.kind == 3u);
+    let pixel = hit.distance / (max(f.lens.x, 1.0) * max(0.001, cosine));
+    let weight = exp(-vec3f(1.5, 10.5, 13.2) * pixel * pixel);
+    var ripple = vec3f(0.5);
+    if (pixel < 2.5) { ripple += weight * (stream_noise(q, flow) - 0.5); }
+    let power = select(0.086, 0.28, sheet) + 0.074 * hit.wake + 0.133 * f.weather.z;
+    let variance = hit.variance + 0.05 * power * power * (2.0 - dot(weight.xy, weight.xy));
+    let n = normalize(face + power * ((ripple.x - 0.5) * tangent + (ripple.y - 0.5) * bitangent));
+    let view = sat(dot(-dir, n));
+    let open = hit.kind == 1u && !submerged;
+    let bounce = reflect(dir, n);
+    let clear = select(1.0, smoothstep(0.0, 0.055, bounce.y), open);
+    var reflection = bounce;
+    if (open && bounce.y < 0.0) { reflection = normalize(vec3f(bounce.x, 1e-5, bounce.z)); }
+    var remote = sky_light(reflection);
+    if (f.sky.x > 0.5) {
+        let level = clamp(6.0 * sqrt(sqrt(variance)), 1.3, 6.0);
+        remote = panorama(reflection, level) * f.sky.z;
+    }
+    if (submerged) { remote = vec3f(0.024, 0.066, 0.1); }
+    var reflected_light = remote;
+    if (clear > 0.0) {
+        let env_fb = select(ssr_fallback(pos + n * 0.034, reflection, remote), remote, open);
+        let local = reflected(pos + n * 0.034, reflection, env_fb, select(22, 9, f.settings.x != 0u), uv * f.screen.xy);
+        reflected_light = mix(remote, local, clear);
+    }
+    var fresnel = 0.02037 + 0.97963 * pow(1.0 - view, 5.0);
+    if (open) {
+        let horizon_fresnel = 0.02037 + 0.97963 * pow(1.0 - sat(-dir.y), 5.0);
+        fresnel = mix(horizon_fresnel, fresnel, clear);
+    }
+    if (submerged) { fresnel = mix(1.0, fresnel, smoothstep(0.655, 0.688, view)); }
+    let length_inside = select(max(0.0, d - hit.distance), 0.18, sheet);
+    let eta = select(1.0 / 1.333, 1.333, submerged);
+    let t_ray = refract(dir, n, eta);
+    let refr_dir = select(dir, normalize(t_ray), dot(t_ray, t_ray) > 1e-6);
+    let bend_dist = min(length_inside, select(1.85, 0.32, sheet));
+    let proj_uv = uv_for(f.clip * vec4f(pos + refr_dir * bend_dist, 1.0));
+    let raw_bend = mix(uv, proj_uv, sat(length_inside * 2.8) * select(1.0, 0.45, open));
+    let bend = clamp(raw_bend, vec2f(0.002), vec2f(0.998));
+    let cand_z = z_at(bend);
+    let candidate = point(bend, cand_z);
+    let valid_refract = distance(candidate, f.eye.xyz) > hit.distance + 0.018;
+    var transmitted = select(opaque, source(bend), valid_refract);
+    if (!submerged && valid_refract && length_inside < 4.5 && pixel < 0.8) {
+        let shift = (bend - uv) * 0.08;
+        let uv_r = clamp(bend + shift, vec2f(0.002), vec2f(0.998));
+        let uv_b = clamp(bend - shift, vec2f(0.002), vec2f(0.998));
+        let ok_r = distance(point(uv_r, z_at(uv_r)), f.eye.xyz) > hit.distance + 0.018;
+        let ok_b = distance(point(uv_b, z_at(uv_b)), f.eye.xyz) > hit.distance + 0.018;
+        transmitted = vec3f(
+            select(transmitted.r, source(uv_r).r, ok_r),
+            transmitted.g,
+            select(transmitted.b, source(uv_b).b, ok_b),
+        );
+    }
+    var bed_pos = select(point(uv, z_at(uv)), candidate, valid_refract);
+    if (f.origin.w > 0.0 && d > camera_far()) { bed_pos = f.eye.xyz + dir * d; }
+    let col_depth = select(max(0.0, pos.y - bed_pos.y), 0.18, sheet);
+    let tint = max(vec3f(0.008, 0.031, 0.037), f.lake.rgb);
+    let sun = sunlight() * cloud_shadow(pos);
+    let sigma_w = mix(vec3f(0.62, 0.24, 0.16), vec3f(0.82, 0.35, 0.24), sat(1.0 - luma(tint) * 5.0));
+    let absorption = exp(-sigma_w * length_inside);
+    let caustic_dist = exp(-0.0018 * hit.distance * hit.distance) * weight.z;
+    let caustic = water_caustics(bed_pos, pos.y, f.eye.w, caustic_dist) * cloud_shadow(bed_pos);
+    let crest = smoothstep(0.03, 0.26, 1.0 - face.y);
+    let sss_phase = pow(sat(dot(dir, f.sun.xyz)), 5.0) * 0.75;
+    let sss = sun * vec3f(0.04, 0.34, 0.36) * sss_phase * crest * (1.0 - fresnel) * select(1.0, 0.0, sheet || submerged);
+    let lit_bed = transmitted * (vec3f(1.0) + sun * (caustic * 0.75));
+    var medium = mix(tint * sky_factor() + sss, lit_bed, absorption);
+    if (submerged) { medium = transmitted; }
+    let shallows = 1.0 - smoothstep(0.01, 0.24, min(col_depth, length_inside));
+    let motion = length(hit.velocity) + 2.6 * length(tilt.xz);
+    let activity = max(hit.wake, select(smoothstep(0.24, 1.35, motion), 1.0, sheet));
+    let cells = foam_cells(q, flow);
+    let surge = smoothstep(0.28, 0.92, sin(col_depth * 15.0 - f.eye.w * 2.3 + cells * 4.2) * 0.5 + 0.5);
+    let shore_foam = hit.shore * shallows * (0.40 + 0.60 * surge) * smoothstep(0.22, 0.76, cells + 0.22 * shallows)
+        * select(1.0, 0.0, open && pixel > 1.2);
+    let turbulence = max(hit.foam, select(shallows * 0.73, 0.55, sheet));
+    let trail = smoothstep(0.49, 1.27, turbulence * activity + (0.55 * ripple.z + 0.45 * ripple.y) * 0.69);
+    let white = sat(max(trail * sqrt(activity), shore_foam * 0.60));
+    let focus = select(460.0, 74.0, sheet);
+    let spread = 1.0 / (1.0 + 2.0 * variance * focus);
+    let bright = spread * pow(sat(dot(reflection, f.sun.xyz)), focus * spread);
+    let spec = mix(medium, reflected_light, fresnel) + sun * bright * mix(0.25, 1.3, fresnel);
+    let foam_lit = vec3f(0.62, 0.68, 0.71) * sky_factor() + sun * 0.16;
+    let film = mix(spec, foam_lit, white * 0.82);
+    if (submerged) { return film; }
+    return atmosphere(pos, film, dir, hit.distance);
+}
+
+fn legacy_water(p: vec3f, dir: vec3f, surface_p: vec3f, under: vec3f, uv: vec2f) -> vec3f {
+    let t = f.eye.w;
+    let q = surface_p.xz;
+    let dist = distance(surface_p, f.eye.xyz);
+    let foam_field = noise(q * 1.17 + vec2f(-0.23, t * 0.42));
+    let a = noise(q * 0.834 + vec2f(0.083 * t, -0.56 * t));
+    let b = noise(q * vec2f(1.56, 5.28) + vec2f(-0.33 * t, t * 0.65));
+    let n = normalize(vec3f((a - 0.5) * 0.22, 1.0, (b - 0.5) * 0.51));
+    let r = reflect(dir, n);
+    let bright = pow(sat(dot(f.sun.xyz, r)), 356.0);
+    let sky_r = sky_light(r);
+    let spec = reflected(surface_p + n * 0.023, r, ssr_fallback(surface_p + n * 0.023, r, sky_r), select(20, 9, f.settings.x != 0u), uv * f.screen.xy);
+    let water_depth = max(0.0, surface_p.y - p.y);
+    let fresnel = 0.025 + 0.975 * pow(1.0 - sat(dot(-dir, n)), 5.0);
+    let t_ray = refract(dir, n, 1.0 / 1.333);
+    let refr_dir = select(dir, normalize(t_ray), dot(t_ray, t_ray) > 1e-6);
+    let raw_uv = clamp(uv_for(f.clip * vec4f(surface_p + refr_dir * min(water_depth, 1.6), 1.0)), vec2f(0.002), vec2f(0.998));
+    let cand = point(raw_uv, z_at(raw_uv));
+    let ok = distance(cand, f.eye.xyz) > dist + 0.018;
+    let refraction = select(under, source(raw_uv), ok);
+    let bed_p = select(p, cand, ok);
+    let sun = sunlight() * cloud_shadow(surface_p);
+    let caustic = water_caustics(bed_p, surface_p.y, t, exp(-0.0018 * dist * dist)) * cloud_shadow(bed_p);
+    let deep = select(f.lake.rgb, vec3f(0.026, 0.073, 0.064), f.land.w > 0.5);
+    let shoal = select(f.lake.rgb * 1.78 + vec3f(0.078, 0.089, 0.052), vec3f(0.123, 0.182, 0.134), f.land.w > 0.5);
+    let absorption = exp(-vec3f(0.58, 0.24, 0.17) * water_depth);
+    let color = mix(deep, shoal, exp(-water_depth * 2.2) + 0.071 * a);
+    let body = mix(color, refraction * (vec3f(1.0) + sun * (caustic * 0.7)), absorption);
+    let cells = foam_cells(q, vec2f(0.05, 0.08) * f.weather.x);
+    let surge = smoothstep(0.25, 0.9, sin(water_depth * 13.0 - t * 2.2 + cells * 4.0) * 0.5 + 0.5);
+    let wave = sat(
+        (1.0 - smoothstep(0.02, 0.46, water_depth)) * (0.45 + 0.55 * surge) * smoothstep(0.18, 0.75, cells + 0.25)
+            + sat(1.0 - water_depth * 3.26 + 0.193 * foam_field) * smoothstep(0.363, 0.768, b) * 0.45,
+    );
+    let sky = mix(body, spec, fresnel) + sun * bright + wave * (sky_factor() * vec3f(0.38, 0.44, 0.46) + sun * 0.1);
+    return atmosphere(surface_p, sky, dir, dist);
+}
+
+@fragment fn fs_main(v: BoundedQuad) -> @location(0) vec4f {
+    let uv = v.uv;
+    let ipx = vec2i(v.pos.xy);
+    let raw = textureLoad(sceneColor, ipx, 0);
+    if (f.settings.z != 0u) { discard; return raw; }
+    let z = textureLoad(depth_map, ipx, 0);
+    let direction = camera_ray(uv) * camera_axial(z);
+    let p = f.eye.xyz + direction;
+    var d = max(0.001, length(direction));
+    let ray = direction / d;
+
+    if (f.origin.w > 0.0 && z > 0.0 && z < exp2(-24.0)) {
+        let start = max(1.0, camera_far() * 0.82);
+        d = max(d, mix(start, f.origin.w, (-24.0 - log2(z)) / 12.0));
+    }
+    var c = max(raw.rgb, vec3f(0.0));
+    let first = near_along(ray);
+    if (hydro_enabled()) {
+        let hit = hydro_trace_window(f.eye.xyz, ray, d, 1.0 / max(1.0, f.lens.x), first);
+        let immersed = hydro_underwater();
+        if (hit.kind == 0u && immersed <= 0.0) { discard; return raw; }
+        var air_limit = d;
+        if (hit.kind != 0u) {
+            c = shade_water(hit, ray, d, c, uv, immersed);
+            air_limit = hit.distance;
+        }
+        if (immersed > 0.0) {
+            c = submerged_medium(c, ray, air_limit, immersed);
+            return vec4f(max(vec3f(0.0), c), raw.a);
+        }
+        return vec4f(max(vec3f(0.0), c), air_limit);
+    }
+    let under = f.lake.w > 0.5 && p.y < f.weather.w && ray.y < -0.001;
+    if (under && f.eye.y + first * ray.y > f.weather.w) {
+        let surface_p = f.eye.xyz + (f.weather.w - f.eye.y) / ray.y * ray;
+        let channel = 47.7 + 2.71 * sin(surface_p.z * 0.093) + 1.18 * cos(surface_p.z * 0.15);
+        if (f.lake.w > 1.5 || (abs(surface_p.x - channel) < 4.67 && abs(surface_p.z) < 68.0)) {
+            c = legacy_water(p, ray, surface_p, c, uv);
+            return vec4f(max(vec3f(0.0), c), distance(f.eye.xyz, surface_p));
+        }
+    }
+
+    discard;
+    return raw;
+}
+"#
+
+pub const WGSL_COAST_FINISH: str = r#"
+
+
+@group(0) @binding(0) var<uniform> ocean: OceanUniform;
+@group(0) @binding(1) var<storage, read> sea: array<vec4f>;
+@group(0) @binding(2) var coastDrive: texture_2d<f32>;
+@group(0) @binding(3) var coastPressure: texture_2d<f32>;
+@group(0) @binding(4) var coastMemory: texture_2d<f32>;
+@group(0) @binding(5) var coastSurfA: texture_2d<f32>;
+@group(0) @binding(6) var coastWaveA: texture_2d<f32>;
+@group(0) @binding(7) var coast: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(8) var wake: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(9) var headHistory: texture_storage_2d<rgba16float, write>;
+
+@compute @workgroup_size(8, 8, 1)
+fn cs_main(@builtin(global_invocation_id) gid: vec3u) {
+    let cell = gid.xy;
+    let d = textureLoad(coastDrive, cell, 0);
+    let src = textureLoad(coastPressure, cell, 0);
+    let prior = textureLoad(coastMemory, cell, 0);
+    let swash = textureLoad(coastSurfA, cell, 0);
+    let pulse = textureLoad(coastWaveA, cell, 0);
+    let dt = ocean.clock.y;
+    let lifetime = clamp(sea[4].w, 0.2, 8.0);
+    let flags = u32(sea[4].y);
+    let depth = max(0.0, d.z + swash.x);
+    let pressure = pulse.x * smoothstep(0.0, 0.24, depth);
+    let exposed = smoothstep(0.0, 1.0, pulse.z);
+    let wakeHeight = pressure * exposed;
+    let film = max(0.0, depth + wakeHeight);
+    let wet = smoothstep(0.003, 0.030, film);
+    let total = mix(min(src.w, -d.z - 0.060), swash.x + wakeHeight, wet);
+    let correction = total - src.w;
+    let splash = max(d.y, swash.w);
+    let breaking = max(splash, d.w) * wet;
+
+    let oldProp = prior.z * exp(-dt / 4.1);
+    let prop = 1.0 - (1.0 - oldProp) * exp(-src.y * dt);
+    let capRate = select(0.0, 4.8 * d.w, (flags & 1u) != 0u);
+    let surfRate = select(0.0, 1.85 * splash, (flags & 2u) != 0u);
+    let rate = wet * (capRate + surfRate + src.y);
+    let left = prior.x * exp(-dt * (1.0 / (2.8 * lifetime) + 1.65 * (1.0 - wet)));
+    let foam = 1.0 - (1.0 - left) * exp(-rate * dt);
+    let dryTime = 8.0 + 6.0 * clamp(sea[5].w, 0.0, 1.0);
+    let sand = max(wet, prior.y * exp(-dt / dryTime));
+    textureStore(coast, cell, vec4f(correction, breaking, foam, sand));
+    textureStore(headHistory, cell, vec4f(pressure, pulse.y, prop, film));
+    textureStore(wake, cell, vec4f(wakeHeight, pulse.y * exposed, prop, film));
+}
+"#
+
+pub const WGSL_COAST_FLOOR: str = r#"
+
+
+@group(0) @binding(0) var<storage, read> sea: array<vec4f>;
+@group(0) @binding(1) var<storage, read> bed: array<f32>;
+@group(0) @binding(2) var coastBase: texture_storage_2d<rgba16float, write>;
+
+@compute @workgroup_size(8, 8, 1)
+fn cs_main(@builtin(global_invocation_id) gid: vec3u) {
+    let cell = gid.xy;
+    let p = coastCell(cell);
+    let level = sea[0].x;
+    var bottom = bed[cell.y * 256u + cell.x];
+    let flags = u32(sea[4].y);
+    if ((flags & 256u) != 0u || sea[4].z <= 0.0) {
+        let rock_count = u32(sea[5].z);
+        let rock_off = u32(sea[6].z);
+        for (var i = 0u; i < rock_count; i++) {
+            let rock = sea[rock_off + i];
+            let d = distance(rock.xy, p) / max(0.12, rock.z);
+            let rise = max(rock.w - level, 0.12);
+            let cap = rock.w - rise * d * d;
+            bottom = max(bottom, mix(cap, bottom, smoothstep(1.0, 1.42, d)));
+        }
+    } else {
+        bottom = level - 12.0;
+    }
+    let depth = clamp(level - bottom, -50.0, 1000.0);
+    let rel = sqrt(clamp(depth / 5.0, 0.105, 1.0));
+    let delay = (1.0 / rel - 1.0) * smoothstep(-0.05, 0.48, depth);
+    textureStore(coastBase, cell, vec4f(depth, delay, rel, 0.0));
+}
+"#
+
+pub const WGSL_COAST_FORCE: str = r#"
+
+
+@group(0) @binding(0) var<uniform> ocean: OceanUniform;
+@group(0) @binding(1) var fftLong: texture_2d<f32>;
+@group(0) @binding(2) var fftMid: texture_2d<f32>;
+@group(0) @binding(3) var fftShort: texture_2d<f32>;
+@group(0) @binding(4) var oRepeat: sampler;
+@group(0) @binding(5) var<storage, read> sea: array<vec4f>;
+@group(0) @binding(6) var coastBase: texture_2d<f32>;
+@group(0) @binding(7) var coast: texture_2d<f32>;
+@group(0) @binding(8) var wake: texture_2d<f32>;
+@group(0) @binding(9) var coastSurfA: texture_2d<f32>;
+@group(0) @binding(10) var oClamp: sampler;
+@group(0) @binding(11) var coastDrive: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(12) var coastPressure: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(13) var coastMemory: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(14) var coastWaveA: texture_storage_2d<rgba16float, write>;
+
+@compute @workgroup_size(8, 8, 1)
+fn cs_main(@builtin(global_invocation_id) gid: vec3u) {
+    let cell = gid.xy;
+    let grid = cell.y / 256u;
+    let p = coastCell(cell);
+    let uv = (vec2f(vec2u(cell.x, cell.y % 256u)) + 0.5) / 256.0;
+    let dt = min(0.35, ocean.clock.y);
+    let flags = u32(sea[4].y);
+    let wind = sea[1].xy * sea[0].z;
+    let current = sea[1].zw;
+    let bearing = coastDir(0.015 * wind + sea[2].xy * sea[2].z + sea[3].xy * sea[3].z);
+    let local = textureLoad(coastBase, cell, 0);
+    let depth = local.x;
+    let open = wavesSample(fftLong, fftMid, fftShort, oRepeat, p);
+    var arrival = open;
+    var shift = 0.0;
+    if (depth < 5.0 && depth > -0.5) {
+        for (var i = 0u; i < 8u; i++) {
+            let up = uv - bearing * ((f32(i) + 0.5) * 1.75 / 128.0);
+            shift += 1.75 * textureSampleLevel(coastBase, oClamp, coastRow(coastBase, up, grid), 0.0).y;
+        }
+        shift *= 1.0 - smoothstep(3.6, 5.0, depth);
+        arrival = wavesSample(fftLong, fftMid, fftShort, oRepeat, p + bearing * shift);
+    }
+    let gain = 1.0 / sqrt(local.z);
+    let incoming = arrival.x * gain;
+    let limit = 0.43 * max(depth, 0.1) + 0.045;
+    let surf = smoothstep(0.68, 1.18, incoming / limit) * smoothstep(0.15, 0.55, depth);
+    let targetH = clamp(incoming, -1.12 * limit, limit);
+    let shoreH = mix(targetH, open.x, smoothstep(4.2, 5.0, depth));
+    let steep = length(arrival.zw) + 0.048 * max(0.0, arrival.y);
+    let white = smoothstep(0.125, 0.34, steep) * smoothstep(0.015, 0.27, arrival.x)
+              * smoothstep(0.68, 2.1, depth);
+    textureStore(coastDrive, cell, vec4f(shoreH, surf, depth, white));
+
+    var push = 0.0;
+    var froth = 0.0;
+    var jet = vec2f(0.0);
+    var clearance = 2.0;
+    var shade = 0.0;
+    if (sea[5].x > 0.0 && depth > -0.05) {
+        let hull_count = u32(sea[5].x);
+        let hull_off = u32(sea[6].x);
+        for (var i = 0u; i < hull_count; i++) {
+            let base = hull_off + 4u * i;
+            let hull = sea[base];
+            let velocity = sea[base + 1u];
+            let force = clamp(sea[base + 3u].w, 0.0, 3.0);
+            let rel = velocity.xz - current;
+            let speed = min(length(rel), 16.0);
+            let lengthH = max(0.65, hull.w);
+            let beam = max(0.42, velocity.w);
+            let delta = p - hull.xz;
+            let front = sea[base + 2u];
+            let top = sea[base + 3u].xyz;
+            let right = cross(front.xyz, top);
+            let water = vec3f(delta.x, sea[0].x + shoreH - hull.y, delta.y);
+            if (dot(delta, delta) < 25.0 * (lengthH * lengthH + beam * beam)) {
+                let extent = vec3f(lengthH, max(0.2, front.w), beam);
+                let body = vec3f(dot(water, front.xyz), dot(water, top), dot(water, right)) / extent;
+                let sun = vec3f(dot(ocean.sun.xyz, front.xyz), dot(ocean.sun.xyz, top), dot(ocean.sun.xyz, right)) / extent;
+                let at = clamp(-dot(body, sun) / max(dot(sun, sun), 1e-6), 0.0, 3.0 * lengthH);
+                let separation = body + at * sun;
+                let u = clamp(separation.x, -1.0, 1.0);
+                let entry = max(0.0, u);
+                let width = max(0.12, 1.0 - 0.25 * u * u - 0.63 * entry * entry * entry * entry);
+                let boxPt = vec3f(separation.xy, separation.z / width);
+                let q = boxPt * boxPt;
+                shade = max(shade, 1.0 - smoothstep(0.58, 1.43, dot(q, q)));
+            }
+            if (force > 0.001 && dot(delta, delta) < 5.0 * (lengthH * lengthH + beam * beam)) {
+                let fwd = coastDir(sea[base + 2u].xz);
+                let side = vec2f(-fwd.y, fwd.x);
+                let signF = select(-1.0, 1.0, dot(fwd, rel) >= 0.0);
+                let along = signF * dot(delta, fwd) / lengthH;
+                let across = dot(delta, side) / beam;
+                let a2 = across * across;
+                let bow = exp(-13.0 * (along - 0.72) * (along - 0.72));
+                let stern = exp(-9.0 * (along + 0.81) * (along + 0.81));
+                let hollow = (2.0 * a2 - 1.0) * exp(-a2);
+                let shoulders = exp(-5.0 * (abs(across) - 0.82) * (abs(across) - 0.82));
+                let station = dot(water, front.xyz) / lengthH;
+                let localY = dot(water, top);
+                let immersion = 1.0 - smoothstep(max(0.0, front.w - 0.25), front.w + 0.25, abs(localY));
+                let trim = clamp(1.0 + 0.20 * localY / max(0.25, front.w), 0.72, 1.06);
+                let entry = clamp(station, 0.0, 1.0);
+                let width = beam * trim * max(0.12, 1.0 - 0.25 * min(1.0, station * station) - 0.63 * entry * entry * entry * entry);
+                let sideM = abs(dot(water, right)) - width;
+                let endM = (abs(station) - 1.0) * lengthH;
+                let head = speed * speed / (2.0 * 9.81);
+                let recovery = clamp(0.75 + 0.22 * head, 0.75, 0.75 + 0.16 * lengthH);
+                let hullEdge = max((sideM + 0.20) / 0.81, (endM - 0.16) / (recovery - 0.16));
+                var gap = hullEdge;
+                if (immersion < 1.0) {
+                    let low = max(0.0, front.w - 0.25);
+                    let high = front.w + 0.25;
+                    let vertical = (abs(localY) - low) / (high - low);
+                    gap = max(gap, vertical);
+                    if (gap < 1.0 && hullEdge > 0.0) {
+                        let frac = 1.0 - immersion * (1.0 - smoothstep(0.0, 1.0, hullEdge));
+                        gap = 0.5 - sin(asin(clamp(1.0 - 2.0 * frac, -1.0, 1.0)) / 3.0);
+                    }
+                }
+                clearance = min(clearance, max(-1.0, gap));
+
+                if ((flags & 4u) != 0u) {
+                    push += force * 0.34 * speed * speed / lengthH * hollow * (bow + 0.72 * stern);
+                    froth += force * speed * (1.35 * shoulders * bow + (1.85 * exp(-1.7 * a2) + 0.64 * shoulders) * stern);
+                    jet += force * speed * (0.42 * side * across * exp(-0.75 * a2) * bow - 0.26 * signF * fwd * stern * exp(-a2));
+                }
+            }
+        }
+    }
+    textureStore(coastPressure, cell, vec4f(push, froth, gain, open.x));
+
+    let old = textureLoad(coastSurfA, cell, 0);
+    let water = depth + old.x;
+    let flow = select(old.yz / max(0.10, water), vec2f(0.0), old.w < 0.0);
+    let drift = mix(flow, current, smoothstep(0.1, 1.55, depth));
+    let exposed = smoothstep(0.0, 1.0, clearance);
+    let pressureDrift = select(vec2f(0.0), old.yz, old.w < 0.0) * exposed * smoothstep(1.65, 5.0, depth);
+    let trail = uv - (drift + jet + pressureDrift) * dt / 128.0;
+    let driftFoam = drift + jet + pressureDrift + 0.022 * wind + bearing * clamp(0.42 * shoreH, -0.48, 0.48);
+    let foam = textureSampleLevel(coast, oClamp, coastRow(coast, uv - driftFoam * dt / 128.0, grid), 0.0).z;
+    let sand = textureLoad(coast, cell, 0).w;
+    let prop = textureSampleLevel(wake, oClamp, coastRow(wake, trail, grid), 0.0).z;
+    let past = transport(uv - drift * dt / 128.0, wake, oClamp, grid, false);
+    textureStore(coastMemory, cell, vec4f(foam, sand, prop, shift));
+    textureStore(coastWaveA, cell, vec4f(quantizeToF16(past), clearance, shade));
+}
+"#
+
+pub const WGSL_COAST_GRIDS: str = r#"
+
+
+
+
+
+fn coastGrid(k: u32) -> vec3f {
+    if (k == 0u) { return vec3f(sea[7].xy, 1.0); }
+    return sea[u32(sea[7].w) + k - 1u].xyz;
+}
+
+
+fn coastCell(cell: vec2u) -> vec2f {
+    return vec2f(vec2u(cell.x, cell.y % 256u)) * 0.5 - 64.0 + coastGrid(cell.y / 256u).xy;
+}
+
+
+fn coastRest(p: vec2f) -> f32 {
+    var open = 1.0;
+    for (var k = 1u; k <= u32(sea[7].z); k++) {
+        let grid = coastGrid(k);
+        open *= 1.0 - grid.z * coastFade(p - grid.xy);
+    }
+    return open;
+}
+
+
+fn coastOpen(p: vec2f) -> f32 {
+    let r = abs(p - sea[7].xy + 0.25);
+    return smoothstep(57.5, 63.75, max(r.x, r.y)) * coastRest(p);
+}
+
+
+fn coastAt(p: vec2f) -> vec3f {
+    var at = vec3f(p - sea[7].xy, 0.0);
+    if (sea[7].z == 0.0) { return at; }
+    var most = coastFade(at.xy);
+    for (var k = 1u; k <= u32(sea[7].z); k++) {
+        let grid = coastGrid(k);
+        let share = grid.z * coastFade(p - grid.xy);
+        if (share > most) {
+            most = share;
+            at = vec3f(p - grid.xy, f32(k));
+        }
+    }
+    return at;
+}
+
+fn coastTap(source: texture_2d<f32>, sam: sampler, at: vec3f) -> vec4f {
+    return textureSampleLevel(source, sam, coastRow(source, coastUV(at.xy), u32(at.z)), 0.0);
+}
+
+
+fn coastalSample(coast: texture_2d<f32>, sam: sampler, p: vec2f) -> vec4f {
+    return coastalBeside(coast, sam, p, vec2f(0.0));
+}
+
+
+fn coastalBeside(coast: texture_2d<f32>, sam: sampler, p: vec2f, by: vec2f) -> vec4f {
+    let first = p - sea[7].xy + by;
+    var total = coastFade(first) * coastTap(coast, sam, vec3f(first, 0.0));
+    var open = 1.0 - coastFade(first);
+    for (var k = 1u; k <= u32(sea[7].z); k++) {
+        let grid = coastGrid(k);
+        let near = p - grid.xy + by;
+        let share = open * grid.z * coastFade(near);
+        if (share > 0.0) {
+            total += share * coastTap(coast, sam, vec3f(near, f32(k)));
+            open -= share;
+        }
+    }
+    return total;
+}
+
+
+fn interactionSample(wake: texture_2d<f32>, sam: sampler, p: vec2f) -> vec4f {
+    var local = coastalSample(wake, sam, p);
+    if (sea[7].z > 0.0 && coastRest(p) < 1.0) { local.w /= 1.0 - coastOpen(p); }
+    return local;
+}
+
+fn washCurrentSample(flow: texture_2d<f32>, sam: sampler, p: vec2f, exposed: f32) -> vec2f {
+    let s = coastTap(flow, sam, coastAt(p));
+    return select(vec2f(0.0), s.yz, s.w < -0.9999) * exposed * (1.0 - coastOpen(p));
+}
+"#
+
+pub const WGSL_COAST_STEP: str = r#"
+
+
+@group(0) @binding(0) var<uniform> ocean: OceanUniform;
+@group(0) @binding(1) var<storage, read> sea: array<vec4f>;
+@group(0) @binding(2) var coastDrive: texture_2d<f32>;
+@group(0) @binding(3) var coastPressure: texture_2d<f32>;
+@group(0) @binding(4) var oldSurf: texture_2d<f32>;
+@group(0) @binding(5) var oldWave: texture_2d<f32>;
+@group(0) @binding(6) var velocityClamp: sampler;
+@group(0) @binding(7) var newSurf: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(8) var newWave: texture_storage_2d<rgba16float, write>;
+
+@compute @workgroup_size(8, 8, 1)
+fn cs_main(@builtin(global_invocation_id) gid: vec3u) {
+    let cell = vec2i(gid.xy);
+    let steps = clamp(u32(ceil(60.0 * ocean.clock.y - 0.0001)), 1u, ocean.params.y);
+    if (ocean.params.x >= steps) {
+        textureStore(newSurf, cell, textureLoad(oldSurf, cell, 0));
+        textureStore(newWave, cell, textureLoad(oldWave, cell, 0));
+        return;
+    }
+    let east = vec2i(min(cell.x + 1, 255), cell.y);
+    let west = vec2i(max(cell.x - 1, 0), cell.y);
+
+    let row = cell.y % 256;
+    let start = cell.y - row;
+    let north = vec2i(cell.x, min(cell.y + 1, start + 255));
+    let south = vec2i(cell.x, max(cell.y - 1, start));
+    let d = textureLoad(coastDrive, cell, 0);
+    let h0 = d.z;
+    let src = textureLoad(coastPressure, cell, 0);
+    let depthN = vec4f(
+        textureLoad(coastDrive, east, 0).z,
+        textureLoad(coastDrive, west, 0).z,
+        textureLoad(coastDrive, north, 0).z,
+        textureLoad(coastDrive, south, 0).z,
+    );
+    let dt = min(0.070, ocean.clock.y / f32(steps));
+    let stepRatio = 2.0 * dt;
+    let offshore = h0 >= 1.65 && all(depthN >= vec4f(1.65));
+    if (!offshore) {
+        let was = textureLoad(oldSurf, cell, 0);
+        let e = textureLoad(oldSurf, east, 0);
+        let w = textureLoad(oldSurf, west, 0);
+        let n = textureLoad(oldSurf, north, 0);
+        let s = textureLoad(oldSurf, south, 0);
+        let eta = max(-h0, was.x);
+        let etaN = max(-depthN, vec4f(e.x, w.x, n.x, s.x));
+        let oldFlux = select(
+            vec4f(was.y, -w.y, was.z, -s.z),
+            vec4f(0.0),
+            vec4f(was.w, w.w, was.w, s.w) < vec4f(0.0),
+        );
+        let top = max(vec4f(eta), etaN);
+        let face = clamp(top + min(vec4f(h0), depthN), vec4f(0.0), vec4f(1.8));
+        let drag = 0.22 + 0.022 * abs(oldFlux) / max(vec4f(0.00024), face * face);
+        let pressure = 9.81 * stepRatio * face * (etaN - eta);
+        var flux = (oldFlux - pressure) / (1.0 + dt * drag);
+        let capacity = 0.24 / max(0.0001, stepRatio);
+        flux = clamp(flux, -capacity * (etaN + depthN), vec4f(capacity * (eta + h0)));
+        flux *= smoothstep(vec4f(0.0001), vec4f(0.004), face);
+        if (cell.x == 0) { flux.y = 0.0; }
+        if (cell.x == 255) { flux.x = 0.0; }
+        if (row == 0) { flux.w = 0.0; }
+        if (row == 255) { flux.z = 0.0; }
+        var level = eta - stepRatio * dot(flux, vec4f(1.0));
+        let relax = 1.0 - exp(-10.0 * dt * smoothstep(0.29, 1.25, h0));
+        let blend = mix(relax, 1.0, smoothstep(1.20, 1.65, h0));
+        level = mix(level, d.x, blend);
+        level -= 0.011 * dt * (1.0 - smoothstep(-0.2, 0.02, h0));
+        level = max(-h0, level);
+        if ((ocean.ids.w & 1u) != 0u && ocean.params.x == 0u) {
+            level = max(-h0, d.x * smoothstep(0.0, 0.6, h0));
+            flux = vec4f(0.0);
+        }
+        let wet = max(0.0, level + h0);
+        let front = length(flux.xz) / max(0.015, wet * sqrt(9.81 * wet));
+        let rising = smoothstep(0.0, 0.17, (level - eta) / max(0.0001, dt));
+        let breaker = smoothstep(0.40, 1.16, front) * smoothstep(0.008, 0.04, wet)
+                    * (0.23 + 0.77 * rising)
+                    * (1.0 - smoothstep(0.43, 0.94, h0));
+        let faceSlope = length(etaN.xz - etaN.yw);
+        let roller = smoothstep(0.135, 0.32, faceSlope) * smoothstep(0.018, 0.138, wet)
+                   * smoothstep(0.022, 0.136, length(flux.xz))
+                   * (1.0 - smoothstep(0.91, 1.62, h0)) * (0.32 + 0.68 * rising);
+        textureStore(newSurf, cell, vec4f(level, flux.x, flux.z, max(breaker, roller)));
+    }
+    if (h0 <= 0.001) {
+        textureStore(newWave, cell, vec4f(0.0, 0.0, 1.0, 0.0));
+        return;
+    }
+
+    let ripple = textureLoad(oldWave, cell, 0);
+    let qe = textureLoad(oldWave, east, 0).xy;
+    let qw = textureLoad(oldWave, west, 0).xy;
+    let qn = textureLoad(oldWave, north, 0).xy;
+    let qs = textureLoad(oldWave, south, 0).xy;
+    let around = vec4f(qe.x, qw.x, qn.x, qs.x);
+    let c2 = 9.81 * clamp(min(vec4f(h0), depthN), vec4f(0.0), vec4f(0.72));
+    let laplacian = 4.0 * dot(c2, around - ripple.x);
+    let edge = max(abs(f32(cell.x) - 127.5), abs(f32(row) - 127.5));
+    let damping = 0.62 + 5.0 * smoothstep(106.0, 127.0, edge) + 2.0 * (1.0 - smoothstep(0.0, 0.48, h0));
+    if (offshore) {
+        var previous = textureLoad(oldSurf, cell, 0);
+        if (ocean.params.x == 0u && any(sea[1].zw != vec2f(0.0))) {
+            let uv = (vec2f(vec2i(cell.x, row)) + 0.5) / 256.0;
+            let trace = uv - sea[1].zw * min(0.35, ocean.clock.y) / 128.0;
+            let advected = transport(trace, oldSurf, velocityClamp, gid.y / 256u, true);
+            previous = vec4f(0.0, advected, -1.0);
+        }
+        let transported = select(vec2f(0.0), previous.yz, previous.w < -0.998);
+        let mid = vec2f(1.0, 0.5 * dt);
+        let core = vec2f(dot(qe - qw, mid), dot(qn - qs, mid));
+        var gradient = core;
+        if (all(vec2i(cell.x, row) >= vec2i(2)) && all(vec2i(cell.x, row) <= vec2i(253)) && h0 > 4.0) {
+            let ex = vec2i(2, 0);
+            let ez = vec2i(0, 2);
+            let dx = textureLoad(oldWave, cell + ex, 0).xy - textureLoad(oldWave, cell - ex, 0).xy;
+            let dz = textureLoad(oldWave, cell + ez, 0).xy - textureLoad(oldWave, cell - ez, 0).xy;
+            let deepX = min(textureLoad(coastDrive, cell + ex, 0).z, textureLoad(coastDrive, cell - ex, 0).z);
+            let deepZ = min(textureLoad(coastDrive, cell + ez, 0).z, textureLoad(coastDrive, cell - ez, 0).z);
+            let fourth = (8.0 * core - vec2f(dot(dx, mid), dot(dz, mid))) / 6.0;
+            gradient = select(core, fourth, vec2f(deepX, deepZ) >= vec2f(1.65));
+        }
+        let halfDecay = exp(-0.25 * damping * dt);
+        let velocity = halfDecay * (halfDecay * transported - 9.81 * dt * gradient);
+        let capped = velocity * (2.657668 / max(2.657668, length(velocity)));
+        textureStore(newSurf, cell, vec4f(d.x, quantizeToF16(capped), -1.0));
+    }
+    let v = (ripple.y + dt * (laplacian + src.x - 0.12 * ripple.x)) * exp(-dt * damping);
+    var hit = 0.0;
+    if ((u32(sea[4].y) & 8u) != 0u && sea[5].y > 0.0) {
+        let span = max(1u, ocean.ids.y);
+        let p = coastCell(gid.xy);
+        let imp_count = u32(sea[5].y);
+        let imp_off = u32(sea[6].y);
+        let imp_tick_off = u32(sea[6].w);
+        for (var i = 0u; i < imp_count; i++) {
+            let age = ocean.ids.x - u32(sea[imp_tick_off + i].x);
+            if (age < span && age * steps / span == steps - 1u - ocean.params.x) {
+                let command = sea[imp_off + i];
+                let offset = (p - command.xy) / max(0.46, command.w);
+                let r2 = dot(offset, offset);
+                hit += command.z * (1.0 - r2) * exp(-r2);
+            }
+        }
+    }
+    let z = ripple.x + dt * v + hit;
+    textureStore(
+        newWave,
+        cell,
+        vec4f(quantizeToF16(vec2f(clamp(z, -0.9, 0.9), clamp(v, -6.0, 6.0))), ripple.z, ripple.w),
+    );
+}
+"#
+
+pub const WGSL_COMMON: str = r#"
+
+
+
+struct OceanUniform {
+    clock: vec4f,
+    ids: vec4u,
+    params: vec4u,
+    eye: vec4f,
+    sun: vec4f,
+    moved: vec4f,
+}
+
+struct SprayDrop {
+    positionAge: vec4f,
+    velocityLife: vec4f,
+    color: vec4f,
+    data: vec4f,
+}
+
+struct WaterOut {
+    @location(0) color: vec4f,
+    @location(1) motion: vec4f,
+}
+
+struct SurfaceLight {
+    diffuse: vec3f,
+    specular: vec3f,
+}
+
+
+fn coastUV(p: vec2f) -> vec2f {
+    return (p + 64.25) / 128.0;
+}
+
+fn coastFade(p: vec2f) -> f32 {
+    let r = abs(p + 0.25);
+    return 1.0 - smoothstep(57.5, 63.75, max(r.x, r.y));
+}
+
+
+fn coastRow(source: texture_2d<f32>, uv: vec2f, k: u32) -> vec2f {
+    let grids = textureDimensions(source).y / 256u;
+    if (grids <= 1u) { return uv; }
+    return vec2f(uv.x, (clamp(uv.y, 0.5 / 256.0, 255.5 / 256.0) + f32(k)) / f32(grids));
+}
+
+fn coastDir(d: vec2f) -> vec2f {
+    return select(vec2f(-1.0, 0.0), d / max(0.0001, length(d)), dot(d, d) > 0.00001);
+}
+
+fn power5(x: f32) -> f32 {
+    let x2 = x * x;
+    return x2 * x2 * x;
+}
+
+fn wavesSample(
+    fftLong: texture_2d<f32>,
+    fftMid: texture_2d<f32>,
+    fftShort: texture_2d<f32>,
+    sam: sampler,
+    p: vec2f,
+) -> vec4f {
+    let halfTexel = vec2f(0.5 / 128.0);
+    return textureSampleLevel(fftLong, sam, p / 192.0 + halfTexel, 0.0)
+         + textureSampleLevel(fftMid, sam, p / 48.0 + halfTexel, 0.0)
+         + textureSampleLevel(fftShort, sam, p / 8.0 + halfTexel, 0.0);
+}
+
+fn carryTap(source: texture_2d<f32>, sam: sampler, uv: vec2f, k: u32, motion: bool) -> vec2f {
+    let tap = textureSampleLevel(source, sam, coastRow(source, uv, k), 0.0);
+    if (motion) {
+        return select(vec2f(0.0), tap.yz, tap.w < -0.9999);
+    }
+    return tap.xy;
+}
+
+
+fn transport(uv: vec2f, source: texture_2d<f32>, sam: sampler, k: u32, motion: bool) -> vec2f {
+    let cell = uv * 256.0 - 0.5;
+    let frac = fract(cell);
+    let f2 = frac * frac;
+    let f3 = frac * f2;
+    let a = f2 - 0.5 * (f3 + frac);
+    let b = 1.0 - 2.5 * f2 + 1.5 * f3;
+    let c = 0.5 * frac + 2.0 * f2 - 1.5 * f3;
+    let d = 0.5 * (f3 - f2);
+    let m = b + c;
+    let center = floor(cell) + 0.5;
+    let lo = (center - 1.0) / 256.0;
+    let mid = (center + c / m) / 256.0;
+    let hi = (center + 2.0) / 256.0;
+    let top = a.x * carryTap(source, sam, lo, k, motion)
+            + m.x * carryTap(source, sam, vec2f(mid.x, lo.y), k, motion)
+            + d.x * carryTap(source, sam, vec2f(hi.x, lo.y), k, motion);
+    let row = a.x * carryTap(source, sam, vec2f(lo.x, mid.y), k, motion)
+            + m.x * carryTap(source, sam, mid, k, motion)
+            + d.x * carryTap(source, sam, vec2f(hi.x, mid.y), k, motion);
+    let bot = a.x * carryTap(source, sam, vec2f(lo.x, hi.y), k, motion)
+            + m.x * carryTap(source, sam, vec2f(mid.x, hi.y), k, motion)
+            + d.x * carryTap(source, sam, hi, k, motion);
+    return a.y * top + m.y * row + d.y * bot;
+}
+
+
+fn interfaceLobe(n: vec3f, v: vec3f, l: vec3f, noL: f32, alpha: f32) -> f32 {
+    let halfDir = (v + l) / max(0.001, length(v + l));
+    let noH = clamp(dot(n, halfDir), 0.0, 1.0);
+    let noV = max(dot(n, v), 0.014);
+    let a2 = alpha * alpha;
+    let denom = noH * noH * (a2 - 1.0) + 1.0;
+    let dist = a2 / (3.141593 * denom * denom);
+    let visibility = 0.5 / max(
+        0.0001,
+        noL * sqrt(noV * noV * (1.0 - a2) + a2) + noV * sqrt(noL * noL * (1.0 - a2) + a2),
+    );
+    let fresnel = 0.02037 + 0.97963 * power5(1.0 - clamp(dot(v, halfDir), 0.0, 1.0));
+    return min(18.0, dist * visibility * noL * fresnel);
+}
+
+fn washTrace(seconds: f32) -> vec3f {
+    let period = 0.76;
+    let t = fract(seconds / period);
+    return vec3f((t - 0.5) * period, (fract(t + 0.5) - 0.5) * period, smoothstep(0.0, 0.5, abs(t - 0.5)));
+}
+
+fn entrained(footprint: f32, wash: f32, bubblesAt: f32) -> f32 {
+    return footprint * smoothstep(0.18, 0.88, wash) * smoothstep(0.15, 0.65, bubblesAt);
+}
+
+fn washFilmSample(
+    color: vec3f,
+    pattern: vec2f,
+    dh: f32,
+    power: f32,
+    metres: f32,
+    flowAt: vec2f,
+    totalIncident: vec3f,
+    ambient: vec3f,
+    seconds: f32,
+    drift: vec2f,
+    bubbles: texture_2d<f32>,
+    oRepeat: sampler,
+) -> vec3f {
+    let at = pattern - seconds * drift;
+    let trace = washTrace(seconds);
+    let a = textureSampleLevel(bubbles, oRepeat, (at - flowAt * trace.x) * 0.151, 0.0);
+    let b = textureSampleLevel(bubbles, oRepeat, (at - flowAt * trace.y) * 0.151, 0.0);
+    let eddy = mix(a, b, trace.z);
+    let warp = textureSampleLevel(bubbles, oRepeat, at * 0.341 + vec2f(0.19, -0.25) * dh, 0.0);
+    let change = (0.18 + 0.74 * dh) * (warp.xy - 0.5);
+    let foam = textureSampleLevel(bubbles, oRepeat, (at + change) * 0.523 + vec2f(-0.45, 0.26) * dh, 0.0);
+    let resolution = 1.0 - smoothstep(0.018, 0.14, metres);
+    let roll = 0.43 * eddy.x + 0.57 * warp.y;
+    let fleck = smoothstep(0.19, 0.71, roll + resolution * (0.47 * (foam.x - 0.5) + 0.25 * (foam.z - 0.30)));
+    let rise = 0.046 + 0.56 * power * fleck;
+    let edge = 1.0 - smoothstep(0.31 * rise, rise + 0.04, dh);
+    let bubblesLit = ambient * 0.92 + totalIncident * 0.112;
+    let lace = edge * power * (0.13 + 0.59 * fleck);
+    return mix(color, bubblesLit, lace);
+}
+"#
+
+pub const WGSL_FFT_COLUMNS: str = r#"
+
+
+@group(0) @binding(0) var<storage, read> roots: array<vec2f, 64>;
+@group(0) @binding(1) var<storage, read> fftRows: array<vec4f>;
+@group(0) @binding(2) var fftLong: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(3) var fftMid: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(4) var fftShort: texture_storage_2d<rgba16float, write>;
+
+var<workgroup> fftLine: array<vec4f, 128>;
+
+fn fftRead(z: u32, x: u32, band: u32) -> vec4f {
+    return fftRows[(band * 128u + x) * 129u + z];
+}
+
+fn fftWrite(z: u32, x: u32, band: u32, value: vec4f) {
+    let p = vec2u(x, z);
+    if (band == 0u) {
+        textureStore(fftLong, p, value);
+    } else if (band == 1u) {
+        textureStore(fftMid, p, value);
+    } else {
+        textureStore(fftShort, p, value);
+    }
+}
+
+@compute @workgroup_size(64, 1, 1)
+fn cs_main(@builtin(local_invocation_index) i: u32, @builtin(workgroup_id) row: vec3u) {
+    let rev = reverseBits(i) >> 25u;
+    fftLine[rev] = fftRead(i, row.x, row.y);
+    fftLine[rev + 1u] = fftRead(i + 64u, row.x, row.y);
+    workgroupBarrier();
+    for (var stage = 0u; stage < 7u; stage++) {
+        let span = 1u << stage;
+        let root = i & (span - 1u);
+        let lo = (i - root) * 2u + root;
+        let hi = lo + span;
+        let a = fftLine[lo];
+        let b = fftLine[hi];
+        let w = roots[root << (6u - stage)];
+        let v = b * w.x + b.yxwz * vec4f(-w.y, w.y, -w.y, w.y);
+        fftLine[lo] = a + v;
+        fftLine[hi] = a - v;
+        workgroupBarrier();
+    }
+    fftWrite(i, row.x, row.y, fftLine[i]);
+    fftWrite(i + 64u, row.x, row.y, fftLine[i + 64u]);
+}
+"#
+
+pub const WGSL_FFT_ROWS: str = r#"
+
+
+@group(0) @binding(0) var<storage, read> roots: array<vec2f, 64>;
+@group(0) @binding(1) var<storage, read> modes: array<vec4f, 823>;
+@group(0) @binding(2) var<storage, read_write> fftRows: array<vec4f>;
+
+var<workgroup> fftLine: array<vec4f, 128>;
+
+fn fftRandom(n: vec2i, band: u32, seed: u32) -> f32 {
+    var h = seed ^ ((u32(n.x + 64) + u32(n.y) * 128u + band * 16384u) * 0x9e3779b9u);
+    h = (h ^ (h >> 16u)) * 0x7feb352du;
+    h = (h ^ (h >> 15u)) * 0x846ca68bu;
+    h ^= h >> 16u;
+    return f32(h >> 8u) * (6.28318530718 / 16777216.0);
+}
+
+fn fftTail(n: vec2i, band: u32, k: vec2f, dk: f32) -> vec4f {
+    let forcing = modes[0];
+    let info = modes[1];
+    let k2 = dot(k, k);
+    let radius = sqrt(k2);
+    let ratio = forcing.y / radius;
+    let sigma = select(0.09, 0.07, ratio > 1.0);
+    let bell = (inverseSqrt(max(ratio, 1e-8)) - 1.0) / sigma;
+    let peak = exp(1.19392247 * exp(-0.5 * bell * bell));
+    let alignment = dot(k / radius, forcing.zw);
+    let density = forcing.x * exp(-1.25 * ratio * ratio) * peak * (0.31830988618 / (k2 * k2));
+    let magnitude = info.w * sqrt(0.5 * density) * abs(alignment) * dk;
+    let omega = sqrt(9.81 * radius);
+    let signedOmega = select(-omega, omega, alignment >= 0.0);
+    let seed = u32(info.y) | (u32(info.z) << 16u);
+    var angle = fftRandom(n, band, seed) - signedOmega * info.x;
+
+    let moved = modes[2].xy;
+    if (any(moved != vec2f(0.0))) {
+        angle -= 6.28318530718 * fract(dot(vec2f(n) * select(1.0, 6.0, band == 2u), moved));
+    }
+    let h = vec2f(cos(angle), sin(angle)) * magnitude;
+    return vec4f(h, vec2f(h.y, -h.x) * signedOmega);
+}
+
+fn fftKStep(band: u32) -> f32 {
+    return select(select(0.785398163397, 0.1308996939, band == 1u), 0.03272492347, band == 0u);
+}
+
+fn fftBin(x: u32, z: u32) -> vec2i {
+    let raw = vec2i(vec2u(x, z));
+    return select(raw, raw - 128, raw >= vec2i(64));
+}
+
+fn fftCoefficients(bin: vec2i, band: u32) -> vec4f {
+    let dk = fftKStep(band);
+    let reflectPair = bin.y < 0 || (bin.y == 0 && bin.x < 0);
+    let n = select(bin, -bin, reflectPair);
+    let r2 = dot(n, n);
+    var hv = vec4f(0.0);
+    if (band == 0u && n.y <= 15 && abs(n.x) <= 15) {
+        hv = modes[2 + n.y * 31 + n.x + 15];
+    } else if (band == 1u && r2 < 144) {
+        hv = modes[498 + n.y * 25 + n.x + 12];
+    } else if ((band == 1u && r2 >= 144 && r2 < 2304) || (band == 2u && r2 >= 64 && r2 < 2916)) {
+        hv = fftTail(n, band, vec2f(n) * dk, dk);
+    }
+    hv *= select(vec4f(1.0), vec4f(1.0, -1.0, 1.0, -1.0), reflectPair);
+    return hv;
+}
+
+fn fftRead(x: u32, z: u32, band: u32) -> vec4f {
+    let bin = fftBin(x, z);
+    let hv = fftCoefficients(bin, band);
+    let k = fftKStep(band) * vec2f(bin);
+    return vec4f(hv.x - hv.w, hv.y + hv.z, -k.x * hv.y - k.y * hv.x, k.x * hv.x - k.y * hv.y);
+}
+
+fn fftWrite(x: u32, z: u32, band: u32, value: vec4f) {
+    fftRows[(band * 128u + x) * 129u + z] = value;
+}
+
+@compute @workgroup_size(64, 1, 1)
+fn cs_main(@builtin(local_invocation_index) i: u32, @builtin(workgroup_id) row: vec3u) {
+    let rev = reverseBits(i) >> 25u;
+    fftLine[rev] = fftRead(i, row.x, row.y);
+    fftLine[rev + 1u] = fftRead(i + 64u, row.x, row.y);
+    workgroupBarrier();
+    for (var stage = 0u; stage < 7u; stage++) {
+        let span = 1u << stage;
+        let root = i & (span - 1u);
+        let lo = (i - root) * 2u + root;
+        let hi = lo + span;
+        let a = fftLine[lo];
+        let b = fftLine[hi];
+        let w = roots[root << (6u - stage)];
+        let v = b * w.x + b.yxwz * vec4f(-w.y, w.y, -w.y, w.y);
+        fftLine[lo] = a + v;
+        fftLine[hi] = a - v;
+        workgroupBarrier();
+    }
+    fftWrite(i, row.x, row.y, fftLine[i]);
+    fftWrite(i + 64u, row.x, row.y, fftLine[i + 64u]);
+}
+"#
+
+pub const WGSL_FROTH: str = r#"
+
+
+@group(0) @binding(0) var tile: texture_storage_2d<rgba8unorm, write>;
+
+fn hashCell(p: vec2i, period: i32) -> vec2f {
+    let c = vec2u((p + period) % vec2i(period));
+    var q = (c.x * 0xab9631dfu + c.y * 0x350ab721u) ^ 0xb6303affu;
+    q = (q ^ (q >> 16u)) * 0x45d9f3bu;
+    q = (q ^ (q >> 16u)) * 0x45d9f3bu;
+    q ^= q >> 16u;
+    return vec2f(f32(q & 65535u), f32(q >> 16u)) / 65535.0;
+}
+
+fn noiseField(uv: vec2f, scale: i32) -> vec2f {
+    let x = uv * f32(scale);
+    let i = vec2i(floor(x));
+    let u = fract(x);
+    let t = u * u * (3.0 - 2.0 * u);
+    return mix(
+        mix(hashCell(i, scale), hashCell(i + vec2i(1, 0), scale), t.x),
+        mix(hashCell(i + vec2i(0, 1), scale), hashCell(i + vec2i(1, 1), scale), t.x),
+        t.y,
+    );
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn cs_main(@builtin(global_invocation_id) gid: vec3u) {
+    let uv = (vec2f(gid.xy) + 0.5) / 256.0;
+    let coarse = noiseField(uv, 4);
+    let a = noiseField(uv, 8);
+    let b = noiseField(uv, 16);
+    let c = noiseField(uv, 32);
+    let d = noiseField(uv, 64);
+    let e = noiseField(uv, 128);
+    let fbm = coarse * 0.26 + a * 0.23 + b * 0.18 + c * 0.14 + d * 0.11 + e * 0.08;
+    let x = fract(uv + 0.032 * (b - 0.5) + 0.006 * (d - 0.5)) * 30.0;
+    let base = vec2i(floor(x));
+    let local = fract(x);
+    var first = 8.0;
+    var second = 8.0;
+    for (var i = 0u; i < 9u; i++) {
+        let stepCell = vec2i(i32(i % 3u) - 1, i32(i / 3u) - 1);
+        let centroid = hashCell(base + stepCell, 30) * 0.86 + 0.07;
+        let delta = local - vec2f(stepCell) - centroid;
+        let distance2 = dot(delta, delta);
+        second = min(second, max(distance2, first));
+        first = min(first, distance2);
+    }
+    let rim = 1.0 - smoothstep(0.02, 0.21, sqrt(second) - sqrt(first));
+    textureStore(tile, gid.xy, vec4f(fbm, rim, e.x));
+}
+"#
+
+pub const WGSL_SPRAY_CLEAR: str = r#"
+
+
+@group(0) @binding(0) var<storage, read_write> counters: array<atomic<u32>, 64>;
+
+@compute @workgroup_size(64, 1, 1)
+fn cs_main(@builtin(local_invocation_index) lane: u32) {
+    if (lane % 16u < 13u) {
+        atomicStore(&counters[lane], 0u);
+    }
+}
+"#
+
+pub const WGSL_SPRAY_DRAW: str = r#"
+
+
+@group(1) @binding(0) var<uniform> ocean: OceanUniform;
+@group(1) @binding(1) var<storage, read> drops: array<SprayDrop>;
+
+struct Plume {
+    @builtin(position) clip: vec4f,
+    @location(0) uv: vec2f,
+    @location(1) @interpolate(flat) radiance: vec4f,
+    @location(2) @interpolate(flat) shape: vec3f,
+    @location(3) @interpolate(flat) centre: vec3f,
+    @location(4) @interpolate(flat) beam: vec3f,
+}
+
+@vertex fn vs_main(
+    @builtin(vertex_index) corner: u32,
+    @builtin(instance_index) index: u32,
+) -> Plume {
+    let spray = drops[index];
+    let dt = min(spray.positionAge.w, (1.0 - ocean.clock.w) / 60.0);
+    let velocity = spray.velocityLife.xyz;
+    let worldPos = spray.positionAge.xyz - dt * velocity;
+    let centre = f.clip * vec4f(worldPos, 1.0);
+    if (spray.velocityLife.w <= 0.0 || centre.w < 0.08 || centre.z < 0.0 ||
+        any(abs(centre.xy) > vec2f(centre.w * 1.5))) {
+        return Plume(vec4f(2.0, 2.0, 2.0, 1.0), vec2f(0.0), vec4f(0.0), vec3f(0.0), vec3f(0.0), vec3f(0.0));
+    }
+    let mist = spray.data.y > 0.5;
+    let seed = spray.data.z;
+    let intensity = spray.data.w;
+    let age = max(0.0, spray.positionAge.w - dt);
+    let phase = age / spray.velocityLife.w;
+    let uv = array<vec2f, 6>(
+        vec2f(-1.0, -1.0), vec2f(1.0, -1.0), vec2f(-1.0, 1.0),
+        vec2f(-1.0, 1.0), vec2f(1.0, -1.0), vec2f(1.0, 1.0),
+    )[corner];
+
+    let inv_screen = 1.0 / max(f.screen.xy, vec2f(1.0));
+    let clipV = f.clip * vec4f(velocity, 0.0);
+    let pxV = 0.5 * f.screen.xy * (clipV.xy - centre.xy * (clipV.w / centre.w)) / centre.w;
+    let speed = length(pxV);
+    let axis = select(vec2f(0.0, 1.0), pxV / max(0.001, speed), speed > 0.001);
+    let across = vec2f(-axis.y, axis.x);
+    let mToPx = 0.5 * f.screen.y * length(vec3f(f.clip[0].y, f.clip[1].y, f.clip[2].y)) / centre.w;
+    let packet = select(0.0, smoothstep(0.05, 0.95, intensity), spray.data.x > 1.5);
+    let dropRadius = (0.0024 + 0.0071 * seed * seed) * (1.0 + 0.33 * packet);
+    let mistRadius = (0.019 + 0.042 * seed) * (0.61 + 1.39 * phase) * (1.0 + 0.62 * packet);
+    let radius = select(dropRadius, mistRadius, mist) * mToPx;
+    let width = clamp(radius, 0.65, select(6.0, 35.0, mist));
+    let stretch = select(0.0055, 0.013, mist) * speed;
+    let halfLength = width * select(1.0, 2.03, mist) + min(3.7 * width, stretch);
+    let offset = 2.0 * inv_screen * (uv.x * across * width + uv.y * axis * halfLength);
+    let projected = centre + vec4f(offset * centre.w, 0.0, 0.0);
+
+    let view = worldPos - f.eye.xyz;
+    let distanceM = max(0.001, length(view));
+    let alignment = max(0.0, dot(f.sun.xyz, view / distanceM));
+    let forward = alignment * alignment * alignment;
+    let flash = smoothstep(0.86, 1.0, seed) * (1.0 - phase);
+    let scatter = 0.285 + 0.35 * forward * forward + select(0.26 * flash, 0.07, mist);
+    let physical = any(f.direct > vec4f(0.0));
+    let daylight = smoothstep(-0.07, 0.23, f.sun.y);
+    let ambient = select((0.055 + 0.73 * daylight) * f.zenith.xyz, vec3f(f.direct.w), physical)
+        * vec3f(0.46, 0.565, 0.635);
+    let fallbackSun = vec3f(1.0, 0.985, 0.953) * f.sun.w * daylight;
+    let sun = select(fallbackSun, f.direct.xyz, physical);
+    let flashWeight = (1.0 - phase) * smoothstep(0.35, 1.0, seed);
+    let glint = select(0.88 * flashWeight + 0.21 * forward, 0.0, mist);
+    let light = ambient + 0.42 * ambient * packet;
+    let fade = (1.0 - smoothstep(0.34, 1.0, phase)) * smoothstep(0.16, 0.87, distanceM);
+    let coverage = min(radius / width, 1.0);
+    let opacity = select(0.65 + 0.12 * packet, 0.038 + 0.078 * packet, mist)
+        * (0.65 + 0.35 * intensity) * coverage * fade
+        * aerial_transmittance(f.eye.xyz, worldPos, distanceM);
+    return Plume(projected, uv, vec4f(light, opacity), vec3f(spray.data.y, seed, phase), worldPos, sun * (scatter + glint));
+}
+
+@fragment fn fs_main(v: Plume) -> WaterOut {
+    var p = v.uv;
+    var density = 1.0;
+    if (v.shape.x > 0.5) {
+        let angle = v.shape.y * 31.41 + v.shape.z * 2.3;
+        let bend = sin(3.2 * p.y + angle);
+        p.x += 0.19 * bend * (1.0 - p.x * p.x);
+        let plume = sin(5.6 * p.x + 1.8 * p.y + angle);
+        let curl = cos(11.0 * p.x - 3.5 * p.y + 3.0 * angle + bend);
+        let envelope = max(0.0, 1.0 - dot(p, p));
+        density = (0.74 + 0.22 * plume + 0.19 * curl) * envelope * envelope;
+    } else {
+        p.x *= 1.0 - 0.31 * p.y;
+        density = (0.84 + 0.15 * p.y) * (1.0 - smoothstep(0.09, 1.0, dot(p, p)));
+    }
+    let luminous = select(1.0 + 0.32 * smoothstep(0.27, 0.92, abs(p.x)), 1.0, v.shape.x > 0.5);
+    let n = normalize(f.eye.xyz - v.centre);
+    let key = umbra(v.centre, n, true, v.clip.xy) * cloud_shadow(v.centre) * v.beam;
+    var diffuse = vec3f(0.0);
+    if (v.radiance.a * density > 0.0005 && f.counts.z > 0u) {
+        let list = lamp_list(v.centre);
+        for (var i = 0u; i < list.count; i++) {
+            let beam = local_light(lamp_at(list, i), v.centre, n, n);
+            if (beam.cosine > 0.0) {
+                diffuse += beam.cosine * beam.radiance;
+            }
+        }
+    }
+    let light = v.radiance.rgb + key + 0.24 * diffuse;
+    return WaterOut(vec4f(light * luminous, v.radiance.a * density), vec4f(0.0));
+}
+"#
+
+pub const WGSL_SPRAY_FLIGHT: str = r#"
+
+
+@group(0) @binding(0) var<uniform> ocean: OceanUniform;
+@group(0) @binding(1) var<storage, read> sea: array<vec4f>;
+@group(0) @binding(2) var fftLong: texture_2d<f32>;
+@group(0) @binding(3) var fftMid: texture_2d<f32>;
+@group(0) @binding(4) var fftShort: texture_2d<f32>;
+@group(0) @binding(5) var oRepeat: sampler;
+@group(0) @binding(6) var<storage, read> bed: array<f32>;
+@group(0) @binding(7) var coast: texture_2d<f32>;
+@group(0) @binding(8) var wake: texture_2d<f32>;
+@group(0) @binding(9) var oClamp: sampler;
+@group(0) @binding(10) var<storage, read_write> counters: array<atomic<u32>, 64>;
+@group(0) @binding(11) var<storage, read_write> drops: array<SprayDrop>;
+
+var<workgroup> readings: array<atomic<u32>, 13>;
+
+fn spraySeafloor(p: vec2f) -> f32 {
+    let at = coastAt(p);
+    let g = clamp((at.xy + 64.0) * 2.0, vec2f(0.0), vec2f(255.0));
+    let i = min(vec2u(g), vec2u(254u));
+    let a = g - vec2f(i);
+    let j = (u32(at.z) * 256u + i.y) * 256u + i.x;
+    return mix(mix(bed[j], bed[j + 1u], a.x), mix(bed[j + 256u], bed[j + 257u], a.x), a.y);
+}
+
+fn sprayHash(n: u32) -> u32 {
+    let state = n * 747796405u + 2891336453u;
+    let v = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+    return (v >> 22u) ^ v;
+}
+
+fn sprayRand(n: u32) -> f32 {
+    return f32(sprayHash(n) >> 8u) * (1.0 / 16777216.0);
+}
+
+fn sprayLevel(p: vec2f) -> f32 {
+    return sea[0].x
+        + wavesSample(fftLong, fftMid, fftShort, oRepeat, p).x
+        + coastalSample(coast, oClamp, p).x;
+}
+
+fn sprayWind() -> vec2f {
+    return sea[1].xy * sea[0].z;
+}
+
+fn sprayBearing() -> vec2f {
+    let d = 0.015 * sprayWind() + sea[2].xy * sea[2].z + sea[3].xy * sea[3].z;
+    return d / max(0.001, length(d));
+}
+
+fn sprayEnergy(v: vec3f) -> u32 {
+    return u32(round(50.0 * min(dot(v, v), 10000.0)));
+}
+
+fn emitSpray(index: u32, source: u32, dt: f32) {
+    if ((u32(sea[4].y) & (16u << source)) == 0u || dt <= 0.0) { return; }
+    let hulls = u32(sea[5].x);
+    let rocks = u32(sea[5].z);
+    let hull_off = u32(sea[6].x);
+    let rock_off = u32(sea[6].z);
+    if ((source == 1u && rocks == 0u) || (source >= 2u && hulls == 0u)) { return; }
+    if ((ocean.ids.w & 4u) != 0u && (index & 1u) != 0u) { return; }
+
+    let stepKey = u32(sea[4].x) + 65537u * ocean.ids.x;
+    let cluster = sprayHash(stepKey + index / 8u);
+    let slot = sprayHash(stepKey ^ (index * 3571u));
+    let rand = vec4f(sprayRand(slot), sprayRand(slot + 1u), sprayRand(slot + 2u), sprayRand(slot + 3u));
+    let gate = select(rand.x, sprayRand(cluster), source == 0u);
+    let hz = array<f32, 4>(19.0, 8.4, 4.0, 3.1)[source];
+    let chance = 1.0 - exp(-hz * dt);
+    if (gate >= chance) { return; }
+
+    let a = sprayRand(cluster + 1u);
+    let b = sprayRand(cluster + 2u);
+    let scatter = vec2f(rand.y, rand.z) * 2.0 - 1.0;
+    let bearing = sprayBearing();
+    let current = sea[1].zw;
+    var p = vec2f(0.0);
+    var outward = vec2f(0.0);
+    var floorY = 0.0;
+    var rockTop = 0.0;
+    var immersion = 0.0;
+    var contact = 1.0;
+    var translation = vec3f(0.0);
+    var forward = vec2f(0.0);
+    var strength = 1.0;
+    if (source == 0u) {
+        var focus = ocean.eye.xz;
+        if (hulls > 0u) {
+            let vessel = sea[hull_off + 4u * (cluster % hulls)].xz;
+            if (distance(ocean.eye.xz, vessel) < 45.0) { focus = vessel; }
+        }
+        let angle = 6.2831853 * a;
+        p = focus + (2.0 + 47.0 * b) * vec2f(cos(angle), sin(angle)) + scatter * 0.21;
+    } else if (source == 1u) {
+        let rock = sea[rock_off + cluster % max(1u, rocks)];
+        if (rock.z <= 0.001) { return; }
+        let angle = 6.2831853 * a + 0.14 * scatter.x;
+        outward = vec2f(cos(angle), sin(angle));
+        rockTop = rock.w;
+        let rim = sprayLevel(rock.xy + rock.z * outward);
+        let relative = (rock.w - rim) / max(0.12, rock.w - sea[0].x);
+        let ratio = clamp(sqrt(max(0.0, relative)), 0.24, 1.15);
+        p = rock.xy + outward * (ratio * rock.z + 0.025 + 0.11 * rand.z);
+    } else {
+        let base = hull_off + 4u * (cluster % max(1u, hulls));
+        let hull = sea[base];
+        let motion = sea[base + 1u];
+        let heading = sea[base + 2u];
+        let up = sea[base + 3u];
+        if (up.w <= 0.0 || up.y < 0.16 || heading.w <= 0.0) { return; }
+        let right = cross(heading.xyz, up.xyz);
+        let side = select(-1.0, 1.0, a > 0.5);
+        outward = right.xz * side;
+        forward = heading.xz;
+        translation = motion.xyz;
+        strength = up.w;
+        let along = select(0.62 + 0.355 * b + 0.023 * scatter.x, -1.0 - 0.018 * rand.y, source == 3u);
+        let centre = hull.xyz + heading.xyz * (along * hull.w);
+        let taper = 1.0 - along * along;
+        let beam = select(0.07 + 0.99 * taper + 0.086 * rand.z, 0.22 + 0.60 * b + 0.076 * scatter.y, source == 3u);
+        let station = centre + right * (side * motion.w * beam);
+        let localY = (sprayLevel(station.xz) - station.y) / up.y;
+        let flare = clamp(1.0 + 0.32 * localY / heading.w, 0.67, 1.06);
+        let cut = centre + right * (side * motion.w * beam * flare);
+        p = cut.xz + up.xz * localY;
+        floorY = cut.y;
+        immersion = heading.w * up.y;
+    }
+
+    let wave = wavesSample(fftLong, fftMid, fftShort, oRepeat, p);
+    let shore = coastalSample(coast, oClamp, p);
+    let coupled = interactionSample(wake, oClamp, p);
+    let waterY = sea[0].x + wave.x + shore.x;
+    let bedY = spraySeafloor(p);
+    if (waterY <= bedY + 0.006) { return; }
+    let vertical = clamp(wave.y + coupled.y, -4.0, 4.0);
+    let jet = sprayRand(slot + 4u);
+    let pulse = 0.55 + 0.45 * sprayRand(cluster + 3u);
+    var intensity = 0.0;
+    var planar = current;
+    var lift = 0.0;
+    if (source == 0u) {
+        let steep = length(wave.zw) + 0.048 * max(0.0, wave.y);
+        let offshore = smoothstep(0.125, 0.34, steep) * smoothstep(0.015, 0.27, wave.x);
+        intensity = max(shore.y, coastOpen(p) * offshore);
+        intensity *= 0.48 + 0.52 * smoothstep(-0.32, 1.2, vertical);
+        if (intensity < 0.035) { return; }
+        planar += bearing * (0.55 + 1.6 * intensity) - wave.zw * 1.2 + scatter * 0.78;
+        lift = 0.64 + (1.1 + jet) * intensity + 0.64 * max(0.0, vertical);
+    } else if (source == 1u) {
+        let crest = max(0.0, vertical) + 1.9 * shore.y;
+        let incidence = max(0.0, -dot(current + bearing * crest, outward));
+        let climb = max(0.0, -dot(bearing, outward)) * crest;
+        contact = smoothstep(0.01, 0.24, rockTop - waterY);
+        intensity = contact * smoothstep(0.23, 3.7, incidence * 0.58 + climb);
+        planar = current * 0.15 + outward * (0.84 + 2.9 * intensity * pulse) + scatter;
+        lift = 0.78 + (2.3 + 3.4 * jet) * intensity * pulse + max(0.0, vertical) * 0.52;
+    } else {
+        let relative = translation.xz - current;
+        let rise = clamp(vertical + dot(relative, wave.zw) - translation.y, -4.0, 5.0);
+        let through = dot(relative, forward);
+        let speed = min(15.0, length(relative));
+        contact = smoothstep(0.0, 0.22, 1.0 - abs(waterY - floorY) / max(0.001, immersion));
+        let slam = max(0.0, rise);
+        let head = max(0.0, through);
+        if (source == 2u) {
+            intensity = (0.48 + 0.52 * smoothstep(-0.75, 2.2, rise))
+                      * smoothstep(0.18, 6.4, 0.32 * speed + 0.68 * head + 1.24 * slam);
+            planar = mix(current, translation.xz, 0.42 + 0.34 * jet)
+                   + outward * (0.48 + speed * (0.21 + 0.41 * rand.w) + 0.52 * slam);
+            lift = 0.56 + (0.19 + 0.43 * jet) * speed * pulse + 0.58 * slam;
+        } else {
+            intensity = smoothstep(0.25, 7.2, speed + 0.62 * slam);
+            planar = mix(current, translation.xz, 0.21) - 0.24 * through * forward
+                   + outward * (0.27 + speed * (0.12 + 0.18 * rand.w));
+            lift = 0.44 + (0.09 + 0.26 * jet) * speed * pulse + 0.46 * slam;
+        }
+        planar += scatter * 0.51;
+        lift += 0.34 * translation.y;
+        intensity *= contact * strength;
+    }
+    intensity = min(1.0, intensity);
+    if (gate >= chance * intensity) { return; }
+
+    let mist = sprayRand(slot + 5u) < (0.13 + 0.15 * intensity);
+    let seed = sprayRand(slot + 6u);
+    let life = select(0.38 + 0.73 * seed, 0.74 + 0.95 * seed, mist);
+    let start = vec3f(p.x, waterY, p.y);
+    let velocity = vec3f(planar.x, clamp(lift, 0.34, 8.7), planar.y);
+    drops[index].positionAge = vec4f(start, 0.0);
+    drops[index].velocityLife = vec4f(velocity, life);
+    drops[index].color = vec4f(start, f32(ocean.ids.x));
+    drops[index].data = vec4f(f32(source), f32(mist), seed, intensity);
+    atomicAdd(&readings[0], 1u);
+    atomicMax(&readings[8], index + 1u);
+    atomicAdd(&readings[11], sprayEnergy(velocity));
+}
+
+fn advanceSpray(index: u32, source: u32) {
+    let dt = ocean.clock.y;
+    if (any(ocean.moved.xyz != vec3f(0.0))) {
+        drops[index].positionAge += vec4f(ocean.moved.xyz, 0.0);
+        drops[index].color += vec4f(ocean.moved.xyz, 0.0);
+    }
+    let prev = drops[index];
+    if (prev.velocityLife.w > 0.0) {
+        let mist = prev.data.y > 0.5;
+        let seed = prev.data.z;
+        let drag = select(0.19 + 0.49 * (1.0 - seed), 3.8 + 2.7 * (1.0 - seed), mist);
+        let spin = 6.2831853 * seed + prev.positionAge.w * 4.2;
+        let air = sprayWind() * (0.36 + 0.18 * seed)
+                + select(vec2f(0.0), 0.66 * vec2f(cos(spin), sin(spin)), mist);
+        let updraft = select(0.0, 0.86 + 0.84 * prev.data.w, mist);
+        let terminal = vec3f(air.x, updraft - 9.81 / drag, air.y);
+        let stepS = min(dt, prev.velocityLife.w - prev.positionAge.w);
+        let decay = exp(-drag * stepS);
+        let dv = prev.velocityLife.xyz - terminal;
+        let pos = prev.positionAge.xyz + terminal * stepS + dv * ((1.0 - decay) / drag);
+        let age = prev.positionAge.w + stepS;
+        let velocity = terminal + dv * decay;
+        let hit = pos.y <= max(sprayLevel(pos.xz), spraySeafloor(pos.xz));
+        let ended = prev.positionAge.w + dt >= prev.velocityLife.w;
+        drops[index].positionAge = vec4f(pos, age);
+        drops[index].velocityLife = vec4f(velocity, select(prev.velocityLife.w, 0.0, ended || hit));
+        if (hit || ended) {
+            atomicAdd(&readings[select(2u, 3u, hit)], 1u);
+            atomicAdd(&readings[12], u32(round(age * 1000.0)));
+        }
+    }
+    if (drops[index].velocityLife.w <= 0.0) { emitSpray(index, source, dt); }
+
+    let live = drops[index];
+    if (live.velocityLife.w <= 0.0) { return; }
+    atomicAdd(&readings[1], 1u);
+    atomicAdd(&readings[4], sprayEnergy(live.velocityLife.xyz));
+    atomicMax(&readings[5], u32(round(live.positionAge.w * 1000.0)));
+    atomicMax(&readings[6], u32(max(0.0, live.positionAge.y - live.color.y) * 1000.0));
+    atomicAdd(&readings[7], u32(live.data.y));
+    atomicMax(&readings[9], index + 1u);
+    atomicAdd(&readings[10], u32(distance(live.positionAge.xz, live.color.xz) * 1000.0));
+}
+
+@compute @workgroup_size(64, 1, 1)
+fn cs_main(
+    @builtin(global_invocation_id) gid: vec3u,
+    @builtin(local_invocation_index) lane: u32,
+) {
+    let source = u32(gid.x >= ocean.params.x) + u32(gid.x >= ocean.params.y) + u32(gid.x >= ocean.params.z);
+    if (lane < 13u) { atomicStore(&readings[lane], 0u); }
+    workgroupBarrier();
+    if (gid.x < ocean.params.w) {
+        advanceSpray(gid.x, source);
+    }
+    workgroupBarrier();
+    if (lane < 13u) {
+        let j = source * 16u + lane;
+        let value = atomicLoad(&readings[lane]);
+        if (value != 0u) {
+            if (lane == 5u || lane == 6u || lane == 8u || lane == 9u) {
+                atomicMax(&counters[j], value);
+            } else {
+                atomicAdd(&counters[j], value);
+            }
+            if (lane == 0u) { atomicAdd(&counters[j + 13u], value); }
+            if (lane == 2u || lane == 3u) { atomicAdd(&counters[j + 12u], value); }
+        }
+    }
+}
+"#
+
+pub const WGSL_SURFACE_DRAW: str = r#"
+
+
+
+@group(1) @binding(0) var<uniform> ocean: OceanUniform;
+@group(1) @binding(1) var<storage, read> sea: array<vec4f>;
+@group(1) @binding(2) var fftLong: texture_2d<f32>;
+@group(1) @binding(3) var fftMid: texture_2d<f32>;
+@group(1) @binding(4) var fftShort: texture_2d<f32>;
+@group(1) @binding(5) var oRepeat: sampler;
+@group(1) @binding(6) var coast: texture_2d<f32>;
+@group(1) @binding(7) var wake: texture_2d<f32>;
+@group(1) @binding(8) var oClamp: sampler;
+@group(1) @binding(9) var sceneColor: texture_2d<f32>;
+@group(1) @binding(10) var bubbles: texture_2d<f32>;
+@group(1) @binding(11) var flow: texture_2d<f32>;
+@group(1) @binding(12) var waterplane: texture_2d<f32>;
+@group(1) @binding(13) var drive: texture_2d<f32>;
+
+struct SeaVertex {
+    @builtin(position) clip: vec4f,
+    @location(0) pos: vec3f,
+    @location(1) speed: f32,
+}
+
+fn sceneAt(uv: vec2f) -> vec4f {
+    let pix = vec2i(clamp(uv * f.screen.xy, vec2f(0.0), f.screen.xy - 1.0));
+    return textureLoad(sceneColor, pix, 0);
+}
+
+fn irradiance() -> vec3f {
+    let day = smoothstep(-0.09, 0.12, f.sun.y);
+    let sunColor = mix(vec3f(1.0, 0.62, 0.34), vec3f(1.0, 0.963, 0.88), smoothstep(0.03, 0.3, f.sun.y));
+    return select(sunColor * day * f.sun.w, f.direct.rgb, any(f.direct > vec4f(0.0)));
+}
+
+fn ambientSky() -> vec3f {
+    let intensity = select(0.045 + 0.955 * smoothstep(-0.11, 0.22, f.sun.y), f.direct.w, any(f.direct > vec4f(0.0)));
+    return vec3f(0.39, 0.52, 0.64) * intensity * f.zenith.xyz;
+}
+
+fn skyRay(ray: vec3f, blur: f32) -> vec3f {
+    let d = normalize(vec3f(ray.x, max(0.009, ray.y), ray.z));
+    var sky = sky_light(d);
+    if (oe_has(oe_sky_image) && f.sky.x > 0.5) {
+        sky = panorama(d, clamp(blur * 5.0, 0.0, 6.0)) * f.sky.z;
+    }
+    let strength = 1.0 - smoothstep(0.015, 0.72, d.y);
+    let albedo = mix(vec3f(0.56, 0.68, 0.84), vec3f(1.25, 1.14, 1.02), strength);
+    let overcast = ambientSky() * albedo;
+    var fallback = overcast;
+    let proj = f.clip * vec4f(d, 0.0);
+    let uv = uv_for(proj);
+    if (proj.w > 0.02 && all(uv > vec2f(0.0)) && all(uv < vec2f(1.0))) {
+        let s = sceneAt(uv);
+        let edge = min(uv, 1.0 - uv);
+        let weight = smoothstep(0.0, 0.09, min(edge.x, edge.y)) * smoothstep(380.0, 650.0, s.a);
+        fallback = mix(overcast, s.rgb, weight);
+    }
+    let useSky = any(f.direct > vec4f(0.0)) || f.sky.x > 0.5;
+    return select(fallback, sky, useSky);
+}
+
+fn harbourLight(p: vec3f, n: vec3f, v: vec3f, rough: f32) -> SurfaceLight {
+    var total = SurfaceLight(vec3f(0.0), vec3f(0.0));
+    if (f.counts.z > 0u) {
+        let list = lamp_list(p);
+        for (var i = 0u; i < list.count; i++) {
+            let beam = local_light(lamp_at(list, i), p, n, n);
+            if (beam.cosine > 0.0) {
+                total.diffuse += beam.radiance * beam.cosine;
+                total.specular += beam.radiance * interfaceLobe(n, v, beam.wi, beam.cosine, rough);
+            }
+        }
+    }
+    return total;
+}
+
+fn surfaceSun(n: vec3f, v: vec3f, alpha: f32) -> vec3f {
+    return irradiance() * interfaceLobe(n, v, f.sun.xyz, max(0.0, dot(n, f.sun.xyz)), alpha);
+}
+
+fn waterSurface(rgb: vec3f, position: vec3f, prior: vec3f, reactivity: f32) -> WaterOut {
+    let delta = uv_for(f.clip * vec4f(position, 1.0)) - uv_for(f.previous * vec4f(prior, 1.0));
+    return WaterOut(
+        vec4f(clamp(rgb, vec3f(0.0), vec3f(65000.0)), distance(position, f.eye.xyz)),
+        vec4f(delta, clamp(reactivity, 0.0, 1.0), 0.0),
+    );
+}
+
+
+
+
+fn behind(clip: vec4f, radius: f32) -> vec4f {
+    if (f.origin.w <= 0.0 || f.camera_dir.w > 0.5) { return clip; }
+    let start = max(1.0, camera_far() * 0.82);
+    let away = length(vec2f(radius, f.eye.y - sea[0].x));
+    let t = clamp((away - start) / max(1.0, f.origin.w - start), 0.0, 1.0);
+    return vec4f(clip.xy, max(clip.z, clip.w * exp2(-24.0 - 12.0 * t)), clip.w);
+}
+
+
+
+fn under_land(p: vec2f) -> bool {
+    return (ocean.ids.w & 16u) != 0u
+        && coastTap(drive, oClamp, coastAt(p)).z < -0.5;
+}
+
+@vertex fn vs_main(@builtin(vertex_index) v: u32) -> SeaVertex {
+    let corners = array<vec2u, 6>(
+        vec2u(0u, 0u), vec2u(1u, 0u), vec2u(0u, 1u),
+        vec2u(0u, 1u), vec2u(1u, 0u), vec2u(1u, 1u),
+    );
+    let size = ocean.params.xy;
+    let square = v / 6u;
+    let cell = vec2u(square % size.x, square / size.x) + corners[v % 6u];
+    let st = vec2f(cell) / vec2f(size);
+    let look = normalize(camera_ray(vec2f(0.5)));
+    var forward = look.xz / max(1e-6, length(look.xz));
+    if (length(look.xz) < 1e-4) { forward = vec2f(1.0, 0.0); }
+    let arc = mix(1.49, 3.14159265, smoothstep(0.32, 0.75, abs(look.y)));
+    let angle = (2.0 * st.x - 1.0) * arc;
+    let datum = sea[0].x;
+    let base = clamp(2.0 + abs(f.eye.y - datum) * 0.21, 2.0, 250.0);
+    let radius = base * (exp2(st.y * log2(1.0 + max(2048.0, f.origin.w) / base)) - 1.0);
+    let spot = f.eye.xz + radius * (cos(angle) * forward + sin(angle) * vec2f(-forward.y, forward.x));
+    let oceanW = wavesSample(fftLong, fftMid, fftShort, oRepeat, spot);
+    let depthOffset = coastalSample(coast, oClamp, spot).x;
+    let film = interactionSample(wake, oClamp, spot).w;
+    let shallow = (1.0 - coastOpen(spot)) * (1.0 - smoothstep(0.021, 0.34, film));
+    let signedDepth = coastTap(drive, oClamp, coastAt(spot)).z;
+    let sheet = film - signedDepth - 0.005 * (1.0 - smoothstep(0.0, 0.025, film));
+    let displacement = mix(oceanW.x + depthOffset, sheet, select(shallow, 0.0, under_land(spot)));
+    let height = datum + displacement * (1.0 - smoothstep(80.0, 650.0, radius));
+    let pos = vec3f(spot.x, height, spot.y);
+    let speed = oceanW.y + interactionSample(wake, oClamp, spot).y;
+    return SeaVertex(behind(f.clip * vec4f(pos, 1.0), radius), pos, speed);
+}
+
+fn localMirror(p: vec3f, r: vec3f, background: vec3f) -> vec3f {
+    let stepV = f.clip * vec4f(r, 0.0);
+    let initial = f.clip * vec4f(p, 1.0);
+    if (r.y < 0.012 || initial.w > 145.0) { return background; }
+    var found = vec4f(0.0);
+    var last = 0.03;
+    for (var i = 0u; i < 9u; i++) {
+        let fi = f32(i);
+        let t = 0.22 + 0.155 * fi * fi + 0.016 * fi * fi * fi;
+        let h = initial + t * stepV;
+        let uv = uv_for(h);
+        if (all(uv > vec2f(0.0)) && all(uv < vec2f(1.0)) && h.w > 0.04) {
+            let s = sceneAt(uv);
+            let through = length(p + r * t - f.eye.xyz) - s.w;
+            let span = t - last;
+            if (through >= -0.025 && through < span + 0.32 && s.a > 0.02) {
+                let edge = min(uv, 1.0 - uv);
+                let visibility = smoothstep(0.0, 0.06, min(edge.x, edge.y));
+                let confidence = 1.0 - smoothstep(span - 0.06, span + 0.32, through);
+                found = vec4f(s.rgb, visibility * confidence);
+                if (found.w > 0.0) { break; }
+            }
+        }
+        last = t;
+    }
+    return mix(background, found.rgb, found.w);
+}
+
+fn bubbleSheet(q: vec2f, drift: vec2f) -> vec3f {
+    let core = textureSampleLevel(bubbles, oRepeat, q * 0.084 + drift, 0.0);
+    let fingers = textureSampleLevel(bubbles, oRepeat, q * 0.192 + 0.42 * (core.yx - 0.5), 0.0);
+    let frothTap = textureSampleLevel(bubbles, oRepeat, q * 0.44 + 0.30 * (fingers.xy - 0.5), 0.0);
+    return vec3f(0.58 * fingers.x + 0.42 * core.x, 0.7 * core.y + 0.3 * fingers.y, frothTap.z);
+}
+
+fn froth(p: vec2f, cap: f32, slope: vec2f, metres: f32, wash: f32) -> f32 {
+    if (cap < 0.016) { return 0.0; }
+    let w = sea[1].xy;
+    let q = p - sea[0].y * (sea[1].zw + 0.024 * sea[0].z * w);
+    let coords = vec2f(dot(w, q), dot(vec2f(-w.y, w.x), q));
+    let uv = mix(q, coords, 0.999 * min(length(w), 1.0)) * vec2f(0.072, 0.145);
+    let swirls = textureSampleLevel(bubbles, oRepeat, uv, 0.0);
+    let fibres = textureSampleLevel(bubbles, oRepeat, uv * 2.67 + swirls.xy * 0.21 + slope * 0.063, 0.0);
+    let cells = textureSampleLevel(bubbles, oRepeat, uv * 6.78 + fibres.xy * 0.23, 0.0);
+    let detail = (0.5 - swirls.r) * 1.65 + (0.5 - fibres.g) * 1.33
+               + (0.5 - cells.r) * 0.79 + 0.13 * (fibres.b - 0.3) + 0.13 * (cells.b - 0.3);
+    let d = 1.0 - smoothstep(0.035, 0.23, metres);
+    var streak = 0.0;
+    if (wash > 0.025 && d > 0.0) {
+        let jets = textureSampleLevel(
+            bubbles,
+            oRepeat,
+            uv * vec2f(0.85, 3.96) + (swirls.yx - 0.5) * 0.42 + (fibres.xy - 0.5) * 0.21,
+            0.0,
+        );
+        streak = smoothstep(0.025, 0.92, wash) * (2.07 * (jets.x - 0.52) + 0.18 * (jets.z - 0.33));
+    }
+    let coverage = smoothstep(0.46, 0.83, cap + d * (detail + streak));
+    return min(0.98, coverage * (0.53 + 0.31 * cap) + 0.064 * cap);
+}
+
+fn filmLevel(p: vec2f) -> f32 {
+    let at = coastAt(p);
+    return coastTap(wake, oClamp, at).w - coastTap(drive, oClamp, at).z;
+}
+
+@fragment fn fs_main(v: SeaVertex) -> WaterOut {
+    let p = v.pos;
+    let dist = max(0.001, distance(f.eye.xyz, p));
+    let view = (f.eye.xyz - p) / dist;
+    let inv_screen = 1.0 / max(f.screen.xy, vec2f(1.0));
+    let metres = dist * inv_screen.y;
+    let q = p.xz;
+    let shore = coastalSample(coast, oClamp, q);
+    var local = interactionSample(wake, oClamp, q);
+    let interactionWeight = 1.0 - coastOpen(q);
+    if (under_land(q)) { local.w = 20.0; }
+    if (interactionWeight > 0.998 && local.w < 0.0035) { discard; }
+    let halfTexel = vec2f(0.5 / 128.0);
+    let swell = textureSampleLevel(fftLong, oRepeat, q / 192.0 + halfTexel, 0.0);
+    let chop = textureSampleLevel(fftMid, oRepeat, q / 48.0 + halfTexel, 0.0);
+    let fine = textureSampleLevel(fftShort, oRepeat, q / 8.0 + halfTexel, 0.0);
+    let fadeS = smoothstep(0.019, 0.18, metres);
+    let fadeM = smoothstep(0.08, 0.57, metres);
+    let fadeL = smoothstep(0.5, 2.14, metres);
+    let gradient = swell.zw * (1.0 - 0.83 * fadeL) + chop.zw * (1.0 - 0.92 * fadeM) + fine.zw * (1.0 - fadeS);
+    let changes = vec2f(
+        coastalBeside(coast, oClamp, q, vec2f(0.28, 0.0)).x - coastalBeside(coast, oClamp, q, vec2f(-0.28, 0.0)).x,
+        coastalBeside(coast, oClamp, q, vec2f(0.0, 0.28)).x - coastalBeside(coast, oClamp, q, vec2f(0.0, -0.28)).x,
+    ) / 0.56;
+    var slope = gradient + changes;
+    if (interactionWeight > 0.995 && local.w < 0.34) {
+        let ex = vec2f(0.23, 0.0);
+        let sheetSlope = vec2f(
+            filmLevel(q + ex) - filmLevel(q - ex),
+            filmLevel(q + ex.yx) - filmLevel(q - ex.yx),
+        ) / 0.46;
+        slope = mix(sheetSlope, slope, smoothstep(0.021, 0.34, local.w));
+    }
+    var n = normalize(vec3f(-slope.x, 1.0, -slope.y));
+    let eyeWater = sea[0].x
+        + wavesSample(fftLong, fftMid, fftShort, oRepeat, f.eye.xz).x
+        + coastalSample(coast, oClamp, f.eye.xz).x;
+    if (f.eye.y < eyeWater) {
+        let opticalDepth = exp(-0.32 * dist);
+        let transmission = skyRay(normalize(-view + 0.22 * n), 0.55);
+        let submerged = mix(vec3f(0.012, 0.145, 0.174) * ambientSky(), transmission, opticalDepth * 0.36);
+        return waterSurface(submerged, p, p, 0.82);
+    }
+    n = normalize(n + view * max(0.0, 0.025 - dot(n, view)));
+    let noV = clamp(dot(n, view), 0.001, 1.0);
+    let refl = reflect(-view, n);
+    let alpha = clamp(0.034 + 0.0037 * sea[0].z + 0.046 * fadeS + 0.051 * fadeM + 0.055 * fadeL, 0.035, 0.28);
+    let sky = skyRay(refl, alpha * 3.0);
+    var mirror = localMirror(p, refl, sky);
+    let fresnel = 0.02037 + 0.97963 * power5(1.0 - noV) * (1.0 - 0.48 * alpha);
+    let uv = v.clip.xy * inv_screen;
+    let raw = sceneAt(uv);
+    let thickness = clamp(raw.a - dist, 0.0, 60.0);
+    let refr = refract(-view, n, 0.7502);
+    let behind = p + refr * min(3.5, thickness * 0.48);
+    let bent = uv_for(f.clip * vec4f(behind, 1.0));
+    let hit = sceneAt(bent);
+    let valid = all(bent > vec2f(0.0)) && all(bent < vec2f(1.0)) && hit.a > dist + 0.01;
+    let margin = min(bent, 1.0 - bent);
+    let screenWeight = smoothstep(0.0, 0.069, min(margin.x, margin.y));
+    let nearWeight = smoothstep(0.014, 0.144, hit.a - dist);
+    let floorSample = mix(raw, hit, select(0.0, screenWeight * nearWeight, valid));
+    let depth = max(0.001, floorSample.a - dist);
+    let attenuation = exp(-vec3f(0.55, 0.204, 0.135) * depth);
+
+    var chine = 0.0;
+    var contact = 0.0;
+    let directVisibility = umbra(p, n, true, v.clip.xy) * cloud_shadow(p);
+    var skyVisibility = 1.0;
+    var exposed = 1.0;
+    if (sea[5].x > 0.5 && interactionWeight > 0.0) {
+        let rawMask = coastTap(waterplane, oClamp, coastAt(q)).zw;
+        let mask = vec2f(smoothstep(0.0, 1.0, rawMask.x), rawMask.y);
+        exposed = mask.x;
+        chine = 4.0 * mask.x * (1.0 - mask.x) * smoothstep(0.28, 0.83, local.z);
+        skyVisibility -= interactionWeight * (0.38 * (1.0 - mask.x) + 0.16 * mask.y);
+        let wet = (1.0 - mask.x) * interactionWeight * smoothstep(0.08, 0.4, local.w);
+        contact = select(0.0, wet * exp(-1.3 * thickness), raw.a > dist - 0.05);
+        skyVisibility *= 1.0 - 0.46 * contact;
+        mirror = mix(mirror, raw.rgb, 0.81 * contact);
+    }
+    let aeration = smoothstep(0.025, 0.82, local.z) * smoothstep(0.02, 0.41, shore.z);
+
+    let still = opening_place(p).xz;
+    var velocity = vec2f(0.0);
+    var filaments = vec3f(0.5, 0.5, 0.3);
+    if (aeration > 0.001 && metres < 0.25) {
+        velocity = washCurrentSample(flow, oClamp, q, exposed);
+        let trace = washTrace(sea[0].y);
+        let base = still - sea[0].y * (sea[1].zw + 0.024 * sea[0].z * sea[1].xy);
+        let drift = 0.21 * slope;
+        let first = bubbleSheet(base - trace.x * velocity, drift);
+        let second = bubbleSheet(base - trace.y * velocity, drift);
+        let strands = mix(first, second, trace.z);
+        filaments = mix(filaments, strands, 1.0 - smoothstep(0.04, 0.21, metres));
+    }
+    let incident = irradiance() * directVisibility;
+    let skyDiffuse = ambientSky() * skyVisibility;
+    let lamps = harbourLight(p, n, view, alpha);
+    let diffuse = skyDiffuse + (lamps.diffuse + incident * max(0.0, dot(n, f.sun.xyz))) * 0.33;
+    let sh = (1.0 - smoothstep(0.5, 7.0, local.w)) * interactionWeight;
+    let crest = smoothstep(-0.14, 1.48, p.y - sea[0].x);
+    let forward = power5(max(0.0, dot(-view, f.sun.xyz)));
+    let transmitted = vec3f(0.017, 0.19, 0.146) * crest * (0.11 + 0.62 * forward) * incident;
+    let pigment = mix(vec3f(0.011, 0.078, 0.125), vec3f(0.022, 0.242, 0.212), sh);
+    let scatter = pigment * diffuse * (0.81 + 0.51 * crest) + transmitted;
+    let entrainment = clamp(0.68 + 1.8 * (filaments.y - 0.5), 0.15, 1.0);
+    let veil = aeration * entrainment * (1.0 - exp(-3.0 * thickness));
+    let milk = (diffuse + 0.065 * incident) * vec3f(0.17, 0.52, 0.48);
+    let through = mix(mix(scatter, floorSample.rgb, attenuation), milk, veil);
+    var radiance = mix(through, mirror, fresnel) + surfaceSun(n, view, alpha) * directVisibility + lamps.specular;
+
+    let openSea = smoothstep(0.15, 0.35, length(gradient)) * smoothstep(0.15, 0.74, swell.x + chop.x);
+    let cap = select(0.0, openSea, (u32(sea[4].y) & 1u) != 0u);
+    let offshore = (1.0 - interactionWeight) * cap;
+    let coating = mix(0.36, 0.76, sh) * shore.z * (0.35 + 0.65 * shore.z);
+    let taper = smoothstep(0.003, 0.021, local.w) * (1.0 - smoothstep(0.045, 0.245, local.w));
+    let lace = taper * smoothstep(0.08, 0.63, shore.z) * interactionWeight;
+    let undertow = 0.18 * shore.y * sh * smoothstep(0.09, 0.53, shore.z);
+    let breaking = smoothstep(0.22, 0.45, length(gradient)) * smoothstep(0.18, 0.94, p.y - sea[0].x);
+    let emission = u32(sea[4].y);
+    let roller = select(0.0, 0.33 * shore.y * sh, (emission & 2u) != 0u);
+    let fresh = select(0.0, 0.25 * shore.y * breaking, (emission & 1u) != 0u);
+    let density = clamp(
+        coating + fresh + 0.54 * local.z + 0.09 * chine
+            + offshore * 0.35 + 0.58 * lace + undertow + roller,
+        0.0,
+        1.0,
+    );
+    let rib = 2.3 * (filaments.x - 0.5) + 0.21 * (filaments.z - 0.30);
+    let coverage = clamp(density + aeration * (0.16 + rib), 0.0, 1.0);
+    let floe = froth(still, coverage, slope, metres, local.z);
+    let holes = smoothstep(0.04, 0.4, -rib) * aeration;
+    let fill = clamp(0.25 + 0.52 * rib, 0.0, 0.66);
+    let foam = min(0.985, floe + aeration * (1.0 - floe) * fill) * (1.0 - 0.57 * holes) * (1.0 - 0.71 * contact);
+    let penumbra = irradiance() * (0.039 * (1.0 - directVisibility));
+    let white = (diffuse + penumbra) * vec3f(0.82, 0.931, 0.97) * (0.78 + 0.36 * crest) + 0.12 * mirror;
+    let bubbleLight = 0.095 * incident + 0.35 * skyDiffuse;
+    let breaker = white + aeration * clamp(1.0 + 1.4 * rib, 0.23, 1.45) * bubbleLight;
+    radiance = mix(radiance, breaker, foam);
+
+    let haze = aerial_transmittance(f.eye.xyz, p, dist) * exp(-0.004 * dist) * (1.0 - smoothstep(480.0, 1450.0, dist));
+    let farLight = skyRay(vec3f(-view.x, 0.017, -view.z), 0.74);
+    var color = mix(farLight, radiance, mix(haze, 1.0, contact));
+    let wash = entrained(contact, local.z, shore.z);
+    if (wash > 0.01) {
+        let washDrift = sea[1].zw + 0.024 * sea[0].z * sea[1].xy;
+        color = washFilmSample(
+            color, still, 0.0, wash, metres, washCurrentSample(flow, oClamp, q, exposed),
+            incident + lamps.diffuse, ambientSky(), sea[0].y, washDrift, bubbles, oRepeat,
+        );
+    }
+    let drift = (velocity + sea[1].zw + 0.024 * sea[0].z * sea[1].xy) * foam;
+    let old = p - min(ocean.clock.y, 0.093) * vec3f(drift.x, v.speed, drift.y);
+    return waterSurface(max(color, vec3f(0.0)), p, old, 0.25 + 0.44 * foam);
+}
+"#
+
+pub const WGSL_WATER_FILM: str = r#"
+
+
+@group(1) @binding(0) var<uniform> ocean: OceanUniform;
+@group(1) @binding(1) var<storage, read> sea: array<vec4f>;
+@group(1) @binding(2) var fftLong: texture_2d<f32>;
+@group(1) @binding(3) var fftMid: texture_2d<f32>;
+@group(1) @binding(4) var fftShort: texture_2d<f32>;
+@group(1) @binding(5) var oRepeat: sampler;
+@group(1) @binding(6) var<storage, read> bed: array<f32>;
+@group(1) @binding(7) var coast: texture_2d<f32>;
+@group(1) @binding(8) var wake: texture_2d<f32>;
+@group(1) @binding(9) var oClamp: sampler;
+@group(1) @binding(10) var sceneColor: texture_2d<f32>;
+@group(1) @binding(11) var bubbles: texture_2d<f32>;
+@group(1) @binding(12) var flow: texture_2d<f32>;
+@group(1) @binding(13) var waterplane: texture_2d<f32>;
+
+fn filmSeafloor(p: vec2f) -> f32 {
+    let at = coastAt(p);
+    let g = clamp((at.xy + 64.0) * 2.0, vec2f(0.0), vec2f(255.0));
+    let i = min(vec2u(g), vec2u(254u));
+    let a = g - vec2f(i);
+    let j = (u32(at.z) * 256u + i.y) * 256u + i.x;
+    return mix(mix(bed[j], bed[j + 1u], a.x), mix(bed[j + 256u], bed[j + 257u], a.x), a.y);
+}
+
+fn sceneAt(uv: vec2f) -> vec4f {
+    let pix = vec2i(clamp(uv * f.screen.xy, vec2f(0.0), f.screen.xy - 1.0));
+    return textureLoad(sceneColor, pix, 0);
+}
+
+fn irradiance() -> vec3f {
+    let day = smoothstep(-0.09, 0.12, f.sun.y);
+    let sunColor = mix(vec3f(1.0, 0.62, 0.34), vec3f(1.0, 0.963, 0.88), smoothstep(0.03, 0.3, f.sun.y));
+    return select(sunColor * day * f.sun.w, f.direct.rgb, any(f.direct > vec4f(0.0)));
+}
+
+fn ambientSky() -> vec3f {
+    let intensity = select(0.045 + 0.955 * smoothstep(-0.11, 0.22, f.sun.y), f.direct.w, any(f.direct > vec4f(0.0)));
+    return vec3f(0.39, 0.52, 0.64) * intensity * f.zenith.xyz;
+}
+
+fn skyRay(ray: vec3f, blur: f32) -> vec3f {
+    let d = normalize(vec3f(ray.x, max(0.009, ray.y), ray.z));
+    var sky = sky_light(d);
+    if (oe_has(oe_sky_image) && f.sky.x > 0.5) {
+        sky = panorama(d, clamp(blur * 5.0, 0.0, 6.0)) * f.sky.z;
+    }
+    let strength = 1.0 - smoothstep(0.015, 0.72, d.y);
+    let albedo = mix(vec3f(0.56, 0.68, 0.84), vec3f(1.25, 1.14, 1.02), strength);
+    let overcast = ambientSky() * albedo;
+    var fallback = overcast;
+    let proj = f.clip * vec4f(d, 0.0);
+    let uv = uv_for(proj);
+    if (proj.w > 0.02 && all(uv > vec2f(0.0)) && all(uv < vec2f(1.0))) {
+        let s = sceneAt(uv);
+        let edge = min(uv, 1.0 - uv);
+        let weight = smoothstep(0.0, 0.09, min(edge.x, edge.y)) * smoothstep(380.0, 650.0, s.a);
+        fallback = mix(overcast, s.rgb, weight);
+    }
+    let useSky = any(f.direct > vec4f(0.0)) || f.sky.x > 0.5;
+    return select(fallback, sky, useSky);
+}
+
+fn harbourLight(p: vec3f, n: vec3f, v: vec3f, rough: f32) -> SurfaceLight {
+    var total = SurfaceLight(vec3f(0.0), vec3f(0.0));
+    if (f.counts.z > 0u) {
+        let list = lamp_list(p);
+        for (var i = 0u; i < list.count; i++) {
+            let beam = local_light(lamp_at(list, i), p, n, n);
+            if (beam.cosine > 0.0) {
+                total.diffuse += beam.radiance * beam.cosine;
+                total.specular += beam.radiance * interfaceLobe(n, v, beam.wi, beam.cosine, rough);
+            }
+        }
+    }
+    return total;
+}
+
+fn surfaceSun(n: vec3f, v: vec3f, alpha: f32) -> vec3f {
+    return irradiance() * interfaceLobe(n, v, f.sun.xyz, max(0.0, dot(n, f.sun.xyz)), alpha);
+}
+
+@vertex fn vs_main(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+    return vec4f(array<vec2f, 3>(vec2f(-1.0, -1.0), vec2f(3.0, -1.0), vec2f(-1.0, 3.0))[i], 0.0, 1.0);
+}
+
+@fragment fn fs_main(@builtin(position) frag: vec4f) -> @location(0) vec4f {
+    let inv_screen = 1.0 / max(f.screen.xy, vec2f(1.0));
+    let uv = frag.xy * inv_screen;
+    let raw = sceneAt(uv);
+    let eye = f.eye.xyz;
+    let ray = normalize(camera_ray(uv));
+    let p = eye + ray * raw.a;
+    let g = cross(dpdx(p), dpdy(p));
+    let upright = 1.0 - smoothstep(0.44, 0.82, abs(g.y) / max(1.0e-8, length(g)));
+    let height = sea[0].x
+        + wavesSample(fftLong, fftMid, fftShort, oRepeat, eye.xz).x
+        + coastalSample(coast, oClamp, eye.xz).x;
+    if (eye.y < height) {
+        let fog = exp(-vec3f(0.41, 0.172, 0.119) * max(0.0, raw.a));
+        return vec4f(mix(ambientSky() * vec3f(0.03, 0.13, 0.17), raw.rgb, fog), raw.a);
+    }
+    let near = coastAt(p.xz);
+    if (raw.a <= 0.0 || max(abs(near.x), abs(near.y)) > 64.0 || abs(p.y - sea[0].x) > 5.0) {
+        return raw;
+    }
+    let k = coastalSample(coast, oClamp, p.xz);
+    var fringe = vec3f(0.0);
+    var coatTint = vec3f(0.0);
+    if (sea[5].x > 0.5 && k.z > 0.10 && upright > 0.01) {
+        let plane = smoothstep(0.0, 1.0, coastTap(waterplane, oClamp, near).z);
+        if (plane < 0.96) {
+            let local = interactionSample(wake, oClamp, p.xz);
+            let area = upright * (1.0 - plane) * smoothstep(0.08, 0.4, local.w);
+            let wash = entrained(area, local.z, k.z);
+            let dh = p.y - (sea[0].x + k.x + wavesSample(fftLong, fftMid, fftShort, oRepeat, p.xz).x);
+            if (wash > 0.01 && dh > -0.03 && dh < 1.6) {
+                let lift = max(0.0, dh);
+                let along = -ray.xz / max(0.12, length(ray.xz));
+                let source = p + vec3f(along.x, 0.0, along.y) * (0.36 + lift) - vec3f(0.0, lift, 0.0);
+                let clip = f.clip * vec4f(source, 1.0);
+                let screen = uv_for(vec4f(clip.xyz, max(0.01, clip.w)));
+                let reflected = sceneAt(screen);
+                let err = abs(reflected.a - length(source - eye));
+                let margin = min(screen, 1.0 - screen);
+                let confidence = (1.0 - smoothstep(0.22, 1.44, err))
+                               * smoothstep(0.0, 0.04, min(margin.x, margin.y))
+                               * smoothstep(0.02, 0.14, clip.w);
+                let ambient = ambientSky();
+                let bounded = min(reflected.rgb, ambient * 2.0 + irradiance() * 0.24);
+                let light = mix(ambient, bounded, confidence);
+                let damping = 1.0 - smoothstep(0.0, 1.6, lift);
+                let coat = mix(raw.rgb, 0.76 * raw.rgb + 0.18 * light, wash * damping);
+                fringe = vec3f(lift, wash, plane);
+                coatTint = coat;
+            }
+        }
+    }
+    let waterHeight = sea[0].x + k.x + wavesSample(fftLong, fftMid, fftShort, oRepeat, p.xz).x;
+    if (fringe.y == 0.0 && (k.w < 0.02 || abs(p.y - filmSeafloor(p.xz)) > 0.14 || p.y + 0.03 < waterHeight)) {
+        return raw;
+    }
+    let n = select(vec3f(0.0, 1.0, 0.0), -ray, fringe.y > 0.0);
+    let gloss = 0.04 + 0.75 * power5(1.0 - clamp(-ray.y, 0.0, 1.0));
+    let lamps = harbourLight(p, n, -ray, 0.14);
+    let shadowVis = umbra(p, n, true, frag.xy) * cloud_shadow(p);
+    if (fringe.y > 0.0) {
+        let incoming = irradiance() * shadowVis + lamps.diffuse;
+        let washDrift = sea[1].zw + 0.024 * sea[0].z * sea[1].xy;
+        let outRgb = washFilmSample(
+            coatTint, opening_place(p).xz, fringe.x, fringe.y, raw.a * inv_screen.y,
+            washCurrentSample(flow, oClamp, p.xz, fringe.z), incoming,
+            ambientSky(), sea[0].y, washDrift, bubbles, oRepeat,
+        );
+        return vec4f(outRgb, raw.a);
+    }
+    let sheen = skyRay(reflect(ray, n), 0.88) * gloss + surfaceSun(n, -ray, 0.14) * shadowVis + lamps.specular;
+    let damp = raw.rgb * 0.53 + sheen * 0.47;
+    return vec4f(mix(raw.rgb, damp, clamp(k.w, 0.0, 1.0)), raw.a);
+}
+"#
+
+/// Every shader above with its file.
+pub const WGSL_FILES: [(str, str); 15] = [
+    ("plugins/ocean/shaders/bounded_water.wgsl", WGSL_BOUNDED_WATER),
+    ("plugins/ocean/shaders/coast_finish.wgsl", WGSL_COAST_FINISH),
+    ("plugins/ocean/shaders/coast_floor.wgsl", WGSL_COAST_FLOOR),
+    ("plugins/ocean/shaders/coast_force.wgsl", WGSL_COAST_FORCE),
+    ("plugins/ocean/shaders/coast_grids.wgsl", WGSL_COAST_GRIDS),
+    ("plugins/ocean/shaders/coast_step.wgsl", WGSL_COAST_STEP),
+    ("plugins/ocean/shaders/common.wgsl", WGSL_COMMON),
+    ("plugins/ocean/shaders/fft_columns.wgsl", WGSL_FFT_COLUMNS),
+    ("plugins/ocean/shaders/fft_rows.wgsl", WGSL_FFT_ROWS),
+    ("plugins/ocean/shaders/froth.wgsl", WGSL_FROTH),
+    ("plugins/ocean/shaders/spray_clear.wgsl", WGSL_SPRAY_CLEAR),
+    ("plugins/ocean/shaders/spray_draw.wgsl", WGSL_SPRAY_DRAW),
+    ("plugins/ocean/shaders/spray_flight.wgsl", WGSL_SPRAY_FLIGHT),
+    ("plugins/ocean/shaders/surface_draw.wgsl", WGSL_SURFACE_DRAW),
+    ("plugins/ocean/shaders/water_film.wgsl", WGSL_WATER_FILM),
+]

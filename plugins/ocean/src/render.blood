@@ -1,9 +1,6 @@
-/// Native pure-Blood WebGPU render plugin (`OceanRenderPlugin: pe_plugin.RenderPlugin`)
-/// targeting `pe-gpu-abi` (`GpuDevice`, `Queue`, `CommandEncoder`).
-/// 1:1 port of `plugins/ocean/src/render.rs` (`f51dca77f`), verified in lockstep against all 15
-/// untouched WGSL shaders in `plugins/ocean/shaders/*.wgsl` (including `coast_grids.wgsl`) via
-/// Venom v1 `@pod` + `@gpu_layout(std140|std430)` + `@derive(abi.C, abi.Wgsl)`.
-/// Pure Blood (`caps: []`, zero `std.Unsafe`, zero FFI).
+/// Bounded hydrology and spectral ocean rendering. The frame's HDR color,
+/// scene depth and motion all come from the current view. GPU records use
+/// the same layout on native WebGPU and in the freestanding Wasm player.
 namespace pe_ocean
 
 pub const UNIFORM_STRIDE: u64 = 256u64
@@ -287,24 +284,43 @@ priv fn next_pow2_u64(v: u64) -> u64 {
     p
 }
 
-// Lightweight WGSL module stubs referencing canonical `plugins/ocean/shaders/*.wgsl` filenames
-// (native wgpu backend loads full linked WGSL from `plugins/ocean/shaders/`; Wasm32 command
-// buffer emits valid shader-module descriptors with exact entry points).
-priv const SHADER_TAG_FFT_ROWS: str      = "// pe-ocean/shaders/fft_rows.wgsl\n@compute @workgroup_size(64,1,1) fn cs_main() {}\n"
-priv const SHADER_TAG_FFT_COLS: str      = "// pe-ocean/shaders/fft_columns.wgsl\n@compute @workgroup_size(64,1,1) fn cs_main() {}\n"
-priv const SHADER_TAG_FROTH: str         = "// pe-ocean/shaders/froth.wgsl\n@compute @workgroup_size(8,8,1) fn cs_main() {}\n"
-priv const SHADER_TAG_COAST_FLOOR: str   = "// pe-ocean/shaders/coast_floor.wgsl\n@compute @workgroup_size(8,8,1) fn cs_main() {}\n"
-priv const SHADER_TAG_COAST_FORCE: str   = "// pe-ocean/shaders/coast_force.wgsl\n@compute @workgroup_size(8,8,1) fn cs_main() {}\n"
-priv const SHADER_TAG_COAST_STEP: str    = "// pe-ocean/shaders/coast_step.wgsl\n@compute @workgroup_size(8,8,1) fn cs_main() {}\n"
-priv const SHADER_TAG_COAST_FINISH: str  = "// pe-ocean/shaders/coast_finish.wgsl\n@compute @workgroup_size(8,8,1) fn cs_main() {}\n"
-priv const SHADER_TAG_SPRAY_CLEAR: str   = "// pe-ocean/shaders/spray_clear.wgsl\n@compute @workgroup_size(64,1,1) fn cs_main() {}\n"
-priv const SHADER_TAG_SPRAY_FLIGHT: str  = "// pe-ocean/shaders/spray_flight.wgsl\n@compute @workgroup_size(64,1,1) fn cs_main() {}\n"
-priv const SHADER_TAG_BOUNDED_WATER: str = "// pe-ocean/shaders/bounded_water.wgsl\n@vertex fn vs_main() -> @builtin(position) vec4f { return vec4f(0.0); }\n@fragment fn fs_main() -> @location(0) vec4f { return vec4f(0.0); }\n"
-priv const SHADER_TAG_SURFACE_DRAW: str  = "// pe-ocean/shaders/surface_draw.wgsl\n@vertex fn vs_main() -> @builtin(position) vec4f { return vec4f(0.0); }\n@fragment fn fs_main() -> @location(0) vec4f { return vec4f(0.0); }\n"
-priv const SHADER_TAG_WATER_FILM: str    = "// pe-ocean/shaders/water_film.wgsl\n@vertex fn vs_main() -> @builtin(position) vec4f { return vec4f(0.0); }\n@fragment fn fs_main() -> @location(0) vec4f { return vec4f(0.0); }\n"
-priv const SHADER_TAG_SPRAY_DRAW: str    = "// pe-ocean/shaders/spray_draw.wgsl\n@vertex fn vs_main() -> @builtin(position) vec4f { return vec4f(0.0); }\n@fragment fn fs_main() -> @location(0) vec4f { return vec4f(0.0); }\n"
+priv fn ocean_common(code: str) -> str { "${WGSL_COMMON}\n${code}" }
+priv fn ocean_coast(code: str) -> str { "${WGSL_COMMON}\n${WGSL_COAST_GRIDS}\n${code}" }
 
-/// All 15 untouched WGSL shader filenames owned by `plugins/ocean/shaders/`.
+/// Color and motion share the frame's floating-point precision. Surface
+/// geometry writes reverse-Z and spray tests it without modifying it.
+priv fn ocean_draw_pipeline(
+    mut d: pe_gpu_abi.GpuDevice, frame: pe_gpu_abi.BindGroupLayout, local: pe_gpu_abi.BindGroupLayout,
+    label: str, source: str, surface: bool, spray: bool,
+) -> pe_gpu_abi.RenderPipeline fails { pe_plugin.PluginError } {
+    let code = pe_render.linked_text(source, pe_render.TextOptions { lighting: true }) catch {
+        err => fail pe_plugin.PluginError.ValidationFailed { reason: "${label}: ${err}" }
+    }
+    let sg = d.create_shader_module(label, code) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let pl = d.create_pipeline_layout([frame, local]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let fmt = pe_gpu_abi.FMT_RGBA16FLOAT
+    let color = pe_gpu_abi.Target { format: fmt }
+    if spray {
+        color.write = pe_gpu_abi.WRITE_COLOR
+        color.blend = .Some(pe_gpu_abi.Blend {
+            color: pe_gpu_abi.BlendPart { src: pe_gpu_abi.FACTOR_SRC_ALPHA, dst: pe_gpu_abi.FACTOR_ONE_MINUS_SRC_ALPHA }
+            alpha: pe_gpu_abi.BlendPart { src: pe_gpu_abi.FACTOR_ONE, dst: pe_gpu_abi.FACTOR_ONE_MINUS_SRC_ALPHA }
+        })
+    }
+    let targets: Vec<pe_gpu_abi.Target> = [color]
+    let depth: Option<pe_gpu_abi.DepthState> = .None
+    if surface || spray {
+        depth = .Some(pe_gpu_abi.DepthState { write: surface })
+        targets.push(pe_gpu_abi.Target { format: fmt, write: if surface { pe_gpu_abi.WRITE_ALL } else { 0u32 } })
+    }
+    d.create_wide_pipeline(pe_gpu_abi.PipelineDesc {
+        label: label.clone(), layout: pl.id
+        vertex: sg, vertex_entry: "vs_main"
+        fragment: .Some(sg), fragment_entry: "fs_main"
+        targets: move targets, depth
+    }) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+}
+
 pub const OCEAN_SHADER_FILES: [str; 15] = [
     "common.wgsl",
     "coast_grids.wgsl",
@@ -461,16 +477,13 @@ priv fn bg_sam(binding: u32, sam: pe_gpu_abi.Sampler) -> pe_gpu_abi.BindGroupEnt
     pe_gpu_abi.BindGroupEntry { binding, res_kind: pe_gpu_abi.RES_SAMPLER, res_id: sam.id, offset: 0u32, size: 0u32 }
 }
 
-priv fn bgl_entry(binding: u32, vis: u32, kind: u32, aux: u32) -> pe_gpu_abi.BindGroupLayoutEntry {
-    pe_gpu_abi.BindGroupLayoutEntry { binding, visibility: vis, kind, aux }
-}
-
 pub fn SpectralGpu.new(
     mut d: pe_gpu_abi.GpuDevice,
     repeat_sam: pe_gpu_abi.Sampler,
     clamp_sam: pe_gpu_abi.Sampler,
     scene_copy_view: pe_gpu_abi.TextureView,
     spray_cap_in: u32,
+    frame_layout: pe_gpu_abi.BindGroupLayout,
 ) -> SpectralGpu fails { pe_plugin.PluginError } {
     let cs = pe_gpu_abi.STAGE_COMPUTE
     let vf = pe_gpu_abi.STAGE_VERTEX | pe_gpu_abi.STAGE_FRAGMENT
@@ -549,52 +562,69 @@ pub fn SpectralGpu.new(
     let (air_cells, air_cells_view) = mk_tex2d(mut d, COAST_N, COAST_N, .Rgba8Unorm, fft_u)?
 
     // 1. fft_rows
-    let fft_rows_bgl = d.create_bind_group_layout([
-        bgl_entry(0u32, cs, 2u32, 0u32), bgl_entry(1u32, cs, 2u32, 0u32), bgl_entry(2u32, cs, 2u32, 1u32),
+    let fft_rows_bgl = d.create_layout([
+        pe_gpu_abi.Slot.buffer(0u32, cs, pe_gpu_abi.BIND_READ_STORAGE),
+        pe_gpu_abi.Slot.buffer(1u32, cs, pe_gpu_abi.BIND_READ_STORAGE),
+        pe_gpu_abi.Slot.buffer(2u32, cs, pe_gpu_abi.BIND_STORAGE),
     ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
-    let fft_rows_pipe = mk_compute_pipe(mut d, "pe-ocean.fft_rows", fft_rows_bgl, SHADER_TAG_FFT_ROWS)?
+    let fft_rows_pipe = mk_compute_pipe(mut d, "pe-ocean.fft_rows", fft_rows_bgl, WGSL_FFT_ROWS)?
     let fft_rows_bg = d.create_bind_group(fft_rows_bgl.id, pe_gpu_abi.BG_LAYOUT_EXPLICIT, 0u32, [
         bg_buf(0u32, roots, 0u32), bg_buf(1u32, modes, 0u32), bg_buf(2u32, fft_rows, 0u32),
     ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
 
     // 2. fft_columns
-    let fft_columns_bgl = d.create_bind_group_layout([
-        bgl_entry(0u32, cs, 2u32, 0u32), bgl_entry(1u32, cs, 2u32, 0u32),
-        bgl_entry(2u32, cs, 3u32, 1u32), bgl_entry(3u32, cs, 3u32, 1u32), bgl_entry(4u32, cs, 3u32, 1u32),
+    let fft_columns_bgl = d.create_layout([
+        pe_gpu_abi.Slot.buffer(0u32, cs, pe_gpu_abi.BIND_READ_STORAGE),
+        pe_gpu_abi.Slot.buffer(1u32, cs, pe_gpu_abi.BIND_READ_STORAGE),
+        pe_gpu_abi.Slot.storage_texture(2u32, cs, pe_gpu_abi.STORE_WRITE, pe_gpu_abi.VIEW_2D, pe_gpu_abi.FMT_RGBA16FLOAT),
+        pe_gpu_abi.Slot.storage_texture(3u32, cs, pe_gpu_abi.STORE_WRITE, pe_gpu_abi.VIEW_2D, pe_gpu_abi.FMT_RGBA16FLOAT),
+        pe_gpu_abi.Slot.storage_texture(4u32, cs, pe_gpu_abi.STORE_WRITE, pe_gpu_abi.VIEW_2D, pe_gpu_abi.FMT_RGBA16FLOAT),
     ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
-    let fft_columns_pipe = mk_compute_pipe(mut d, "pe-ocean.fft_columns", fft_columns_bgl, SHADER_TAG_FFT_COLS)?
+    let fft_columns_pipe = mk_compute_pipe(mut d, "pe-ocean.fft_columns", fft_columns_bgl, WGSL_FFT_COLUMNS)?
     let fft_columns_bg = d.create_bind_group(fft_columns_bgl.id, pe_gpu_abi.BG_LAYOUT_EXPLICIT, 0u32, [
         bg_buf(0u32, roots, 0u32), bg_buf(1u32, fft_rows, 0u32),
         bg_tex(2u32, fft_long_view), bg_tex(3u32, fft_mid_view), bg_tex(4u32, fft_short_view),
     ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
 
     // 3. froth
-    let froth_bgl = d.create_bind_group_layout([bgl_entry(0u32, cs, 3u32, 1u32)]) catch {
-        e => fail pe_plugin.PluginError.GpuFailed { inner: e }
-    }
-    let froth_pipe = mk_compute_pipe(mut d, "pe-ocean.froth", froth_bgl, SHADER_TAG_FROTH)?
+    let froth_bgl = d.create_layout([
+        pe_gpu_abi.Slot.storage_texture(0u32, cs, pe_gpu_abi.STORE_WRITE, pe_gpu_abi.VIEW_2D, pe_gpu_abi.FMT_RGBA8UNORM),
+    ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let froth_pipe = mk_compute_pipe(mut d, "pe-ocean.froth", froth_bgl, WGSL_FROTH)?
     let froth_bg = d.create_bind_group(froth_bgl.id, pe_gpu_abi.BG_LAYOUT_EXPLICIT, 0u32, [
         bg_tex(0u32, air_cells_view),
     ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
 
     // 4. coast_floor
-    let coast_floor_bgl = d.create_bind_group_layout([
-        bgl_entry(0u32, cs, 2u32, 0u32), bgl_entry(1u32, cs, 2u32, 0u32), bgl_entry(2u32, cs, 3u32, 1u32),
+    let coast_floor_bgl = d.create_layout([
+        pe_gpu_abi.Slot.buffer(0u32, cs, pe_gpu_abi.BIND_READ_STORAGE),
+        pe_gpu_abi.Slot.buffer(1u32, cs, pe_gpu_abi.BIND_READ_STORAGE),
+        pe_gpu_abi.Slot.storage_texture(2u32, cs, pe_gpu_abi.STORE_WRITE, pe_gpu_abi.VIEW_2D, pe_gpu_abi.FMT_RGBA16FLOAT),
     ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
-    let coast_floor_pipe = mk_compute_pipe(mut d, "pe-ocean.coast_floor", coast_floor_bgl, SHADER_TAG_COAST_FLOOR)?
+    let coast_floor_pipe = mk_compute_pipe(mut d, "pe-ocean.coast_floor", coast_floor_bgl, ocean_coast(WGSL_COAST_FLOOR))?
     let coast_floor_bg = d.create_bind_group(coast_floor_bgl.id, pe_gpu_abi.BG_LAYOUT_EXPLICIT, 0u32, [
         bg_buf(0u32, sea, 0u32), bg_buf(1u32, bed, 0u32), bg_tex(2u32, coast_base_view),
     ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
 
     // 5. coast_force (15 bindings matching coast_force.wgsl)
-    let coast_force_bgl = d.create_bind_group_layout([
-        bgl_entry(0u32, cs, 1u32, 1u32), bgl_entry(1u32, cs, 3u32, 0u32), bgl_entry(2u32, cs, 3u32, 0u32),
-        bgl_entry(3u32, cs, 3u32, 0u32), bgl_entry(4u32, cs, 4u32, 0u32), bgl_entry(5u32, cs, 2u32, 0u32),
-        bgl_entry(6u32, cs, 3u32, 0u32), bgl_entry(7u32, cs, 3u32, 0u32), bgl_entry(8u32, cs, 3u32, 0u32),
-        bgl_entry(9u32, cs, 3u32, 0u32), bgl_entry(10u32, cs, 4u32, 0u32), bgl_entry(11u32, cs, 3u32, 1u32),
-        bgl_entry(12u32, cs, 3u32, 1u32), bgl_entry(13u32, cs, 3u32, 1u32), bgl_entry(14u32, cs, 3u32, 1u32),
+    let coast_force_bgl = d.create_layout([
+        pe_gpu_abi.Slot.moving_buffer(0u32, cs, pe_gpu_abi.BIND_UNIFORM, u_size),
+        pe_gpu_abi.Slot.texture(1u32, cs, pe_gpu_abi.SAMPLE_FLOAT, pe_gpu_abi.VIEW_2D),
+        pe_gpu_abi.Slot.texture(2u32, cs, pe_gpu_abi.SAMPLE_FLOAT, pe_gpu_abi.VIEW_2D),
+        pe_gpu_abi.Slot.texture(3u32, cs, pe_gpu_abi.SAMPLE_FLOAT, pe_gpu_abi.VIEW_2D),
+        pe_gpu_abi.Slot.sampler(4u32, cs, pe_gpu_abi.SAMPLER_FILTERING),
+        pe_gpu_abi.Slot.buffer(5u32, cs, pe_gpu_abi.BIND_READ_STORAGE),
+        pe_gpu_abi.Slot.texture(6u32, cs, pe_gpu_abi.SAMPLE_FLOAT, pe_gpu_abi.VIEW_2D),
+        pe_gpu_abi.Slot.texture(7u32, cs, pe_gpu_abi.SAMPLE_FLOAT, pe_gpu_abi.VIEW_2D),
+        pe_gpu_abi.Slot.texture(8u32, cs, pe_gpu_abi.SAMPLE_FLOAT, pe_gpu_abi.VIEW_2D),
+        pe_gpu_abi.Slot.texture(9u32, cs, pe_gpu_abi.SAMPLE_FLOAT, pe_gpu_abi.VIEW_2D),
+        pe_gpu_abi.Slot.sampler(10u32, cs, pe_gpu_abi.SAMPLER_FILTERING),
+        pe_gpu_abi.Slot.storage_texture(11u32, cs, pe_gpu_abi.STORE_WRITE, pe_gpu_abi.VIEW_2D, pe_gpu_abi.FMT_RGBA16FLOAT),
+        pe_gpu_abi.Slot.storage_texture(12u32, cs, pe_gpu_abi.STORE_WRITE, pe_gpu_abi.VIEW_2D, pe_gpu_abi.FMT_RGBA16FLOAT),
+        pe_gpu_abi.Slot.storage_texture(13u32, cs, pe_gpu_abi.STORE_WRITE, pe_gpu_abi.VIEW_2D, pe_gpu_abi.FMT_RGBA16FLOAT),
+        pe_gpu_abi.Slot.storage_texture(14u32, cs, pe_gpu_abi.STORE_WRITE, pe_gpu_abi.VIEW_2D, pe_gpu_abi.FMT_RGBA16FLOAT),
     ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
-    let coast_force_pipe = mk_compute_pipe(mut d, "pe-ocean.coast_force", coast_force_bgl, SHADER_TAG_COAST_FORCE)?
+    let coast_force_pipe = mk_compute_pipe(mut d, "pe-ocean.coast_force", coast_force_bgl, ocean_coast(WGSL_COAST_FORCE))?
     let coast_force_bg = d.create_bind_group(coast_force_bgl.id, pe_gpu_abi.BG_LAYOUT_EXPLICIT, 0u32, [
         bg_buf(0u32, uniform, u_size), bg_tex(1u32, fft_long_view), bg_tex(2u32, fft_mid_view),
         bg_tex(3u32, fft_short_view), bg_sam(4u32, repeat_sam), bg_buf(5u32, sea, 0u32),
@@ -604,12 +634,18 @@ pub fn SpectralGpu.new(
     ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
 
     // 6. coast_step (ping-pong A->B and B->A, 9 bindings matching coast_step.wgsl)
-    let coast_step_bgl = d.create_bind_group_layout([
-        bgl_entry(0u32, cs, 1u32, 1u32), bgl_entry(1u32, cs, 2u32, 0u32), bgl_entry(2u32, cs, 3u32, 0u32),
-        bgl_entry(3u32, cs, 3u32, 0u32), bgl_entry(4u32, cs, 3u32, 0u32), bgl_entry(5u32, cs, 3u32, 0u32),
-        bgl_entry(6u32, cs, 4u32, 0u32), bgl_entry(7u32, cs, 3u32, 1u32), bgl_entry(8u32, cs, 3u32, 1u32),
+    let coast_step_bgl = d.create_layout([
+        pe_gpu_abi.Slot.moving_buffer(0u32, cs, pe_gpu_abi.BIND_UNIFORM, u_size),
+        pe_gpu_abi.Slot.buffer(1u32, cs, pe_gpu_abi.BIND_READ_STORAGE),
+        pe_gpu_abi.Slot.texture(2u32, cs, pe_gpu_abi.SAMPLE_FLOAT, pe_gpu_abi.VIEW_2D),
+        pe_gpu_abi.Slot.texture(3u32, cs, pe_gpu_abi.SAMPLE_FLOAT, pe_gpu_abi.VIEW_2D),
+        pe_gpu_abi.Slot.texture(4u32, cs, pe_gpu_abi.SAMPLE_FLOAT, pe_gpu_abi.VIEW_2D),
+        pe_gpu_abi.Slot.texture(5u32, cs, pe_gpu_abi.SAMPLE_FLOAT, pe_gpu_abi.VIEW_2D),
+        pe_gpu_abi.Slot.sampler(6u32, cs, pe_gpu_abi.SAMPLER_FILTERING),
+        pe_gpu_abi.Slot.storage_texture(7u32, cs, pe_gpu_abi.STORE_WRITE, pe_gpu_abi.VIEW_2D, pe_gpu_abi.FMT_RGBA16FLOAT),
+        pe_gpu_abi.Slot.storage_texture(8u32, cs, pe_gpu_abi.STORE_WRITE, pe_gpu_abi.VIEW_2D, pe_gpu_abi.FMT_RGBA16FLOAT),
     ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
-    let coast_step_pipe = mk_compute_pipe(mut d, "pe-ocean.coast_step", coast_step_bgl, SHADER_TAG_COAST_STEP)?
+    let coast_step_pipe = mk_compute_pipe(mut d, "pe-ocean.coast_step", coast_step_bgl, ocean_coast(WGSL_COAST_STEP))?
     let cs_bg0 = d.create_bind_group(coast_step_bgl.id, pe_gpu_abi.BG_LAYOUT_EXPLICIT, 0u32, [
         bg_buf(0u32, uniform, u_size), bg_buf(1u32, sea, 0u32), bg_tex(2u32, coast_drive_view),
         bg_tex(3u32, coast_pressure_view), bg_tex(4u32, coast_surf_a_view), bg_tex(5u32, coast_wave_a_view),
@@ -622,13 +658,19 @@ pub fn SpectralGpu.new(
     ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
 
     // 7. coast_finish (10 bindings matching coast_finish.wgsl)
-    let coast_finish_bgl = d.create_bind_group_layout([
-        bgl_entry(0u32, cs, 1u32, 1u32), bgl_entry(1u32, cs, 2u32, 0u32), bgl_entry(2u32, cs, 3u32, 0u32),
-        bgl_entry(3u32, cs, 3u32, 0u32), bgl_entry(4u32, cs, 3u32, 0u32), bgl_entry(5u32, cs, 3u32, 0u32),
-        bgl_entry(6u32, cs, 3u32, 0u32), bgl_entry(7u32, cs, 3u32, 1u32), bgl_entry(8u32, cs, 3u32, 1u32),
-        bgl_entry(9u32, cs, 3u32, 1u32),
+    let coast_finish_bgl = d.create_layout([
+        pe_gpu_abi.Slot.moving_buffer(0u32, cs, pe_gpu_abi.BIND_UNIFORM, u_size),
+        pe_gpu_abi.Slot.buffer(1u32, cs, pe_gpu_abi.BIND_READ_STORAGE),
+        pe_gpu_abi.Slot.texture(2u32, cs, pe_gpu_abi.SAMPLE_FLOAT, pe_gpu_abi.VIEW_2D),
+        pe_gpu_abi.Slot.texture(3u32, cs, pe_gpu_abi.SAMPLE_FLOAT, pe_gpu_abi.VIEW_2D),
+        pe_gpu_abi.Slot.texture(4u32, cs, pe_gpu_abi.SAMPLE_FLOAT, pe_gpu_abi.VIEW_2D),
+        pe_gpu_abi.Slot.texture(5u32, cs, pe_gpu_abi.SAMPLE_FLOAT, pe_gpu_abi.VIEW_2D),
+        pe_gpu_abi.Slot.texture(6u32, cs, pe_gpu_abi.SAMPLE_FLOAT, pe_gpu_abi.VIEW_2D),
+        pe_gpu_abi.Slot.storage_texture(7u32, cs, pe_gpu_abi.STORE_WRITE, pe_gpu_abi.VIEW_2D, pe_gpu_abi.FMT_RGBA16FLOAT),
+        pe_gpu_abi.Slot.storage_texture(8u32, cs, pe_gpu_abi.STORE_WRITE, pe_gpu_abi.VIEW_2D, pe_gpu_abi.FMT_RGBA16FLOAT),
+        pe_gpu_abi.Slot.storage_texture(9u32, cs, pe_gpu_abi.STORE_WRITE, pe_gpu_abi.VIEW_2D, pe_gpu_abi.FMT_RGBA16FLOAT),
     ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
-    let coast_finish_pipe = mk_compute_pipe(mut d, "pe-ocean.coast_finish", coast_finish_bgl, SHADER_TAG_COAST_FINISH)?
+    let coast_finish_pipe = mk_compute_pipe(mut d, "pe-ocean.coast_finish", coast_finish_bgl, ocean_common(WGSL_COAST_FINISH))?
     let coast_finish_bg = d.create_bind_group(coast_finish_bgl.id, pe_gpu_abi.BG_LAYOUT_EXPLICIT, 0u32, [
         bg_buf(0u32, uniform, u_size), bg_buf(1u32, sea, 0u32), bg_tex(2u32, coast_drive_view),
         bg_tex(3u32, coast_pressure_view), bg_tex(4u32, coast_memory_view), bg_tex(5u32, coast_surf_a_view),
@@ -636,22 +678,30 @@ pub fn SpectralGpu.new(
     ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
 
     // 8. spray_clear
-    let spray_clear_bgl = d.create_bind_group_layout([bgl_entry(0u32, cs, 2u32, 1u32)]) catch {
-        e => fail pe_plugin.PluginError.GpuFailed { inner: e }
-    }
-    let spray_clear_pipe = mk_compute_pipe(mut d, "pe-ocean.spray_clear", spray_clear_bgl, SHADER_TAG_SPRAY_CLEAR)?
+    let spray_clear_bgl = d.create_layout([
+        pe_gpu_abi.Slot.buffer(0u32, cs, pe_gpu_abi.BIND_STORAGE),
+    ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let spray_clear_pipe = mk_compute_pipe(mut d, "pe-ocean.spray_clear", spray_clear_bgl, WGSL_SPRAY_CLEAR)?
     let spray_clear_bg = d.create_bind_group(spray_clear_bgl.id, pe_gpu_abi.BG_LAYOUT_EXPLICIT, 0u32, [
         bg_buf(0u32, spray_stats, 0u32),
     ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
 
     // 9. spray_flight (12 bindings matching spray_flight.wgsl)
-    let spray_flight_bgl = d.create_bind_group_layout([
-        bgl_entry(0u32, cs, 1u32, 1u32), bgl_entry(1u32, cs, 2u32, 0u32), bgl_entry(2u32, cs, 3u32, 0u32),
-        bgl_entry(3u32, cs, 3u32, 0u32), bgl_entry(4u32, cs, 3u32, 0u32), bgl_entry(5u32, cs, 4u32, 0u32),
-        bgl_entry(6u32, cs, 2u32, 0u32), bgl_entry(7u32, cs, 3u32, 0u32), bgl_entry(8u32, cs, 3u32, 0u32),
-        bgl_entry(9u32, cs, 4u32, 0u32), bgl_entry(10u32, cs, 2u32, 1u32), bgl_entry(11u32, cs, 2u32, 1u32),
+    let spray_flight_bgl = d.create_layout([
+        pe_gpu_abi.Slot.moving_buffer(0u32, cs, pe_gpu_abi.BIND_UNIFORM, u_size),
+        pe_gpu_abi.Slot.buffer(1u32, cs, pe_gpu_abi.BIND_READ_STORAGE),
+        pe_gpu_abi.Slot.texture(2u32, cs, pe_gpu_abi.SAMPLE_FLOAT, pe_gpu_abi.VIEW_2D),
+        pe_gpu_abi.Slot.texture(3u32, cs, pe_gpu_abi.SAMPLE_FLOAT, pe_gpu_abi.VIEW_2D),
+        pe_gpu_abi.Slot.texture(4u32, cs, pe_gpu_abi.SAMPLE_FLOAT, pe_gpu_abi.VIEW_2D),
+        pe_gpu_abi.Slot.sampler(5u32, cs, pe_gpu_abi.SAMPLER_FILTERING),
+        pe_gpu_abi.Slot.buffer(6u32, cs, pe_gpu_abi.BIND_READ_STORAGE),
+        pe_gpu_abi.Slot.texture(7u32, cs, pe_gpu_abi.SAMPLE_FLOAT, pe_gpu_abi.VIEW_2D),
+        pe_gpu_abi.Slot.texture(8u32, cs, pe_gpu_abi.SAMPLE_FLOAT, pe_gpu_abi.VIEW_2D),
+        pe_gpu_abi.Slot.sampler(9u32, cs, pe_gpu_abi.SAMPLER_FILTERING),
+        pe_gpu_abi.Slot.buffer(10u32, cs, pe_gpu_abi.BIND_STORAGE),
+        pe_gpu_abi.Slot.buffer(11u32, cs, pe_gpu_abi.BIND_STORAGE),
     ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
-    let spray_flight_pipe = mk_compute_pipe(mut d, "pe-ocean.spray_flight", spray_flight_bgl, SHADER_TAG_SPRAY_FLIGHT)?
+    let spray_flight_pipe = mk_compute_pipe(mut d, "pe-ocean.spray_flight", spray_flight_bgl, ocean_coast(WGSL_SPRAY_FLIGHT))?
     let spray_flight_bg = d.create_bind_group(spray_flight_bgl.id, pe_gpu_abi.BG_LAYOUT_EXPLICIT, 0u32, [
         bg_buf(0u32, uniform, u_size), bg_buf(1u32, sea, 0u32), bg_tex(2u32, fft_long_view),
         bg_tex(3u32, fft_mid_view), bg_tex(4u32, fft_short_view), bg_sam(5u32, repeat_sam),
@@ -660,32 +710,24 @@ pub fn SpectralGpu.new(
     ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
 
     // 10. surface_draw (14 bindings matching surface_draw.wgsl)
-    let surface_draw_bgl = d.create_bind_group_layout([
-        bgl_entry(0u32, vf, 1u32, 1u32), bgl_entry(1u32, vf, 2u32, 0u32), bgl_entry(2u32, vf, 3u32, 0u32),
-        bgl_entry(3u32, vf, 3u32, 0u32), bgl_entry(4u32, vf, 3u32, 0u32), bgl_entry(5u32, vf, 4u32, 0u32),
-        bgl_entry(6u32, vf, 3u32, 0u32), bgl_entry(7u32, vf, 3u32, 0u32), bgl_entry(8u32, vf, 4u32, 0u32),
-        bgl_entry(9u32, fr, 3u32, 0u32), bgl_entry(10u32, fr, 3u32, 0u32), bgl_entry(11u32, fr, 3u32, 0u32),
-        bgl_entry(12u32, fr, 3u32, 0u32), bgl_entry(13u32, vf, 3u32, 0u32),
+    let surface_draw_bgl = d.create_layout([
+        pe_gpu_abi.Slot.moving_buffer(0u32, vf, pe_gpu_abi.BIND_UNIFORM, u_size),
+        pe_gpu_abi.Slot.buffer(1u32, vf, pe_gpu_abi.BIND_READ_STORAGE),
+        pe_gpu_abi.Slot.texture(2u32, vf, pe_gpu_abi.SAMPLE_FLOAT, pe_gpu_abi.VIEW_2D),
+        pe_gpu_abi.Slot.texture(3u32, vf, pe_gpu_abi.SAMPLE_FLOAT, pe_gpu_abi.VIEW_2D),
+        pe_gpu_abi.Slot.texture(4u32, vf, pe_gpu_abi.SAMPLE_FLOAT, pe_gpu_abi.VIEW_2D),
+        pe_gpu_abi.Slot.sampler(5u32, vf, pe_gpu_abi.SAMPLER_FILTERING),
+        pe_gpu_abi.Slot.texture(6u32, vf, pe_gpu_abi.SAMPLE_FLOAT, pe_gpu_abi.VIEW_2D),
+        pe_gpu_abi.Slot.texture(7u32, vf, pe_gpu_abi.SAMPLE_FLOAT, pe_gpu_abi.VIEW_2D),
+        pe_gpu_abi.Slot.sampler(8u32, vf, pe_gpu_abi.SAMPLER_FILTERING),
+        pe_gpu_abi.Slot.texture(9u32, fr, pe_gpu_abi.SAMPLE_FLOAT, pe_gpu_abi.VIEW_2D),
+        pe_gpu_abi.Slot.texture(10u32, fr, pe_gpu_abi.SAMPLE_FLOAT, pe_gpu_abi.VIEW_2D),
+        pe_gpu_abi.Slot.texture(11u32, fr, pe_gpu_abi.SAMPLE_FLOAT, pe_gpu_abi.VIEW_2D),
+        pe_gpu_abi.Slot.texture(12u32, fr, pe_gpu_abi.SAMPLE_FLOAT, pe_gpu_abi.VIEW_2D),
+        pe_gpu_abi.Slot.texture(13u32, vf, pe_gpu_abi.SAMPLE_FLOAT, pe_gpu_abi.VIEW_2D),
     ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
-    let surface_draw_pl = d.create_pipeline_layout([surface_draw_bgl]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
-    let surface_draw_sh = d.create_shader_module("pe-ocean.surface_draw", SHADER_TAG_SURFACE_DRAW) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
-    let surface_draw_pipe = d.create_render_pipeline(
-        surface_draw_pl.id,
-        surface_draw_sh,
-        "vs_main",
-        "fs_main",
-        gpu.RenderPipelineDesc {
-            color_format: .Rgba16Float
-            depth_format: .Some(.Depth32Float)
-            depth_write: true
-            depth_compare: .GreaterEqual
-            cull: .None
-            alpha_blend: false
-            vertex_stride: 0u32
-            samples: 1u32
-        },
-        false,
-    ) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let surface_draw_pipe = ocean_draw_pipeline(mut d, frame_layout, surface_draw_bgl,
+        "pe-ocean.surface_draw", ocean_coast(WGSL_SURFACE_DRAW), true, false)?
     let surface_draw_bg = d.create_bind_group(surface_draw_bgl.id, pe_gpu_abi.BG_LAYOUT_EXPLICIT, 0u32, [
         bg_buf(0u32, uniform, u_size), bg_buf(1u32, sea, 0u32), bg_tex(2u32, fft_long_view),
         bg_tex(3u32, fft_mid_view), bg_tex(4u32, fft_short_view), bg_sam(5u32, repeat_sam),
@@ -695,32 +737,24 @@ pub fn SpectralGpu.new(
     ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
 
     // 11. water_film (14 bindings matching water_film.wgsl)
-    let water_film_bgl = d.create_bind_group_layout([
-        bgl_entry(0u32, fr, 1u32, 1u32), bgl_entry(1u32, fr, 2u32, 0u32), bgl_entry(2u32, fr, 3u32, 0u32),
-        bgl_entry(3u32, fr, 3u32, 0u32), bgl_entry(4u32, fr, 3u32, 0u32), bgl_entry(5u32, fr, 4u32, 0u32),
-        bgl_entry(6u32, fr, 2u32, 0u32), bgl_entry(7u32, fr, 3u32, 0u32), bgl_entry(8u32, fr, 3u32, 0u32),
-        bgl_entry(9u32, fr, 4u32, 0u32), bgl_entry(10u32, fr, 3u32, 0u32), bgl_entry(11u32, fr, 3u32, 0u32),
-        bgl_entry(12u32, fr, 3u32, 0u32), bgl_entry(13u32, fr, 3u32, 0u32),
+    let water_film_bgl = d.create_layout([
+        pe_gpu_abi.Slot.moving_buffer(0u32, fr, pe_gpu_abi.BIND_UNIFORM, u_size),
+        pe_gpu_abi.Slot.buffer(1u32, fr, pe_gpu_abi.BIND_READ_STORAGE),
+        pe_gpu_abi.Slot.texture(2u32, fr, pe_gpu_abi.SAMPLE_FLOAT, pe_gpu_abi.VIEW_2D),
+        pe_gpu_abi.Slot.texture(3u32, fr, pe_gpu_abi.SAMPLE_FLOAT, pe_gpu_abi.VIEW_2D),
+        pe_gpu_abi.Slot.texture(4u32, fr, pe_gpu_abi.SAMPLE_FLOAT, pe_gpu_abi.VIEW_2D),
+        pe_gpu_abi.Slot.sampler(5u32, fr, pe_gpu_abi.SAMPLER_FILTERING),
+        pe_gpu_abi.Slot.buffer(6u32, fr, pe_gpu_abi.BIND_READ_STORAGE),
+        pe_gpu_abi.Slot.texture(7u32, fr, pe_gpu_abi.SAMPLE_FLOAT, pe_gpu_abi.VIEW_2D),
+        pe_gpu_abi.Slot.texture(8u32, fr, pe_gpu_abi.SAMPLE_FLOAT, pe_gpu_abi.VIEW_2D),
+        pe_gpu_abi.Slot.sampler(9u32, fr, pe_gpu_abi.SAMPLER_FILTERING),
+        pe_gpu_abi.Slot.texture(10u32, fr, pe_gpu_abi.SAMPLE_FLOAT, pe_gpu_abi.VIEW_2D),
+        pe_gpu_abi.Slot.texture(11u32, fr, pe_gpu_abi.SAMPLE_FLOAT, pe_gpu_abi.VIEW_2D),
+        pe_gpu_abi.Slot.texture(12u32, fr, pe_gpu_abi.SAMPLE_FLOAT, pe_gpu_abi.VIEW_2D),
+        pe_gpu_abi.Slot.texture(13u32, fr, pe_gpu_abi.SAMPLE_FLOAT, pe_gpu_abi.VIEW_2D),
     ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
-    let water_film_pl = d.create_pipeline_layout([water_film_bgl]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
-    let water_film_sh = d.create_shader_module("pe-ocean.water_film", SHADER_TAG_WATER_FILM) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
-    let water_film_pipe = d.create_render_pipeline(
-        water_film_pl.id,
-        water_film_sh,
-        "vs_main",
-        "fs_main",
-        gpu.RenderPipelineDesc {
-            color_format: .Rgba16Float
-            depth_format: .None
-            depth_write: false
-            depth_compare: .Always
-            cull: .None
-            alpha_blend: false
-            vertex_stride: 0u32
-            samples: 1u32
-        },
-        false,
-    ) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let water_film_pipe = ocean_draw_pipeline(mut d, frame_layout, water_film_bgl,
+        "pe-ocean.water_film", ocean_coast(WGSL_WATER_FILM), false, false)?
     let water_film_bg = d.create_bind_group(water_film_bgl.id, pe_gpu_abi.BG_LAYOUT_EXPLICIT, 0u32, [
         bg_buf(0u32, uniform, u_size), bg_buf(1u32, sea, 0u32), bg_tex(2u32, fft_long_view),
         bg_tex(3u32, fft_mid_view), bg_tex(4u32, fft_short_view), bg_sam(5u32, repeat_sam),
@@ -730,28 +764,12 @@ pub fn SpectralGpu.new(
     ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
 
     // 12. spray_draw (2 bindings matching spray_draw.wgsl)
-    let spray_draw_bgl = d.create_bind_group_layout([
-        bgl_entry(0u32, vf, 1u32, 1u32), bgl_entry(1u32, vf, 2u32, 0u32),
+    let spray_draw_bgl = d.create_layout([
+        pe_gpu_abi.Slot.moving_buffer(0u32, vf, pe_gpu_abi.BIND_UNIFORM, u_size),
+        pe_gpu_abi.Slot.buffer(1u32, vf, pe_gpu_abi.BIND_READ_STORAGE),
     ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
-    let spray_draw_pl = d.create_pipeline_layout([spray_draw_bgl]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
-    let spray_draw_sh = d.create_shader_module("pe-ocean.spray_draw", SHADER_TAG_SPRAY_DRAW) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
-    let spray_draw_pipe = d.create_render_pipeline(
-        spray_draw_pl.id,
-        spray_draw_sh,
-        "vs_main",
-        "fs_main",
-        gpu.RenderPipelineDesc {
-            color_format: .Rgba16Float
-            depth_format: .Some(.Depth32Float)
-            depth_write: false
-            depth_compare: .GreaterEqual
-            cull: .None
-            alpha_blend: true
-            vertex_stride: 0u32
-            samples: 1u32
-        },
-        false,
-    ) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let spray_draw_pipe = ocean_draw_pipeline(mut d, frame_layout, spray_draw_bgl,
+        "pe-ocean.spray_draw", ocean_common(WGSL_SPRAY_DRAW), false, true)?
     let spray_draw_bg = d.create_bind_group(spray_draw_bgl.id, pe_gpu_abi.BG_LAYOUT_EXPLICIT, 0u32, [
         bg_buf(0u32, uniform, u_size), bg_buf(1u32, spray_drops, 0u32),
     ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
@@ -796,9 +814,11 @@ priv fn SpectralGpu.rebind_coast(
     scene_copy_view: pe_gpu_abi.TextureView,
 ) fails { pe_plugin.PluginError } {
     let u_size = std.GpuLayout.gpu_size<OceanUniform>().to_u32()
+    let _ = d.retire_resource(sp.coast_floor_bg.lease)
     sp.coast_floor_bg = d.create_bind_group(sp.coast_floor_bgl.id, pe_gpu_abi.BG_LAYOUT_EXPLICIT, 0u32, [
         bg_buf(0u32, sp.sea, 0u32), bg_buf(1u32, sp.bed, 0u32), bg_tex(2u32, sp.coast_base_view),
     ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let _ = d.retire_resource(sp.coast_force_bg.lease)
     sp.coast_force_bg = d.create_bind_group(sp.coast_force_bgl.id, pe_gpu_abi.BG_LAYOUT_EXPLICIT, 0u32, [
         bg_buf(0u32, sp.uniform, u_size), bg_tex(1u32, sp.fft_long_view), bg_tex(2u32, sp.fft_mid_view),
         bg_tex(3u32, sp.fft_short_view), bg_sam(4u32, repeat_sam), bg_buf(5u32, sp.sea, 0u32),
@@ -816,12 +836,15 @@ priv fn SpectralGpu.rebind_coast(
         bg_tex(3u32, sp.coast_pressure_view), bg_tex(4u32, sp.coast_surf_b_view), bg_tex(5u32, sp.coast_wave_b_view),
         bg_sam(6u32, clamp_sam), bg_tex(7u32, sp.coast_surf_a_view), bg_tex(8u32, sp.coast_wave_a_view),
     ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    for prior in sp.coast_step_bg { let _ = d.retire_resource(prior.lease) }
     sp.coast_step_bg = [bg0, bg1]
+    let _ = d.retire_resource(sp.coast_finish_bg.lease)
     sp.coast_finish_bg = d.create_bind_group(sp.coast_finish_bgl.id, pe_gpu_abi.BG_LAYOUT_EXPLICIT, 0u32, [
         bg_buf(0u32, sp.uniform, u_size), bg_buf(1u32, sp.sea, 0u32), bg_tex(2u32, sp.coast_drive_view),
         bg_tex(3u32, sp.coast_pressure_view), bg_tex(4u32, sp.coast_memory_view), bg_tex(5u32, sp.coast_surf_a_view),
         bg_tex(6u32, sp.coast_wave_a_view), bg_tex(7u32, sp.coast_view), bg_tex(8u32, sp.wake_view), bg_tex(9u32, sp.coast_wave_b_view),
     ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let _ = d.retire_resource(sp.spray_flight_bg.lease)
     sp.spray_flight_bg = d.create_bind_group(sp.spray_flight_bgl.id, pe_gpu_abi.BG_LAYOUT_EXPLICIT, 0u32, [
         bg_buf(0u32, sp.uniform, u_size), bg_buf(1u32, sp.sea, 0u32), bg_tex(2u32, sp.fft_long_view),
         bg_tex(3u32, sp.fft_mid_view), bg_tex(4u32, sp.fft_short_view), bg_sam(5u32, repeat_sam),
@@ -839,6 +862,7 @@ priv fn SpectralGpu.rebind_scene_copy(
     scene_copy_view: pe_gpu_abi.TextureView,
 ) fails { pe_plugin.PluginError } {
     let u_size = std.GpuLayout.gpu_size<OceanUniform>().to_u32()
+    let _ = d.retire_resource(sp.surface_draw_bg.lease)
     sp.surface_draw_bg = d.create_bind_group(sp.surface_draw_bgl.id, pe_gpu_abi.BG_LAYOUT_EXPLICIT, 0u32, [
         bg_buf(0u32, sp.uniform, u_size), bg_buf(1u32, sp.sea, 0u32), bg_tex(2u32, sp.fft_long_view),
         bg_tex(3u32, sp.fft_mid_view), bg_tex(4u32, sp.fft_short_view), bg_sam(5u32, repeat_sam),
@@ -846,6 +870,7 @@ priv fn SpectralGpu.rebind_scene_copy(
         bg_tex(9u32, scene_copy_view), bg_tex(10u32, sp.air_cells_view), bg_tex(11u32, sp.coast_surf_a_view),
         bg_tex(12u32, sp.coast_wave_a_view), bg_tex(13u32, sp.coast_drive_view),
     ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let _ = d.retire_resource(sp.water_film_bg.lease)
     sp.water_film_bg = d.create_bind_group(sp.water_film_bgl.id, pe_gpu_abi.BG_LAYOUT_EXPLICIT, 0u32, [
         bg_buf(0u32, sp.uniform, u_size), bg_buf(1u32, sp.sea, 0u32), bg_tex(2u32, sp.fft_long_view),
         bg_tex(3u32, sp.fft_mid_view), bg_tex(4u32, sp.fft_short_view), bg_sam(5u32, repeat_sam),
@@ -867,6 +892,7 @@ priv fn SpectralGpu.ensure_sea_capacity(
     let p2 = next_pow2_u64(needed_bytes)
     let min_b = SEA_MIN_WORDS * 16u64
     let new_size = if p2 > min_b { p2 } else { min_b }
+    let _ = d.retire_resource(sp.sea.lease)
     sp.sea = d.create_buffer("pe-ocean.sea", gpu.BufferDesc {
         size: new_size
         usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_DST)
@@ -883,6 +909,26 @@ priv fn SpectralGpu.grow(
     scene_copy_view: pe_gpu_abi.TextureView,
 ) fails { pe_plugin.PluginError } {
     sp.grids = COAST_GRIDS
+    let _ = d.retire_resource(sp.coast.lease)
+    let _ = d.retire_resource(sp.coast_view.lease)
+    let _ = d.retire_resource(sp.wake.lease)
+    let _ = d.retire_resource(sp.wake_view.lease)
+    let _ = d.retire_resource(sp.coast_base.lease)
+    let _ = d.retire_resource(sp.coast_base_view.lease)
+    let _ = d.retire_resource(sp.coast_drive.lease)
+    let _ = d.retire_resource(sp.coast_drive_view.lease)
+    let _ = d.retire_resource(sp.coast_pressure.lease)
+    let _ = d.retire_resource(sp.coast_pressure_view.lease)
+    let _ = d.retire_resource(sp.coast_memory.lease)
+    let _ = d.retire_resource(sp.coast_memory_view.lease)
+    let _ = d.retire_resource(sp.coast_wave_a.lease)
+    let _ = d.retire_resource(sp.coast_wave_a_view.lease)
+    let _ = d.retire_resource(sp.coast_wave_b.lease)
+    let _ = d.retire_resource(sp.coast_wave_b_view.lease)
+    let _ = d.retire_resource(sp.coast_surf_a.lease)
+    let _ = d.retire_resource(sp.coast_surf_a_view.lease)
+    let _ = d.retire_resource(sp.coast_surf_b.lease)
+    let _ = d.retire_resource(sp.coast_surf_b_view.lease)
     let h = COAST_N * COAST_GRIDS
     let coast_u = gpu.TEX_SAMPLED | gpu.TEX_STORAGE | gpu.TEX_COPY_SRC | gpu.TEX_COPY_DST
     let (t0, v0) = mk_tex2d(mut d, COAST_N, h, .Rgba16Float, coast_u)?; sp.coast = t0; sp.coast_view = v0
@@ -899,6 +945,7 @@ priv fn SpectralGpu.grow(
     let total_cells = (COAST_N * COAST_N * COAST_GRIDS).to_u64()
     sp.bed_cells = Vec.filled<f32>(total_cells, -10000.0f32)
     sp.bed_digest = ""
+    let _ = d.retire_resource(sp.bed.lease)
     sp.bed = d.create_buffer("pe-ocean.bed", gpu.BufferDesc {
         size: total_cells * 4u64
         usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_DST)
@@ -933,11 +980,11 @@ pub struct OceanRenderInst {
     pub scene_copy: pe_gpu_abi.Texture
     pub scene_copy_view: pe_gpu_abi.TextureView
     pub scene_copy_extent: [u32; 2]
-    pub depth_fallback: pe_gpu_abi.Texture
-    pub depth_fallback_view: pe_gpu_abi.TextureView
+    frame_layout: pe_gpu_abi.BindGroupLayout
+    bounded_groups: Vec<pe_gpu_abi.BindGroup> = []
     pub bounded_bgl: pe_gpu_abi.BindGroupLayout
     pub bounded_pipe: pe_gpu_abi.RenderPipeline
-    pub bounded_bg: pe_gpu_abi.BindGroup
+
     pub spectral: Option<SpectralGpu>
 
     // Frame execution state
@@ -1019,6 +1066,291 @@ priv fn upload_uniform_slots(
     }
 }
 
+/// A change of spray capacity restarts the particle history, not the FFT
+/// allocations, coast textures or the geometry pipelines.
+priv fn SpectralGpu.resize_spray(
+    mut sp: SpectralGpu, mut d: pe_gpu_abi.GpuDevice, requested: u32,
+    repeat_sam: pe_gpu_abi.Sampler, clamp_sam: pe_gpu_abi.Sampler,
+) -> bool fails { pe_plugin.PluginError } {
+    let spray_capacity = if requested < 64u32 { 64u32 } else { requested }
+    if sp.spray_capacity == spray_capacity { return false }
+    let spray_drops = d.create_buffer("pe-ocean.spray_drops", gpu.BufferDesc {
+        size: spray_capacity.to_u64() * std.GpuLayout.gpu_size<SprayDropGpu>()
+        usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_SRC | gpu.BUF_COPY_DST)
+    }) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+
+    let u_size = std.GpuLayout.gpu_size<OceanUniform>().to_u32()
+    let _ = d.retire_resource(sp.spray_drops.lease)
+    sp.spray_drops = spray_drops
+    sp.spray_capacity = spray_capacity
+    let _ = d.retire_resource(sp.spray_flight_bg.lease)
+    sp.spray_flight_bg = d.create_bind_group(sp.spray_flight_bgl.id, pe_gpu_abi.BG_LAYOUT_EXPLICIT, 0u32, [
+        bg_buf(0u32, sp.uniform, u_size), bg_buf(1u32, sp.sea, 0u32), bg_tex(2u32, sp.fft_long_view),
+        bg_tex(3u32, sp.fft_mid_view), bg_tex(4u32, sp.fft_short_view), bg_sam(5u32, repeat_sam),
+        bg_buf(6u32, sp.bed, 0u32), bg_tex(7u32, sp.coast_view), bg_tex(8u32, sp.wake_view),
+        bg_sam(9u32, clamp_sam), bg_buf(10u32, sp.spray_stats, 0u32), bg_buf(11u32, sp.spray_drops, 0u32),
+    ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+
+    let _ = d.retire_resource(sp.spray_draw_bg.lease)
+    sp.spray_draw_bg = d.create_bind_group(sp.spray_draw_bgl.id, pe_gpu_abi.BG_LAYOUT_EXPLICIT, 0u32, [
+        bg_buf(0u32, sp.uniform, u_size), bg_buf(1u32, sp.spray_drops, 0u32),
+    ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    true
+}
+
+pub fn OceanRenderInst.new_with_frame_layout(
+    mut device: pe_gpu_abi.GpuDevice, frame_layout: pe_gpu_abi.BindGroupLayout,
+) -> OceanRenderInst fails { pe_plugin.PluginError } {
+    let hydro_records = device.create_buffer("pe-ocean.hydro_records", gpu.BufferDesc {
+        size: HYDRO_GPU_BYTES
+        usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_DST)
+    }) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+
+    let repeat_sampler = device.create_sampler(pe_gpu_abi.SamplerDesc {
+        address_mode: 1u32, mag_filter: 1u32, min_filter: 1u32, compare_op: 0xffu32,
+    }) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+
+    let clamp_sampler = device.create_sampler(pe_gpu_abi.SamplerDesc {
+        address_mode: 0u32, mag_filter: 1u32, min_filter: 1u32, compare_op: 0xffu32,
+    }) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+
+    let w = if device.width > 0u32 { device.width } else { 1u32 }
+    let h = if device.height > 0u32 { device.height } else { 1u32 }
+    let (scene_copy, scene_copy_view) = mk_tex2d(
+        mut device,
+        w,
+        h,
+        .Rgba16Float,
+        gpu.TEX_SAMPLED | gpu.TEX_COPY_DST,
+    )?
+    let fr = pe_gpu_abi.STAGE_FRAGMENT
+    let bounded_bgl = device.create_layout([
+        pe_gpu_abi.Slot.buffer(0u32, fr, pe_gpu_abi.BIND_READ_STORAGE),
+        pe_gpu_abi.Slot.texture(1u32, fr, pe_gpu_abi.SAMPLE_FLOAT, pe_gpu_abi.VIEW_2D),
+        pe_gpu_abi.Slot.texture(2u32, fr, pe_gpu_abi.SAMPLE_DEPTH, pe_gpu_abi.VIEW_2D),
+        pe_gpu_abi.Slot.sampler(3u32, fr, pe_gpu_abi.SAMPLER_FILTERING),
+    ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+    let bounded_pipe = ocean_draw_pipeline(mut device, frame_layout, bounded_bgl,
+        "pe-ocean.bounded_water", WGSL_BOUNDED_WATER, false, false)?
+
+    OceanRenderInst {
+        hydro_records
+        hydro_records_bytes: HYDRO_GPU_BYTES
+        repeat_sampler
+        clamp_sampler
+        scene_copy
+        scene_copy_view
+        scene_copy_extent: [w, h]
+        frame_layout
+        bounded_bgl
+        bounded_pipe
+        spectral: .None
+        bounded_active: false
+        spectral_active: false
+        legacy_water: false
+        needs_froth: false
+        needs_reset_history: false
+        needs_spectral_step: false
+        last_tick: .None
+        passes_encoded: 0u64
+    }
+}
+
+/// Resolve the current eye's depth and HDR image when encoding each water pass.
+/// The previous eye's group remains leased until submission, even on split views.
+pub fn OceanRenderInst.encode_with_frame(
+    mut inst: OceanRenderInst, stage: pe_plugin.RenderStage,
+    ctx: pe_render.PainterStageCtx, mut enc: pe_gpu_abi.CommandEncoder, mut d: pe_gpu_abi.GpuDevice,
+) fails { pe_plugin.PluginError } {
+    let bounded: Option<pe_gpu_abi.BindGroup> = .None
+    if stage == .Water {
+        pe_plugin.RenderPlugin.resize(OceanRenderPlugin {}, mut inst, mut d, ctx.pass_ctx.width, ctx.pass_ctx.height)?
+        if inst.bounded_active || (inst.legacy_water && !inst.spectral_active) {
+            let group = d.create_bind_group(inst.bounded_bgl.id, pe_gpu_abi.BG_LAYOUT_EXPLICIT, 0u32, [
+                bg_buf(0u32, inst.hydro_records, 0u32), bg_tex(1u32, inst.scene_copy_view),
+                pe_gpu_abi.BindGroupEntry { binding: 2u32, res_kind: pe_gpu_abi.RES_TEXTURE_VIEW, res_id: ctx.depth_view.id, offset: 0u32, size: 0u32 }, bg_sam(3u32, inst.clamp_sampler)
+            ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+            inst.bounded_groups.push(group)
+            bounded = .Some(group)
+        }
+    }
+    inst.encode_passes(stage, mut enc, ctx.pass_ctx, .Some(ctx.frame_group), .Some(ctx.color_image.id), ctx.motion_view.id, bounded)?
+}
+
+priv fn OceanRenderInst.copy_scene(
+    inst: OceanRenderInst, mut enc: pe_gpu_abi.CommandEncoder, image: Option<u32>, ctx: pe_plugin.RenderPassCtx,
+) {
+    if image is .Some(id) {
+        enc.copy_image(
+            .Image { image: id, mip: 0u32, origin: [0u32, 0u32, 0u32] },
+            .Image { image: inst.scene_copy.id, mip: 0u32, origin: [0u32, 0u32, 0u32] },
+            [ctx.width, ctx.height, 1u32],
+        )
+    }
+}
+
+priv fn OceanRenderInst.encode_passes(
+    mut inst: OceanRenderInst, stage: pe_plugin.RenderStage,
+    mut enc: pe_gpu_abi.CommandEncoder, ctx: pe_plugin.RenderPassCtx,
+    frame: Option<pe_gpu_abi.BindGroup>, image: Option<u32>, motion: u32, bounded: Option<pe_gpu_abi.BindGroup>,
+) fails { pe_plugin.PluginError } {
+    match stage {
+        .PreCompute => {
+            if !inst.spectral_active { return }
+            let taken = std.mem.replace(mut inst.spectral, Option<SpectralGpu>.None)
+            let .Some(sp) = move taken else { return }
+
+            if inst.needs_reset_history {
+                enc.clear_buffer(sp.spray_drops, 0u32, sp.spray_drops.size.to_u32())
+                enc.clear_buffer(sp.spray_stats, 0u32, sp.spray_stats.size.to_u32())
+                sp.history_ready = true
+                inst.needs_reset_history = false
+            }
+
+            if inst.needs_froth {
+                enc.begin_compute_pass("pe-ocean.froth")
+                enc.set_compute_pipeline(sp.froth_pipe)
+                enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, sp.froth_bg, [])
+                enc.dispatch_workgroups(COAST_N / 8u32, COAST_N / 8u32, 1u32)
+                enc.end_compute_pass()
+                sp.froth_ready = true
+                inst.needs_froth = false
+                inst.passes_encoded += 1u64
+            }
+
+            if inst.needs_spectral_step {
+                let draw_off = SLOT_DRAW * UNIFORM_STRIDE.to_u32()
+                let spray_off = SLOT_SPRAY_FLIGHT * UNIFORM_STRIDE.to_u32()
+
+                for k in 0u64..4u64 {
+                    if went_on(sp.stepped_grids[k], sp.next_grids[k]) is .Some(by) {
+                        if by[0u64] != 0i32 || by[1u64] != 0i32 {
+                            sp.scroll_history(mut enc, k.to_u32(), by)
+                        }
+                    }
+                }
+                sp.stepped_grids = sp.next_grids
+                sp.stepped_origin = sp.next_origin
+                let active_grids: u32 = 1u32
+                for k in 0u64..4u64 {
+                    if sp.next_grids[k] is .Some(_) { active_grids = k.to_u32() + 1u32 }
+                }
+                let rows = (COAST_N / 8u32) * active_grids
+
+                // 1. FFT rows (128, 3, 1)
+                enc.begin_compute_pass("pe-ocean.fft_rows")
+                enc.set_compute_pipeline(sp.fft_rows_pipe)
+                enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, sp.fft_rows_bg, [])
+                enc.dispatch_workgroups(FFT_N, 3u32, 1u32)
+                enc.end_compute_pass()
+
+                // 2. FFT columns (128, 3, 1)
+                enc.begin_compute_pass("pe-ocean.fft_columns")
+                enc.set_compute_pipeline(sp.fft_columns_pipe)
+                enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, sp.fft_columns_bg, [])
+                enc.dispatch_workgroups(FFT_N, 3u32, 1u32)
+                enc.end_compute_pass()
+
+                // 3. Coast floor (32, 32 * grids, 1)
+                enc.begin_compute_pass("pe-ocean.coast_floor")
+                enc.set_compute_pipeline(sp.coast_floor_pipe)
+                enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, sp.coast_floor_bg, [])
+                enc.dispatch_workgroups(COAST_N / 8u32, rows, 1u32)
+                enc.end_compute_pass()
+
+                // 4. Coast force (32, 32 * grids, 1)
+                enc.begin_compute_pass("pe-ocean.coast_force")
+                enc.set_compute_pipeline(sp.coast_force_pipe)
+                enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, sp.coast_force_bg, [draw_off])
+                enc.dispatch_workgroups(COAST_N / 8u32, rows, 1u32)
+                enc.end_compute_pass()
+
+                // 5. Coast step x4 ping-pong (A->B, B->A, A->B, B->A)
+                for step in 0u32..4u32 {
+                    let off = (SLOT_COAST_STEP_0 + step) * UNIFORM_STRIDE.to_u32()
+                    enc.begin_compute_pass("pe-ocean.coast_step")
+                    enc.set_compute_pipeline(sp.coast_step_pipe)
+                    enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, sp.coast_step_bg[(step % 2u32).to_u64()], [off])
+                    enc.dispatch_workgroups(COAST_N / 8u32, rows, 1u32)
+                    enc.end_compute_pass()
+                }
+
+                // 6. Coast finish
+                enc.begin_compute_pass("pe-ocean.coast_finish")
+                enc.set_compute_pipeline(sp.coast_finish_pipe)
+                enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, sp.coast_finish_bg, [draw_off])
+                enc.dispatch_workgroups(COAST_N / 8u32, rows, 1u32)
+                enc.end_compute_pass()
+
+                // 7. Spray clear (1, 1, 1)
+                enc.begin_compute_pass("pe-ocean.spray_clear")
+                enc.set_compute_pipeline(sp.spray_clear_pipe)
+                enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, sp.spray_clear_bg, [])
+                enc.dispatch_workgroups(1u32, 1u32, 1u32)
+                enc.end_compute_pass()
+
+                // 8. Spray flight (ceil(capacity/64), 1, 1)
+                enc.begin_compute_pass("pe-ocean.spray_flight")
+                enc.set_compute_pipeline(sp.spray_flight_pipe)
+                enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, sp.spray_flight_bg, [spray_off])
+                enc.dispatch_workgroups((sp.spray_capacity + 63u32) / 64u32, 1u32, 1u32)
+                enc.end_compute_pass()
+
+                sp.stepped_once = true
+                inst.needs_spectral_step = false
+                inst.passes_encoded += 11u64
+            }
+            inst.spectral = .Some(move sp)
+        }
+
+        .Water => {
+            let hdr = pe_gpu_abi.PassColor { view: ctx.color_view_id, load: pe_gpu_abi.LOAD_KEEP }
+            let velocity = pe_gpu_abi.PassColor { view: motion, load: pe_gpu_abi.LOAD_KEEP }
+            let depth = pe_gpu_abi.PassDepth { view: ctx.depth_view_id, load: pe_gpu_abi.LOAD_KEEP }
+            let offsets: [u32; 0] = []
+            if inst.bounded_active || (inst.legacy_water && !inst.spectral_active) {
+                inst.copy_scene(mut enc, image, ctx)
+                enc.begin_wide_pass("pe-ocean.bounded_water", [hdr], .None, pe_gpu_abi.PassExtra {})
+                enc.set_render_pipeline(inst.bounded_pipe)
+                if frame is .Some(group) { enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, group, offsets) }
+                if bounded is .Some(group) { enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 1u32, group, offsets) }
+                enc.draw(3u32, 1u32, 0u32, 0u32)
+                enc.end_render_pass()
+                inst.passes_encoded += 1u64
+            }
+            if inst.spectral_active && inst.spectral is .Some(sp) {
+                let draw_off = SLOT_DRAW * UNIFORM_STRIDE.to_u32()
+
+                // Each refractive layer reads everything already drawn into the scene.
+                inst.copy_scene(mut enc, image, ctx)
+                enc.begin_wide_pass("pe-ocean.surface_draw", [hdr, velocity], .Some(depth), pe_gpu_abi.PassExtra {})
+                enc.set_render_pipeline(sp.surface_draw_pipe)
+                if frame is .Some(group) { enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, group, offsets) }
+                enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 1u32, sp.surface_draw_bg, [draw_off])
+                enc.draw(SURFACE_VERTICES, 1u32, 0u32, 0u32)
+                enc.end_render_pass()
+
+                inst.copy_scene(mut enc, image, ctx)
+                enc.begin_wide_pass("pe-ocean.water_film", [hdr], .None, pe_gpu_abi.PassExtra {})
+                enc.set_render_pipeline(sp.water_film_pipe)
+                if frame is .Some(group) { enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, group, offsets) }
+                enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 1u32, sp.water_film_bg, [draw_off])
+                enc.draw(3u32, 1u32, 0u32, 0u32)
+                enc.end_render_pass()
+
+                enc.begin_wide_pass("pe-ocean.spray_draw", [hdr, velocity], .Some(depth), pe_gpu_abi.PassExtra {})
+                enc.set_render_pipeline(sp.spray_draw_pipe)
+                if frame is .Some(group) { enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, group, offsets) }
+                enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 1u32, sp.spray_draw_bg, [draw_off])
+                enc.draw(6u32, sp.spray_capacity, 0u32, 0u32)
+                enc.end_render_pass()
+                inst.passes_encoded += 3u64
+            }
+        }
+        _ => {}
+    }
+}
+
 pub impl pe_plugin.RenderPlugin<OceanState, OceanRenderInst> for OceanRenderPlugin {
     fn id(_p: OceanRenderPlugin) -> pe_plugin.PluginId {
         pe_plugin.PluginId.from_str_unchecked(OCEAN_PLUGIN_ID)
@@ -1031,92 +1363,10 @@ pub impl pe_plugin.RenderPlugin<OceanState, OceanRenderInst> for OceanRenderPlug
     /// Allocates ONLY bounded-hydrology resources (4 KiB `hydro_records` + `scene_copy` + `bounded_water`
     /// pipeline), deferring spectral compute resources (~7.76 MiB) until `sim.spectral_active == true`.
     fn create(_p: OceanRenderPlugin, mut device: pe_gpu_abi.GpuDevice) -> OceanRenderInst fails { pe_plugin.PluginError } {
-        let hydro_records = device.create_buffer("pe-ocean.hydro_records", gpu.BufferDesc {
-            size: HYDRO_GPU_BYTES
-            usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_DST)
-        }) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
-
-        let repeat_sampler = device.create_sampler(pe_gpu_abi.SamplerDesc {
-            address_mode: 1u32, mag_filter: 1u32, min_filter: 1u32, compare_op: 0xffu32,
-        }) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
-
-        let clamp_sampler = device.create_sampler(pe_gpu_abi.SamplerDesc {
-            address_mode: 0u32, mag_filter: 1u32, min_filter: 1u32, compare_op: 0xffu32,
-        }) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
-
-        let w = if device.width > 0u32 { device.width } else { 1u32 }
-        let h = if device.height > 0u32 { device.height } else { 1u32 }
-        let (scene_copy, scene_copy_view) = mk_tex2d(
-            mut device,
-            w,
-            h,
-            .Rgba16Float,
-            gpu.TEX_SAMPLED | gpu.TEX_COPY_DST,
-        )?
-        let (depth_fallback, depth_fallback_view) = mk_tex2d(
-            mut device,
-            w,
-            h,
-            .Depth32Float,
-            gpu.TEX_SAMPLED | gpu.TEX_RENDER_ATTACHMENT,
-        )?
-
-        let fr = pe_gpu_abi.STAGE_FRAGMENT
-        let bounded_bgl = device.create_bind_group_layout([
-            bgl_entry(0u32, fr, 2u32, 0u32),
-            bgl_entry(1u32, fr, 3u32, 0u32),
-            bgl_entry(2u32, fr, 3u32, 0u32),
-            bgl_entry(3u32, fr, 4u32, 0u32),
-        ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
-        let bounded_pl = device.create_pipeline_layout([bounded_bgl]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
-        let bounded_sh = device.create_shader_module("pe-ocean.bounded_water", SHADER_TAG_BOUNDED_WATER) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
-        let bounded_pipe = device.create_render_pipeline(
-            bounded_pl.id,
-            bounded_sh,
-            "vs_main",
-            "fs_main",
-            gpu.RenderPipelineDesc {
-                color_format: .Rgba16Float
-                depth_format: .None
-                depth_write: false
-                depth_compare: .Always
-                cull: .None
-                alpha_blend: false
-                vertex_stride: 0u32
-                samples: 1u32
-            },
-            false,
-        ) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
-        let bounded_bg = device.create_bind_group(bounded_bgl.id, pe_gpu_abi.BG_LAYOUT_EXPLICIT, 0u32, [
-            bg_buf(0u32, hydro_records, 0u32),
-            bg_tex(1u32, scene_copy_view),
-            bg_tex(2u32, depth_fallback_view),
-            bg_sam(3u32, clamp_sampler),
-        ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
-
-        OceanRenderInst {
-            hydro_records
-            hydro_records_bytes: HYDRO_GPU_BYTES
-            repeat_sampler
-            clamp_sampler
-            scene_copy
-            scene_copy_view
-            scene_copy_extent: [w, h]
-            depth_fallback
-            depth_fallback_view
-            bounded_bgl
-            bounded_pipe
-            bounded_bg
-            spectral: .None
-            bounded_active: false
-            spectral_active: false
-            legacy_water: false
-            needs_froth: false
-            needs_reset_history: false
-            needs_spectral_step: false
-            last_tick: .None
-            passes_encoded: 0u64
+        let frame = pe_render.plugin_frame_layout(mut device) catch {
+            err => fail pe_plugin.PluginError.GpuFailed { inner: err }
         }
+        OceanRenderInst.new_with_frame_layout(mut device, frame)?
     }
 
     fn prepare(
@@ -1126,6 +1376,8 @@ pub impl pe_plugin.RenderPlugin<OceanState, OceanRenderInst> for OceanRenderPlug
         sim: OceanState,
         frame: pe_plugin.FrameView,
     ) fails { pe_plugin.PluginError } {
+        for group in inst.bounded_groups { let _ = device.retire_resource(group.lease) }
+        inst.bounded_groups.clear()
         inst.legacy_water = !(sim.terrain_snapshot.water is .Dry)
 
         // 1. Bounded hydrology record upload
@@ -1135,23 +1387,25 @@ pub impl pe_plugin.RenderPlugin<OceanState, OceanRenderInst> for OceanRenderPlug
             if bytes.len() > inst.hydro_records_bytes {
                 let p2 = next_pow2_u64(bytes.len())
                 let new_sz = if p2 > HYDRO_GPU_BYTES { p2 } else { HYDRO_GPU_BYTES }
+                let _ = device.retire_resource(inst.hydro_records.lease)
                 inst.hydro_records = device.create_buffer("pe-ocean.hydro_records", gpu.BufferDesc {
                     size: new_sz
                     usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_DST)
                 }) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
                 inst.hydro_records_bytes = new_sz
-                inst.bounded_bg = device.create_bind_group(inst.bounded_bgl.id, pe_gpu_abi.BG_LAYOUT_EXPLICIT, 0u32, [
-                    bg_buf(0u32, inst.hydro_records, 0u32),
-                    bg_tex(1u32, inst.scene_copy_view),
-                    bg_tex(2u32, inst.depth_fallback_view),
-                    bg_sam(3u32, inst.clamp_sampler),
-                ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+
             }
             device.queue_write_buffer(inst.hydro_records, 0u32, bytes.view_of()) catch {
                 e => fail pe_plugin.PluginError.GpuFailed { inner: e }
             }
             inst.bounded_active = true
         } else {
+            if inst.bounded_active {
+                let blank = Vec.filled<u8>(32u64, 0u8)
+                device.queue_write_buffer(inst.hydro_records, 0u32, blank.view_of()) catch {
+                    e => fail pe_plugin.PluginError.GpuFailed { inner: e }
+                }
+            }
             inst.bounded_active = false
         }
 
@@ -1161,6 +1415,14 @@ pub impl pe_plugin.RenderPlugin<OceanState, OceanRenderInst> for OceanRenderPlug
             inst.needs_froth = false
             inst.needs_reset_history = false
             inst.needs_spectral_step = false
+            if frame.restart {
+                let taken = std.mem.replace(mut inst.spectral, Option<SpectralGpu>.None)
+                if taken is .Some(sp) {
+                    let retained = move sp
+                    retained.history_ready = false
+                    inst.spectral = .Some(move retained)
+                }
+            }
             return
         }
 
@@ -1171,9 +1433,10 @@ pub impl pe_plugin.RenderPlugin<OceanState, OceanRenderInst> for OceanRenderPlug
         let taken = std.mem.replace(mut inst.spectral, Option<SpectralGpu>.None)
         let sp = match move taken {
             .Some(existing) => move existing
-            .None => SpectralGpu.new(mut device, inst.repeat_sampler, inst.clamp_sampler, inst.scene_copy_view, target_spray)?
+            .None => SpectralGpu.new(mut device, inst.repeat_sampler, inst.clamp_sampler, inst.scene_copy_view, target_spray, inst.frame_layout)?
         }
 
+        let resized = sp.resize_spray(mut device, target_spray, inst.repeat_sampler, inst.clamp_sampler)?
         sp.ensure_sea_capacity(mut device, sim.sea_packet.len() * 16u64, inst.repeat_sampler, inst.clamp_sampler, inst.scene_copy_view)?
 
         let tick = sim.tick
@@ -1199,7 +1462,7 @@ pub impl pe_plugin.RenderPlugin<OceanState, OceanRenderInst> for OceanRenderPlug
         }
 
         let jumped = went_on(sp.stepped_grids[0u64], grids[0u64]) is .None
-        let reset = frame.restart || rewind || !sp.history_ready || jumped
+        let reset = frame.restart || rewind || !sp.history_ready || resized || jumped
         let delta_ticks: u32 = if reset {
             1u32
         } else {
@@ -1268,188 +1531,7 @@ pub impl pe_plugin.RenderPlugin<OceanState, OceanRenderInst> for OceanRenderPlug
         mut enc: pe_gpu_abi.CommandEncoder,
         ctx: pe_plugin.RenderPassCtx,
     ) fails { pe_plugin.PluginError } {
-        match stage {
-            .PreCompute => {
-                if !inst.spectral_active { return }
-                let taken = std.mem.replace(mut inst.spectral, Option<SpectralGpu>.None)
-                let .Some(sp) = move taken else { return }
-
-                if inst.needs_reset_history {
-                    enc.clear_buffer(sp.spray_drops, 0u32, sp.spray_drops.size.to_u32())
-                    enc.clear_buffer(sp.spray_stats, 0u32, sp.spray_stats.size.to_u32())
-                    sp.history_ready = true
-                    inst.needs_reset_history = false
-                }
-
-                if inst.needs_froth {
-                    enc.begin_compute_pass("pe-ocean.froth")
-                    enc.set_compute_pipeline(sp.froth_pipe)
-                    enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, sp.froth_bg, [])
-                    enc.dispatch_workgroups(COAST_N / 8u32, COAST_N / 8u32, 1u32)
-                    enc.end_compute_pass()
-                    sp.froth_ready = true
-                    inst.needs_froth = false
-                    inst.passes_encoded += 1u64
-                }
-
-                if inst.needs_spectral_step {
-                    let draw_off = SLOT_DRAW * UNIFORM_STRIDE.to_u32()
-                    let spray_off = SLOT_SPRAY_FLIGHT * UNIFORM_STRIDE.to_u32()
-
-                    for k in 0u64..4u64 {
-                        if went_on(sp.stepped_grids[k], sp.next_grids[k]) is .Some(by) {
-                            if by[0u64] != 0i32 || by[1u64] != 0i32 {
-                                sp.scroll_history(mut enc, k.to_u32(), by)
-                            }
-                        }
-                    }
-                    sp.stepped_grids = sp.next_grids
-                    sp.stepped_origin = sp.next_origin
-                    let active_grids: u32 = 1u32
-                    for k in 0u64..4u64 {
-                        if sp.next_grids[k] is .Some(_) { active_grids = k.to_u32() + 1u32 }
-                    }
-                    let rows = (COAST_N / 8u32) * active_grids
-
-                    // 1. FFT rows (128, 3, 1)
-                    enc.begin_compute_pass("pe-ocean.fft_rows")
-                    enc.set_compute_pipeline(sp.fft_rows_pipe)
-                    enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, sp.fft_rows_bg, [])
-                    enc.dispatch_workgroups(FFT_N, 3u32, 1u32)
-                    enc.end_compute_pass()
-
-                    // 2. FFT columns (128, 3, 1)
-                    enc.begin_compute_pass("pe-ocean.fft_columns")
-                    enc.set_compute_pipeline(sp.fft_columns_pipe)
-                    enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, sp.fft_columns_bg, [])
-                    enc.dispatch_workgroups(FFT_N, 3u32, 1u32)
-                    enc.end_compute_pass()
-
-                    // 3. Coast floor (32, 32 * grids, 1)
-                    enc.begin_compute_pass("pe-ocean.coast_floor")
-                    enc.set_compute_pipeline(sp.coast_floor_pipe)
-                    enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, sp.coast_floor_bg, [])
-                    enc.dispatch_workgroups(COAST_N / 8u32, rows, 1u32)
-                    enc.end_compute_pass()
-
-                    // 4. Coast force (32, 32 * grids, 1)
-                    enc.begin_compute_pass("pe-ocean.coast_force")
-                    enc.set_compute_pipeline(sp.coast_force_pipe)
-                    enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, sp.coast_force_bg, [draw_off])
-                    enc.dispatch_workgroups(COAST_N / 8u32, rows, 1u32)
-                    enc.end_compute_pass()
-
-                    // 5. Coast step x4 ping-pong (A->B, B->A, A->B, B->A)
-                    for step in 0u32..4u32 {
-                        let off = (SLOT_COAST_STEP_0 + step) * UNIFORM_STRIDE.to_u32()
-                        enc.begin_compute_pass("pe-ocean.coast_step")
-                        enc.set_compute_pipeline(sp.coast_step_pipe)
-                        enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, sp.coast_step_bg[(step % 2u32).to_u64()], [off])
-                        enc.dispatch_workgroups(COAST_N / 8u32, rows, 1u32)
-                        enc.end_compute_pass()
-                    }
-
-                    // 6. Coast finish
-                    enc.begin_compute_pass("pe-ocean.coast_finish")
-                    enc.set_compute_pipeline(sp.coast_finish_pipe)
-                    enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, sp.coast_finish_bg, [draw_off])
-                    enc.dispatch_workgroups(COAST_N / 8u32, rows, 1u32)
-                    enc.end_compute_pass()
-
-                    // 7. Spray clear (1, 1, 1)
-                    enc.begin_compute_pass("pe-ocean.spray_clear")
-                    enc.set_compute_pipeline(sp.spray_clear_pipe)
-                    enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, sp.spray_clear_bg, [])
-                    enc.dispatch_workgroups(1u32, 1u32, 1u32)
-                    enc.end_compute_pass()
-
-                    // 8. Spray flight (ceil(capacity/64), 1, 1)
-                    enc.begin_compute_pass("pe-ocean.spray_flight")
-                    enc.set_compute_pipeline(sp.spray_flight_pipe)
-                    enc.set_bind_group(pe_gpu_abi.PASS_COMPUTE, 0u32, sp.spray_flight_bg, [spray_off])
-                    enc.dispatch_workgroups((sp.spray_capacity + 63u32) / 64u32, 1u32, 1u32)
-                    enc.end_compute_pass()
-
-                    sp.stepped_once = true
-                    inst.needs_spectral_step = false
-                    inst.passes_encoded += 11u64
-                }
-                inst.spectral = .Some(move sp)
-            }
-
-            .Water => {
-                // 1. Bounded hydrology / legacy Terrain.water pass
-                if inst.bounded_active || (inst.legacy_water && !inst.spectral_active) {
-                    enc.begin_render_pass("pe-ocean.bounded_water", pe_gpu_abi.RenderPassDesc {
-                        color_view: ctx.color_view_id
-                        color_load: .Load
-                        clear_color: gpu.ClearColor { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32 }
-                        depth_view: 0u32
-                        depth_load: .Load
-                        depth_clear: 0.0f32
-                    })
-                    enc.set_render_pipeline(inst.bounded_pipe)
-                    enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, inst.bounded_bg, [])
-                    enc.draw(3u32, 1u32, 0u32, 0u32)
-                    enc.end_render_pass()
-                    inst.passes_encoded += 1u64
-                }
-
-                // 2. Spectral ocean passes: surface_draw -> water_film -> spray_draw
-                if inst.spectral_active {
-                    let taken = std.mem.replace(mut inst.spectral, Option<SpectralGpu>.None)
-                    let .Some(sp) = move taken else { return }
-                    let draw_off = SLOT_DRAW * UNIFORM_STRIDE.to_u32()
-
-                    // surface_draw (256 * 192 * 6 = 294,912 vertices)
-                    enc.begin_render_pass("pe-ocean.surface_draw", pe_gpu_abi.RenderPassDesc {
-                        color_view: ctx.color_view_id
-                        color_load: .Load
-                        clear_color: gpu.ClearColor { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32 }
-                        depth_view: ctx.depth_view_id
-                        depth_load: .Load
-                        depth_clear: 0.0f32
-                    })
-                    enc.set_render_pipeline(sp.surface_draw_pipe)
-                    enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, sp.surface_draw_bg, [draw_off])
-                    enc.draw(SURFACE_VERTICES, 1u32, 0u32, 0u32)
-                    enc.end_render_pass()
-
-                    // water_film (3 fullscreen vertices)
-                    enc.begin_render_pass("pe-ocean.water_film", pe_gpu_abi.RenderPassDesc {
-                        color_view: ctx.color_view_id
-                        color_load: .Load
-                        clear_color: gpu.ClearColor { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32 }
-                        depth_view: 0u32
-                        depth_load: .Load
-                        depth_clear: 0.0f32
-                    })
-                    enc.set_render_pipeline(sp.water_film_pipe)
-                    enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, sp.water_film_bg, [draw_off])
-                    enc.draw(3u32, 1u32, 0u32, 0u32)
-                    enc.end_render_pass()
-
-                    // spray_draw (6 quad verts x spray_capacity instances)
-                    enc.begin_render_pass("pe-ocean.spray_draw", pe_gpu_abi.RenderPassDesc {
-                        color_view: ctx.color_view_id
-                        color_load: .Load
-                        clear_color: gpu.ClearColor { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32 }
-                        depth_view: ctx.depth_view_id
-                        depth_load: .Load
-                        depth_clear: 0.0f32
-                    })
-                    enc.set_render_pipeline(sp.spray_draw_pipe)
-                    enc.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, sp.spray_draw_bg, [draw_off])
-                    enc.draw(6u32, sp.spray_capacity, 0u32, 0u32)
-                    enc.end_render_pass()
-
-                    inst.passes_encoded += 3u64
-                    inst.spectral = .Some(move sp)
-                }
-            }
-
-            _ => {}
-        }
+        inst.encode_passes(stage, mut enc, ctx, .None, .None, 0u32, .None)?
     }
 
     fn resize(
@@ -1463,18 +1545,13 @@ pub impl pe_plugin.RenderPlugin<OceanState, OceanRenderInst> for OceanRenderPlug
         let h = if height > 0u32 { height } else { 1u32 }
         if w == inst.scene_copy_extent[0u64] && h == inst.scene_copy_extent[1u64] { return }
         let (tex, view) = mk_tex2d(mut device, w, h, .Rgba16Float, gpu.TEX_SAMPLED | gpu.TEX_COPY_DST)?
-        let (dtex, dview) = mk_tex2d(mut device, w, h, .Depth32Float, gpu.TEX_SAMPLED | gpu.TEX_RENDER_ATTACHMENT)?
+        let _ = device.retire_resource(inst.scene_copy_view.lease)
+        let _ = device.retire_resource(inst.scene_copy.lease)
         inst.scene_copy = tex
         inst.scene_copy_view = view
-        inst.depth_fallback = dtex
-        inst.depth_fallback_view = dview
+
         inst.scene_copy_extent = [w, h]
-        inst.bounded_bg = device.create_bind_group(inst.bounded_bgl.id, pe_gpu_abi.BG_LAYOUT_EXPLICIT, 0u32, [
-            bg_buf(0u32, inst.hydro_records, 0u32),
-            bg_tex(1u32, inst.scene_copy_view),
-            bg_tex(2u32, inst.depth_fallback_view),
-            bg_sam(3u32, inst.clamp_sampler),
-        ]) catch { e => fail pe_plugin.PluginError.GpuFailed { inner: e } }
+
         let taken = std.mem.replace(mut inst.spectral, Option<SpectralGpu>.None)
         if taken is .Some(sp) {
             sp.rebind_scene_copy(mut device, inst.repeat_sampler, inst.clamp_sampler, inst.scene_copy_view)?
