@@ -1,0 +1,144 @@
+/// Timing data augments real report fields only. A missing optional feature
+/// must remain absent. The host merges these fields with the browser objects.
+namespace pe_player_web
+
+priv fn gpu_time_begin(mut w: std.json.Writer, pass: GpuPassTime, name: str, includes: str) {
+    w.begin_object()
+    w.field_u64("frame", pass.frame.to_u64())
+    w.field_f64(name, pass.ms)
+    w.field_str("source", "timestamp-query")
+    if !includes.is_empty() { w.field_str("includes", includes) }
+}
+
+priv fn gpu_time_missing(mut w: std.json.Writer, drained: bool) {
+    w.begin_object()
+    w.field_str("unavailable", if drained { "No undrained timestamp batch for an interactive frame." }
+                              else { "No completed timestamp batch for an interactive frame." })
+    w.end_object()
+}
+
+priv fn gpu_time_maybe(mut w: std.json.Writer, key: str, pass: Option<GpuPassTime>) {
+    if pass is .Some(p) {
+        w.field_f64(key, p.ms)
+    } else {
+        w.key(key)
+        w.null()
+    }
+}
+
+fn GpuTiming.report(t: GpuTiming) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("cascades")
+    w.begin_array()
+    for p in t.shadows {
+        if p is .Some(mark) {
+            w.begin_object()
+            w.field_u64("gpuTimingFrame", mark.frame.to_u64())
+            w.field_f64("gpuMs", mark.ms)
+            w.end_object()
+        } else {
+            w.null()
+        }
+    }
+    w.end_array()
+    w.key("stages")
+    w.begin_object()
+    for i in 0u64..t.latest.len() {
+        let mark = t.latest[i]
+        if mark.ms <= 0.0 { continue }
+        w.key(t.names[i])
+        gpu_time_begin(mut w, mark, "gpuMs", "")
+        w.end_object()
+    }
+    w.end_object()
+    w.key("fields")
+    w.begin_object()
+    if t.sample("visbuffer unpack") is .Some(vis) {
+        w.key("shading.visBuffer.timing")
+        gpu_time_begin(mut w, vis, "unpackMs", "visibility buffer screen-space unpack pass")
+        w.end_object()
+    }
+    w.key("shading.ambientOcclusion.timing")
+    if t.sample("contact shadow and ambient occlusion") is .Some(trace) &&
+       t.sample("occlusion filter") is .Some(filter) && trace.frame == filter.frame {
+        gpu_time_begin(mut w, trace, "traceMs", "sun contact shadow")
+        w.field_f64("filterMs", filter.ms)
+        w.end_object()
+    } else { gpu_time_missing(mut w, false) }
+    let forward = t.recent(4u64)
+    let indirect = t.recent(3u64)
+    w.key("shading.lightClusters.timing")
+    if forward is .Some(p) {
+        gpu_time_begin(mut w, p, "forwardMs", "all shading in each pass")
+        gpu_time_maybe(mut w, "indirectMs", indirect)
+        gpu_time_maybe(mut w, "composeMs", t.recent(6u64))
+        w.end_object()
+    } else { gpu_time_missing(mut w, true) }
+    w.key("shading.decals.timing")
+    if forward is .Some(p) {
+        gpu_time_begin(mut w, p, "forwardMs", "all shading in the forward pass")
+        w.end_object()
+    } else { gpu_time_missing(mut w, true) }
+    w.key("shading.meshTracing.timing")
+    if indirect is .Some(p) {
+        gpu_time_begin(mut w, p, "indirectMs", "The indirect pass includes every probe and local reflection update. The forward pass includes all shading and traced reflections.")
+        gpu_time_maybe(mut w, "forwardMs", forward)
+        w.end_object()
+    } else { gpu_time_missing(mut w, true) }
+    if t.sample("glossy reflections") is .Some(glossy) {
+        w.key("shading.meshTracing.glossyPass.timing")
+        gpu_time_begin(mut w, glossy, "computeMs", "")
+        w.end_object()
+    }
+    let skin = t.sample("skin diffusion")
+    if skin is .None { skin = t.sample("pe_skin_diffusion") }
+    w.key("shading.subsurface.timing")
+    if skin is .Some(p) {
+        gpu_time_begin(mut w, p, "filterMs", "the screen filter alone")
+        w.end_object()
+    } else { gpu_time_missing(mut w, false) }
+    let glass = t.sample("transparent over the finished opaque scene")
+    if glass is .None { glass = t.sample("see-through") }
+    w.key("shading.refraction.timing")
+    if glass is .Some(p) {
+        gpu_time_begin(mut w, p, "transparentMs", "transparent surfaces after copying the scene")
+        w.end_object()
+    } else { gpu_time_missing(mut w, false) }
+    if t.sample("virtual tile feedback") is .Some(feedback) {
+        w.key("virtualTexture.timing")
+        gpu_time_begin(mut w, feedback, "gatherMs", "")
+        w.end_object()
+    }
+    w.key("shading.sunShadows.casterCut")
+    if t.sample("cut casters") is .Some(cut) {
+        gpu_time_begin(mut w, cut, "ms", "the choice of clusters that the cascades draw")
+        w.end_object()
+    } else { w.null() }
+    if t.sample("detail sun cascade") is .Some(detail) {
+        w.key("shading.sunShadows.detail.timing")
+        gpu_time_begin(mut w, detail, "ms", "the detail cascade's depth pass")
+        w.end_object()
+    }
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+@export("pe_gpu_timing_report")
+pub fn pe_gpu_timing_report(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(b) = std.hot.try_box_take<std.Box<GpuTiming>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<GpuTiming>>(handle, move b) }
+    write_str_out(b.view_of()[0].report(), mut out)
+}
+
+@export("pe_gpu_timing_present")
+pub fn pe_gpu_timing_present(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(b) = std.hot.try_box_take<std.Box<GpuTiming>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<GpuTiming>>(handle, move b) }
+    let .Some(mark) = b.view_of()[0].present else { return 0u32 }
+    let w = std.json.Writer.new()
+    gpu_time_begin(mut w, mark, "presentMs", "")
+    w.end_object()
+    write_str_out(w.finish(), mut out)
+}

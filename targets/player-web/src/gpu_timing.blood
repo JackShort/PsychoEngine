@@ -1,0 +1,228 @@
+/// Browser timestamp-query results use device nanoseconds. The browser owns
+/// the mapped buffers. The player owns pass attribution, overlap, bounded
+/// storage and the diagnostic snapshot, including frozen shadow inspection.
+namespace pe_player_web
+
+priv const GPU_FRAME_LIMIT: u64 = 512u64
+priv const GPU_FRAME_EVICT: u64 = 32u64
+priv const GPU_CORE_WIDTH: u64 = 12u64
+priv const GPU_SPAN_WIDTH: u64 = 36u64
+priv const GPU_CASCADES: [str; 5] = [
+    "sun cascade", "outer sun cascade", "distant sun cascade 0",
+    "distant sun cascade 1", "detail sun cascade"
+]
+
+@derive(Copy)
+priv struct GpuPassTime {
+    frame: u32
+    ms: f64
+}
+
+struct GpuTiming {
+    rows: Vec<[f32; 12]>
+    spans: Vec<[f64; 36]>
+    names: Vec<str>
+    latest: Vec<GpuPassTime>
+    shadows: Vec<Option<GpuPassTime>>
+    present: Option<GpuPassTime>
+    last_frame: u32
+    last_end: u64
+}
+
+fn GpuTiming.new() -> GpuTiming {
+    GpuTiming { rows: [], spans: [], names: [], latest: [], shadows: [],
+                present: .None, last_frame: 0u32, last_end: 0u64 }
+}
+
+priv fn gpu_pass_index(name: str, custom: std.json.Value) -> u64 {
+    if name.is_empty() { return GPU_SPAN_WIDTH }
+    if custom.get_view("custom") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            if items[i].as_str() is .Some(id) && id == name {
+                return if i < 4u64 { 11u64 + i } else { GPU_SPAN_WIDTH }
+            }
+        }
+    }
+    if name == "cull and refine" { return 0u64 }
+    if name == "sun cascade" { return 1u64 }
+    if name == "outer sun cascade" { return 2u64 }
+    if name == "multi-bounce DDGI" { return 3u64 }
+    if name == "sky and forward" { return 4u64 }
+    if name == "depth pyramid" { return 5u64 }
+    if name == "contact, atmosphere, water and particles" { return 6u64 }
+    if name == "motion reprojection and upscale" || name == "spatial resolve" { return 7u64 }
+    if name == "bloom" || name == "bloom of the last picture" { return 8u64 }
+    if name == "present" || name == "web_present_swapchain" || name == "transfer" { return 9u64 }
+    if name == "pe_ui_overlay" || name.starts_with("web_ui_over_") { return 10u64 }
+    if name == "particle layer" || name == "particles_draw" { return 15u64 }
+    if name == "volumetric inject" { return 16u64 }
+    GPU_SPAN_WIDTH
+}
+
+fn GpuTiming.note(mut t: GpuTiming, name: str, pass: GpuPassTime) {
+    if name.is_empty() { return }
+    for i in 0u64..t.names.len() {
+        if t.names[i] == name {
+            if t.latest[i].frame <= pass.frame { t.latest[i] = pass }
+            return
+        }
+    }
+    t.names.push(name.clone())
+    t.latest.push(pass)
+}
+
+fn GpuTiming.sample(t: GpuTiming, name: str) -> Option<GpuPassTime> {
+    for i in 0u64..t.names.len() {
+        if t.names[i] == name { return .Some(t.latest[i]) }
+    }
+    .None
+}
+
+fn GpuTiming.recent(t: GpuTiming, index: u64) -> Option<GpuPassTime> {
+    if t.rows.is_empty() { return .None }
+    let r = t.rows[t.rows.len() - 1u64]
+    let ms = r[index + 2u64].to_f64()
+    if ms > 0.0 { .Some(GpuPassTime { frame: r[0].to_u32(), ms }) } else { .None }
+}
+
+fn GpuTiming.admit(mut t: GpuTiming, frame: u32, raw: [u64], metadata: str, trace: bool) -> bool {
+    let info = std.json.Value.parse(metadata) catch { _ => return false }
+    let .Some(.List { items }) = info.get_view("labels") else { return false }
+    if items.len() * 2u64 != raw.len() || raw.len() > GPU_MAX_QUERIES.to_u64() { return false }
+    let start = 0xffff_ffff_ffff_ffffu64
+    let end = 0u64
+    let row = [std.f32.NAN; 12]
+    row[0] = frame.to_f32()
+    row[3] = 0.0f32
+    row[4] = 0.0f32
+    let spans = [std.f64.NAN; 36]
+    let marks = [0u64; 17]
+    for i in 0u64..items.len() {
+        let a = raw[i * 2u64]
+        let b = raw[i * 2u64 + 1u64]
+        if a == 0u64 || b < a { continue }
+        start = std.num.min(start, a)
+        end = std.num.max(end, b)
+        let ms = (b - a).to_f64() * 1.0e-6
+        let .Some(label) = items[i].as_str() else { continue }
+        let pass = GpuPassTime { frame, ms }
+        t.note(label, pass)
+        let bucket = gpu_pass_index(label, info)
+        // Secondary cameras are encoded first. Fixed desktop query slots
+        // retain the primary pass only, so replace earlier samples here.
+        if bucket < pe_render.GPU_CORE_PASS_COUNT { row[bucket + 2u64] = ms.to_f32() }
+        if bucket == 9u64 && ms > 0.0 {
+            if t.present is .None || (t.present is .Some(old) && old.frame <= frame) { t.present = .Some(pass) }
+        }
+        if trace && bucket < 17u64 {
+            marks[bucket] = a
+            spans[bucket * 2u64 + 3u64] = ms
+        }
+    }
+    if start > end { return true }
+    let first = if t.last_frame + 1u32 == frame { std.num.max(start, t.last_end) } else { start }
+    row[1] = if end > first { ((end - first).to_f64() * 1.0e-6).to_f32() } else { 0.0f32 }
+    if frame > t.last_frame { t.last_frame = frame; t.last_end = end }
+    if t.rows.len() >= GPU_FRAME_LIMIT {
+        for i in GPU_FRAME_EVICT..t.rows.len() { t.rows[i - GPU_FRAME_EVICT] = t.rows[i] }
+        t.rows.truncate(GPU_FRAME_LIMIT - GPU_FRAME_EVICT)
+    }
+    t.rows.push(row)
+    if trace {
+        spans[0] = frame.to_f64()
+        spans[1] = start.to_f64() * 1.0e-6
+        for i in 0u64..17u64 {
+            if marks[i] > 0u64 { spans[i * 2u64 + 2u64] = (marks[i] - start).to_f64() * 1.0e-6 }
+        }
+        if t.spans.len() >= GPU_FRAME_LIMIT {
+            for i in GPU_FRAME_EVICT..t.spans.len() { t.spans[i - GPU_FRAME_EVICT] = t.spans[i] }
+            t.spans.truncate(GPU_FRAME_LIMIT - GPU_FRAME_EVICT)
+        }
+        t.spans.push(spans)
+    }
+    true
+}
+
+fn GpuTiming.inspect(mut t: GpuTiming, frame_freeze: bool, frame_show: bool,
+                         live: bool, view_freeze: bool, view_show: bool, overlay: bool) {
+    let freeze = frame_freeze || (live && view_freeze)
+    let collect = frame_show || (live && (view_show || overlay))
+    if freeze && !t.shadows.is_empty() { return }
+    t.shadows.clear()
+    if freeze || collect {
+        for name in GPU_CASCADES {
+            let sample = t.sample(name)
+            t.shadows.push(sample)
+        }
+    }
+}
+
+@export("pe_gpu_timing_open")
+pub fn pe_gpu_timing_open() -> u64 {
+    std.hot.box_new<std.Box<GpuTiming>>(std.Box.new(GpuTiming.new()))
+}
+
+@export("pe_gpu_timing_close")
+pub fn pe_gpu_timing_close(handle: u64) -> bool {
+    std.hot.try_box_drop<std.Box<GpuTiming>>(handle)
+}
+
+@export("pe_gpu_timing_reset")
+pub fn pe_gpu_timing_reset(handle: u64, traces_only: bool) -> bool {
+    let .Some(b) = std.hot.try_box_take<std.Box<GpuTiming>>(handle) else { return false }
+    defer { std.hot.box_put<std.Box<GpuTiming>>(handle, move b) }
+    let t = b.view_of_mut()
+    if traces_only { t[0].spans.clear() } else { t[0] = GpuTiming.new() }
+    true
+}
+
+@export("pe_gpu_timing_inspect")
+pub fn pe_gpu_timing_inspect(handle: u64, freeze: bool, show: bool, live: bool,
+                            hold: bool, highlight: bool, overlay: bool) -> bool {
+    let .Some(b) = std.hot.try_box_take<std.Box<GpuTiming>>(handle) else { return false }
+    defer { std.hot.box_put<std.Box<GpuTiming>>(handle, move b) }
+    let t = b.view_of_mut()
+    t[0].inspect(freeze, show, live, hold, highlight, overlay)
+    true
+}
+
+@export("pe_gpu_timing_submit")
+pub fn pe_gpu_timing_submit(handle: u64, frame: u32, raw: [u64], metadata: [u8], trace: bool) -> bool {
+    let .Some(b) = std.hot.try_box_take<std.Box<GpuTiming>>(handle) else { return false }
+    defer { std.hot.box_put<std.Box<GpuTiming>>(handle, move b) }
+    let t = b.view_of_mut()
+    t[0].admit(frame, raw, std.text.from_utf8_lossy(metadata), trace)
+}
+
+@export("pe_gpu_timing_rows")
+pub fn pe_gpu_timing_rows(handle: u64, mut out: [f32]) -> u32 {
+    let .Some(b) = std.hot.try_box_take<std.Box<GpuTiming>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<GpuTiming>>(handle, move b) }
+    let t = b.view_of_mut()
+    let n = t[0].rows.len() * GPU_CORE_WIDTH
+    if out.len() >= n {
+        for i in 0u64..t[0].rows.len() {
+            for j in 0u64..GPU_CORE_WIDTH { out[i * GPU_CORE_WIDTH + j] = t[0].rows[i][j] }
+        }
+        t[0].rows.clear()
+    }
+    n.to_u32()
+}
+
+@export("pe_gpu_timing_spans")
+pub fn pe_gpu_timing_spans(handle: u64, mut out: [f64]) -> u32 {
+    let .Some(b) = std.hot.try_box_take<std.Box<GpuTiming>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<GpuTiming>>(handle, move b) }
+    let t = b.view_of_mut()
+    let n = t[0].spans.len() * GPU_SPAN_WIDTH
+    if out.len() >= n {
+        for i in 0u64..t[0].spans.len() {
+            for j in 0u64..GPU_SPAN_WIDTH { out[i * GPU_SPAN_WIDTH + j] = t[0].spans[i][j] }
+        }
+        t[0].spans.clear()
+    }
+    n.to_u32()
+}
+
+@export("pe_gpu_timing_width")
+pub fn pe_gpu_timing_width() -> u32 { GPU_SPAN_WIDTH.to_u32() }

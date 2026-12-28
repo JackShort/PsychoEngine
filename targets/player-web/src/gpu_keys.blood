@@ -1,0 +1,90 @@
+/// Exact WebGPU descriptor identity for the device-local platform cache.
+/// Command IDs and offsets may be recycled. Keep stable device-local layout
+/// and module IDs, actual entry-point bytes, constants and descriptor words.
+/// Labels and the synchronous/asynchronous creation bit do not affect output.
+///
+/// This visitor does not allocate. JS holds live command and payload views
+/// during replay and a memory.grow here would invalidate them.
+namespace pe_player_web
+
+priv fn gpu_key_text(cmd: [u32], payload: [u8], mut at: u64, mut out: [u32], mut used: u64) -> bool {
+    if at + 2u64 > cmd.len() { return false }
+    let start = cmd[at].to_u64()
+    let n = cmd[at + 1u64].to_u64()
+    if start + n > payload.len() || used + 1u64 + n > out.len() { return false }
+    out[used] = n.to_u32()
+    used += 1u64
+    at += 2u64
+    for j in 0u64..n {
+        out[used] = payload[start + j].to_u32()
+        used += 1u64
+    }
+    true
+}
+
+priv fn gpu_key_stage(cmd: [u32], payload: [u8], mut at: u64, mut out: [u32], mut used: u64) -> bool {
+    at += 1u64 // the stage's module is an interned handle in the prefix
+    if !gpu_key_text(cmd, payload, mut at, mut out, mut used) { return false }
+    if at >= cmd.len() || used >= out.len() { return false }
+    let constants = cmd[at]
+    out[used] = constants
+    at += 1u64
+    used += 1u64
+    for _ in 0u32..constants {
+        if !gpu_key_text(cmd, payload, mut at, mut out, mut used) { return false }
+        if at + 2u64 > cmd.len() || used + 2u64 > out.len() { return false }
+        out[used] = cmd[at]
+        out[used + 1u64] = cmd[at + 1u64]
+        at += 2u64
+        used += 2u64
+    }
+    true
+}
+
+/// An oversized or malformed key is not cacheable. Creation still goes to
+/// WebGPU and validation errors surface through its ordinary error handling.
+@export("pe_gpu_cache_key")
+pub fn pe_gpu_cache_key(cmd: [u32], payload: [u8], layout: u32, module_id: u32,
+                        fragment: u32, mut out: [u32]) -> u32 {
+    if cmd.len() < 3u64 || out.len() < 4u64 || (cmd[0] >> 16u32).to_u64() != cmd.len() {
+        return 0u32
+    }
+    let op = cmd[0] & 0xffffu32
+    out[0] = op
+    out[1] = layout
+    out[2] = module_id
+    out[3] = fragment
+    let at = 2u64
+    let end = cmd.len()
+    let used = 4u64
+    if op == pe_gpu_abi.OP_CREATE_BIND_GROUP_LAYOUT || op == pe_gpu_abi.OP_WIDE_LAYOUT {
+        // Binding descriptors consist entirely of immediate values.
+    } else {
+        if module_id == 0u32 || (cmd[2] != 0u32 && layout == 0u32) { return 0u32 }
+        if op == pe_gpu_abi.OP_CREATE_RENDER_PIPELINE || op == pe_gpu_abi.OP_CREATE_COMPUTE_PIPELINE {
+            at = 4u64
+            if !gpu_key_text(cmd, payload, mut at, mut out, mut used) { return 0u32 }
+            if op == pe_gpu_abi.OP_CREATE_RENDER_PIPELINE {
+                if !gpu_key_text(cmd, payload, mut at, mut out, mut used) { return 0u32 }
+            }
+            end -= 1u64 // omit the compile mode
+        } else if op == pe_gpu_abi.OP_WIDE_RENDER_PIPELINE {
+            at = 5u64 // omit the optional label before the stages
+            if !gpu_key_stage(cmd, payload, mut at, mut out, mut used) { return 0u32 }
+            if at >= end || (cmd[at] != 0u32 && fragment == 0u32) { return 0u32 }
+            if !gpu_key_stage(cmd, payload, mut at, mut out, mut used) { return 0u32 }
+        } else if op == pe_gpu_abi.OP_WIDE_COMPUTE_PIPELINE {
+            at = 3u64
+            if !gpu_key_stage(cmd, payload, mut at, mut out, mut used) { return 0u32 }
+            end -= 2u64 // omit the trailing label
+        } else {
+            return 0u32
+        }
+    }
+    if at > end || used + end - at > out.len() { return 0u32 }
+    for i in at..end {
+        out[used] = cmd[i]
+        used += 1u64
+    }
+    used.to_u32()
+}

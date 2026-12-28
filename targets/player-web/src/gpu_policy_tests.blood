@@ -90,3 +90,66 @@ test "GPU lifetime capture strips padding and converts linear and extended color
     assert colors[0] == 1.0f32 && colors[1] == 0.5f32 && colors[2] == 2.0f32
     assert !pe_gpu_capture_rgb(1u32, 2u32, 2u32, 8u32, half, mut colors)
 }
+
+test "GPU device cache ignores transient IDs and offsets but preserves code, layouts and constants" {
+    let cmd = [(7u32 << 16u32) | pe_gpu_abi.OP_CREATE_COMPUTE_PIPELINE, 8u32, 0u32, 9u32, 0u32, 4u32, 0u32]
+    let moved = cmd
+    moved[1] = 123u32
+    moved[3] = 77u32
+    moved[4] = 6u32
+    moved[6] = 1u32
+    let a = [0u32; 64]
+    let b = [0u32; 64]
+    let count = pe_gpu_cache_key(cmd, "main", 0u32, 14u32, 0u32, mut a)
+    assert count > 0u32
+    assert pe_gpu_cache_key(moved, "label main", 0u32, 14u32, 0u32, mut b) == count
+    assert a == b
+    assert pe_gpu_cache_key(moved, "label next", 0u32, 14u32, 0u32, mut b) == count
+    assert a != b
+    assert pe_gpu_cache_key(moved, "label main", 0u32, 11u32, 0u32, mut b) == count
+    assert a != b
+    assert pe_gpu_cache_key(moved, "short", 0u32, 11u32, 0u32, mut b) == 0u32
+    let wide = [(13u32 << 16u32) | pe_gpu_abi.OP_WIDE_COMPUTE_PIPELINE, 8u32, 3u32, 9u32,
+                0u32, 4u32, 1u32, 4u32, 3u32, 21u32, 12u32, 7u32, 5u32]
+    assert pe_gpu_cache_key(wide, "mainkeylabel", 0u32, 2u32, 0u32, mut a) == 0u32
+    assert pe_gpu_cache_key(wide, "mainkeylabel", 9u32, 2u32, 0u32, mut a) > 0u32
+    wide[10] += 1u32
+    assert pe_gpu_cache_key(wide, "mainkeylabel", 9u32, 2u32, 0u32, mut b) > 0u32
+    assert a != b
+}
+
+test "GPU device timer uses primary pass, accounts for overlapping intervals and records spans" {
+    let meter = GpuTiming.new()
+    let raw = [1_000_000u64, 3_000_000u64, 2_000_000u64, 3_000_000u64, 3_000_000u64, 5_000_000u64]
+    let labels = r#"{"labels":["sky and forward","sky and forward","cloud ray"],"custom":["cloud ray"]}"#
+    assert meter.admit(1u32, raw, labels, true)
+    assert meter.admit(2u32, raw, labels, false)
+    assert meter.rows.len() == 2u64
+    assert meter.spans.len() == 1u64
+    let rows = meter.rows[0]
+    let spans = meter.spans[0]
+    assert rows[0] == 1.0f32 && rows[1] == 4.0f32
+    assert rows[3] == 0.0f32 && rows[4] == 0.0f32
+    assert rows[6] == 1.0f32
+    assert meter.rows[1][0] == 2.0f32 && meter.rows[1][1] == 0.0f32
+    assert spans[1] == 1.0 && spans[10] == 1.0 && spans[11] == 1.0
+    assert spans[24] == 2.0 && spans[25] == 2.0
+    assert !meter.admit(3u32, raw, "{}", true)
+}
+
+test "GPU device reports freeze cascade samples and discard stale present times" {
+    let meter = GpuTiming.new()
+    let raw = [1_000_000u64, 3_000_000u64, 2_000_000u64, 3_000_000u64, 3_000_000u64, 5_000_000u64]
+    let labels = r#"{"labels":["sun cascade","occlusion filter","present"]}"#
+    assert meter.admit(2u32, raw, labels, false)
+    meter.inspect(false, true, false, false, false, false)
+    assert meter.admit(3u32, raw, labels, false)
+    meter.inspect(true, false, false, false, false, false)
+    assert meter.admit(1u32, raw, labels, false)
+    let report = meter.report()
+    assert report.contains(r#""gpuTimingFrame":2"#)
+    assert report.contains(r#""sun cascade":{"frame":3"#)
+    assert meter.present is .Some(p) && p.frame == 3u32
+    meter.inspect(false, false, false, false, false, false)
+    assert meter.shadows.is_empty()
+}
