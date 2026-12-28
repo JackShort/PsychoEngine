@@ -143,3 +143,39 @@ test "the first difference is named by its path" {
     assert first_difference("{\"n\":1}", "{\"n\":1") == "n: wanted `1}`, found `1` (character 6)"
     assert first_difference("", "x") == "the text: wanted the end, found `x` (character 0)"
 }
+
+// Same initial world and published reference as crates/world/src/run/seen.rs.
+test "player visible SDK digest matches Rust and excludes storage bookkeeping" {
+    let texts = ProjectTexts.new(r#"{
+        "schema":1,"id":"seen","name":"seen","scene":"main","seed":1,"tickLimit":1000,
+        "rules":"game","terrain":{},"environment":{"vegetation":0.0},
+        "play":{"controls":{},"sdk":{"version":1,"behaviors":{"m":{"script":"m","state":{
+            "type":"object","properties":{"n":{"type":"integer","default":0}}}}}}}}"#)
+    let _ = texts.scenes.insert("main", r#"{"schema":1,"scene":"main","entities":[
+        {"id":"ball","name":"B","components":{"Transform":{"translation":[0,2,0]},
+        "Body":{"kind":"dynamic","shape":{"type":"sphere","radius":0.5},"mass":1},
+        "Driver":{"bindings":{"m":{"module":"m"}}}}},
+        {"id":"camera","name":"C","components":{"Transform":{"translation":[0,4,12]},
+        "Camera":{"target":[0,0,0],"fov":45}}}]}"#)
+    let _ = texts.scripts.insert("game", "")
+    let _ = texts.scripts.insert("m", "")
+    let got = read_project_playable(texts)
+    assert got.issues.is_empty()
+    let .Ok(run) = Run.start(got.project, "", StillModule.new(), 9u32) else { assert false; return }
+    let before = run.seen()
+    std.test.assert_eq("Rust initial seen", before, "0acbc6c5bbcd88d2486855ae275991a217aeb4390ddb88492ff0c2a41e63fd5e")
+    let .Some(i) = run.state.play.sdk.find_actor("ball") else { assert false; return }
+    run.state.play.sdk.actors[i].bindings[0u64].started = true
+    run.state.play.sdk.actors[i].generation += 1u32
+    assert run.seen() == before
+    run.state.play.sdk.actors[i].bindings[0u64].enabled = false
+    let off = run.seen()
+    assert off != before
+    run.state.play.sdk.actors[i].bindings[0u64].state_json = "{\"n\":1}"
+    assert run.seen() != off
+    run.state.play.sdk.set_active(i, false)
+    let asleep = run.seen()
+    assert asleep != off
+    run.state.play.sdk.actors[i].bindings[0u64].state_json = "{\"n\":2}"
+    assert run.seen() == asleep
+}

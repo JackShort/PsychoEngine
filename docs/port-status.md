@@ -104,6 +104,10 @@ node tests/e2e/city-inputs.mjs "$RUST_WEB"/app-* "$VENOM_WEB"/app-* \
   --bench target/city-inputs.json
 ```
 
+At 12,000 commands the 932,153-byte recording took 12.84 ms to save in Venom serial mode and 12.36 ms through the tick worker before the prefix cache. After the change the same test took 0.219 ms serial, 0.243 ms via the worker and 0.213 ms in Rust. The last interval averaged 11.7, 23.4 and 40.6 microseconds per input and tick respectively. The WebAssembly memory reserved at the end was 16.125, 15.5625 and 15.75 MiB. These are local Node measurements on one driver. They exclude worker scheduling and graphics. Each save timing is the mean of two processes' three-attempt medians.
+
+The comparator checks all save bytes including the player-visible digest. Two program-specific fields are compared only within the same build. Rust uses a compiled no-op orders program, Venom an empty script slot. Their simulation identifiers and the checksums that cover them differ. The serial and worker paths must produce identical complete Venom saves. Reuse of the growing input text and checksum is checked against fresh serialization across pending commands, revisions, seeks, branches and copies. The world tests include the Rust initial digest from `crates/world/src/run/seen.rs`.
+
 ## Linked game setup
 
 Rows 1–3 and 13–16 have a working path for a game compiled with its player. Set `PE_LINK_GAME` to the absolute path of a manifest containing `game`, `rules`, `package`, `namespace` and a `packages` map from package names to relative paths. Generate the project’s rules file with `python3 scripts/link_game.py --script "$PE_LINK_GAME" > "$PROJECT/scripts/$RULES.venom"` from the engine checkout, where `PROJECT` is the game directory and `RULES` is the manifest’s rules name. Build the desktop and web players with the same manifest. A change to a linked package requires regenerating the binding and rebuilding both players.

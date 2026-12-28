@@ -733,52 +733,28 @@ pub fn ScriptedRun.digest<S: pe.Program, P: PluginSet + std.Storable>(mut r: Scr
     pe_codec.digest_str(jb.into_str())
 }
 
-priv fn scripted_seen_part(mut h: pe_codec.Blake3Hasher, text: str) {
-    let b: [u8] = text
-    h.update_u64_le(b.len())
-    h.update(b)
-}
-
-/// Player-visible digest (`seen-1`, matching `Run.seen` and `origin/main:crates/world/src/run/seen.rs`).
+/// Read live guest state without saving streams, timers or private host bookkeeping.
 pub fn ScriptedRun.seen<S: pe.Program, P: PluginSet + std.Storable>(mut r: ScriptedRun<S, P>) -> str {
-    let saved = match r.scripts.save() { .Ok(s) => move s, .Err(_) => "{}" }
-    let h = pe_codec.Blake3Hasher.new()
-    scripted_seen_part(mut h, "seen-1")
-    h.update_u32_le(r.tick)
-    h.update_u32_le(r.seed)
-    h.update_u32_le(r.seat.to_u32())
-    let out_jb = JsonBuf.with_capacity(64u64)
-    match r.result {
-        .Some(res) => {
-            out_jb.push_raw("[")
-            out_jb.push_u32(res.tick)
-            out_jb.push_raw(",")
-            match res.winner { .Some(w) => out_jb.push_u64(w.to_u64()), .None => out_jb.push_raw("null") }
-            out_jb.push_raw(",")
-            out_jb.push_str(res.reason)
-            out_jb.push_raw("]")
-        }
-        .None => out_jb.push_raw("null")
-    }
-    scripted_seen_part(mut h, out_jb.into_str())
-    scripted_seen_part(mut h, r.arcade.seen_level_json())
-    scripted_seen_part(mut h, saved)
-    scripted_seen_part(mut h, "poses")
-    let n = r.arcade.poses.len()
-    for i in 0u64..n {
-        if r.arcade.poses.key_at(i) is .Some(id) && r.arcade.poses.val_at_view(i) is .Some(pose) {
-            scripted_seen_part(mut h, id.to_owned())
-            for k in 0u64..3u64 { h.update_f32_le(pose.at.translation[k]) }
-            for k in 0u64..4u64 { h.update_f32_le(pose.at.rotation[k]) }
-            for k in 0u64..3u64 { h.update_f32_le(pose.at.scale[k]) }
-            let vb: [u8; 1] = [if pose.visible { 1u8 } else { 0u8 }]
-            h.update(vb)
+    let root = match r.scripts.state_of(OWNER_WORLD) { .Ok((text, _)) => move text, .Err(_) => "{}" }
+    let h = seen_start(r.tick, r.seed, r.seat, r.result, r.arcade.seen_level_json(), root)
+    for row in 0u64..r.scripts.plan.order.len() {
+        let i = r.scripts.plan.order[row].to_u64()
+        if !r.scripts.store.live[i] { continue }
+        seen_part(mut h, r.scripts.plan.actors[i].id)
+        let own = r.scripts.plan.own[i]
+        h.update_u64_le((own.to - own.from).to_u64())
+        for b in own.from.to_u64()..own.to.to_u64() {
+            seen_part(mut h, r.scripts.plan.bindings[b].key)
+            let enabled: [u8; 1] = [if r.scripts.store.instances[b].enabled { 1u8 } else { 0u8 }]
+            h.update(enabled)
+            let state = match r.scripts.state_of(b.to_u32() + 1u32) { .Ok((text, _)) => move text, .Err(_) => "{}" }
+            seen_part(mut h, state)
         }
     }
-    h.finish_hex()
+    r.arcade.finish_seen(mut h)
 }
 
-/// Writes an `origin/main`-format `SavedRecording` sealed with BLAKE3 checksum.
+/// Full saved recording, sealed for replay.
 pub fn ScriptedRun.saved_recording<S: pe.Program, P: PluginSet + std.Storable>(mut r: ScriptedRun<S, P>) -> SavedRecording {
     let inputs = Vec.new<Command>()
     for i in 0u64..r.inputs.commands.len() {

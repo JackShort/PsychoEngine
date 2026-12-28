@@ -1272,14 +1272,20 @@ pub fn Run.hot_reload<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>, move ne
 /// Changes with what a player notices (tick, seed, seat, outcome, active level, module state,
 /// visible poses) and stays stable across internal engine fields so saves replay across versions.
 pub fn Run.seen<M: GameplayModule, P: PluginSet>(r: Run<M, P>) -> str {
+    let h = seen_start(r.state.tick, r.state.seed, r.state.player, r.state.result,
+        r.state.play.seen_level_json(), r.module.visible_state_json())
+    r.state.play.seen_members(mut h)
+    r.state.play.finish_seen(mut h)
+}
+
+fn seen_start(tick: u32, seed: u32, player: u8, result: Option<MatchEnd>, level: str, state: str) -> pe_codec.Blake3Hasher {
     let h = pe_codec.Blake3Hasher.new()
     seen_part(mut h, "seen-1")
-    h.update_u32_le(r.state.tick)
-    h.update_u32_le(r.state.seed)
-    h.update_u32_le(r.state.player.to_u32())
-    // Outcome: null or [tick, winner, reason]
+    h.update_u32_le(tick)
+    h.update_u32_le(seed)
+    h.update_u32_le(player.to_u32())
     let out_jb = JsonBuf.with_capacity(64u64)
-    match r.state.result {
+    match result {
         .Some(res) => {
             out_jb.push_raw("[")
             out_jb.push_u32(res.tick)
@@ -1292,16 +1298,17 @@ pub fn Run.seen<M: GameplayModule, P: PluginSet>(r: Run<M, P>) -> str {
         .None => out_jb.push_raw("null")
     }
     seen_part(mut h, out_jb.into_str())
-    // Level (currently null when single-level; updated when level runtime is active)
-    seen_part(mut h, r.state.play.seen_level_json())
-    // Game rules state
-    seen_part(mut h, r.module.snapshot_state_json())
-    // Poses (sorted by name in Poses)
+    seen_part(mut h, level)
+    seen_part(mut h, state)
+    move h
+}
+
+fn Arcade.finish_seen(a: Arcade, mut h: pe_codec.Blake3Hasher) -> str {
     seen_part(mut h, "poses")
-    let n = r.state.play.poses.len()
+    let n = a.poses.len()
     for i in 0u64..n {
-        if r.state.play.poses.key_at(i) is .Some(id) && r.state.play.poses.val_at_view(i) is .Some(pose) {
-            seen_part(mut h, id.to_owned())
+        if a.poses.key_at(i) is .Some(id) && a.poses.val_at_view(i) is .Some(pose) {
+            seen_part(mut h, id)
             for k in 0u64..3u64 { h.update_f32_le(pose.at.translation[k]) }
             for k in 0u64..4u64 { h.update_f32_le(pose.at.rotation[k]) }
             for k in 0u64..3u64 { h.update_f32_le(pose.at.scale[k]) }
@@ -1312,7 +1319,7 @@ pub fn Run.seen<M: GameplayModule, P: PluginSet>(r: Run<M, P>) -> str {
     h.finish_hex()
 }
 
-priv fn seen_part(mut h: pe_codec.Blake3Hasher, text: str) {
+fn seen_part(mut h: pe_codec.Blake3Hasher, text: str) {
     let b: [u8] = text
     h.update_u64_le(b.len())
     h.update(b)

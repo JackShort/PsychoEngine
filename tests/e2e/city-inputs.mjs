@@ -34,12 +34,23 @@ async function exercise(mode, count) {
     assert.equal(e.pe_tick_calculate(job, row), 1)
     assert.equal(e.pe_tick_publish(game._handle, row), 1)
   }
+  const saves = []
   const checks = []
   const times = []
   const controls = ['{"moveX":1}', '{"moveX":-1}']
   const check = () => {
     const receipt = JSON.parse(game.hud(false)).receipt
-    checks.push({ tick: game.tick(), digest: game.digest(), ledger: hash(game.ledger()), receipt })
+    const save = game.save()
+    const { simulation, integrity } = JSON.parse(save)
+    // The Rust export runs orders.psbc and Venom has an empty script slot.
+    // The program ID and the seal that covers it must stay program-specific.
+    // Compare every other byte, including seen and key order, across programs.
+    assert.match(simulation, /^[a-f0-9]{64}$/)
+    assert.match(integrity, /^[a-f0-9]{64}$/)
+    const payload = save.replace('"simulation":"' + simulation + '"', '"simulation":""')
+      .replace('"integrity":"' + integrity + '"}', '"integrity":""}')
+    saves.push(hash(save))
+    checks.push({ tick: game.tick(), digest: game.digest(), ledger: hash(game.ledger()), receipt, payload: hash(payload) })
   }
   try {
     if (worker) {
@@ -88,7 +99,7 @@ async function exercise(mode, count) {
     const branch = JSON.parse(game.save())
     assert.equal(branch.inputs.length, then + 4)
     const tail = branch.inputs.slice(-4)
-    return { mode, player: hash(binary), times, checks, inputs: hash(JSON.stringify(final.inputs)), tail }
+    return { mode, player: hash(binary), times, checks, saves, inputs: hash(JSON.stringify(final.inputs)), tail }
   } finally {
     if (job) e.pe_tick_close(job)
     game.free()
@@ -113,6 +124,8 @@ if (option === '--sample') {
       assert.deepEqual(sample.checks, runs[0].checks, mode + ' states, receipts and replay')
       assert.deepEqual(sample.tail, runs[0].tail, mode + ' command ordering after branching')
       assert.equal(sample.inputs, runs[0].inputs, mode + ' saved inputs')
+      const sameProgram = runs.find(run => run.player === sample.player)
+      if (sameProgram) assert.deepEqual(sample.saves, sameProgram.saves, mode + ' complete recordings')
     }
     runs.push(sample)
   }
