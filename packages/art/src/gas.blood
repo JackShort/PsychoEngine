@@ -1,0 +1,125 @@
+/// Packed animated volumes are the tail of the resident foundation, before
+/// any separate model parts. The asset IDs determine their on-disk order.
+namespace art
+
+pub const MAX_GAS_CLIP_BYTES: u64 = 25165824u64
+pub const MAX_GAS_BYTES: u64 = 67108864u64
+
+pub struct GasClip {
+    pub bytes: u32
+    pub digest: str
+}
+
+fn ScenePage.clone_gas(p: ScenePage) -> pe_codec.SortedMap<GasClip> {
+    let out = pe_codec.SortedMap.with_capacity<GasClip>(p.gas.len())
+    for i in 0u64..p.gas.len() {
+        let c = p.gas.val(i)
+        let _ = out.insert(p.gas.keys_view()[i].clone(), GasClip { bytes: c.bytes, digest: c.digest.clone() })
+    }
+    move out
+}
+
+fn ScenePage.gas_value(p: ScenePage) -> Option<std.json.Value> {
+    if p.gas.is_empty() { return .None }
+    let out = std.json.object()
+    for i in 0u64..p.gas.len() {
+        let clip = p.gas.val(i)
+        let row = std.json.object()
+        row.push("bytes", std.json.Value.from_u64(clip.bytes.to_u64()))
+        row.push("digest", .Str { value: clip.digest.clone() })
+        out.push(p.gas.keys_view()[i].clone(), row.finish())
+    }
+    .Some(out.finish())
+}
+
+fn gas_rows(value: Option<std.json.Value>) -> pe_codec.SortedMap<GasClip> fails { ArtError } {
+    let out = pe_codec.SortedMap.new<GasClip>()
+    let .Some(v) = value else { return move out }
+    let .Object { keys, values } = v else { fail .InvalidFormat("invalid gas manifest") }
+    for i in 0u64..keys.len() {
+        let row = values[i]
+        let .Some(.Str { value: digest }) = row.get_view("digest") else { fail .InvalidFormat("missing gas clip digest") }
+        let .Some(size) = row.get_view("bytes") else { fail .InvalidFormat("missing gas clip size") }
+        let .Some(n) = size.as_i64() else { fail .InvalidFormat("invalid gas clip size") }
+        if n < 0i64 || n > 4294967295i64 { fail .InvalidFormat("invalid gas clip size") }
+        let _ = out.insert(keys[i].clone(), GasClip { bytes: n.to_u32(), digest: digest.clone() })
+    }
+    move out
+}
+
+fn Geometry.gas_bytes(g: Geometry) -> u64 {
+    let total = 0u64
+    for i in 0u64..g.gas.len() { total += g.gas.val(i).len() }
+    total
+}
+
+fn Geometry.write_gas(g: Geometry, mut buf: Vec<u8>) -> pe_codec.SortedMap<GasClip> {
+    let clips = pe_codec.SortedMap.with_capacity<GasClip>(g.gas.len())
+    for i in 0u64..g.gas.len() {
+        let data = g.gas.val(i).view_of()
+        push_slice(mut buf, data)
+        let _ = clips.insert(g.gas.keys_view()[i].clone(), GasClip { bytes: data.len().to_u32(), digest: pe_codec.digest(data) })
+    }
+    move clips
+}
+
+/// The page digest authenticates the whole file. Check clip boundaries and
+/// individual digests before giving the remaining prefix to the visual reader.
+fn ScenePage.read_gas(p: ScenePage, rest: [u8]) -> (u64, pe_codec.SortedMap<Vec<u8>>) fails { ArtError } {
+    let out = pe_codec.SortedMap.new<Vec<u8>>()
+    if p.gas.is_empty() { return (rest.len(), move out) }
+    if p.id != 0u32 { fail .InvalidData("only the foundation may contain gas clips") }
+    let total = 0u64
+    for i in 0u64..p.gas.len() {
+        let id = p.gas.keys_view()[i]
+        let n = p.gas.val(i).bytes.to_u64()
+        if !world.valid_id(id) || n == 0u64 || n > MAX_GAS_CLIP_BYTES { fail .InvalidData("invalid gas clip ${id}") }
+        total += n
+        if total > MAX_GAS_BYTES { fail .InvalidData("gas clips exceed 64 MiB per foundation") }
+    }
+    if total > rest.len() { fail .Truncated("truncated gas clips") }
+    let split = rest.len() - total
+    let at = split
+    for i in 0u64..p.gas.len() {
+        let id = p.gas.keys_view()[i]
+        let clip = p.gas.val(i)
+        let end = at + clip.bytes.to_u64()
+        let data = rest[at..end]
+        if pe_codec.digest(data) != clip.digest { fail .InvalidData("gas clip digest mismatch for ${id}") }
+        let bytes = Vec.with_capacity<u8>(data.len())
+        bytes.push_bytes(data)
+        let _ = out.insert(id.clone(), move bytes)
+        at = end
+    }
+    (split, move out)
+}
+
+/// Keep a single packed copy for all emitters using the same asset. Check
+/// the decoded size one clip at a time to bound memory during scene cooking.
+fn Geometry.gather_gas(mut g: Geometry, p: world.Project, sources: pe_codec.SortedMap<Result<Vec<u8>, str>>) fails { ArtError } {
+    let packed = 0u64
+    let decoded = 0u64
+    for e in p.scene.entities {
+        let .Some(gas) = e.gas else { continue }
+        let id = gas.asset
+        if g.gas.contains(id) { continue }
+        let .Some(asset) = p.assets.get_view(id) else { fail .InvalidData("${e.id} needs volume asset ${id}") }
+        if asset.format != "volume" { fail .InvalidData("${e.id} needs volume asset ${id}") }
+        if !world.valid_id(id) || asset.bytes == 0u64 || asset.bytes > MAX_GAS_CLIP_BYTES { fail .InvalidData("invalid gas clip ${id}") }
+        packed += asset.bytes
+        if packed > MAX_GAS_BYTES { fail .InvalidData("gas clips exceed 64 MiB per foundation") }
+        let .Some(src) = sources.get_view(id) else { fail .InvalidData("the foundation needs a source for its gas clips") }
+        if src is .Err(why) { fail .InvalidData("gas clip ${id}: ${why}") }
+        let .Ok(bytes) = src else { fail .InvalidData("missing gas clip ${id}") }
+        if bytes.len() != asset.bytes { fail .InvalidData("gas clip size mismatch for ${id}") }
+        if pe_codec.digest(bytes.view_of()) != asset.digest { fail .InvalidData("gas clip digest mismatch for ${id}") }
+        let raw = match world.GasClip.decode(bytes.view_of()) {
+            .Ok(clip) => clip.voxels.len()
+            .Err(why) => fail .InvalidData("gas clip ${id}: ${why}")
+        }
+        if raw > 33554432u64 { fail .InvalidData("gas clip exceeds 32 MiB unpacked") }
+        decoded += raw
+        if decoded > 100663296u64 { fail .InvalidData("gas clips exceed 96 MiB unpacked per foundation") }
+        let _ = g.gas.insert(id.clone(), bytes.clone())
+    }
+}

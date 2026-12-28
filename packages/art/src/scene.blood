@@ -303,6 +303,8 @@ pub struct ScenePage {
     pub priority: u32
     /// The other files of the foundation, in the order of their names.
     pub parts: Vec<FoundationPart>
+    /// Size and digest of each resident volume in asset ID order.
+    pub gas: pe_codec.SortedMap<GasClip> = pe_codec.SortedMap.new<GasClip>()
 }
 
 pub fn ScenePage.by_contents(move p: ScenePage) -> ScenePage {
@@ -340,7 +342,7 @@ pub fn ScenePage.clone_page(p: ScenePage) -> ScenePage {
         vertex_count: p.vertex_count, index_count: p.index_count,
         visual_vertices: p.visual_vertices, visual_indices: p.visual_indices, visual_blocks: p.visual_blocks,
         cluster_count: p.cluster_count, bytes: p.bytes, sphere: p.sphere, priority: p.priority,
-        parts: move parts,
+        parts: move parts, gas: p.clone_gas(),
     }
 }
 
@@ -442,6 +444,7 @@ pub struct Geometry {
     pub mesh: Mesh
     pub clusters: Vec<Cluster>
     pub visuals: VisualStream
+    pub gas: pe_codec.SortedMap<Vec<u8>> = pe_codec.SortedMap.new<Vec<u8>>()
 }
 
 pub fn Geometry.new() -> Geometry {
@@ -472,7 +475,7 @@ pub fn Geometry.absorb(mut dst: Geometry, src: Geometry) {
 }
 
 pub fn Geometry.byte_size(g: Geometry) -> u64 {
-    g.mesh.verts.len() * VERTEX_BYTES + g.mesh.indices.len() * 4u64 + g.clusters.len() * CLUSTER_BYTES + g.visuals.byte_len()
+    g.mesh.verts.len() * VERTEX_BYTES + g.mesh.indices.len() * 4u64 + g.clusters.len() * CLUSTER_BYTES + g.visuals.byte_len() + g.gas_bytes()
 }
 
 /// Bytes of header and fixed scenery before the visual models stream (`Geometry::fixed_bytes`).
@@ -503,6 +506,7 @@ pub fn Geometry.encode(g: Geometry, id: u32, name: str, priority: u32) -> (Scene
     for i in 0u64..g.mesh.indices.len() { push_u32_le(mut buf, g.mesh.indices[i]) }
     for i in 0u64..g.clusters.len() { push_cluster_le(mut buf, g.clusters[i]) }
     g.visuals.write(mut buf)
+    let gas = g.write_gas(mut buf)
     let dig = pe_codec.digest(buf.view_of())
     let sp = g.mesh.bounds()
     let page = ScenePage {
@@ -512,7 +516,7 @@ pub fn Geometry.encode(g: Geometry, id: u32, name: str, priority: u32) -> (Scene
         visual_indices: g.visuals.indices.len().to_u32(),
         visual_blocks: g.visuals.blocks().to_u32(),
         cluster_count: ccount, bytes: buf.len(), sphere: sp, priority,
-        parts: Vec.new<FoundationPart>(),
+        parts: Vec.new<FoundationPart>(), gas: move gas,
     }
     (move page, move buf)
 }
@@ -581,7 +585,8 @@ pub fn Geometry.decode_for(page: ScenePage, all_bytes: [u8], native: bool) -> Ge
         clusters.push(c)
     }
     pos += cbytes
-    let visuals_slice = bytes[pos..bytes.len()]
+    let (visual_len, gas) = page.read_gas(bytes[pos..bytes.len()])?
+    let visuals_slice = bytes[pos..pos + visual_len]
     let visuals = if page.parts.is_empty() {
         VisualStream.packed_for(visuals_slice, native)?
     } else {
@@ -614,6 +619,7 @@ pub fn Geometry.decode_for(page: ScenePage, all_bytes: [u8], native: bool) -> Ge
         }
         clusters: move clusters
         visuals: move visuals
+        gas: move gas
     }
 }
 
@@ -678,7 +684,8 @@ pub fn Geometry.decode_for_owned(page: ScenePage, move all_bytes: Vec<u8>, nativ
         clusters.push(c)
     }
     pos += cbytes
-    let visuals_slice = bytes_view[pos..bytes_view.len()]
+    let (visual_len, gas) = page.read_gas(bytes_view[pos..bytes_view.len()])?
+    let visuals_slice = bytes_view[pos..pos + visual_len]
     let visuals = if page.parts.is_empty() {
         VisualStream.packed_for(visuals_slice, native)?
     } else {
@@ -713,6 +720,7 @@ pub fn Geometry.decode_for_owned(page: ScenePage, move all_bytes: Vec<u8>, nativ
         }
         clusters: move clusters
         visuals: move visuals
+        gas: move gas
     }
 }
 

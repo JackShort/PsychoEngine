@@ -512,3 +512,38 @@ test "baked light selection discards switched levels and stale fingerprints only
     select_baked_light(mut p,.Some("west"),"new-sky")
     assert !has_light_record(p) && p.assets.contains("lamp")
 }
+
+test "scene_cook: two emitters share one checked resident volume through a full scene cook" {
+    let info = world.GasInfo {
+        edge: 8u32, frames: 4u32, origin: [-1.0f32, 0.0f32, -1.0f32],
+        extent: 2.0f32, seconds: 2.0f32, ease: 1.0f32, looped: false,
+        extinction: 5.0f32, emission: 1.0f32, smoke: [0.2f32; 3],
+    }
+    let clip = world.GasClip { info, voxels: Vec.filled<u8>(8192u64, 23u8) }
+    let .Ok(data) = clip.encode() else { assert false; return }
+    let p = world.Project.new(world.Game.default("gas", "Smoke"), world.SceneData.new("main"))
+    let _ = p.assets.insert("mist", sc_make_asset("volume", "mist.volume", data.view_of(), ""))
+    for i in 0u64..2u64 {
+        let e = world.Entity.new("emitter${i}", "gas")
+        e.gas = .Some(world.Gas { asset: "mist", offset: i.to_f32() })
+        p.scene.entities.push(move e)
+    }
+    assert scene_assets(p) == ["mist"]
+    let sources = pe_codec.SortedMap.new<Result<Vec<u8>,str>>()
+    assert (try cook_scene(p, sources)).is_err()
+    let _ = sources.insert("mist", .Ok(data.clone()))
+    let cooked = cook_scene(p, sources)?
+    let m = PackManifest.of_files(move cooked.files)
+    provide { std.sys.MemFs } {
+        let c = Catalogue.read(m.load("scenery.json")?)?
+        c.scene.check_pages(true)?
+        let manifest = c.scene.pages[0u64]
+        assert manifest.gas.len() == 1u64 && manifest.gas.val(0u64).bytes.to_u64() == data.len()
+        let g = Geometry.decode_for_owned(manifest, m.load_foundation(c.scene, "")?, true)?
+        assert g.gas.len() == 1u64 && g.gas.get_view("mist") is .Some(payload) && payload.view_of().eq(data.view_of())
+    }
+    data[0u64] = 0u8
+    let _ = p.assets.insert("mist", sc_make_asset("volume", "mist.volume", data.view_of(), ""))
+    let _ = sources.insert("mist", .Ok(move data))
+    assert (try cook_scene(p, sources)).is_err()
+}
