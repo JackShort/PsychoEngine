@@ -10,6 +10,10 @@ export class FrameClock {
     this.clock?.free()
     this.clock = null
   }
+  feedback(game, refresh, all) {
+    const raw = this.clock.feedback(game, refresh, all)
+    return raw ? JSON.parse(raw) : undefined
+  }
   reset(cutsOnly = false) {
     this.clock.reset(cutsOnly)
   }

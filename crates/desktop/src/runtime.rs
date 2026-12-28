@@ -1960,8 +1960,7 @@ pub struct Runtime {
     hold: Option<Hold>,
     /// How the last wait of that kind went.
     restored: Value,
-    last_hud: i64,
-    events_index: usize,
+    feedback: render::FrameFeedback,
     rebuild_level: bool,
     level_held: bool,
     pub suspended: bool,
@@ -2144,8 +2143,7 @@ impl Runtime {
             glance: None,
             hold: None,
             restored: Value::Null,
-            last_hud: -90,
-            events_index: 0,
+            feedback: render::FrameFeedback::default(),
             rebuild_level: false,
             level_held: false,
             suspended: false,
@@ -3294,17 +3292,11 @@ impl Runtime {
         }
     }
     fn state(&mut self, all: bool, listener: Option<Value>) {
-        self.last_hud = self.game.tick() as i64;
-        self.events.push(Self::tell(&self.game, &mut self.events_index, &mut self.occlusion, all, listener));
+        self.events.push(Self::tell(&self.game, &mut self.feedback, &mut self.occlusion, all, listener));
     }
-    /// The state of the game and what happened in it since `told`.
-    fn tell(game: &Game, told: &mut usize, occlusion: &mut Option<crate::audio::occlusion::Occlusion>, all: bool, listener: Option<Value>) -> Event {
-        let hud = game.hud_value();
-        let mut events = match parse(&game.events(if all { 0 } else { *told })) {
-            Value::Array(list) => list,
-            _ => vec![],
-        };
-        *told = if all { events.len() } else { *told + events.len() };
+    /// The state of the game and what happened since its previous update.
+    fn tell(game: &Game, feedback: &mut render::FrameFeedback, occlusion: &mut Option<crate::audio::occlusion::Occlusion>, all: bool, listener: Option<Value>) -> Event {
+        let (hud, mut events) = feedback.state(game, all);
         // Occlusion for the sounds now playing, measured beside the simulation.
         let eye = crate::audio::mixer::vector(&listener.as_ref().unwrap_or(&hud["play"]["camera"])["eye"]);
         if all && let Some(o) = occlusion {
@@ -3677,20 +3669,15 @@ impl Runtime {
             opts.insert("renderTargets".into(), Value::Object(rtt));
         }
         let mut camera_arm = if split { None } else { self.resolve_arm(&lens, &mut opts, args.menu) };
-        let step = if self.scripted { 1 } else { 3 };
         let mut due = None;
-        if self.must_refresh
-            || (tick as i64 != self.last_hud
-                && ((self.last_hud - tick as i64).abs() >= step || ended || rate == 0.))
-        {
-            self.last_hud = tick as i64;
+        if self.feedback.due(tick, self.scripted, ended || rate == 0., self.must_refresh) {
             due = Some(camera_arm.as_ref().map(|a| a["resolved"].clone()).filter(|v| !v.is_null()));
         }
         // The game's news and its sounds want nothing of the picture. This thread sees to them while
         // the others work out the models.
-        let (game, told, occlusion, events) = (&self.game, &mut self.events_index, &mut self.occlusion, &mut self.events);
+        let (game, feedback, occlusion, events) = (&self.game, &mut self.feedback, &mut self.occlusion, &mut self.events);
         let mut news = || {
-            events.extend(due.take().map(|listener| Self::tell(game, told, occlusion, false, listener)));
+            events.extend(due.take().map(|listener| Self::tell(game, feedback, occlusion, false, listener)));
             for event in events.iter_mut() {
                 if matches!(event, Event::State { heard: false, .. }) {
                     hear(event);

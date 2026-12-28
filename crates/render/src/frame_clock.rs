@@ -22,6 +22,7 @@ struct Plan {
 #[wasm_bindgen]
 #[derive(Default)]
 pub struct WebFrameClock {
+    feedback: crate::FrameFeedback,
     carry: f64,
     plan: Plan,
     before: u32,
@@ -96,8 +97,15 @@ impl WebFrameClock {
         if cuts_only {
             self.cuts = [None; 3];
         } else {
-            *self = Self::new();
+            // Reset picture timing without silently replaying the event log.
+            let feedback = std::mem::take(&mut self.feedback);
+            *self = Self { feedback, ..Self::new() };
         }
+    }
+
+    /// Read the current picture before handing the game to another worker.
+    pub fn feedback(&mut self, game: &mut crate::Game, refresh: bool, all: bool) -> Option<String> {
+        self.feedback.picture(game, self.play, self.plan.rate == 0., self.timeline, refresh, all)
     }
 
     /// Stop ticks and streaming boundaries are synchronous. Only the regular

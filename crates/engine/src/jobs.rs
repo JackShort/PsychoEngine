@@ -94,7 +94,7 @@ fn build_limits(budgets: &world::ResolvedBudgets) -> Value {
 fn plan(db:&Db,rev:&str)->Result<Value>{
     let p=store::read(&db.sql,rev)?;
     let budgets=p.budgets();
-    let web=pack::frontend()?;
+    let web=pack::build_frontend(&p)?;
     let code=project::compile(&p)?;
     let rights=assets::check_rights(&p).err().map(|e|e.to_string());
     let sources=p.assets.iter().map(|(name,v)|(name,&v.digest)).collect::<BTreeMap<_,_>>();
@@ -290,7 +290,7 @@ fn complete(db:&Db,s:&Session,id:&str,lease:&str,steps:&pack::Steps)->Result<()>
     }
     ensure!(operation=="build.create","no plugin in this build runs {operation}");
     let p=store::read(&db.sql,&rev)?;
-    let web=pack::frontend()?;
+    let web=pack::build_frontend(&p)?;
     let inputs=&plan["inputs"];
     ensure!(world::fingerprint(&p)==inputs["tree"]&&inputs["client"]==json!(frontend(&web))&&inputs["engine"]==crate::VERSION
         &&inputs["wire"]==pack::WIRE_FORMAT&&inputs["module"]==world::digest(&project::compile(&p)?),"inputs changed since scheduling. Queue a fresh build");

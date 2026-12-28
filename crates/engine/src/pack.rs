@@ -335,6 +335,15 @@ fn web_client(home:&Path)->Result<PathBuf>{
     Ok(dir)
 }
 pub fn frontend()->Result<BTreeMap<String,Vec<u8>>>{
+    load_frontend(None,true)
+}
+
+pub(crate) fn build_frontend(p:&Project)->Result<BTreeMap<String,Vec<u8>>>{
+    // Jobs marked native cannot be published by export.web.
+    load_frontend(Some(p),!p.budgets().is_native())
+}
+
+fn load_frontend(project:Option<&Project>,browser:bool)->Result<BTreeMap<String,Vec<u8>>>{
    let home=root();let web=home.join("web");let client=web_client(&home)?;
    ensure!(client.join("player_bg.wasm").is_file()&&client.join("player.js").is_file(),
            "missing WebAssembly player in {}, run scripts/wasm.sh web with the same PE_WEB_THREADS setting",client.display());
@@ -359,14 +368,38 @@ pub fn frontend()->Result<BTreeMap<String,Vec<u8>>>{
    }
    for name in ["arcade.html","platform.html"]{files.insert(name.into(),fs::read(web.join(name))?);}
    ensure!(files.contains_key(NOTICES),"missing web/{NOTICES}");
-   client_abi::verify(&files,&client,web_threads_enabled())?;
+   if browser {
+      let mode=project.map(|p|{
+          if p.ui.is_null(){client_abi::Surface::Arcade}
+          else if p.ui["plane"].is_object(){client_abi::Surface::Planar}
+          else{client_abi::Surface::Spatial}
+      });
+      client_abi::verify(&files,&client,web_threads_enabled(),mode)?;
+   }
    Ok(files)
 }
 pub fn export_for(p:&Project,project_dir:&Path,dest:&Path)->Result<Value>{
     export_for_with_options(p,project_dir,dest,ExportOptions::default())
 }
 pub fn export_for_with_options(p:&Project,project_dir:&Path,dest:&Path,options:ExportOptions)->Result<Value>{
-    export_incremental_with_options(p,project_dir,dest,frontend()?,None,options,&Steps::default())
+    export_incremental_with_options(p,project_dir,dest,load_frontend(Some(p),true)?,None,options,&Steps::default())
+}
+/// Direct desktop exports use the sealed game data from an intermediate
+/// package. Browser assets never enter the desktop manifest. Keep this
+/// exception private to the staging step, including for a web-capable project.
+pub fn export_desktop_project(
+    p:&Project, project_dir:&Path, staged:&Path, dest:&Path, player:&Player, options:&NativeOptions
+)->Result<(Value,Value)>{
+    ensure!(!dest.exists(),"destination exists. Choose an unused directory");
+    ensure!(!staged.exists(),"{} is in the way. Remove it or choose another output",staged.display());
+    let web=export_incremental_with_options(
+        p,project_dir,staged,load_frontend(None,false)?,None,ExportOptions::default(),&Steps::default(),
+    )?;
+    let stage=Staging(staged.to_path_buf());
+    fs::create_dir_all(dest)?;
+    let made=export_native(&stage.0,dest,player,options)
+        .inspect_err(|_|{let _=fs::remove_dir_all(dest);})?;
+    Ok((web,made))
 }
 #[path="cook_folder.rs"]mod cook_folder;
 struct Staging(PathBuf);

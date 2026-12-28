@@ -140,6 +140,8 @@ mod sun_tiles;
 pub mod scalability;
 pub mod cadence;
 mod frame_clock;
+mod frame_feedback;
+pub use frame_feedback::FrameFeedback;
 mod level_policy;
 pub mod save_book;
 pub mod progress_book;

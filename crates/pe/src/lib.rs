@@ -329,14 +329,8 @@ fn execute(mut raw:Vec<String>,op:&mut String,pretty:&mut bool,package:Option<&s
                 // The same sealed build as the web export, staged beside the
                 // destination and packed with the desktop player.
                 let player=desktop::find(desktop::Target::parse(Some(target))?)?;
-                ensure!(!folder.exists(),"destination exists. Choose an unused directory");
                 let staged=project::local(&root,&format!("{}.web",output.trim_end_matches('/')))?;
-                ensure!(!staged.exists(),"{} is in the way. Remove it or choose another output",staged.display());
-                let web=pack::export_for_with_options(&p,&root,&staged,pack::ExportOptions::default())?;
-                fs::create_dir_all(&folder)?;
-                let made=pack::export_native(&staged,&folder,&player,&options);
-                fs::remove_dir_all(&staged)?;
-                let mut out=made.inspect_err(|_|{let _=fs::remove_dir_all(&folder);})?;
+                let (web,mut out)=pack::export_desktop_project(&p,&root,&staged,&folder,&player,&options)?;
                 out["executable"]=json!(folder.join(out.text("executable")?));
                 if let Some(app)=out.opt("app").map(|a|folder.join(a)){out["app"]=json!(app)}
                 out["build"]=web["build"].clone();

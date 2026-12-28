@@ -58,6 +58,29 @@ def check(binary, home, work):
             finally:
                 source.write_bytes(valid)
 
+        # Missing declarations do not become bindings when mentioned in
+        # comments. A generated call must still match its function type.
+        adapter = player / "player.js"
+        original_js = adapter.read_bytes()
+        for label, stale in [
+            ("wrong-import-module", original_js.replace(b'"./player_bg.js":', b'"./client_bg.js":')),
+            ("comment-only", b"/* export class SoundPlayer */\n" + original_js.replace(b"SoundPlayer", b"OldSpeaker")),
+            ("wrong-arity", original_js.replace(b"wasm.webframeclock_input_tick(", b"wasm.webframeclock_input_tick(0, ")),
+        ]:
+            assert stale != original_js, label
+            try:
+                adapter.write_bytes(stale)
+                export(label)
+            except RuntimeError as failure:
+                message = str(failure)
+                assert "player.js" in message and "scripts/wasm.sh web" in message, message
+                assert not (project / "dist" / label / "index.html").exists()
+                print("Refused", label)
+            else:
+                raise AssertionError(f"accepted a stale adapter: {label}")
+            finally:
+                adapter.write_bytes(original_js)
+
         # The old JS and Wasm can also match one another while missing the
         # capability required by the freshly installed resolution module.
         pair = [player / "player.js", player / "player_bg.wasm"]
