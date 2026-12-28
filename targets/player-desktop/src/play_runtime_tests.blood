@@ -599,3 +599,49 @@ test "play_runtime: typed HUD, legacy replacement and audio share committed valu
     let last = heard_from_view(mut slot,a)
     assert last.tension == 0.75f64 && last.gains[0u64] == 0.5f64
 }
+
+test "desktop UI blocks pointer actions without an interactive accessibility element" {
+    provide { std.sys.SystemFs, pe.ffi.sdl3.Sdl3Raw } {
+        let read = read_folder(fixture_root("first-game"))
+        let ui = PlayerUi.new(read.project)
+        let viewport = interface.Viewport.default()
+        viewport.size = [640.0f32, 360.0f32]
+        viewport.scale = 1.0f32
+        let mods = world.Modifiers.none()
+        let seen = seen_window()
+        let hold = MouseHold.new(.Visible)
+        let script = pointer_script()
+        let model = interface.j_empty_obj()
+        for block in [true, false] {
+            // A noninteractive backdrop can own input without a screen-reader button.
+            let props = interface.j_set(interface.j_set(interface.j_empty_obj(), "id", interface.j_str("backdrop")), "block", interface.j_bool(block))
+            let screen = interface.Piece.element("screen", props, "", Vec.new<interface.Piece>())
+            assert (try ui.surface.update_pieces([move screen],viewport,0.0f32,.None)).is_ok()
+            ui.last_elements = ui.surface.tree.elements()
+            let expected = if block { 0i64 } else { 1000i64 }
+            let controls = r#"{"actions":[{"id":"primary","key":null,"mouse":0}]}"#
+            let live = devices_of(controls)
+            let recorded = devices_of(controls)
+            for down in [true,false] {
+                let ev = zero_sdl_event()
+                ev.kind = if down { pe.ffi.sdl3.EV_MOUSE_DOWN } else { pe.ffi.sdl3.EV_MOUSE_UP }
+                ev.x = 150.0
+                ev.y = 75.0
+                let (reserved,packet) = ui.script_input(ev,seen,false,false)
+                let .Some(value) = packet else { assert false; return }
+                let result = try ui.surface.event(value)
+                if down { assert result is .Ok(blocked) && blocked == block }
+                let (blocked,_) = ui.reply_to_input(value,model,result)
+                if !reserved && !blocked { live.hear(ev,seen,true,false) }
+                let p = ScriptPointer { kind: if down { "pointerdown" } else { "pointerup" }, x:100.0,y:50.0 }
+                let .Some(event) = script.pointer(p,mut recorded,mut hold,true,mods,1u64) else { assert false; return }
+                let routed = try ui.surface.event(event)
+                let (taken,_) = ui.reply_to_input(event,model,routed)
+                if !taken { recorded.accept_pointer(p,mods,1u64) }
+                let level = if down { expected } else { 0i64 }
+                assert live.tick_of("primary") == level
+                assert recorded.tick_of("primary") == level
+            }
+        }
+    }
+}

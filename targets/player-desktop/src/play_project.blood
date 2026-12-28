@@ -736,13 +736,34 @@ pub fn PlayerUi.route_event(
 }
 
 fn PlaySession.route_ui(mut session: PlaySession, ev: std.json.Value, game_model: std.json.Value) -> Vec<std.json.Value> {
+    let (_, commands) = session.route_ui_input(ev, game_model)
+    move commands
+}
+
+/// Keep the router's actual answer, including modal backdrops, popup dismissal,
+/// world-space hit testing and occlusion. Accessibility bounds need not match.
+fn PlaySession.route_ui_input(mut session: PlaySession, ev: std.json.Value, game_model: std.json.Value) -> (bool, Vec<std.json.Value>) {
     if ev.get_view("x") is .Some(_) || ev.get_view("xrRay") is .Some(_) {
         if session.run is .Some(r) {
             let result = try pe_render.route_game_event(mut session.ui.surface, ev, r.state.play)
-            return session.ui.finish_event(game_model, result)
+            return session.ui.reply_to_input(ev, game_model, result)
         }
     }
-    session.ui.route_event(ev, game_model)
+    let result = try session.ui.surface.event(ev)
+    session.ui.reply_to_input(ev, game_model, result)
+}
+
+fn PlayerUi.reply_to_input(
+    mut ui: PlayerUi, ev: std.json.Value, game_model: std.json.Value, result: Result<bool, interface.UiError>,
+) -> (bool, Vec<std.json.Value>) {
+    let consumed = !(result is .Ok(false))
+    let cmds = ui.finish_event(game_model, result)
+    // Never swallow a release for a press that reached gameplay.
+    if interface.j_get_str(ev, "type") != .Some("pointerdown") { return (false, move cmds) }
+    let mode = world.UiInput { modal: ui.surface.tree.modal is .Some(_), editing: !ui.focused_editable().is_empty() }
+    let device = interface.j_get_str(ev, "device") ?? ""
+    let blocked = mode.button(true, true, "pointerdown", device, consumed) is .None
+    (blocked, move cmds)
 }
 
 priv fn PlayerUi.finish_event(mut ui: PlayerUi, game_model: std.json.Value, result: Result<bool, interface.UiError>) -> Vec<std.json.Value> {
@@ -3832,7 +3853,8 @@ needs {
                 if drag_routed { continue }
                 let (consumed,ui_ev) = session.ui.script_input(ev,window.seen,game_owns,hold.locked)
                 if ui_ev is .Some(ue) {
-                    let cmds = session.route_ui(ue, model_now)
+                    let (blocked, cmds) = session.route_ui_input(ue, model_now)
+                    if blocked { consumed = true }
                     for ci in 0u64..cmds.len() {
                         dispatch_desktop_command(cmds[ci], mut session, mut closing, mut window, mut devices, mut speaker, mut hold, mut shown.pools, now)
                     }
@@ -4358,7 +4380,6 @@ fn PlayerUi.script_input(
         return (true,ui.text_entry.hear(ev))
     }
     let o = std.json.object()
-    let consumes = false
     let shift = (ev.mods & pe.ffi.sdl3.MOD_SHIFT) != 0u32
     let ctrl = (ev.mods & pe.ffi.sdl3.MOD_CTRL) != 0u32
     let alt = (ev.mods & pe.ffi.sdl3.MOD_ALT) != 0u32
@@ -4407,15 +4428,6 @@ fn PlayerUi.script_input(
     if kind == "pointerdown" {
         o.push("clicks",interface.j_u64(if touch || ev.extra==0u32 { 1u64 } else { ev.extra.to_u64() }))
         o.push("modifiers",interface.j_u64(world.Modifiers.flags(shift,ctrl,alt,meta).bits.to_u64()))
-        for el in ui.last_elements {
-            let b = el.bounds
-            if !el.outside && el.about.interactive && !el.about.disabled
-                && x>=b[0u64].to_f64() && y>=b[1u64].to_f64()
-                && x<(b[0u64]+b[2u64]).to_f64() && y<(b[1u64]+b[3u64]).to_f64() {
-                consumes = true
-                break
-            }
-        }
     }
-    (consumes,.Some(o.finish()))
+    (false,.Some(o.finish()))
 }

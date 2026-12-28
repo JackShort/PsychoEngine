@@ -595,29 +595,6 @@ priv fn sound_bus_name(b: sound.Bus) -> str {
     }
 }
 
-fn on_ui_control(semantics: [std.json.Value], cx: f64, cy: f64) -> bool {
-    for i in 0u64..semantics.len() {
-        let n = semantics[i]
-        let disabled = match n.get_view("disabled") { .Some(.Bool { value }) => value, _ => false }
-        if disabled { continue }
-        let role = interface.j_get_str(n, "role") ?? ""
-        let interactive = match n.get_view("interactive") {
-            .Some(.Bool { value }) => value
-            _ => role == "button" || role == "textbox" || role == "slider" || role == "checkbox" || role == "switch" || role == "link"
-        }
-        if !interactive { continue }
-        let .Some(b) = n.get_view("bounds") else { continue }
-        let x = match b.get_view("x") { .Some(v) => v.as_f64() ?? 0.0, .None => 0.0 }
-        let y = match b.get_view("y") { .Some(v) => v.as_f64() ?? 0.0, .None => 0.0 }
-        let w = match b.get_view("width") { .Some(v) => v.as_f64() ?? 0.0, .None => 0.0 }
-        let h = match b.get_view("height") { .Some(v) => v.as_f64() ?? 0.0, .None => 0.0 }
-        if w > 0.0 && h > 0.0 && cx >= x && cy >= y && cx < x + w && cy < y + h {
-            return true
-        }
-    }
-    false
-}
-
 /// Builds the `audio` section of `inspect()`, matching `origin/main:crates/desktop/src/audio/mixer.rs::inspect`.
 pub fn build_audio_inspect_json(speaker: SoundOutput, session: PlaySession) -> std.json.Value needs { pe.ffi.sdl3.Sdl3Raw } {
     let health = speaker.health()
@@ -1328,8 +1305,10 @@ pub fn step_desktop_script(
             screen.used(now_ns,false)
             if p.kind=="pointerdown" && p.device=="mouse" && session.ui.script_rt.active
                 && session.ui.listen_button(mut devices,p.button,mods) { continue }
-            if script.pointer(p,semantics.view_of(),mut devices,mut hold,session.is_playing(),mods,now_ns) is .Some(event) {
-                let cmds = session.route_ui(event,game_model)
+            let playing = session.is_playing()
+            if script.pointer(p,mut devices,mut hold,playing,mods,now_ns) is .Some(event) {
+                let (blocked,cmds) = session.route_ui_input(event,game_model)
+                if !blocked && playing { devices.accept_pointer(p,mods,now_ns) }
                 for ci in 0u64..cmds.len() {
                     dispatch_desktop_command(cmds[ci], mut session, mut closing, mut window, mut devices, mut speaker, mut hold, mut pools, now_ns)
                 }

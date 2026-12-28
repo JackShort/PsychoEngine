@@ -84,7 +84,7 @@ priv fn ScriptPointer.event(p: ScriptPointer, mods: world.Modifiers) -> std.json
 }
 
 fn DesktopScript.pointer(
-    mut s: DesktopScript, p: ScriptPointer, semantics: [std.json.Value],
+    mut s: DesktopScript, p: ScriptPointer,
     mut devices: DeviceInput, mut hold: MouseHold, playing: bool,
     mods: world.Modifiers, now_ns: u64,
 ) -> Option<std.json.Value> {
@@ -100,7 +100,6 @@ fn DesktopScript.pointer(
     let at = [p.x,p.y]
     let down = p.kind=="pointerdown"
     let up = p.kind=="pointerup"
-    let hit = down && on_ui_control(semantics,p.x,p.y)
     let held = devices.input.held_with(mods)
     if p.device=="mouse" {
         hold.observe(p.kind,p.button,1i64,p.x,p.y,.Some(mods))
@@ -111,7 +110,7 @@ fn DesktopScript.pointer(
                 return .Some(script_event("pointerup",mods,.Some(d)))
             }
         }
-        if down && playing && (hold.locked || !hit) && p.button>=0i64 {
+        if down && playing && hold.locked && p.button>=0i64 {
             devices.using_pad = false
             devices.button_press(p.button.to_u32(),held,hold.locked,now_ns)
         }
@@ -122,11 +121,9 @@ fn DesktopScript.pointer(
         }
         devices.pointer = .Some(at)
     } else if p.device=="touch" {
-        if down {
-            if !hit { devices.input.fingers.land(0i64,1i64,at) }
-        } else if p.kind=="pointermove" {
+        if p.kind=="pointermove" {
             devices.input.slide(1i64,at,playing,hold.locked)
-        } else { devices.input.fingers.lift(0i64,1i64) }
+        } else if !down { devices.input.fingers.lift(0i64,1i64) }
     }
     if p.kind=="pointercancel" { devices.let_go() }
     let event = p.event(mods)
@@ -144,4 +141,17 @@ fn DesktopScript.pointer(
         event = interface.j_set(event,"clicks",interface.j_u64(s.presses))
     }
     .Some(move event)
+}
+
+/// Only presses that went through the UI wait for this answer. Captured
+/// mouse buttons keep their original device-time stamps.
+fn DeviceInput.accept_pointer(mut d: DeviceInput, p: ScriptPointer, mods: world.Modifiers, now_ns: u64) {
+    if p.kind != "pointerdown" { return }
+    if p.device == "touch" {
+        d.input.fingers.land(0i64, 1i64, [p.x, p.y])
+    } else if p.device == "mouse" && p.button >= 0i64 {
+        d.using_pad = false
+        let held = d.input.held_with(mods)
+        d.button_press(p.button.to_u32(), held, false, now_ns)
+    }
 }
