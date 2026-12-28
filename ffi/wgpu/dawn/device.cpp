@@ -4,9 +4,22 @@
 #include <fstream>
 #include <shared_mutex>
 #include <thread>
+#if defined(_WIN32)
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
 using namespace pe;
 
 namespace {
+
+uint64_t currentProcessId() {
+#if defined(_WIN32)
+    return static_cast<uint64_t>(_getpid());
+#else
+    return static_cast<uint64_t>(::getpid());
+#endif
+}
 
 std::string envValue(const char *name) {
 #if defined(_WIN32)
@@ -182,7 +195,8 @@ class BlobCache final : public dawn::platform::CachingInterface {
             std::filesystem::file_size(finalPath, ec) == expectedSize && !ec)
             return;
         const Q seq = tempSeq_.fetch_add(1, std::memory_order_relaxed);
-        const auto tmpPath = dir_ / (digest + "." + std::to_string(seq) + ".tmp");
+        const auto tmpPath =
+            dir_ / (digest + "." + std::to_string(currentProcessId()) + "." + std::to_string(seq) + ".tmp");
         {
             std::ofstream out(tmpPath, std::ios::binary | std::ios::trunc);
             if (!out)
