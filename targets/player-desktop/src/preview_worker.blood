@@ -6761,17 +6761,17 @@ test "pwe_clustered_geometry_pages_whole_single_and_tight_parity" {
         let _ = try std.sys.Fs.make_dir_all("${dir}/assets")
         let _ = try std.sys.Fs.make_dir_all("${dir}/.engine/blobs")
 
-        // Build 2 distinct walls (1 dense clustered model per wall) producing ~50 clustered pages
-        // (~0.28 MiB total, ~0.14 MiB per wall) so cooking finishes in seconds even under unoptimized
-        // `venom test`, while `graphicsMemoryMiB` exercises exact proportional `fit_pool_budgets`
-        // scaling down to single-wall (~62%) and tight (~14%) geometry pools.
+        // Use the same 62% and 6% budgets as native_pages.py. Scale the
+        // simulated adapter to exercise fractional MiB with two dense walls.
         let models_meta: [(str, u32, [f32; 4], [f32; 3], [f32; 4]); 2] = [
             ("fw0", 1u32, [0.85f32, 0.30f32, 0.25f32, 1.0f32], [0.0f32, 0.0f32, -1.5f32], [0.0f32, 0.0f32, 0.0f32, 1.0f32]),
             ("bw0", 3u32, [0.22f32, 0.50f32, 0.88f32, 1.0f32], [0.0f32, 0.0f32,  5.5f32], [0.0f32, 1.0f32, 0.0f32, 0.0f32]),
         ]
         for i in 0u64..2u64 {
             let (aid, seed, col, _, _) = models_meta[i]
-            let bytes = pwe_test_make_clustered_wall_model(seed, 64u32, 48u32, col)
+            // Leave space for efficient block packing while keeping a single
+            // view above the minimum pool size on shared-memory adapters.
+            let bytes = pwe_test_make_clustered_wall_model(seed, 96u32, 72u32, col)
             let dig = pe_codec.digest(bytes.view_of())
             let sz = bytes.len()
             let _ = try std.sys.Fs.write("${dir}/.engine/blobs/${dig}", bytes)
@@ -6827,7 +6827,7 @@ test "pwe_clustered_geometry_pages_whole_single_and_tight_parity" {
 
         let share = if sess.backend.graphics_card().is_shared() { pe_render.POOL_SHARE_SHARED } else { pe_render.POOL_SHARE_DISCRETE }
         let single_gmem = std.num.max(std.f64.round((held_mib * 0.62) * 4097.0 / share).to_u32(), 512u32)
-        let tight_gmem = std.num.max(std.f64.round((held_mib * 0.14) * 4097.0 / share).to_u32(), 256u32)
+        let tight_gmem = std.num.max(std.f64.round((held_mib * 0.06) * 4097.0 / share).to_u32(), 1u32)
 
         let run_cap = |mut ss: PreviewWorkerSession, tag: str, pool_mib: u32, extra_json: str| -> (std.json.Value, Vec<u8>) {
             write_game(pool_mib)
@@ -6883,6 +6883,6 @@ test "pwe_clustered_geometry_pages_whole_single_and_tight_parity" {
         let (s_mean, s_far) = pwe_test_img_diff(whole_rgba.view_of(), single_rgba.view_of())
         let (t_mean, t_far) = pwe_test_img_diff(whole_rgba.view_of(), tight_rgba.view_of())
         std.test.assert_eq("single diff mean=${s_mean} far=${s_far}", s_mean < 0.5 && s_far < 0.001, true)
-        std.test.assert_eq("tight diff mean=${t_mean} > single=${s_mean}, far=${t_far}", t_mean > s_mean && t_far < 0.05, true)
+        std.test.assert_eq("tight diff mean=${t_mean} > single=${s_mean}, far=${t_far}", t_mean > s_mean && t_far < 0.02, true)
     }
 }
