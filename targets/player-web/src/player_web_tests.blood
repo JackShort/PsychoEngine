@@ -1827,7 +1827,7 @@ test "web_game_session_multi_level_status_header_flags_and_transition" {
     assert single.level_status_json() == "null"
     assert single.level_flags() == 0u32
 
-    // Two-level project (`hall` -> `vault`) transitions cleanly at tick 4
+    // The player stops before tick 5, then activates the vault on that tick.
     let lvl_script = """
     @deterministic
     pub fn step(_state: str, input: str) -> Result<str, str> {
@@ -1884,7 +1884,11 @@ test "web_game_session_multi_level_status_header_flags_and_transition" {
     let .Ok(lg) = WebGameSession.open(lvl_world, sb) else { assert false; return }
     let s0 = lg.level_status_json()
     assert s0.contains("\"id\":\"hall\"")
-    assert s0.contains("\"serial\":0")
+    // Active::start and Active::summary in crates/world/src/levels.rs give
+    // the opening level serial one, entered at tick zero.
+    assert s0.contains("\"serial\":1")
+    assert s0.contains("\"entered\":0") && s0.contains("\"last\":null")
+    assert s0.contains("\"cancelling\":false")
     assert s0.contains("\"pending\":null")
     assert lg.level_flags() == 0u32
     let h0 = lg.level_header_json()
@@ -1897,7 +1901,8 @@ test "web_game_session_multi_level_status_header_flags_and_transition" {
     assert lg.advance_levels_profiled(10u32) == .Ok(1u32)
     let s1 = lg.level_status_json()
     assert s1.contains("\"id\":\"hall\"")
-    assert s1.contains("\"pending\":{\"to\":\"vault\",\"at\":5}")
+    assert s1.contains("\"serial\":1")
+    assert s1.contains("\"pending\":{\"to\":\"vault\",\"at\":5,\"requested\":1}")
     assert lg.level_flags() == 1u32
 
     // Advance up to tick 4 (stops right before due tick 5!)
@@ -1909,7 +1914,8 @@ test "web_game_session_multi_level_status_header_flags_and_transition" {
     assert lg.advance(1u32) == .Ok(5u32)
     let s5 = lg.level_status_json()
     assert s5.contains("\"id\":\"vault\"")
-    assert s5.contains("\"serial\":1")
+    assert s5.contains("\"serial\":2")
+    assert s5.contains("\"entered\":5")
     assert s5.contains("\"pending\":null")
     assert lg.level_flags() == 0u32
     let h5 = lg.level_header_json()
