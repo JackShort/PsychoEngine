@@ -1890,7 +1890,9 @@ priv fn session_held_sig(offer: world.InputOffer, first: bool, voters: [u32]) ->
     out
 }
 
-priv fn session_input_json_with_voters(offer: world.InputOffer, first: bool, voters: [u32], include_voters: bool) -> str {
+priv fn session_input_json_with_voters(
+    offer: world.InputOffer, first: bool, voters: [u32], include_voters: bool, stamps: pe_codec.SortedMap<f64>,
+) -> str {
     let all = offer.held.clone_map()
     if first {
         for i in 0u64..offer.once.len() {
@@ -1911,6 +1913,19 @@ priv fn session_input_json_with_voters(offer: world.InputOffer, first: bool, vot
         } else {
             jb.push_f64(v)
         }
+        written += 1u64
+    }
+    if first && stamps.len() > 0u64 {
+        if written > 0u64 { jb.push_byte(44u8) }
+        jb.push_raw("\"subtick\":{")
+        for i in 0u64..stamps.len() {
+            let .Some(name) = stamps.key_at(i) else { continue }
+            if i > 0u64 { jb.push_byte(44u8) }
+            jb.push_key(name)
+            let at = stamps.get_cloned(name) ?? 0.0
+            if at == 0.0 { jb.push_u32(0u32) } else { jb.push_f64(at) }
+        }
+        jb.push_byte(125u8)
         written += 1u64
     }
     if include_voters && !voters.is_empty() {
@@ -2040,12 +2055,16 @@ priv fn PlaySession.offer_tick(
     let sig = session_held_sig(offer, first, voters)
     let seq_active = run.state.play.runtime.sequences.is_active()
     let pulse = first && devices.menu.pending()
-    if s.mode!="replay" && (pulse || sig != s.told || (multi_seat && seq_active)) {
+    let stamps = if first && devices.focused && !s.ui.is_menu_open() {
+        devices.input.queue.subticks()
+    } else { pe_codec.SortedMap.new<f64>() }
+    let timed = stamps.len() > 0u64
+    if s.mode!="replay" && (pulse || timed || sig != s.told || (multi_seat && seq_active)) {
         s.next_input_id += 1u64
-        let levels = session_input_json_with_voters(offer, first, voters, multi_seat)
+        let levels = session_input_json_with_voters(offer, first, voters, multi_seat, stamps)
         let inp_json = if pulse { devices.menu.with_levels(levels, offer.once) } else { move levels }
         if run.control_after(after, inp_json) is .Err(why) { s.fault = why.clone() }
-        if s.fault.is_empty() { s.told = if pulse { "ui pulse" } else { move sig } }
+        if s.fault.is_empty() { s.told = if pulse || timed { "input pulse" } else { move sig } }
     }
 }
 
@@ -4274,6 +4293,8 @@ needs {
             }
         }
         if drawn {
+            let (alpha, _) = session.presentation_clock()
+            devices.presented(session.mode == "playing" && session.is_playing(), now, alpha)
             pictures += 1u32
             shown.scene.note_resizes(shown.keeper, pictures)
             times.record_measured_tick(.Some(pictures), session.tick(), frame_target_ms(window.seen.refresh_hz), clock)

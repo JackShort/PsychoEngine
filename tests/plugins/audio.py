@@ -153,6 +153,7 @@ def check_loop(project):
                 author="engine audio test", license="local test tone", distribute=True, requestKey="hum")["revision"]
     program = (ROOT/"examples/programs/audio-loop.venom").read_text()
     choice = {"asset":"hum", "bpm":120, "beats":2, "firstFrame":8640, "overlapFrames":3840, "images":False}
+    call("audio.edit", mode="unknown", args=choice, reject="gridLoop")
     loop = call("script.run", source=program, input=choice, requestKey="loop")["result"]
     assert loop["before"]["worstDb"] > 10 and loop["after"]["worstDb"] < 1.5, (loop["before"], loop["after"])
     (project.root/"assets"/"loop.wav").write_bytes(base64.b64decode(loop["products"]["result"]["base64"]))

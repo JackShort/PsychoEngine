@@ -136,6 +136,9 @@ pub struct DeviceInput {
     /// Where the mouse was, in pixels of a page
     pointer: Option<[f64; 2]>
     pub focused: bool
+    // The phase of the most recent *presented* game picture. A skipped
+    // picture cannot move this origin past what the player actually saw.
+    displayed: Option<(u64, f64)> = .None
     /// Authored default control plan before player custom keybinding overrides
     base_plan: world.ControlPlan
     /// Custom keybinding overrides keyed by `binding.reference()` (e.g. `"fire+"`, `"moveY+"`)
@@ -217,6 +220,32 @@ pub fn DeviceInput.is_bound(d: DeviceInput, ev: pe.ffi.sdl3.PeSdlEvent) -> bool 
     d.input.is_bound(code, d.input.held_with(event_flags(ev)))
 }
 
+fn DeviceInput.presented(mut d: DeviceInput, playing: bool, now: u64, alpha: f64) {
+    d.displayed = if playing { .Some((now, alpha)) } else { .None }
+}
+
+fn DeviceInput.edge_time(d: DeviceInput, now: u64) -> Option<f64> {
+    let .Some((at, alpha)) = d.displayed else { return .None }
+    let elapsed = if now >= at { now - at } else { 0u64 }
+    .Some(std.f64.clamp(alpha + elapsed.to_f64() * 60.0 / 1000000000.0, 0.0, 0.999))
+}
+
+// The input queue keeps this stamp across pictures until a tick actually
+// accepts the press. Future repeats, holds and releases have no pulse.
+fn DeviceInput.key_press(mut d: DeviceInput, code: str, held: world.Modifiers, now: u64) {
+    let stamp = d.edge_time(now)
+    d.input.queue.set_subtick(stamp)
+    d.input.key_down(code, held)
+    d.input.queue.set_subtick(.None)
+}
+
+fn DeviceInput.button_press(mut d: DeviceInput, button: u32, held: world.Modifiers, locked: bool, now: u64) {
+    let stamp: Option<f64> = if locked { d.edge_time(now) } else { .None }
+    d.input.queue.set_subtick(stamp)
+    d.input.button_down(button, held)
+    d.input.queue.set_subtick(.None)
+}
+
 /// Takes in an event. `playing` is whether the game runs and nothing lies over it, and `locked`
 /// whether it holds the mouse.
 pub fn DeviceInput.hear(mut d: DeviceInput, ev: pe.ffi.sdl3.PeSdlEvent, seen: pe.ffi.sdl3.PeSdlWindowState, playing: bool, locked: bool) {
@@ -235,10 +264,10 @@ pub fn DeviceInput.hear(mut d: DeviceInput, ev: pe.ffi.sdl3.PeSdlEvent, seen: pe
         d.using_pad = false
         // A key that is held repeats itself, which says nothing new.
         if !playing || ev.id_b != 0i64 { return }
-        if pe.ffi.sdl3.scancode_to_browser_code(ev.id_a.to_u32()) is .Some(code) { d.input.key_down(code, held) }
+        if pe.ffi.sdl3.scancode_to_browser_code(ev.id_a.to_u32()) is .Some(code) { d.key_press(code, held, std.perf.now_ns()) }
     } else if ev.kind == pe.ffi.sdl3.EV_MOUSE_DOWN {
         d.using_pad = false
-        if playing { d.input.button_down(ev.id_b.to_u32(), held) }
+        if playing { d.button_press(ev.id_b.to_u32(), held, locked, std.perf.now_ns()) }
     } else if ev.kind == pe.ffi.sdl3.EV_MOUSE_UP {
         d.input.button_up(ev.id_b.to_u32())
     } else if ev.kind == pe.ffi.sdl3.EV_MOUSE_MOTION {
@@ -277,6 +306,7 @@ priv fn DeviceInput.hear_finger(mut d: DeviceInput, ev: pe.ffi.sdl3.PeSdlEvent, 
 
 /// Whatever is held is let go, and the next place of the mouse says nothing about the way there.
 fn DeviceInput.let_go(mut d: DeviceInput) {
+    d.displayed = .None
     d.input.reset()
     d.menu.reset()
     d.pointer = .None

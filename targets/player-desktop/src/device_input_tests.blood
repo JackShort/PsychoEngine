@@ -108,3 +108,69 @@ test "a controller that was played with and is gone stops the game" {
     assert d.take_pads([], false).lost
     assert !d.take_pads([], false).lost
 }
+
+test "desktop sub-tick presses keep the presentation phase until the first accepted row" {
+    let d = devices_of("{}")
+    assert d.edge_time(100u64) is .None
+    d.presented(true, 100000000u64, 0.25)
+    d.key_press("KeyW", world.Modifiers.none(), 105000000u64)
+    let levels = d.offer(true, false, false)
+    let stamps = d.input.queue.subticks()
+    assert stamps.get_cloned("moveY") == .Some(0.55)
+    let first = session_input_json_with_voters(levels, true, [], false, stamps)
+    let held = session_input_json_with_voters(levels, false, [], false, stamps)
+    assert first == "{\"moveY\":1,\"subtick\":{\"moveY\":0.55}}" && held == "{\"moveY\":1}"
+    assert d.menu.input("subtick", "{\"other\":0.11}")
+    assert d.menu.with_levels(first,levels.once) == first
+    // Re-offer before a tick commits. The timestamp is never refreshed.
+    d.presented(true, 116666667u64, 0.25)
+    let _ = d.offer(true, false, false)
+    assert d.input.queue.subticks().get_cloned("moveY") == .Some(0.55)
+    d.input.commit()
+    assert d.input.queue.subticks().len() == 0u64
+    assert d.edge_time(220000000u64) == .Some(0.999)
+    d.presented(false, 220000000u64, 1.0)
+    assert d.edge_time(250000000u64) is .None
+}
+
+test "desktop sub-tick pointer stamps apply only when the view is locked" {
+    let controls = r#"{"actions":[{"id":"primary","key":null,"mouse":0}]}"#
+    let d = devices_of(controls)
+    d.presented(true, 100000000u64, 0.25)
+    d.button_press(0u32, world.Modifiers.none(), true, 105000000u64)
+    let _ = d.offer(true, false, true)
+    assert d.input.queue.subticks().get_cloned("primary") == .Some(0.55)
+    d.let_go()
+    assert d.edge_time(106000000u64) is .None
+    let free = devices_of(controls)
+    free.presented(true, 100000000u64, 0.25)
+    free.button_press(0u32, world.Modifiers.none(), false, 105000000u64)
+    let _ = free.offer(true, false, false)
+    assert free.input.queue.subticks().len() == 0u64
+    assert free.tick_of("primary") == 1000i64
+}
+
+test "desktop sub-tick tap and pointer packet remain single pulses over a catch-up batch" {
+    let d = devices_of(r#"{"look":true,"lookDelta":true,"actions":[{"id":"use","key":"Space"}]}"#)
+    d.presented(true, 900000000u64, 0.0)
+    d.key_press("Space", world.Modifiers.none(), 905000000u64)
+    d.input.key_up("Space")
+    d.input.look(50.0, -20.0, .Captured, true)
+    assert d.menu.event(r#"{"type":"wheel","delta":80}"#)
+    let levels = d.offer(true,false,true)
+    let stamps = d.input.queue.subticks()
+    assert stamps.get_cloned("use") == .Some(0.3)
+    assert levels.held.get_cloned("use") == .Some(1.0)
+    assert levels.once.contains("lookDX")
+    let first = session_input_json_with_voters(levels, true, [], false, stamps)
+    let pulse = d.menu.with_levels(first,levels.once)
+    assert pulse.contains("wheel") && pulse.contains("lookDX") && pulse.contains("lookDY")
+    assert pulse.contains("subtick")
+    let rest = session_input_json_with_voters(levels, false, [], false, stamps)
+    assert rest == "{\"use\":1}"
+    d.input.commit()
+    d.menu.clear()
+    let released = d.offer(true,false,true)
+    assert !d.menu.pending() && d.input.queue.subticks().len() == 0u64
+    assert !released.held.contains("use") && released.once.len() == 0u64
+}
