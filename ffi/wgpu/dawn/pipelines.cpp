@@ -1,5 +1,4 @@
 #include "device.hpp"
-#include <thread>
 using namespace pe;
 namespace {
 std::vector<ConstantEntry> constants(const PipelineBuilder &object, U stage) {
@@ -43,12 +42,11 @@ StencilOperation stencil(U value) {
 } // namespace
 // WaitAnyOnly delivers the callback on this thread. Never publish an old
 // pipeline over a newer object that reused its resource id.
+// ER-188: use blocking WaitAny(UINT64_MAX) instead of polling with 50us sleeps.
 void Job::waitFor(const Ticket &item) {
     if (item->complete)
         return;
-    WaitStatus status;
-    while ((status = c.instance.WaitAny(item->future, 0)) == WaitStatus::TimedOut)
-        std::this_thread::sleep_for(50us);
+    WaitStatus status = c.waitFuture(item->future);
     item->complete = true;
     if (status != WaitStatus::Success || (!item->render && !item->compute))
         c.fail("WebGPU pipeline " + std::to_string(item->id) + ": " +
@@ -80,8 +78,8 @@ DRIVER(ready_pipeline, U id) {
     auto slot = c.table.find(id);
     if (slot != c.table.end()) {
         if (auto value = std::get_if<Ticket>(&slot->second)) {
-            auto ticket = *value;
-            j.waitFor(ticket);
+            auto item = *value;
+            j.waitFor(item);
         }
     }
     return 0;

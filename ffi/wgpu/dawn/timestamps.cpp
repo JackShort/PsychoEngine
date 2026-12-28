@@ -11,7 +11,7 @@ template <typename T> void append(Bytes &data, T value) {
 }
 } // namespace
 
-extern "C" U pe_wgpu_context_measure_gpu(Q id, U on) {
+extern "C" PE_WGPU_EXPORT U pe_wgpu_context_measure_gpu(Q id, U on) {
     auto c = find(id);
     if (!c || !(c->info.features & 1))
         return 0;
@@ -102,7 +102,7 @@ DRIVER(profile, U part, U flags, U group, U stage, U sample, const uint8_t *labe
     if (!ensureClock(c))
         return j.fail("could not allocate timestamp queries");
     j.stamp.querySet = c.clock;
-    j.stamp.beginningOfPassWriteIndex = 2 * (j.markers.size() + 1);
+    j.stamp.beginningOfPassWriteIndex = U(2 * (j.markers.size() + 1));
     U last = j.stamp.beginningOfPassWriteIndex + 1;
     if (flags & 8)
         j.endMarker = last;
@@ -132,7 +132,7 @@ Buffer Job::resolveTimes() {
     auto result = c.device.CreateBuffer(&desc);
     desc.usage = BufferUsage::CopyDst | BufferUsage::MapRead;
     auto staging = c.device.CreateBuffer(&desc);
-    encoder.ResolveQuerySet(c.clock, bounded ? 0 : 2, pairs * 2, result, 0);
+    encoder.ResolveQuerySet(c.clock, bounded ? 0 : 2, U(pairs * 2), result, 0);
     encoder.CopyBufferToBuffer(result, 0, staging, 0, desc.size);
     return staging;
 }
@@ -177,7 +177,7 @@ void Job::mapTimes(const Buffer &data) {
                               append(out, end);
                               append(out, U(tag.label.size()));
                               out.insert(out.end(), tag.label.begin(), tag.label.end());
-                              if ((tag.flags & 4) && tag.stage < 64 && end > start) {
+                              if ((tag.flags & 4) && tag.stage < 64 && start > 0 && end >= start) {
                                   auto &screen = signals->answers[kStageSamples];
                                   screen.ok = true;
                                   if (screen.data.size() >= 64 * 16)

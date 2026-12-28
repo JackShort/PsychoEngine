@@ -179,17 +179,36 @@ DRIVER(sampler, U id, U u, U v, U w, U mag, U min, U mip, float lo, float hi, U 
     d.lodMinClamp = lo;
     d.lodMaxClamp = hi;
     d.compare = compare(cmp);
-    d.maxAnisotropy = std::max(1u, anisotropy);
+    d.maxAnisotropy = static_cast<uint16_t>(std::min<U>(std::max(1u, anisotropy), 65535u));
     return j.store(id, c.device.CreateSampler(&d));
 }
 DRIVER(module, U id, const uint8_t *src, size_t size, const uint8_t *name, size_t len) {
     JOB;
+    // ER-188: deduplicate identical WGSL CreateShaderModule calls per device.
+    // wgpu::ShaderModule is intrusively refcounted, so releasing one Venom resource ID
+    // never destroys a module still referenced by the cache or another resource ID.
+    static constexpr size_t kMaxCachedShaders = 512;
+    std::string key;
+    if (src && size) {
+        key.assign(reinterpret_cast<const char *>(src), size);
+        Lock g(c.shaderCacheLock);
+        auto it = c.shaderCache.find(key);
+        if (it != c.shaderCache.end())
+            return j.store(id, ShaderModule(it->second));
+    }
     ShaderSourceWGSL wgsl{};
     wgsl.code = text(src, size);
     ShaderModuleDescriptor d{};
     d.nextInChain = &wgsl;
     d.label = text(name, len);
-    return j.store(id, c.device.CreateShaderModule(&d));
+    const U errorsBefore = c.signals->validation.load();
+    auto mod = c.device.CreateShaderModule(&d);
+    if (mod && !key.empty() && c.signals->validation.load() == errorsBefore && !c.signals->lost) {
+        Lock g(c.shaderCacheLock);
+        if (c.shaderCache.size() < kMaxCachedShaders)
+            c.shaderCache.emplace(std::move(key), mod);
+    }
+    return j.store(id, std::move(mod));
 }
 DRIVER(layout_entry, U binding, U stages, U resource, U a, U b, U d) {
     JOB;

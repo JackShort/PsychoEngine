@@ -106,8 +106,7 @@ int pixels(Context &c, uint8_t *out, Q cap) {
         auto f = buffer.MapAsync(
             MapMode::Read, 0, padded * rows, CallbackMode::WaitAnyOnly,
             [&](MapAsyncStatus status, StringView) { ok = status == MapAsyncStatus::Success; });
-        while (c.instance.WaitAny(f, 0) == WaitStatus::TimedOut)
-            std::this_thread::sleep_for(100us);
+        c.waitFuture(f);
         if (!ok)
             return -6;
         auto data = static_cast<const uint8_t *>(buffer.GetConstMappedRange(0, padded * rows));
@@ -149,19 +148,19 @@ Q Job::send() {
                                 });
     return seq;
 }
-extern "C" int pe_wgpu_dawn_pending_window(Q handle) {
+extern "C" PE_WGPU_EXPORT int pe_wgpu_dawn_pending_window(Q handle) {
     JOB;
     if (j.render || j.compute)
         return -1;
     return c.pending ? 1 : 0;
 }
-extern "C" int pe_wgpu_dawn_submit_scene(Q handle) {
+extern "C" PE_WGPU_EXPORT int pe_wgpu_dawn_submit_scene(Q handle) {
     JOB;
     auto submitted = j.send();
     c.handoff.scene = c.handoff.submitted;
     return submitted ? 1 : 0;
 }
-extern "C" int pe_wgpu_dawn_acquire(Q handle) {
+extern "C" PE_WGPU_EXPORT int pe_wgpu_dawn_acquire(Q handle) {
     JOB;
     auto start = std::chrono::steady_clock::now();
     c.pending = false;
@@ -170,7 +169,7 @@ extern "C" int pe_wgpu_dawn_acquire(Q handle) {
     c.handoff.lateAcquire = nanos(start);
     return c.windowStatus;
 }
-extern "C" int pe_wgpu_dawn_drop_timestamps(Q handle) {
+extern "C" PE_WGPU_EXPORT int pe_wgpu_dawn_drop_timestamps(Q handle) {
     JOB;
     j.frame = false;
     j.bounded = false;
@@ -216,7 +215,7 @@ int Job::submit(bool present, U *completed, U *displayed) {
     c.instance.ProcessEvents();
     return submitted ? 1 : 0;
 }
-extern "C" Q pe_wgpu_dawn_begin(Q id, U recording) {
+extern "C" PE_WGPU_EXPORT Q pe_wgpu_dawn_begin(Q id, U recording) {
     auto c = find(id);
     if (current || !c || c->signals->lost)
         return 0;
@@ -224,7 +223,7 @@ extern "C" Q pe_wgpu_dawn_begin(Q id, U recording) {
     ticket = allocate.fetch_add(1);
     return ticket;
 }
-extern "C" Q pe_wgpu_dawn_finish(Q token, U valid, U *errors) {
+extern "C" PE_WGPU_EXPORT Q pe_wgpu_dawn_finish(Q token, U valid, U *errors) {
     auto j = active(token);
     if (!j)
         return 0;
@@ -270,7 +269,7 @@ DRIVER(submit, U present, U *completed, U *displayed) {
     JOB;
     return j.submit(present != 0, completed, displayed);
 }
-extern "C" int64_t pe_wgpu_take_readback(Q id, U request, uint8_t *out, size_t cap) {
+extern "C" PE_WGPU_EXPORT int64_t pe_wgpu_take_readback(Q id, U request, uint8_t *out, size_t cap) {
     auto c = find(id);
     if (!c)
         return -1;
@@ -287,14 +286,15 @@ extern "C" int64_t pe_wgpu_take_readback(Q id, U request, uint8_t *out, size_t c
     }
     auto size = i->second.data.size();
     if (!out || !cap)
-        return size;
+        return static_cast<int64_t>(size);
     if (cap < size)
         return -2;
     std::memcpy(out, i->second.data.data(), size);
     s.answers.erase(i);
-    return size;
+    return static_cast<int64_t>(size);
 }
-extern "C" int pe_wgpu_read_headless_pixels(Q id, uint8_t *out, size_t cap, U *width, U *height) {
+extern "C" PE_WGPU_EXPORT int pe_wgpu_read_headless_pixels(Q id, uint8_t *out, size_t cap, U *width,
+                                                          U *height) {
     auto c = find(id);
     if (!c)
         return -1;

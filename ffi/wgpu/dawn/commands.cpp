@@ -47,7 +47,7 @@ DRIVER(color, U view, U resolve, U clears, U keeps, float r, float g, float b, f
             d.resolveTarget = c.get<TextureView>(resolve);
         d.loadOp = clears ? LoadOp::Clear : LoadOp::Load;
         d.storeOp = storeOp(keeps);
-        d.clearValue = {r, g, b, a};
+        d.clearValue = {double(r), double(g), double(b), double(a)};
     }
     j.colors.push_back(std::move(d));
     return 0;
@@ -275,7 +275,7 @@ DRIVER(dispatch_indirect, U id, U offset) {
 }
 DRIVER(blend, float r, float g, float b, float a) {
     RENDER;
-    Color value{r, g, b, a};
+    Color value{double(r), double(g), double(b), double(a)};
     j.render.SetBlendConstant(&value);
     return 0;
 }
