@@ -4,7 +4,7 @@ Open work on the engine: requests from the games, follow-ups from finished work,
 
 - **Taking an item.** Write who has it in its first line. Delete it when the change is on `main`.
 - **Adding an item.** Say what happens, how to see it, where it is in the code, and how to check a fix.
-- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-204. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
+- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-206. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
 - **Paths.** `forest/…` is in the game project (Stillwater and Dreadnaught), not in this repository. Its `work/` folder holds generated evidence that may exist on one machine only, so each item says how to see the problem again.
 - **Size.** Small is about one file, medium is one subsystem with tests, large needs a design first.
 
@@ -18,9 +18,13 @@ Items marked *optional* have a workaround or an accepted limit.
 
 ## Rendering
 
-### ER-203 · Codex (Heralds of Destruction) · Native cloth render tests require an undeclared cooker
+### ER-205 · Codex (Heralds of Destruction) · Unconfirmed browser input retirement after resuming linked gameplay
 
-Rust 0.2.2 at 226e025ec. In an isolated workspace, cargo test --offline --locked -p pe-cloth --features render xpbd::limbs:: fails with E0433 and E0425 at plugins/cloth/src/xpbd/limbs.rs:202,233. The fixture needs art::visual::Imported and compile. Adding art/cook explicitly to the test command works. Enable it for native test dependencies only and limit the cooker fixture to native builds. The candidate passed all five limb tests and fourteen default tests locally. Default and render production dependency graphs match before and after on native and Wasm. The corresponding Venom suite runs independently.
+Venom 0.2.0 c12306359 with the staged cloth changes. In release 69675613fd3d487c1511, switch to free flight, drag, close the guide, use Home and Escape, resume by clicking. web/platform.mjs actionTrace reported tick 355 for both cancelDrag at frame 161 and the empty held state at frame 162 with no dropped inputs. The clock in targets/player-web/src/frame_clock.blood can derive before + 1 even when no new row was staged in web/runtime.mjs. Determine whether this is a trace discrepancy or actual replay corruption. Compare consecutive queued pulses and explicit hold releases on Rust and Venom and check the real input journal.
+
+### ER-204 · Codex (Heralds of Destruction) · Venom direct IMA playback accepts damaged headers
+
+Venom 0.2.0 dac9eb61d packages/sound/src/decode.blood parse_adpcm_stream checks the file envelope then the decoder clamps indices, while bank_codec.blood and Rust verify each channel header. Cook a multi-block stereo cue, then set the second channel index on the last block to 89 or its reserved byte to 1. ER-178 compiled playback accepts damaged cues that the graph path refuses. Centralize validation before copying any data. Verify the same inputs in both players and include the 300 seeded variations in tests/unit/audio-stream.mjs.
 
 ### ER-202 · Codex (Heralds of Destruction) · Recording budgets lose fractional duration and valid sounds
 
