@@ -2110,9 +2110,21 @@ function callOutU32(e, fnName, handle, extraArgs = [], initialLen = 128) {
 
 const AA_MODE_CODES = Object.freeze({ off: 0, fxaa: 1, taa: 2, tsr: 2 })
 
+// The same numeric session can exist in two independently initialized modules.
+function currentRenderer(owner) {
+  if (owner !== requireWasm().exports) throw new Error('Renderer belongs to a previous Wasm instance')
+  return owner
+}
+
 export class Renderer {
+  get _handle() {
+    if (this._sessionHandle) currentRenderer(this._exports)
+    return this._sessionHandle
+  }
+
   constructor(handle, driver, device, info = {}) {
-    this._handle = handle
+    this._exports = requireWasm().exports
+    this._sessionHandle = handle
     this._driver = driver
     this._device = device
     this._context = info.context ?? null
@@ -2218,6 +2230,7 @@ export class Renderer {
     const mode = options.mode ?? (this === PlanarRenderer ? 'planar' : 'spatial')
 
     const { exports: e } = requireWasm()
+    if (attachedGame?._exports) currentRenderer(attachedGame._exports)
     let adapter = null
     const context = canvas && typeof canvas.getContext === 'function' ? canvas.getContext('webgpu') : options.context
     const preferredFormat = options.preferredFormat ?? globalThis.navigator?.gpu?.getPreferredCanvasFormat?.()
@@ -2225,9 +2238,14 @@ export class Renderer {
     if (device == null) {
       if (!globalThis.navigator?.gpu) throw new Error('WebGPU is unavailable in this browser.')
       adapter = await globalThis.navigator.gpu.requestAdapter()
+      currentRenderer(e)
       if (!adapter) throw new Error('No WebGPU adapter available.')
       const request = gpuDevicePlan(adapter, options, compact, preferredFormat, context, scenery?.pages)
       device = await adapter.requestDevice(request.descriptor)
+      try { currentRenderer(e) } catch (error) {
+        device.destroy?.()
+        throw error
+      }
     }
     // The opened device can expose a subset of the adapter's capabilities.
     const plan = gpuDevicePlan(device, options, compact, preferredFormat, context)
@@ -2311,6 +2329,7 @@ export class Renderer {
       }
       try {
         if (plan.prewarm) await Promise.allSettled(driver.scanAndPrewarmSessionHeader(handle))
+        currentRenderer(e)
         driver.replaySessionHeader(handle)
         scenePainter = true
       } catch (error) {
@@ -2679,7 +2698,7 @@ export class Renderer {
   }
 
   report(bounded = false) {
-    const e = requireWasm().exports
+    const e = currentRenderer(this._exports)
     const measured = this._scenePainter || this._info.mode === 'planar'
     const report = measured
       ? JSON.parse(callOutString(e, 'pe_gpu_report', 'pe_gpu_read_out', null, this._handle, [bounded ? 1 : 0], 8192, false))
@@ -3987,8 +4006,12 @@ export class Renderer {
   getSeenOpcodes() { return this._driver.getSeenOpcodes() }
 
   free() {
-    if (!this._handle) return
-    const { exports: e } = requireWasm()
+    const handle = this._sessionHandle
+    if (!handle) return
+    const e = this._exports
+    this._sessionHandle = 0n
+    this._exports = null
+    this._gameHandle = 0n
     this._presentedArmed = false
     if (this._presentedCopy?.buffer) {
       try { this._presentedCopy.buffer.destroy() } catch {}
@@ -3996,10 +4019,14 @@ export class Renderer {
     }
     this._warmJobs?.clear()
     this._stagedSurface = null
-    this._driver.close()
-    guardWasmCall(() => e.pe_gpu_close(this._handle))
-    this._handle = 0n
-    this._gameHandle = 0n
+    try {
+      this._driver.close()
+    } finally {
+      // A stale renderer still owns resources. Release them in its original
+      // module without attributing traps to the newly active player.
+      if (e !== activeWasm?.exports) e.pe_gpu_close(handle)
+      else if (!poisoned) guardWasmCall(() => e.pe_gpu_close(handle))
+    }
   }
 }
 
