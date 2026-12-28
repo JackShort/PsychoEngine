@@ -63,10 +63,10 @@ priv fn piece_draw(p:MeshPiece,original:Option<art.ModelFile> = .None,piece:u64=
             color:if i<p.colors.len() {p.colors[i]} else {[255u8;4]}
             joints:if i<p.joints.len() {p.joints[i]} else {[0u16;4]}
             weights:if i<p.weights.len() {p.weights[i]} else {[255u8,0u8,0u8,0u8]}
-            tangent:if tangents {p.tangents[i]} else {[127i8,0i8,0i8,127i8]}
+            tangent:if tangents {p.tangents[i]} else {[0i8;4]}
         })
     }
-    if !tangents {let _=art.tangent_generate(mut vertices,indices)}
+    if !tangents && !p.uvs.is_empty() {let _=art.tangent_generate(mut vertices,indices)}
     (move vertices,move indices)
 }
 
@@ -120,17 +120,34 @@ priv fn piece_morphs(mut stream:art.VisualStream,layers:[MeshSet],piece:u64,vert
 
 priv fn mesh_bytes(set:MeshSet)->u64 {set.vertex_count()*44+set.triangle_count()*12}
 
-/// The thresholds must be strictly descending. Separate ties by at least one
-/// pixel, allowing the otherwise hidden step to be selected at its own size.
+/// Match the stream reader's f32 comparisons. Only an adjacent
+/// representable value is needed to separate equal switch distances.
 priv fn level_pixels(rows:[LodRow])->Vec<f32> {
-    let pixels=Vec.new<f32>()
-    let limit=8192u64
-    for i in 0..rows.len() {
-        let size=std.num.clamp(rows[i].good_to,rows.len()-i,limit)
-        pixels.push(size.to_f32())
-        limit=size-1
+    let pixels=[std.num.clamp(r.good_to,1u64,8192u64).to_f32() for r in rows]
+    let at=pixels.len()
+    while at>1 {
+        at-=1
+        let next=std.f32.from_bits(pixels[at].to_bits()+1u32)
+        pixels[at-1]=kernel.single.max(pixels[at-1],next)
+    }
+    let most=8192.0f32
+    for i in 0..pixels.len() {
+        pixels[i]=kernel.single.min(pixels[i],most)
+        most=std.f32.from_bits(pixels[i].to_bits()-1u32)
     }
     pixels
+}
+
+/// Accumulate the culling bound while appending exactly the vertices
+/// shipped for a level. A simplified shell may extend past the source.
+priv fn append_level_vertices(mut stream:art.VisualStream,vertices:[art.ModelVertex],mut lo:[f32;3],mut hi:[f32;3]) {
+    for v in vertices {
+        for k in 0..3 {
+            lo[k]=pe_math.f32_min(lo[k],v.pos[k])
+            hi[k]=pe_math.f32_max(hi[k],v.pos[k])
+        }
+        stream.vertices.push(v)
+    }
 }
 
 priv fn cook_layers(source_label:str,set:MeshSet,wants:Vec<LevelWant>,moves:Vec<str>=[],original:Option<art.ModelFile> = .None)->CookedModel fails {pe_plugin.PluginError} {
@@ -227,11 +244,6 @@ priv fn cook_layers(source_label:str,set:MeshSet,wants:Vec<LevelWant>,moves:Vec<
         let offset=base.vertices.len().to_u32()
         let (coarse,indices)=piece_draw(layers[last].pieces[i],original,i,last==0)
         let (lo,hi)=piece_bounds(p,coarse,original,i)
-        let boxes=Vec.new<[[f32;3];2]>()
-        let solids=art.solid_boxes(coarse,indices,pe_math.Vec3.from_array(lo),pe_math.Vec3.from_array(hi),false,!p.morphs.is_empty())
-        for k in 0..std.num.min(solids.len(),art.VISUAL_MAX_PROXY_BOXES) {
-            boxes.push([solids[k].lo.to_array(),solids[k].hi.to_array()])
-        }
         for v in coarse {base.vertices.push(v)}
         for idx in indices {base.indices.push(offset+idx)}
         let fine_start=detail.vertices.len().to_u32()
@@ -239,8 +251,13 @@ priv fn cook_layers(source_label:str,set:MeshSet,wants:Vec<LevelWant>,moves:Vec<
             let (v,index)=piece_draw(layers[k].pieces[i],original,i,k==0)
             let at=detail.vertices.len().to_u32()
             ranges[k].push([pending[k].len().to_u32(),index.len().to_u32()])
-            for x in v {detail.vertices.push(x)}
+            append_level_vertices(mut detail,v,mut lo,mut hi)
             for idx in index {pending[k].push(at+idx)}
+        }
+        let boxes=Vec.new<[[f32;3];2]>()
+        let solids=art.solid_boxes(coarse,indices,pe_math.Vec3.from_array(lo),pe_math.Vec3.from_array(hi),false,!p.morphs.is_empty())
+        for k in 0..std.num.min(solids.len(),art.VISUAL_MAX_PROXY_BOXES) {
+            boxes.push([solids[k].lo.to_array(),solids[k].hi.to_array()])
         }
         let morph=piece_morphs(mut base,layers[last..layers.len()],i,offset)
         let detail_morph=piece_morphs(mut detail,layers[0..last],i,fine_start)

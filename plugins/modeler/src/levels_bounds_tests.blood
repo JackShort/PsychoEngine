@@ -1,0 +1,61 @@
+namespace pe_modeler
+
+priv fn projected_level_row(good:u64)->LodRow {
+    LodRow{level:1,triangles:8,vertices:20,bytes:976,verdict:"",way:"reduced",error:0.01,good_to:good}
+}
+
+test "model_mesh_levels descending thresholds separate adjacent sizes by one f32 step" {
+    let sizes=level_pixels([projected_level_row(42),projected_level_row(42),projected_level_row(100)])
+    assert sizes[2]==100.0f32
+    assert sizes[1].to_bits()==sizes[2].to_bits()+1u32 && sizes[0].to_bits()==sizes[1].to_bits()+1u32
+    let huge=level_pixels([projected_level_row(16384),projected_level_row(8192),projected_level_row(8192)])
+    assert huge[0]==8192.0f32 && huge[1].to_bits()==huge[0].to_bits()-1u32 && huge[2].to_bits()==huge[0].to_bits()-2u32
+    let small=level_pixels([projected_level_row(0)])
+    assert small[0]==1.0f32
+}
+
+test "model_mesh_levels cover protruding coarse and intermediate vertices on opposite screen edges" {
+    let base=art.VisualStream.new()
+    let fine=art.VisualStream.new()
+    let lo=[std.f32.INFINITY;3]
+    let hi=[-std.f32.INFINITY;3]
+    let a=art.ModelVertex.new(pe_math.Vec3.new(-1.0f32,-0.1f32,0.5f32),pe_math.Vec3.unit_y(),pe_math.Vec2.zero())
+    let b=a
+    b.pos=[1.0f32,0.1f32,0.6f32]
+    let tip=a
+    tip.pos[0]=-1.156f32
+    let end=b
+    end.pos[0]=1.0625f32
+    append_level_vertices(mut base,[tip],mut lo,mut hi)
+    append_level_vertices(mut fine,[a,b],mut lo,mut hi)
+    append_level_vertices(mut fine,[end],mut lo,mut hi)
+    assert base.vertices.len()==1 && fine.vertices.len()==3
+    assert lo==tip.pos && hi==end.pos
+    // The right edge of the clip volume lies at x=1. Translate the
+    // original piece entirely past it, with only the coarse tip visible.
+    assert a.pos[0]+2.1f32>1.0f32 && lo[0]+2.1f32<1.0f32
+    assert b.pos[0]-2.05f32< -1.0f32 && hi[0]-2.05f32> -1.0f32
+}
+
+test "model_mesh_levels serialized bounds contain all indexed vertices with original bytes retained" {
+    let lab=ModelerLab.new()
+    let made=lab.call_json("model.mesh",cube_mesh_args_json("long",0.5,"[]"))
+    let .Some(bytes)=lab.blobs.get_cloned("${j_str(made,"digest")}.model") else {assert false;return}
+    let file=art.ModelFile.read(bytes)?
+    let set=mesh_set_from_model_file(file,0,true)
+    let corner=file.stream.indices[0].to_u64()
+    file.stream.vertices[corner].pos[0]=0.656f32
+    let original=file.stream.vertices[corner]
+    let cut=LevelWant{triangles:.Some(8),shell:.Some(false)}
+    let cooked=cook_layers("long",set,[cut],[],.Some(move file))?
+    let saved=art.ModelFile.read(cooked.bytes)?
+    let piece=saved.model.pieces[0]
+    assert saved.detail.vertices[saved.detail.indices[0].to_u64()]==original
+    assert piece.max[0]>=0.656f32
+    for v in saved.detail.vertices {
+        for k in 0..3 {assert v.pos[k]>=piece.min[k] && v.pos[k]<=piece.max[k]}
+    }
+    for v in saved.stream.vertices {
+        for k in 0..3 {assert v.pos[k]>=piece.min[k] && v.pos[k]<=piece.max[k]}
+    }
+}
