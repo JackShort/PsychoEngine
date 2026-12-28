@@ -1,7 +1,5 @@
 //! Thin WebAssembly assembly target for the browser player.
 //! Compiles `render`, `world`, and all enabled plugin crates into one monolithic Wasm binary.
-mod gpu_policy;
-pub use gpu_policy::GpuPolicy;
 pub use render::*;
 
 /// Register all statically compiled first-party plugins (`SimPlugin` and `RenderPlugin`)

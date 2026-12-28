@@ -5,6 +5,9 @@
 //! The desktop player links the same crate natively. See docs/native-player.md.
 mod materials;
 mod prepare;
+// Stock and generated web players both import render directly.
+mod gpu_policy;
+pub use gpu_policy::GpuPolicy;
 #[cfg(target_arch="wasm32")]mod memory;
 /// Headless GPU baker for programmable `MaterialAsset` and `MaterialInstance` assets.
 pub mod material_bake;
