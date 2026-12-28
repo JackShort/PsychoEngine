@@ -6,7 +6,7 @@ namespace art
 /// The topological vertex is a ring of wedges at one position. Keep the
 /// original wedge IDs on texture boundaries and in the returned indices.
 /// Only position quadrics and the face-flip check weld the ring.
-priv const Q_NONE: u32 = 0xffff_ffffu32
+const Q_NONE: u32 = 0xffff_ffffu32
 priv const Q_MANIFOLD: u8 = 0u8
 priv const Q_BORDER: u8 = 1u8
 priv const Q_SEAM: u8 = 2u8
@@ -90,7 +90,7 @@ priv fn QTopology.has_edge(t: QTopology, adj: QAdjacency, a: u32, b: u32) -> boo
     false
 }
 
-priv fn q_buckets(n: u64) -> u64 {
+fn q_buckets(n: u64) -> u64 {
     let size = 1u64
     while size < n + n / 4u64 + 1u64 { size *= 2u64 }
     size
@@ -137,12 +137,13 @@ priv fn q_hash(p: pe_math.Vec3) -> u32 {
     (q_bits(p.x) * 73856093u32) ^ (q_bits(p.y) * 19349663u32) ^ (q_bits(p.z) * 83492791u32)
 }
 
-priv fn q_weld(points: [pe_math.Vec3]) -> QTopology {
+/// First occurrence of every exact coordinate, including matching signed zero.
+/// Import shells need these representatives without edge and wedge workspaces.
+pub fn meshopt_position_remap(points: [pe_math.Vec3]) -> Vec<u32> {
     let n = points.len()
     let size = q_buckets(n)
     let table = Vec.filled<u32>(size, Q_NONE)
     let root = Vec.with_capacity<u32>(n)
-    let wedge = Vec.with_capacity<u32>(n)
     for i in 0u64..n {
         let p = points[i]
         let key = q_hash(p).to_u64() & (size - 1u64)
@@ -154,8 +155,17 @@ priv fn q_weld(points: [pe_math.Vec3]) -> QTopology {
             step += 1u64
         }
         if table[key] == Q_NONE { table[key] = i.to_u32() }
-        let r = table[key].to_u64()
         root.push(table[key])
+    }
+    move root
+}
+
+priv fn q_weld(points: [pe_math.Vec3]) -> QTopology {
+    let n = points.len()
+    let root = meshopt_position_remap(points)
+    let wedge = Vec.with_capacity<u32>(n)
+    for i in 0u64..n {
+        let r = root[i].to_u64()
         wedge.push(if r == i { i.to_u32() } else { wedge[r] })
         wedge[r] = i.to_u32()
     }
@@ -248,7 +258,7 @@ priv fn QTopology.classify(mut t: QTopology, adj: QAdjacency, locks: [u8], optio
 /// residual with TwoSum and move the intermediate one binary64 step toward
 /// the true sum before converting. Include every subnormal midpoint.
 @inline
-priv fn q_fma(x: f32, y: f32, z: f32) -> f32 {
+fn q_fma(x: f32, y: f32, z: f32) -> f32 {
     let product = x.to_f64() * y.to_f64()
     let addend = z.to_f64()
     let sum = product + addend
@@ -289,7 +299,7 @@ priv fn q_madd(a: pe_math.Vec3, scale: f32, b: pe_math.Vec3) -> pe_math.Vec3 {
 /// Upper triangle of a symmetric 4x4 form, grouped by diagonal,
 /// mixed terms xy/xz/yz, linear terms and constant.
 @derive(Copy)
-priv struct QForm {
+struct QForm {
     diagonal: pe_math.Vec3
     mixed: pe_math.Vec3
     linear: pe_math.Vec3
@@ -304,13 +314,13 @@ priv struct QGradient {
 }
 
 @inline
-priv fn QForm.zero() -> QForm {
+fn QForm.zero() -> QForm {
     let v = pe_math.Vec3.zero()
     QForm { diagonal: v, mixed: v, linear: v, constant: 0.0f32, weight: 0.0f32 }
 }
 
 @inline
-priv fn QForm.add(mut q: QForm, r: QForm) {
+fn QForm.add(mut q: QForm, r: QForm) {
     q.diagonal = q.diagonal.add(r.diagonal)
     q.mixed = q.mixed.add(r.mixed)
     q.linear = q.linear.add(r.linear)
@@ -333,7 +343,7 @@ priv fn QForm.eval(q: QForm, v: pe_math.Vec3) -> f32 {
 }
 
 @inline
-priv fn QForm.distance(q: QForm, v: pe_math.Vec3) -> f32 {
+fn QForm.distance(q: QForm, v: pe_math.Vec3) -> f32 {
     let scale = if q.weight == 0.0f32 { 0.0f32 } else { 1.0f32 / q.weight }
     std.f32.abs(q.eval(v)) * scale
 }
@@ -352,7 +362,7 @@ priv fn QForm.plane(normal: pe_math.Vec3, d: f32, w: f32) -> QForm {
 }
 
 @inline
-priv fn QForm.triangle(a: pe_math.Vec3, b: pe_math.Vec3, c: pe_math.Vec3, w: f32) -> QForm {
+fn QForm.triangle(a: pe_math.Vec3, b: pe_math.Vec3, c: pe_math.Vec3, w: f32) -> QForm {
     let normal = q_cross(b.sub(a), c.sub(a))
     let area = q_length(normal)
     if area > 0.0f32 { normal = normal.div(pe_math.Vec3.splat(area)) }

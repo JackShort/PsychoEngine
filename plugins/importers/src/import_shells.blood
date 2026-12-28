@@ -1,0 +1,234 @@
+/// Whole-shell fallback for imports with many loosely connected planks,
+/// bolts and bevels. Split by position so UV and normal seams still belong
+/// to the same physical shell.
+namespace pe_importers
+
+priv struct ImportShell {
+    area: f64 = 0.0f64
+    low: pe_math.Vec3
+    high: pe_math.Vec3
+    count: u64 = 0u64
+    keep: bool = true
+}
+
+priv struct ImportShells {
+    components: Vec<ImportShell> = []
+    faces: Vec<u32> = []
+}
+
+priv fn shell_root(mut roots: Vec<u32>, start: u32) -> u32 {
+    let v = start
+    while roots[v.to_u64()] != v {
+        let next = roots[roots[v.to_u64()].to_u64()]
+        roots[v.to_u64()] = next
+        v = next
+    }
+    v
+}
+
+priv fn ImportShells.split(points: [pe_math.Vec3], indices: [u32]) -> ImportShells {
+    let roots = art.meshopt_position_remap(points)
+    for i in 0u64..indices.len() / 3u64 {
+        let j = i * 3u64
+        for corner in 1u64..3u64 {
+            let a = shell_root(mut roots, indices[j])
+            let b = shell_root(mut roots, indices[j + corner])
+            if a < b { roots[b.to_u64()] = a }
+            if b < a { roots[a.to_u64()] = b }
+        }
+    }
+    let places = Vec.filled<u32>(points.len(), 0xffff_ffffu32)
+    let shells = ImportShells { faces: Vec.with_capacity<u32>(indices.len() / 3u64) }
+    for i in 0u64..indices.len() / 3u64 {
+        let j = i * 3u64
+        let root = shell_root(mut roots, indices[j]).to_u64()
+        if places[root] == 0xffff_ffffu32 {
+            places[root] = shells.components.len().to_u32()
+            let first = points[indices[j].to_u64()]
+            shells.components.push(ImportShell { low: first, high: first })
+        }
+        let at = places[root].to_u64()
+        let a = points[indices[j].to_u64()]
+        let b = points[indices[j + 1u64].to_u64()]
+        let c = points[indices[j + 2u64].to_u64()]
+        shells.faces.push(at.to_u32())
+        shells.components[at].area += b.sub(a).cross(c.sub(a)).length().to_f64()
+        shells.components[at].count += 3u64
+        let low = shells.components[at].low.min(a).min(b).min(c)
+        let high = shells.components[at].high.max(a).max(b).max(c)
+        shells.components[at].low = low
+        shells.components[at].high = high
+    }
+    move shells
+}
+
+priv fn ImportShells.gather(shells: ImportShells, indices: [u32]) -> Vec<u32> {
+    let out = Vec.with_capacity<u32>(indices.len())
+    for i in 0u64..shells.faces.len() {
+        if !shells.components[shells.faces[i].to_u64()].keep { continue }
+        let j = i * 3u64
+        out.push(indices[j])
+        out.push(indices[j + 1u64])
+        out.push(indices[j + 2u64])
+    }
+    move out
+}
+
+// Below this size a shell is just two or three pixels wide at the point
+// where the coarse level takes over.
+priv fn large_shells(points: [pe_math.Vec3], indices: [u32]) -> Vec<u32> {
+    let shells = ImportShells.split(points, indices)
+    if shells.components.len() < 2u64 { return [] }
+    let low = pe_math.Vec3.splat(std.f32.MAX)
+    let high = pe_math.Vec3.splat(-std.f32.MAX)
+    for shell in shells.components {
+        low = low.min(shell.low)
+        high = high.max(shell.high)
+    }
+    let tiny = high.sub(low).length() * 0.02f32
+    for i in 0u64..shells.components.len() {
+        let size = shells.components[i].high.sub(shells.components[i].low).length()
+        shells.components[i].keep = size >= tiny
+    }
+    shells.gather(indices)
+}
+
+priv fn trim_shells(points: [pe_math.Vec3], move indices: Vec<u32>, limit: u64) -> Vec<u32> {
+    if indices.len() <= limit { return move indices }
+    let shells = ImportShells.split(points, indices.view_of())
+    let rank = Vec.with_capacity<(f64, u64)>(shells.components.len())
+    for i in 0u64..shells.components.len() { rank.push((shells.components[i].area, i)) }
+    rank.sort_by(|a, b| {
+        if a.0 > b.0 { .Less } else if a.0 < b.0 { .Greater } else { a.1.cmp(b.1) }
+    })
+    let whole = 0.0f64
+    for item in rank { whole += item.0 }
+    let lost = 0.0f64
+    let left = indices.len()
+    let n = rank.len()
+    while left > limit && n > 0u64 {
+        n -= 1u64
+        let (area, at) = rank[n]
+        if lost + area > whole * 0.04f64 || area > whole * 0.003f64 { break }
+        lost += area
+        left -= shells.components[at].count
+        shells.components[at].keep = false
+    }
+    if left == 0u64 || (left > limit * 4u64 && left > 6000u64) { return [] }
+    if left == indices.len() { return move indices }
+    shells.gather(indices.view_of())
+}
+
+fn ReductionInput.recover_shells(
+    data: ReductionInput, vertices: [art.ModelVertex], indices: [u32], limit: u64,
+    flags: u32, chain: bool, coarse: bool, stuck: bool,
+) -> Vec<u32> fails { ImportError } {
+    let points = Vec.with_capacity<pe_math.Vec3>(vertices.len())
+    for v in vertices { points.push(pe_math.Vec3.from_array(v.pos)) }
+    if coarse {
+        let kept = large_shells(points.view_of(), indices)
+        if !kept.is_empty() {
+            for trial in 0u64..2u64 {
+                let options = if trial == 0u64 { art.MESHOPT_OPT_REGULARIZE | art.MESHOPT_OPT_PRUNE } else { flags }
+                let (out, _) = data.simplify(kept.view_of(), limit, 0.02f32, options)?
+                let full = trim_shells(points.view_of(), move out, limit)
+                if !full.is_empty() && (full.len() <= limit * 2u64 || (trial > 0u64 && !chain)) { return move full }
+            }
+        }
+    }
+    if stuck { return art.meshopt_simplify_sloppy(points.view_of(), indices, limit) }
+    []
+}
+
+/// Bevelled planks with four-millimetre nails, with every
+/// face using its own UVs and normal. Mirrors model/shells.rs::stack.
+priv fn shell_face(mut mesh: art.VisualStream, at: pe_math.Vec3, points: [pe_math.Vec3]) {
+    let normal = points[1u64].sub(points[0u64]).cross(points[2u64].sub(points[0u64])).normalize()
+    let first = mesh.vertices.len().to_u32()
+    for point in points { mesh.vertices.push(art.ModelVertex.new(at.add(point), normal, pe_math.vec2(point.x, point.y + point.z))) }
+    for k in 2u64..points.len() {
+        mesh.indices.push(first)
+        mesh.indices.push(first + k.to_u32() - 1u32)
+        mesh.indices.push(first + k.to_u32())
+    }
+}
+
+priv fn shell_plank(mut mesh: art.VisualStream, at: pe_math.Vec3, size: pe_math.Vec3) {
+    let cut = (if size.y < size.z { size.y } else { size.z }) * 0.2f32
+    let y = size.y / 2.0f32
+    let z = size.z / 2.0f32
+    let ring: [(f32, f32); 8] = [
+        (-y, cut - z), (-y, z - cut), (cut - y, z), (y - cut, z),
+        (y, z - cut), (y, cut - z), (y - cut, -z), (cut - y, -z),
+    ]
+    let left: Vec<pe_math.Vec3> = []
+    let right: Vec<pe_math.Vec3> = []
+    for (u, v) in ring {
+        left.push(pe_math.vec3(-size.x * 0.5f32, u, v))
+        right.push(pe_math.vec3(size.x * 0.5f32, u, v))
+    }
+    for i in 0u64..8u64 {
+        let n = (i + 1u64) % 8u64
+        shell_face(mut mesh, at, [left[i], left[n], right[n], right[i]])
+    }
+    shell_face(mut mesh, at, right.view_of())
+    shell_face(mut mesh, at, [left[7u64],left[6u64],left[5u64],left[4u64],left[3u64],left[2u64],left[1u64],left[0u64]])
+}
+
+priv fn shell_stack() -> (art.VisualStream, Vec<pe_math.Vec3>, pe_math.Vec3) {
+    let mesh = art.VisualStream.new()
+    let planks: Vec<pe_math.Vec3> = []
+    let size = pe_math.vec3(1.2f32, 0.03f32, 0.15f32)
+    for y in 0u64..5u64 {
+        for z in 0u64..6u64 {
+            let at = pe_math.vec3(0.0f32,y.to_f32() * 0.2f32,z.to_f32() * 0.18f32)
+            planks.push(at)
+            shell_plank(mut mesh, at, size)
+            for x in [-0.5f32,-0.45f32,0.45f32,0.5f32] {
+                shell_plank(mut mesh, at.add(pe_math.vec3(x,0.016f32,0.0f32)), pe_math.Vec3.splat(0.004f32))
+            }
+        }
+    }
+    (move mesh, move planks, size)
+}
+
+priv fn reduce_stack(mesh: art.VisualStream, budget: u64, chain: bool) -> ReducedMesh fails { ImportError } {
+    let plan = ImportLevels {
+        fine: 8000u64, coarse: budget, threshold: 128.0f32, max_error: .None, lock_borders: false
+        between: if chain { [BetweenLevel { triangles: 500u64, below: 512.0f32 }] } else { [] }
+    }
+    import_reduce(mesh.vertices.view_of(), mesh.indices.view_of(), [], [], false, art.Finish {}, plan, budget, true)?
+}
+
+test "loose plank shells survive coarse import while small nails disappear" {
+    let (mesh, planks, size) = shell_stack()
+    for budget in [20u64, 100u64] {
+        let low = reduce_stack(mesh, budget, false)?
+        assert low.indices.len() / 3u64 <= 30u64 * 20u64
+        let points: Vec<pe_math.Vec3> = []
+        for v in low.vertices { points.push(pe_math.Vec3.from_array(v.pos)) }
+        let shells = ImportShells.split(points.view_of(), low.indices.view_of())
+        for at in planks {
+            let whole = false
+            for shell in shells.components {
+                let a = shell.low.sub(at).abs()
+                let b = shell.high.sub(at).abs()
+                if a.max(b).sub(size.scale(0.5f32)).max_element() >= 0.03f32 { continue }
+                assert shell.high.sub(shell.low).length() > size.length() * 0.97f32
+                whole = true
+                break
+            }
+            assert whole
+        }
+    }
+}
+
+test "a level of a chain stays under the one before even for loose plank shells" {
+    let (mesh, _, _) = shell_stack()
+    let single = reduce_stack(mesh, 20u64, false)?
+    assert single.indices.len() > 20u64 * 6u64
+    for budget in [200u64, 60u64, 20u64] {
+        let low = reduce_stack(mesh, budget, true)?
+        assert !low.indices.is_empty() && low.indices.len() <= budget * 6u64
+    }
+}

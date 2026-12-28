@@ -1,0 +1,199 @@
+/// Position-only grid simplification from meshoptimizer 0.25 by Arseny Kapoulkine
+/// (2016–2025). MIT license in licenses/ported/meshoptimizer-0.25-mit.txt.
+/// Used if preserving connected shells and collapsing edges both miss the
+/// coarse triangle budget. This path targets a full model extent of error.
+namespace art
+
+priv fn grid_ids(points: [pe_math.Vec3], size: u32, mut ids: Vec<u32>) {
+    let scale = (size - 1u32).to_f32()
+    for i in 0u64..points.len() {
+        let p = points[i]
+        let x = q_fma(p.x, scale, 0.5f32).to_u32()
+        let y = q_fma(p.y, scale, 0.5f32).to_u32()
+        let z = q_fma(p.z, scale, 0.5f32).to_u32()
+        ids[i] = (x << 20u32) | (y << 10u32) | z
+    }
+}
+
+priv fn grid_faces(ids: [u32], indices: [u32]) -> u64 {
+    let count = 0u64
+    for i in 0u64..indices.len() / 3u64 {
+        let j = i * 3u64
+        let a = ids[indices[j].to_u64()]
+        let b = ids[indices[j + 1u64].to_u64()]
+        let c = ids[indices[j + 2u64].to_u64()]
+        if a != b && b != c && a != c { count += 1u64 }
+    }
+    count
+}
+
+// Interpolate the grid size for the desired face count, then bisect the
+// remaining interval. The two endpoints bracket the requested triangle count.
+priv fn grid_guess(y: f32, x0: f32, y0: f32, x1: f32, y1: f32, x2: f32, y2: f32) -> u32 {
+    let num = (y1 - y) * (x1 - x2) * (x1 - x0) * (y2 - y0)
+    let den = q_fma((y2 - y) * (x1 - x2), y0 - y1, (y0 - y) * (x1 - x0) * (y1 - y2))
+    let tip = x1 + num / den
+    if !(tip > 0.0f32) { return 0u32 }
+    if tip >= 1025.0f32 { return 1025u32 }
+    (tip + 0.5f32).to_u32()
+}
+
+priv fn grid_choose(points: [pe_math.Vec3], indices: [u32], limit: u64, mut ids: Vec<u32>) -> u64 {
+    let goal = limit / 3u64
+    let low = 1u32
+    let high = 1025u32
+    let few = 0u64
+    let many = indices.len() / 3u64
+    let next = (std.f32.sqrt((limit / 6u64).to_f32()) + 0.5f32).to_u32()
+    for pass in 0u64..15u64 {
+        if few >= goal || high - low <= 1u32 { break }
+        let size = if next <= low { low + 1u32 } else if next >= high { high - 1u32 } else { next }
+        grid_ids(points, size, mut ids)
+        let count = grid_faces(ids.view_of(), indices)
+        let candidate = if pass < 5u64 {
+            grid_guess(goal.to_f32(), low.to_f32(), few.to_f32(), size.to_f32(), count.to_f32(), high.to_f32(), many.to_f32())
+        } else { 0u32 }
+        if count <= goal { low = size; few = count }
+        else { high = size; many = count }
+        next = if pass < 5u64 { candidate } else { (low + high) / 2u32 }
+    }
+    if few > 0u64 { grid_ids(points, low, mut ids) }
+    few
+}
+
+priv fn grid_remap(points: [pe_math.Vec3], indices: [u32], mut cells: Vec<u32>) -> Vec<u32> {
+    let unique = std.Map.new<u32, u32>()
+    for i in 0u64..cells.len() {
+        let id = cells[i]
+        if unique.lookup(id) is .Some(found) {
+            cells[i] = found
+        } else {
+            cells[i] = unique.len().to_u32()
+            unique.insert(id, cells[i])
+        }
+    }
+    let metric = Vec.filled<QForm>(unique.len(), QForm.zero())
+    for i in 0u64..indices.len() / 3u64 {
+        let j = i * 3u64
+        let a = indices[j].to_u64()
+        let b = indices[j + 1u64].to_u64()
+        let c = indices[j + 2u64].to_u64()
+        let one = cells[a] == cells[b] && cells[a] == cells[c]
+        let plane = QForm.triangle(points[a], points[b], points[c], if one { 3.0f32 } else { 1.0f32 })
+        metric[cells[a].to_u64()].add(plane)
+        if !one {
+            metric[cells[b].to_u64()].add(plane)
+            metric[cells[c].to_u64()].add(plane)
+        }
+    }
+    let remap = Vec.filled<u32>(unique.len(), Q_NONE)
+    let costs = Vec.filled<f32>(unique.len(), 0.0f32)
+    for i in 0u64..points.len() {
+        let cell = cells[i].to_u64()
+        let cost = metric[cell].distance(points[i])
+        if remap[cell] == Q_NONE || costs[cell] > cost {
+            remap[cell] = i.to_u32()
+            costs[cell] = cost
+        }
+    }
+    move remap
+}
+
+@overflow(wrap)
+priv fn grid_hash(a: u32, b: u32, c: u32) -> u64 {
+    ((a * 73856093u32) ^ (b * 19349663u32) ^ (c * 83492791u32)).to_u64()
+}
+
+// Drop degenerate and repeated faces, retaining the earliest cyclic ordering
+// with the smallest index first. Opposite winding is an independent face.
+priv fn grid_emit(indices: [u32], cells: [u32], remap: [u32], count: u64) -> Vec<u32> {
+    let size = q_buckets(count)
+    let table = Vec.filled<u32>(size, Q_NONE)
+    let out = Vec.with_capacity<u32>(count * 3u64)
+    for i in 0u64..indices.len() / 3u64 {
+        let j = i * 3u64
+        let a = remap[cells[indices[j].to_u64()].to_u64()]
+        let b = remap[cells[indices[j + 1u64].to_u64()].to_u64()]
+        let c = remap[cells[indices[j + 2u64].to_u64()].to_u64()]
+        if a == b || b == c || a == c { continue }
+        if b < a && b < c { let keep = a; a = b; b = c; c = keep }
+        else if c < a && c < b { let keep = c; c = b; b = a; a = keep }
+        let key = grid_hash(a, b, c) & (size - 1u64)
+        let step = 1u64
+        while table[key] != Q_NONE {
+            let at = table[key].to_u64()
+            if out[at] == a && out[at + 1u64] == b && out[at + 2u64] == c { break }
+            key = (key + step) & (size - 1u64)
+            step += 1u64
+        }
+        if table[key] != Q_NONE { continue }
+        table[key] = out.len().to_u32()
+        out.push(a)
+        out.push(b)
+        out.push(c)
+    }
+    move out
+}
+
+/// meshopt_simplifySloppy without vertex locks, target error 1. Operates on
+/// complete original vertices so attributes, skins and morph remaps survive.
+pub fn meshopt_simplify_sloppy(vertices: [pe_math.Vec3], indices: [u32], max_indices: u64) -> Vec<u32> {
+    if vertices.is_empty() || max_indices < 3u64 || indices.len() % 3u64 != 0u64 { return [] }
+    for id in indices { if id.to_u64() >= vertices.len() { return [] } }
+    let low = pe_math.Vec3.splat(std.f32.MAX)
+    let high = pe_math.Vec3.splat(-std.f32.MAX)
+    for v in vertices {
+        if !std.f32.is_finite(v.x) || !std.f32.is_finite(v.y) || !std.f32.is_finite(v.z) { return [] }
+        low = low.min(v)
+        high = high.max(v)
+    }
+    let extent = high.sub(low).max_element()
+    if extent <= 0.0f32 || !std.f32.is_finite(extent) { return [] }
+    let scale = 1.0f32 / extent
+    let points = Vec.with_capacity<pe_math.Vec3>(vertices.len())
+    for v in vertices { points.push(v.sub(low).scale(scale)) }
+    let ids = Vec.filled<u32>(points.len(), 0u32)
+    let count = grid_choose(points.view_of(), indices, max_indices, mut ids)
+    if count == 0u64 { return [] }
+    let remap = grid_remap(points.view_of(), indices, mut ids)
+    grid_emit(indices, ids.view_of(), remap.view_of(), count)
+}
+
+@overflow(wrap)
+priv fn grid_fixture_fingerprint(indices: [u32]) -> u32 {
+    let state = 2166136261u32
+    for id in indices { state = (state ^ id) * 16777619u32 }
+    state
+}
+
+test "sloppy mesh fallback matches upstream grid selection and ordered index streams" {
+    let p: Vec<pe_math.Vec3> = []
+    let ids: Vec<u32> = []
+    for y in 0u32..13u32 {
+        for x in 0u32..17u32 {
+            let h = ((x * x + y * 31u32) % 9u32).to_f32() / 32.0f32
+            p.push(pe_math.vec3(x.to_f32(), h, y.to_f32()))
+            if x > 0u32 && y > 0u32 {
+                let k = y * 17u32 + x
+                for i in [k - 18u32, k - 17u32, k, k - 18u32, k, k - 1u32] { ids.push(i) }
+            }
+        }
+    }
+    // FNV-1a over every returned u32 from the upstream meshoptimizer 0.25
+    // static library linked by the Rust CLI, Apple arm64.
+    let results: [(u64, u64, u32); 8] = [
+        (3u64, 6u64, 2885453411u32),
+        (10u64, 24u64, 996812604u32),
+        (20u64, 36u64, 2416319053u32),
+        (30u64, 72u64, 1015302555u32),
+        (60u64, 180u64, 3010855501u32),
+        (129u64, 378u64, 1867312719u32),
+        (300u64, 780u64, 3842557293u32),
+        (384u64, 1152u64, 3968916261u32),
+    ]
+    for (goal, expected, hash) in results {
+        let out = meshopt_simplify_sloppy(p.view_of(), ids.view_of(), goal * 3u64)
+        assert out.len() == expected
+        assert grid_fixture_fingerprint(out.view_of()) == hash
+    }
+}

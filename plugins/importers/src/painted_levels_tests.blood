@@ -1,0 +1,66 @@
+namespace pe_importers
+
+priv fn painted_ground() -> art.VisualStream {
+    let mesh = art.VisualStream.new()
+    for z in 0u32..65u32 {
+        for x in 0u32..65u32 {
+            let pos = pe_math.vec3(x.to_f32() * 100.0f32 / 64.0f32 - 50.0f32, 0.0f32, z.to_f32() * 100.0f32 / 64.0f32 - 50.0f32)
+            let v = art.ModelVertex.new(pos, pe_math.Vec3.unit_y(), pe_math.vec2(0.0f32, 0.0f32))
+            v.color = [if std.f32.abs(pos.x) < 8.0f32 { 255u8 } else { 0u8 }, 40u8, 40u8, 255u8]
+            mesh.vertices.push(v)
+            if x < 64u32 && z < 64u32 {
+                let i = z * 65u32 + x
+                for corner in [i,i + 65u32,i + 1u32,i + 1u32,i + 65u32,i + 66u32] { mesh.indices.push(corner) }
+            }
+        }
+    }
+    move mesh
+}
+
+priv fn paint_sample(mesh: ReducedMesh, at: pe_math.Vec3) -> Option<f32> {
+    for triangle in 0u64..mesh.indices.len() / 3u64 {
+        let i = triangle * 3u64
+        let a = mesh.vertices[mesh.indices[i].to_u64()]
+        let b = mesh.vertices[mesh.indices[i + 1u64].to_u64()]
+        let c = mesh.vertices[mesh.indices[i + 2u64].to_u64()]
+        let p = pe_math.Vec3.from_array(a.pos)
+        let q = pe_math.Vec3.from_array(b.pos)
+        let r = pe_math.Vec3.from_array(c.pos)
+        let whole = q.sub(p).cross(r.sub(p)).y
+        if whole == 0.0f32 { continue }
+        let x = r.sub(q).cross(at.sub(q)).y
+        let y = p.sub(r).cross(at.sub(r)).y
+        let z = q.sub(p).cross(at.sub(p)).y
+        if x / whole < -0.001f32 || y / whole < -0.001f32 || z / whole < -0.001f32 { continue }
+        let paint = x * a.color[0u64].to_f32() + y * b.color[0u64].to_f32() + z * c.color[0u64].to_f32()
+        return .Some(paint / whole / 255.0f32)
+    }
+    .None
+}
+
+test "painted road stays continuous across model levels and 60 triangle coarse ground" {
+    let full = painted_ground()
+    let plan = ImportLevels {
+        fine: 8192u64, coarse: 60u64, threshold: 100.0f32, max_error: .None, lock_borders: false
+        between: [BetweenLevel { triangles: 1600u64, below: 700.0f32 }, BetweenLevel { triangles: 300u64, below: 240.0f32 }]
+    }
+    let last = 8192u64
+    for budget in [1600u64, 300u64, 60u64] {
+        let low = import_reduce(full.vertices.view_of(), full.indices.view_of(), [], [], false, art.Finish {}, plan, budget, true)?
+        let n = low.indices.len() / 3u64
+        assert n <= budget + budget / 10u64 && n * 2u64 < last
+        last = n
+        let sum = 0.0f32
+        for k in 0u32..2500u32 {
+            let x = (k % 50u32).to_f32() * 2.0f32 - 48.9f32
+            let z = (k / 50u32).to_f32() * 2.0f32 - 48.7f32
+            let .Some(tint) = paint_sample(low, pe_math.vec3(x, 0.0f32, z)) else { assert false; return }
+            let want = pe_math.f32_max(0.0f32, pe_math.f32_min(1.0f32, (9.375f32 - std.f32.abs(x)) / 1.5625f32))
+            sum += std.f32.abs(tint - want)
+        }
+        let mean = sum / 2500.0f32
+        // The same 60-triangle cap produces slightly different collapses on
+        // arm64 and x86_64. Both retain a mean error below 0.12.
+        if budget == 60u64 { assert mean < 0.12f32 } else { assert mean < 1.0e-4f32 }
+    }
+}
