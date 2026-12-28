@@ -39,7 +39,7 @@ async function loadScene(q){
   const manifest=fs.readFileSync(path.join(q.dir,'manifest.json'))
   if(hash(manifest)!==seal)throw Error('Manifest changed during preview')
   const {files}=JSON.parse(manifest)
-  const ordersName = Object.hasOwn(files, 'orders.venom') ? 'orders.venom' : 'orders.psbc'
+  const ordersName = 'orders.venom'
   const candidate=new Map()
   if(q.candidate){
     if(q.candidate.parent!==seal)throw Error('Candidate belongs to a different build')
@@ -58,7 +58,7 @@ async function loadScene(q){
   }
   // Keep WebGPU resources for script and lighting edits. Rebuild the
   // deterministic simulation at the requested tick using the new bytecode.
-  const signature=String(!!q.compact)+'/'+Object.entries(files).filter(([n])=>!['orders.venom','orders.psbc','world.json','manifest.json'].includes(n))
+  const signature=String(!!q.compact)+'/'+Object.entries(files).filter(([n])=>!['orders.venom','world.json','manifest.json'].includes(n))
     .map(([n,f])=>n+'='+f.sha256).sort().join(',')
   if(active && active.signature===signature && active.width===width && active.height===height && !active.page.isClosed()){
     const changed=await active.page.evaluate(({text,code})=>{
@@ -112,7 +112,7 @@ async function loadScene(q){
         return route.fulfill({body:manifest,contentType:'application/json'})
       }
       const file=Object.hasOwn(files,name)&&files[name]
-      if(!file&&(name==='audio.mjs'||name==='audio-graphs.mjs'||name==='levels.mjs')){
+      if(!file&&name==='levels.mjs'){
         return route.fulfill({body:fs.readFileSync(path.join(engineRoot,'web',name)),contentType:'text/javascript'})
       }
       if(!file||file.path!=='app-'+build+'/'+name||name.includes('..'))return route.abort()
@@ -209,7 +209,7 @@ function installLevels(compact){
 async function openInterface({options,size,app,tick,profile}){
   const digest=g.digest()
   const {presentation}=await (await fetch(app+'/manifest.json')).json()
-  window.host=await interfaceHost({r,g,read:fetchItem,world,presentation,size,options,audio:'./'+app+'/audio.mjs',profile})
+  window.host=await interfaceHost({r,g,read:fetchItem,world,presentation,size,options,profile})
   window.interfaceTo=to=>host.advance(to,async t=>{t?g.advance(1):g.seek(0)},t=>previewStep('interface',t,tick))
   await interfaceTo(tick)
   if(g.digest()!==digest)throw Error('Replay for the interface reached another state')
@@ -221,7 +221,7 @@ async function pose({tick,recording}){
   return g.digest()
 }
 // The camera `spec` of a view at the game's tick.
-function lensOf(spec){
+function lensOf(spec,listener=false){
   const cameras=world.scene.entities.filter(e=>e.components.Camera)
   let cam
   if(spec==null||spec==='$game')cam=JSON.parse(g.game_camera(1))
@@ -236,6 +236,7 @@ function lensOf(spec){
      Math.hypot(...eye.map((x,i)=>x-target[i]))<.001||!Number.isFinite(fov)||fov<1||fov>=179||!Number.isFinite(roll))
     throw Error('Use distinct eye and target vectors with three numbers and a field of view in degrees')
   const lens={eye,target,fov,roll}
+  if(listener)lens.cut=!!cam.cut
   // What a camera may set beyond its pose, passed on as the player does.
   for(const key of ['nearMeters','farMeters','viewmodelFov','viewmodelNearMeters','viewmodel','grade','optics','filmLights','up'])
     if(cam[key]!=null)lens[key]=cam[key]
@@ -318,423 +319,19 @@ function wavHeader(samples){
   return h
 }
 async function renderClipAudio({spec,tick,samples,recording,build,app}){
-  const prerollTicks=tick<=1800?tick:300
-  const baseTick=tick-prerollTicks
-  const offset=prerollTicks*800
-  const totalSamples=offset+samples
-  const targetEndTick=tick+Math.ceil(samples/800)
-  const maxTick=recording?Math.min(targetEndTick,recording.ticks):targetEndTick
-  await replayTo(recording,baseTick)
-  const [{soundtrack},{audioConfig,Mixer,heard=camera=>camera},{presentation}]=await Promise.all([
-    import('./'+app+'/mix.mjs'),
-    import('./'+app+'/audio.mjs'),
-    fetch(app+'/manifest.json').then(r=>r.json())
-  ])
-  const baseAudio=audioConfig(world.game.play?.audio,presentation?.audio)||{}
-  const cameras=world.scene.entities.filter(e=>e.components.Camera)
-  const resolveLens=()=>{
-    let cam
-    if(spec==null||spec==='$game')cam=JSON.parse(g.game_camera(1))
-    if(!cam&&typeof spec==='object'&&spec!==null)cam=spec
-    if(!cam){
-      const c=spec==null?cameras[0]:cameras.find(e=>e.id===spec)
-      if(!c)throw Error('Unknown camera '+spec)
-      cam={...c.components.Camera,eye:c.components.Transform.translation}
-    }
-    return {eye:cam.eye,target:cam.target,fov:cam.fov??48,roll:cam.roll??0,cut:!!cam.cut}
-  }
-  // What a player's probe measures beside the game, tick by tick: the walls
-  // before each 3D sound, and where the zones tied to an entity stand.
-  let probe
-  if(baseAudio.graphMix?.spatial||baseAudio.graphMix?.zones?.some(z=>z.entity)){
-    const m=new Mixer(baseAudio,{sound:true,volume:1},build)
-    await m.graphLoad
-    if(m.errors.length)throw Error('Occlusion: '+m.errors.join(', '))
-    const [{Occlusion},{SoundProbe}]=await Promise.all([import('./'+app+'/audio-graphs.mjs'),import('./'+app+'/player.js')])
-    if(m.occlusion)probe=new Occlusion(SoundProbe,m.occlusion)
-  }
-  // Fallback physics-collider occlusion & dynamic entity-tied room tracking for WASM builds
-  // whose SoundProbe does not yet emit `{voice, obstruction}` / `{rooms}` rows directly.
-  const gm=baseAudio.graphMix||{}
-  const tiedZones=(gm.zones||[]).filter(z=>z&&typeof z.entity==='string')
-  const tiedEntityIds=[...new Set(tiedZones.map(z=>z.entity))]
-  const prevZonePos=new Map()
-  const occRaw=gm.spatial&&typeof gm.spatial==='object'?gm.spatial.occlusion:undefined
-  const occEnabled=Boolean(gm.spatial&&typeof gm.spatial==='object')&&occRaw!==false&&occRaw?.enabled!==false
-  const occCfg=occEnabled?{
-    defaultMat:{transmission:occRaw?.default?.transmission??0.12,lowpass:occRaw?.default?.lowpass??900},
-    materials:occRaw?.materials||{},
-    surfaces:occRaw?.surfaces||{},
-    layers:Array.isArray(occRaw?.layers)?occRaw.layers:[],
-    ignore:new Set(Array.isArray(occRaw?.ignore)?occRaw.ignore:[]),
-    rays:Math.max(1,Math.min(64,occRaw?.rays??5)),
-    radius:occRaw?.radius??0.35,
-    clearance:occRaw?.clearance??0.5,
-  }:null
-  const occBodies=[]
-  const dynamicBodyIds=[]
-  if(occCfg){
-    for(const ent of (world.scene?.entities||[])){
-      const body=ent?.components?.Body
-      if(!body||body.sensor)continue
-      const tr=ent.components?.Transform||{}
-      const kind=body.kind||'dynamic'
-      const pos=Array.isArray(tr.translation)&&tr.translation.length===3?[...tr.translation]:[0,0,0]
-      const rot=Array.isArray(tr.rotation)&&tr.rotation.length===4?[...tr.rotation]:[0,0,0,1]
-      const shape=body.shape||{type:'box',halfExtents:[0.5,0.5,0.5]}
-      let half=[0.5,0.5,0.5]
-      if(shape.type==='box'&&Array.isArray(shape.halfExtents))half=[...shape.halfExtents]
-      else if(shape.type==='sphere'&&Number.isFinite(shape.radius))half=[shape.radius,shape.radius,shape.radius]
-      else if(shape.type==='capsule'&&Number.isFinite(shape.radius))half=[shape.radius,shape.radius+(shape.halfHeight||0),shape.radius]
-      occBodies.push({id:ent.id,kind,pos,rot,half,layer:body.layer??0xffffffff})
-      if(kind!=='static'&&dynamicBodyIds.length<16)dynamicBodyIds.push(ent.id)
-    }
-  }
-  const DISC=[[1,0],[-1,0],[0,1],[0,-1],[0.70710677,0.70710677],[-0.70710677,-0.70710677],[0.70710677,-0.70710677],[-0.70710677,0.70710677]]
-  const occMaterial=b=>{
-    let mname=occCfg.surfaces[b.id]
-    if(!mname){
-      const hit=occCfg.layers.find(l=>(l.mask&b.layer)!==0)
-      if(hit)mname=hit.material
-    }
-    const m=mname&&occCfg.materials[mname]
-    return m?{transmission:m.transmission??occCfg.defaultMat.transmission,lowpass:m.lowpass??occCfg.defaultMat.lowpass}:occCfg.defaultMat
-  }
-  const rayHitBox=(ox,oy,oz,dx,dy,dz,maxD,b)=>{
-    const [cx,cy,cz]=b.pos,[hx,hy,hz]=b.half
-    const [qx,qy,qz,qw]=b.rot
-    // Rotate ray into box local frame by q^-1 = (-qx,-qy,-qz,qw)
-    const rx=ox-cx,ry=oy-cy,rz=oz-cz
-    const rotInv=(vx,vy,vz)=>{
-      const tx=2*(-qy*vz+qz*vy),ty=2*(-qz*vx+qx*vz),tz=2*(-qx*vy+qy*vx)
-      return [vx+qw*tx+(-qy*tz+qz*ty),vy+qw*ty+(-qz*tx+qx*tz),vz+qw*tz+(-qx*ty+qy*tx)]
-    }
-    const [lox,loy,loz]=rotInv(rx,ry,rz)
-    const [ldx,ldy,ldz]=rotInv(dx,dy,dz)
-    let tmin=0,tmax=maxD
-    const slab=(o,d,h)=>{
-      if(Math.abs(d)<1e-8)return o>=-h&&o<=h
-      const inv=1/d
-      let t1=(-h-o)*inv,t2=(h-o)*inv
-      if(t1>t2){const tmp=t1;t1=t2;t2=tmp}
-      if(t1>tmin)tmin=t1
-      if(t2<tmax)tmax=t2
-      return tmin<=tmax
-    }
-    if(!slab(lox,ldx,hx)||!slab(loy,ldy,hy)||!slab(loz,ldz,hz))return null
-    return tmin>=0&&tmin<=maxD?tmin:null
-  }
-  const measureFallbackPath=(eye,src)=>{
-    const lx=src[0]-eye[0],ly=src[1]-eye[1],lz=src[2]-eye[2]
-    const dist=Math.hypot(lx,ly,lz)
-    if(dist<0.002)return [1,20000,1,20000]
-    const dx=lx/dist,dy=ly/dist,dz=lz/dist
-    const px=Math.abs(dy)>0.9?1:0,py=Math.abs(dy)>0.9?0:1,pz=0
-    let ux=dy*pz-dz*py,uy=dz*px-dx*pz,uz=dx*py-dy*px
-    const ul=Math.hypot(ux,uy,uz)||1
-    ux/=ul;uy/=ul;uz/=ul
-    const vx=dy*uz-dz*uy,vy=dz*ux-dx*uz,vz=dx*uy-dy*ux
-    const nearC=Math.min(occCfg.clearance,0.5*dist),farC=occCfg.clearance
-    const rays=occCfg.rays,extra=Math.max(0,rays-1)
-    let passSum=0,hzSum=0
-    for(let ri=0;ri<rays;ri++){
-      let tx=src[0],ty=src[1],tz=src[2]
-      if(ri>0){
-        const j=ri-1
-        let ox,oy
-        if(j<DISC.length){ox=DISC[j][0];oy=DISC[j][1]}
-        else{const idx=(j-DISC.length)+0.5,r=Math.min(1,Math.sqrt(idx/Math.max(1,extra-DISC.length))),a=idx*2.3999632;ox=Math.cos(a)*r;oy=Math.sin(a)*r}
-        tx+=(ux*ox+vx*oy)*occCfg.radius;ty+=(uy*ox+vy*oy)*occCfg.radius;tz+=(uz*ox+vz*oy)*occCfg.radius
-      }
-      const sx=tx-eye[0],sy=ty-eye[1],sz=tz-eye[2],sd=Math.hypot(sx,sy,sz)
-      let oneT=1,oneLp=20000
-      if(sd>=0.002){
-        const rdx=sx/sd,rdy=sy/sd,rdz=sz/sd
-        for(const b of occBodies){
-          if(occCfg.ignore.has(b.id))continue
-          const ht=rayHitBox(eye[0],eye[1],eye[2],rdx,rdy,rdz,sd-0.001,b)
-          if(ht!==null&&ht>=nearC&&ht<=sd-farC){
-            const m=occMaterial(b)
-            oneT*=m.transmission
-            if(m.lowpass<oneLp)oneLp=m.lowpass
-          }
-        }
-      }
-      passSum+=oneT;hzSum+=oneLp
-    }
-    return [passSum/rays,hzSum/rays,1,20000]
-  }
-  const graphSpecs=baseAudio.graphs||{}
-  const graphCues=baseAudio.cues||{}
-  const isContinuousCue=cue=>{
-    const gname=graphCues[cue]?.graph??cue
-    return Boolean(graphSpecs[gname]?.continuous)
-  }
-  const finiteCueSamples=cue=>{
-    const gname=graphCues[cue]?.graph??cue
-    const dur=graphSpecs[gname]?.duration
-    return Number.isFinite(dur)?Math.ceil(dur*48000):48000
-  }
-  const fallbackTracked=[]
-  let fallbackVoiceSeq=0
-  const streamCfg=world.game?.play?.levels?.cells?.stream
-  const streamCellSize=world.game?.play?.levels?.cells?.size||0
-  const streamFocusId=streamCfg?.recenter!=null?(Array.isArray(streamCfg.focus)?streamCfg.focus[0]:world.game?.play?.levels?.cells?.focus):null
-  let prevFocusPos=null
-  const recenterShift=[0,0,0]
-  const sampleActors=ids=>{
-    if(!ids.length||typeof g.motion_sample!=='function')return {}
-    try{return JSON.parse(g.motion_sample(ids,1))?.actors||{}}catch{return {}}
-  }
-  const rooms=[]
-  const acoustics=[]
-  const listeners=[]
-  const events=[]
-  const seenCooldown=new Map()
-  const cursors=new Map()
-  let eventCursor=0
-  if(baseTick>0){
-    const prior=JSON.parse(g.events(0))
-    for(const e of prior){
-      if(e.tick>=baseTick)break
-      eventCursor++
-      if(e.kind!=='audio')continue
-      try{
-        const d=JSON.parse(e.detail)
-        if(d?.cursor){
-          if(d.cursor.playing)cursors.set(d.cursor.instance,d.cursor)
-          else cursors.delete(d.cursor.instance)
-        }
-      }catch{}
-    }
-  }
-  const flushCursor=(inst,endSample)=>{
-    const row=cursors.get(inst)
-    if(!row||!row.playing)return
-    const startTick=Math.max(baseTick,row.tick)
-    const startSample=(startTick-baseTick)*800
-    const untilSample=Math.min(endSample,totalSamples)
-    if(untilSample<=startSample||startSample>=totalSamples)return
-    const elapsedTicks=startTick-row.tick
-    const rate=row.rate||1
-    const srcRate=row.sourceRate||48000
-    const pos=(row.sourceSample||0)+(row.sourceFraction||0)+elapsedTicks*srcRate/60*rate
-    const wrapped=row.loop&&row.frames>0?((pos%row.frames)+row.frames)%row.frames:pos
-    if(!row.loop&&row.frames>0&&wrapped>=row.frames)return
-    const whole=Math.floor(wrapped)
-    const frac=wrapped-whole
-    events.push({
-      id:'cursor-'+inst+'-'+row.generation+'-'+row.revision+'-'+startSample,
-      cue:row.cue,sample:startSample,untilSample,tick:row.tick,
-      cursor:{...row,sourceSample:whole,sourceFraction:frac,rate}
-    })
-  }
-  let shown=performance.now()
-  for(let t=baseTick;t<=maxTick;t++){
-    if(performance.now()-shown>250){
-      await previewStep('listen',t-baseTick,maxTick-baseTick)
-      shown=performance.now()
-    }
-    if(t>baseTick){
-      g.advance(1)
-      if(g.tick()!==t)break
-    }
-    const lens=resolveLens()
-    const play=JSON.parse(g.hud()).play
-    const tension=typeof play?.tension==='number'?Math.max(0,Math.min(1,play.tension)):0
-    // Detect floating-origin recenter shift when WASM hud does not yet emit `play.soundFrame`.
-    let effSoundFrame=play?.soundFrame
-    let synthShift=false
-    if(!effSoundFrame&&streamFocusId&&streamCellSize>0){
-      const fa=sampleActors([streamFocusId])[streamFocusId]
-      const fp=fa?.translation
-      if(Array.isArray(fp)&&fp.length===3){
-        if(prevFocusPos){
-          for(let ax=0;ax<3;ax++){
-            const jump=prevFocusPos[ax]-fp[ax]
-            if(Math.abs(jump)>=streamCellSize*0.8){
-              recenterShift[ax]+=Math.round(jump/streamCellSize)*streamCellSize
-            }
-          }
-        }
-        prevFocusPos=[...fp]
-      }
-      if(recenterShift[0]||recenterShift[1]||recenterShift[2]){
-        effSoundFrame={offset:recenterShift,carried:true}
-        synthShift=true
-      }
-    }
-    const ear=heard(lens,effSoundFrame)
-    const sample=(t-baseTick)*800
-    const batch=JSON.parse(g.events(eventCursor))
-    eventCursor+=batch.length
-    const measured=probe?.measure(g,lens.eye,batch)||[]
-    if(probe?.error)throw Error('Occlusion: '+probe.error)
-    const hasNativeRooms=measured.some(r=>Array.isArray(r?.rooms))
-    const hasNativeObs=measured.some(r=>r?.voice!=null&&Array.isArray(r?.obstruction)&&r.obstruction.length===4)
-    for(const {voice,obstruction} of measured)if(voice!=null&&Array.isArray(obstruction)&&obstruction.length===4&&sample<totalSamples)acoustics.push({voice,sample,obstruction})
-    let place=measured.find(r=>Array.isArray(r?.rooms))
-    // Fallback entity-tied rooms pose tracking when SoundProbe didn't emit `{rooms}` rows
-    if(!hasNativeRooms&&tiedZones.length&&sample<totalSamples){
-      const sampled=sampleActors(tiedEntityIds)
-      const roomRows=[]
-      let bestSend=0,bestZone=null
-      for(const z of tiedZones){
-        const a=sampled[z.entity]
-        const ent=world.scene?.entities?.find(e=>e.id===z.entity)
-        const basePos=a?.translation??ent?.components?.Transform?.translation
-        if(!Array.isArray(basePos)||basePos.length!==3)continue
-        const pos=[basePos[0]+(synthShift?recenterShift[0]:0),basePos[1]+(synthShift?recenterShift[1]:0),basePos[2]+(synthShift?recenterShift[2]:0)]
-        const rot=Array.isArray(a?.rotation)&&a.rotation.length===4?a.rotation:(ent?.components?.Transform?.rotation??[0,0,0,1])
-        const prev=prevZonePos.get(z.id)
-        const isCut=t===baseTick||ear.cut
-        const vel=prev&&!isCut?[(pos[0]-prev[0])*60,(pos[1]-prev[1])*60,(pos[2]-prev[2])*60]:[0,0,0]
-        prevZonePos.set(z.id,pos)
-        roomRows.push({zone:z.id,at:pos,rotation:rot,velocity:vel,level:1})
-        if(Array.isArray(z.center)&&Array.isArray(z.halfExtents)){
-          const [rx,ry,rz]=[ear.eye[0]-pos[0],ear.eye[1]-pos[1],ear.eye[2]-pos[2]]
-          const [qx,qy,qz,qw]=[-rot[0],-rot[1],-rot[2],rot[3]]
-          const [tx,ty,tz]=[2*(qy*rz-qz*ry),2*(qz*rx-qx*rz),2*(qx*ry-qy*rx)]
-          const lx=rx+qw*tx+(qy*tz-qz*ty),ly=ry+qw*ty+(qz*tx-qx*tz),lz=rz+qw*tz+(qx*ty-qy*tx)
-          const dx=Math.max(0,Math.abs(lx-z.center[0])-z.halfExtents[0])
-          const dy=Math.max(0,Math.abs(ly-z.center[1])-z.halfExtents[1])
-          const dz=Math.max(0,Math.abs(lz-z.center[2])-z.halfExtents[2])
-          const d=Math.hypot(dx,dy,dz)
-          const send=d===0?(z.send??0):(z.fade>0&&d<z.fade?(z.send??0)*(1-d/z.fade):0)
-          if(send>bestSend){bestSend=send;bestZone=z.id}
-        }
-      }
-      place={rooms:roomRows,...(bestZone?{room:{zone:bestZone,send:bestSend}}:{}),cut:false}
-    }
-    if(place)rooms.push({sample,rooms:place.rooms})
-    listeners.push({
-      sample,
-      eye:ear.eye,target:ear.target,roll:ear.roll,
-      cut:t===baseTick||t===1||ear.cut||!!place?.cut,tension,...(place?.room&&{room:place.room})
-    })
-    const batchFallbackObs=new Map()
-    if(occCfg&&!hasNativeObs){
-      if(dynamicBodyIds.length){
-        const dyn=sampleActors(dynamicBodyIds)
-        for(const b of occBodies){
-          const a=dyn[b.id]
-          if(Array.isArray(a?.translation)&&a.translation.length===3)b.pos=[...a.translation]
-          if(Array.isArray(a?.rotation)&&a.rotation.length===4)b.rot=[...a.rotation]
-        }
-      }
-      for(const e of batch){
-        if(e.kind!=='audio'&&!(baseAudio.events&&Object.hasOwn(baseAudio.events,e.kind)))continue
-        let pkt
-        if(e.kind==='audio'){try{pkt=JSON.parse(e.detail)}catch{continue}}
-        else{const m=baseAudio.events[e.kind];pkt=typeof m==='string'?{cue:m}:(m&&typeof m==='object'?m:null)}
-        if(!pkt||typeof pkt!=='object'||pkt.cursor)continue
-        const delta=Number.isInteger(pkt.offsetSamples)&&pkt.offsetSamples>=0&&pkt.offsetSamples<800?pkt.offsetSamples:0
-        const evS=(e.tick-baseTick)*800+delta
-        if(pkt.move){
-          for(const tv of fallbackTracked){
-            if(tv.name===pkt.move&&!tv.replaced){
-              const dt=Math.max(0,evS-tv.epoch)/48000
-              tv.at=Array.isArray(pkt.at)?[...pkt.at]:[tv.at[0]+tv.vel[0]*dt,tv.at[1]+tv.vel[1]*dt,tv.at[2]+tv.vel[2]*dt]
-              tv.vel=Array.isArray(pkt.velocity)?[...pkt.velocity]:[0,0,0]
-              tv.epoch=evS
-            }
-          }
-          continue
-        }
-        if(pkt.stop){
-          for(const tv of fallbackTracked){
-            if(tv.name===pkt.stop&&!tv.replaced){tv.stopped=true;tv.end=Math.min(tv.end,evS+48000)}
-          }
-          continue
-        }
-        if(pkt.cue&&Array.isArray(pkt.at)&&pkt.at.length===3){
-          if(e.voice==null)e.voice='v'+(fallbackVoiceSeq++)
-          const isC=isContinuousCue(pkt.cue)
-          const vname=isC?(pkt.instance??pkt.cue):e.voice
-          if(isC){
-            for(const tv of fallbackTracked){
-              if(tv.name===vname){tv.replaced=true;if(!tv.stopped)tv.end=Math.min(tv.end,evS)}
-            }
-          }
-          const end=isC?Number.MAX_SAFE_INTEGER:(evS+finiteCueSamples(pkt.cue)*2+800)
-          fallbackTracked.push({name:vname,voice:e.voice,replaced:false,stopped:false,start:evS,end,at:[...pkt.at],vel:Array.isArray(pkt.velocity)?[...pkt.velocity]:[0,0,0],epoch:evS})
-        }
-      }
-      for(const tv of fallbackTracked){
-        const smp=Math.max(sample,tv.start)
-        if(tv.start>=sample+800||tv.end<=smp||smp>=totalSamples)continue
-        const dt=Math.max(0,smp-tv.epoch)/48000
-        const src=[tv.at[0]+tv.vel[0]*dt,tv.at[1]+tv.vel[1]*dt,tv.at[2]+tv.vel[2]*dt]
-        const obs=measureFallbackPath(lens.eye,src)
-        acoustics.push({voice:tv.voice,sample:smp,obstruction:obs})
-        batchFallbackObs.set(tv.voice,obs)
-      }
-    }
-    for(let idx=0;idx<batch.length;idx++){
-      const e=batch[idx]
-      const mapped=baseAudio.events&&Object.hasOwn(baseAudio.events,e.kind)?baseAudio.events[e.kind]:null
-      if(e.kind!=='audio'&&!mapped)continue
-      let data
-      if(e.kind==='audio'){
-        try{data=JSON.parse(e.detail)}catch{continue}
-      }else if(typeof mapped==='string'){
-        data={cue:mapped}
-      }else if(mapped&&typeof mapped==='object'){
-        const spacing=mapped.minTicks||0
-        const prev=seenCooldown.get(e.kind)
-        if(prev!=null&&e.tick-prev<spacing)continue
-        seenCooldown.set(e.kind,e.tick)
-        data={...mapped}
-        delete data.minTicks
-      }else continue
-      if(!data||typeof data!=='object')continue
-      if(data.cursor){
-        const inst=data.cursor.instance
-        const curSample=(e.tick-baseTick)*800
-        if(cursors.has(inst))flushCursor(inst,curSample)
-        if(data.cursor.playing)cursors.set(inst,data.cursor)
-        else cursors.delete(inst)
-        continue
-      }
-      const delta=Number.isInteger(data.offsetSamples)&&data.offsetSamples>=0&&data.offsetSamples<800?data.offsetSamples:0
-      const evSample=(e.tick-baseTick)*800+delta
-      if(evSample<0||evSample>=totalSamples)continue
-      const clean={...data}
-      delete clean.offsetSamples
-      if(typeof clean.spatial!=='object'||clean.spatial===null||Array.isArray(clean.spatial))delete clean.spatial
-      if(synthShift&&Array.isArray(clean.at)&&clean.at.length===3){
-        clean.at=[clean.at[0]+recenterShift[0],clean.at[1]+recenterShift[1],clean.at[2]+recenterShift[2]]
-      }
-      clean.id='ev-'+e.tick+'-'+(eventCursor-batch.length+idx)
-      clean.tick=e.tick
-      clean.sample=evSample
-      if(e.voice!=null){
-        clean.voice=e.voice
-        const nativeObs=measured.find(r=>r.voice===e.voice&&Array.isArray(r.obstruction)&&r.obstruction.length===4)?.obstruction
-        const obs=nativeObs??batchFallbackObs.get(e.voice)
-        if(obs)clean.obstruction=obs
-      }
-      events.push(clean)
-    }
-  }
-  probe?.free()
-  for(const inst of cursors.keys())flushCursor(inst,totalSamples)
-  events.sort((a,b)=>a.sample-b.sample)
-  const send=async interleaved=>{
-    const pcm16=new Int16Array(interleaved.length)
-    for(let i=0;i<interleaved.length;i++){
-      const v=interleaved[i]
-      pcm16[i]=Math.max(-32768,Math.min(32767,Math.round(v*32768)))
-    }
-    const res=await fetch('/__mix_chunk',{method:'POST',body:pcm16.buffer})
-    if(!res.ok)throw Error('Failed to write preview audio chunk')
-  }
-  const report=await soundtrack(
-    {samples,offset,events,listeners,audio:{},rooms,acoustics},
-    baseAudio,build,send,
+  const {recordPreview}=await import('./'+app+'/mix.mjs')
+  return recordPreview(
+    {tick,samples,recordingTicks:recording?.ticks},
+    {base:world.game.play?.audio,budgets:world.game.budgets},
+    build,g,
+    first=>replayTo(recording,first),
+    ()=>lensOf(spec,true),
+    async bytes=>{
+      const res=await fetch('/__mix_chunk',{method:'POST',body:bytes})
+      if(!res.ok)throw Error('Failed to write preview audio chunk')
+    },
     (done,total)=>previewStep('audio',done,total)
   )
-  return {...report,eventCount:events.length,listenerCount:listeners.length,prerollTicks}
 }
 // Each series gets its own command stream and temporal state. A second
 // view of a fixed tick must not generate a second simulation advance.

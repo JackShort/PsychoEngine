@@ -11,8 +11,7 @@ const client=process.env.CLIENT||base
 const {initSync,Game,instantiateGameWasm}=await import(pathToFileURL(path.resolve(client,'player.js')).href)
 initSync({module:fs.readFileSync(path.join(client,'player_bg.wasm'))})
 const read=name=>fs.readFileSync(path.join(base,name))
-const ordersFile=fs.existsSync(path.join(base,'orders.venom'))?'orders.venom':'orders.psbc'
-const g=new Game(read('world.json').toString(),read(ordersFile))
+const g=new Game(read('world.json').toString(),read('orders.venom'))
 const manifest=fs.existsSync(path.join(base,'manifest.json'))?JSON.parse(read('manifest.json')):{}
 const guest=typeof manifest.gameWasm==='string'&&manifest.files?.[manifest.gameWasm]
   ?manifest.gameWasm

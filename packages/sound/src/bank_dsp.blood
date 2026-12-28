@@ -2166,7 +2166,7 @@ pub fn GraphBank.limit_samples(mut b: GraphBank, budgets_json: str) -> Result<()
     .Ok(())
 }
 
-pub fn GraphBank.bind_sample(mut b: GraphBank, id: str, data: [u8]) -> Result<(), str> {
+priv fn GraphBank.admit_sample(b: GraphBank, id: str) -> Result<(), str> {
     // Verify referenced and not already bound.
     for i in 0u64..b.sample_names.len() {
         if b.sample_names[i] == id { return .Err("sample ${id} is already bound") }
@@ -2185,11 +2185,24 @@ pub fn GraphBank.bind_sample(mut b: GraphBank, id: str, data: [u8]) -> Result<()
         if b.routing.zones[zi].ir is .Some(spec) && spec.file == id { referenced = true }
     }
     if !referenced { return .Err("unreferenced sample ${id}") }
+    .Ok(())
+}
 
+pub fn GraphBank.bind_sample(mut b: GraphBank, id: str, data: [u8]) -> Result<(), str> {
+    b.admit_sample(id)?
     let pcm = match move PcmAsset.decode(data) {
         .Ok(p) => move p
         .Err(e) => return .Err("sample ${id}: ${e}")
     }
+    b.install_validated_sample(id, move pcm)
+}
+
+pub fn GraphBank.bind_parsed_sample(mut b: GraphBank, id: str, move pcm: PcmAsset) -> Result<(), str> {
+    b.admit_sample(id)?
+    b.install_validated_sample(id, move pcm)
+}
+
+priv fn GraphBank.install_validated_sample(mut b: GraphBank, id: str, move pcm: PcmAsset) -> Result<(), str> {
     let bound_bytes = Vec.with_capacity<u64>(b.sample_assets.len())
     let bound_stream = Vec.with_capacity<bool>(b.sample_assets.len())
     for i in 0u64..b.sample_assets.len() {
@@ -2512,6 +2525,12 @@ pub fn GraphBank.inspect_json(b: GraphBank) -> str {
     j.u64_val(BUDGET_SAFE_MAX_COUNT)
     j.raw("}")
 
+    b.sample_section(mut j)
+    j.byte(125u8)
+    j.into_str()
+}
+
+fn GraphBank.sample_section(b: GraphBank, mut j: SoundJson) {
     // Optional `samples` section matching `origin/main:sample.rs::sample_summary`.
     let req_ids = b.sample_ids()
     if !req_ids.is_empty() {
@@ -2576,6 +2595,4 @@ pub fn GraphBank.inspect_json(b: GraphBank) -> str {
         j.u64_val(BUDGET_SAFE_MAX_SECONDS)
         j.raw("}}")
     }
-    j.byte(125u8)
-    j.into_str()
 }

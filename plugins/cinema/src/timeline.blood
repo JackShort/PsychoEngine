@@ -827,11 +827,11 @@ priv fn shot_track_dim(k: str) -> Option<u8> {
     .None
 }
 
-pub fn Shot.validate(s: Shot, seq: Sequence, scene: CinemaScene) fails { CinemaError } {
+pub fn Shot.validate(s: Shot, seq: Sequence, scene: CinemaScene, recording: bool = true) fails { CinemaError } {
     if !pe_plugin.valid_id(s.id) { fail cin_err("invalid shot ID") }
     if s.grade is .Some(g) { g.validate()? }
     if s.range[0u64] >= s.range[1u64] { fail cin_err("empty frame range") }
-    if s.camera is .Some(cid) {
+    if recording && s.camera is .Some(cid) {
         if cid == "game" {
             if !scene.has_play { fail cin_err("game camera only applies to scripted worlds") }
         } else {
@@ -844,10 +844,10 @@ pub fn Shot.validate(s: Shot, seq: Sequence, scene: CinemaScene) fails { CinemaE
     for i in 0u64..bs.len() {
         if !pe_plugin.valid_id(bs[i]) { fail cin_err("invalid binding ${bs[i]}") }
     }
-    if s.camera is .None && !s.tracks.contains("eye") {
+    if recording && s.camera is .None && !s.tracks.contains("eye") {
         fail cin_err("provide an eye track or camera")
     }
-    if s.camera is .None && s.look_at is .None && !s.tracks.contains("target") && !s.tracks.contains("rotation") {
+    if recording && s.camera is .None && s.look_at is .None && !s.tracks.contains("target") && !s.tracks.contains("rotation") {
         fail cin_err("provide a target, lookAt binding, rotation or camera")
     }
     if s.tracks.contains("rotation") && (s.tracks.contains("target") || s.look_at is .Some(_)) {
@@ -867,6 +867,10 @@ pub fn Shot.validate(s: Shot, seq: Sequence, scene: CinemaScene) fails { CinemaE
     }
     for i in 0u64..s.tracks.len() {
         if s.tracks.key_at(i) is .Some(k) && s.tracks.val_at_view(i) is .Some(tr) {
+            if !recording && (k == "fov" || k == "gain.ambient" || k == "gain.effects" || k == "gain.dialogue") {
+                tr.validate(s.range, 1u8)?
+                continue
+            }
             let .Some(dim) = shot_track_dim(k) else { fail cin_err("unknown track ${k}") }
             tr.validate(s.range, dim)?
         }
@@ -922,10 +926,12 @@ pub fn Shot.validate(s: Shot, seq: Sequence, scene: CinemaScene) fails { CinemaE
     // Check actors
     for i in 0u64..s.actors.len() {
         if s.actors.key_at(i) is .Some(aid) && s.actors.val_at_view(i) is .Some(actor) {
-            let .Some(eidx) = scene.find_entity_index(aid) else { fail cin_err("unknown actor ${aid}") }
-            let ent = scene.entities[eidx]
-            if !scene.has_play || (!ent.has_driver && !ent.has_body) {
-                fail cin_err("presentation overrides need a Driver or Body on ${aid}")
+            if recording {
+                let .Some(eidx) = scene.find_entity_index(aid) else { fail cin_err("unknown actor ${aid}") }
+                let ent = scene.entities[eidx]
+                if !scene.has_play || (!ent.has_driver && !ent.has_body) {
+                    fail cin_err("presentation overrides need a Driver or Body on ${aid}")
+                }
             }
             if actor.pose is .Some(pt) { validate_pose_track(pt, s.range)? }
             if actor.clip is .Some(cl) {
@@ -949,7 +955,7 @@ pub fn Shot.validate(s: Shot, seq: Sequence, scene: CinemaScene) fails { CinemaE
     }
 }
 
-pub fn Sequence.validate(seq: Sequence, scene: CinemaScene) fails { CinemaError } {
+pub fn Sequence.validate(seq: Sequence, scene: CinemaScene, recording: bool = true) fails { CinemaError } {
     if seq.version != 1u32 { fail cin_err("expected sequence version 1") }
     let n = seq.fps[0u64]
     let d = seq.fps[1u64]
@@ -992,10 +998,12 @@ pub fn Sequence.validate(seq: Sequence, scene: CinemaScene) fails { CinemaError 
         if !sum_ok || next <= end || !prev_ok || !prev2_ok {
             fail cin_err("shot ${shot.id} must cover frame ${end} without gaps or undeclared overlap")
         }
-        shot.validate(seq, scene)?
+        shot.validate(seq, scene, recording)?
         end = next
     }
-    if seq.take_end() > scene.tick_limit {
+    // Realtime playback holds the last available simulation pose. Only a
+    // recording has to capture every take tick from the project.
+    if recording && seq.take_end() > scene.tick_limit {
         fail cin_err("take exceeds this project's tick limit")
     }
     for i in 0u64..seq.cues.len() {
@@ -1010,7 +1018,7 @@ pub fn Sequence.validate(seq: Sequence, scene: CinemaScene) fails { CinemaError 
             fail cin_err("offsetSamples must be inside cue frame ${c.frame}")
         }
         if c.bus is .Some(b) {
-            if !known_sub_bus(b) { fail cin_err("unknown bus ${b}") }
+            if recording && !known_sub_bus(b) { fail cin_err("unknown bus ${b}") }
         }
     }
     for i in 0u64..seq.markers.len() {

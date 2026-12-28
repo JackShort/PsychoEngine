@@ -653,12 +653,11 @@ async function start(data) {
   const overlap = wasmDirect && coarse?.transfer >= 262144
   let nearingEnd
   const tail = overlap ? new Promise(resolve=>{nearingEnd=resolve}) : null
-  const ordersKey = manifest.files['orders.venom'] ? 'orders.venom' : 'orders.psbc'
   const gameWasmKey = (typeof manifest.gameWasm === 'string' && manifest.files[manifest.gameWasm])
     ? manifest.gameWasm
     : (manifest.files['scripts/game.wasm'] ? 'scripts/game.wasm' : null)
   const [module, world, code, meta, foundation, materials, skyData, uiData, levelIndex, walkTiles, gameWasmModule] = await Promise.all([
-    asset('player_bg.wasm',true,undefined,null,nearingEnd), asset('world.json',false,undefined,pending),asset(ordersKey),
+    asset('player_bg.wasm',true,undefined,null,nearingEnd), asset('world.json',false,undefined,pending),asset('orders.venom'),
     planar?null:asset('scenery.json'),planar?null:readFoundation(manifest.files,'',(key,into)=>asset(key,false,undefined,null,undefined,into)),
     !coarse ? null : tail ? tail.then(()=>asset('materials/coarse.mat')) : asset('materials/coarse.mat'),
     !planar&&manifest.files['world.sky']?asset('world.sky'):null,
@@ -682,6 +681,10 @@ async function start(data) {
   wasm = typeof init==='function' ? await init({module}) : initSync({module})
   frameClock=new bindings.FrameClock()
   streamPolicy=new bindings.StreamPolicy()
+  if(data.displayInputs){
+    const {bootDisplay}=await import('./resolution.mjs')
+    ;({width,height,resolveWidth,resolveHeight,profile:quality,scale}=bootDisplay(bindings,data.displayInputs))
+  }
   startTicks(bindings,module,wasm.memory)
   // The original single-seat interface needs its first display size before
   // the page can receive the worker's compiled module. Use the same rules.
@@ -721,7 +724,7 @@ async function start(data) {
   const terrain = planar?new Float32Array():g.terrain()
   const initial = JSON.parse(g.hud(false))
   const landmarks = source.scene.entities.filter(e=>e.components.Prop || e.components.Collider || e.components.Camera)
-  const audioModule=source.game.play?.audio?.graphs||manifest.presentation?.audio?.graphs?module:undefined
+  const audioModule=module
   const mapping=interfacePack?resolveControls({},true):undefined
   send('world',{game:source.game,mapping,presentation:manifest.presentation,player:module,audioModule,initial,terrain,landmarks,simulation:JSON.parse(g.status()).simulation},[terrain.buffer])
   progress(.66,planar?'Preparing sprites':'Preparing lighting')
@@ -1277,7 +1280,7 @@ async function handle(data) {
     case 'acoustics':
       // Sound plays without occlusion if this cannot start.
       occlusion?.free()
-      try{occlusion=new (await import('./audio-graphs.mjs')).Occlusion(SoundProbe,data.config)}
+      try{occlusion=new (await import('./audio.mjs')).Occlusion(SoundProbe,data.config)}
       catch{occlusion=null}
       return
     case 'retryDetail': {
@@ -1438,10 +1441,8 @@ try{
 let ticks,tickRuntime,tickWorker,pageWorker,discardWorker
 let queuedThrough=0
 const drawWorkers=[]
-function startDrawWorkers(bindings,module,memory){
+function startDrawWorkers(bindings,module,memory,count){
   if(!bindings.pe_prepare_run || drawWorkers.length)return
-  // Leave cores for the presenter, the simulation, the browser and streaming.
-  const count=Math.min(4,Math.floor(navigator.hardwareConcurrency/2)-1)
   for(let i=0;i<count;i++){
     let worker
     try{
@@ -1456,7 +1457,9 @@ function startDrawWorkers(bindings,module,memory){
   }
 }
 function startTicks(bindings,module,memory){
-  if(!bindings.pe_cpu_run||tickWorker||navigator.hardwareConcurrency<2)return
+  if(!bindings.pe_cpu_run||tickWorker)return
+  const plan=streamPolicy.e.pe_worker_plan(navigator.hardwareConcurrency||0)
+  if(!(plan&1))return
   try{
     tickWorker=new Worker(new URL('./runtime.mjs?simulation',import.meta.url),{type:'module',name:'PsychoEngine simulation'})
     const failed=()=>{
@@ -1469,9 +1472,9 @@ function startTicks(bindings,module,memory){
     tickWorker.postMessage({op:'tick-worker',module,memory,thread:bindings.pe_thread_stack?.(1)})
     tickRuntime=bindings
     ticks=new bindings.PendingTick()
-    startDrawWorkers(bindings,module,memory)
-    if(bindings.pe_discard_run && navigator.hardwareConcurrency>=4)startDiscard(module,memory)
-    if(bindings.pe_page_run && navigator.hardwareConcurrency>=4)startPages(module,memory)
+    startDrawWorkers(bindings,module,memory,plan>>>3)
+    if(bindings.pe_discard_run && (plan&2))startDiscard(module,memory)
+    if(bindings.pe_page_run && (plan&4))startPages(module,memory)
   }catch{
     tickWorker?.terminate()
     ticks=null

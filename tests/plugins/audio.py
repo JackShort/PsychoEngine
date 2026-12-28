@@ -54,6 +54,12 @@ pcm.forEach((v,i)=>{
 console.log(JSON.stringify({graphs:Object.keys(clips).length,digest:audio.digest,frames:audio.samples}))
 """
 
+# Use a separate player instance for clip capture, sub-tick onset and captions.
+PREVIEW = """
+import {previewSound} from './tests/e2e/preview-sound.mjs'
+console.log(JSON.stringify(await previewSound(process.argv[1])))
+"""
+
 # The exported page plays the same clips through a muted device.
 BROWSER = """
 import assert from 'node:assert/strict'
@@ -282,7 +288,7 @@ pub fn run(_state: str, input: str) -> Result<str, str> {
     assert read_wave(call,wet)[44:] == full[44+800*80*4:]
     assert call("play.inspect", run=run) == state
     call("audio.render", run=run, fromTick=94, reject="fromTick", requestKey="range")
-    info = dict(cli=True, psychoscript=True, mcp=True, refusals=4, decoded=costs["decodedBytes"],
+    info = dict(cli=True, venom=True, mcp=True, refusals=4, decoded=costs["decodedBytes"],
                 replay=timeline["digest"], clipped=timeline["clipped"], peak=timeline["peak"])
 
     if project.client:
@@ -295,6 +301,7 @@ pub fn run(_state: str, input: str) -> Result<str, str> {
         pcm.write_bytes(raw)
         reference.write_text(json.dumps(dict(clips=clips,config=plan["source"],mix=mix,report=report)))
         info["wasm"] = json.loads(project.node(WASM, project.base, reference, pcm))
+        info["preview"] = json.loads(project.node(PREVIEW, project.base))
         if browser:
             info["browser"] = json.loads(project.node(BROWSER, project.dist, reference).splitlines()[-1])
     dry = {"duration":0.04,"nodes":[{"id":"tone","type":"oscillator","hz":220}]}

@@ -52,7 +52,7 @@ async function trial(){
   const result=await page.evaluate(async({route,folder})=>{
     const [{default:init,Game},world,code]=await Promise.all([
         import('./'+folder+'/player.js'),fetch(folder+'/world.json').then(r=>r.text()),
-        fetch(folder+'/orders.venom').then(r=>r.ok?r.arrayBuffer():fetch(folder+'/orders.psbc').then(p=>p.arrayBuffer()))])
+        fetch(folder+'/orders.venom').then(r=>{if(!r.ok)throw Error('Missing orders.venom');return r.arrayBuffer()})])
     const wasm=await init()
     const game=new Game(world,new Uint8Array(code))
     const config=JSON.parse(world).game

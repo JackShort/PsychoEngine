@@ -293,7 +293,7 @@ def zipped(command, folder, temp, warned):
     again = made("--output", temp / "again.zip")
     assert again["sha256"] == out["sha256"]
     # A damaged game is not shipped, and the zip that is there stays.
-    orders_name = "orders.venom" if (folder / "content/orders.venom").is_file() else "orders.psbc"
+    orders_name = "orders.venom"
     orders = folder / "content" / orders_name
     data = orders.read_bytes()
     orders.write_bytes(data[:-1] + bytes([data[-1] ^ 1]))

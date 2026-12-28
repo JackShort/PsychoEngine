@@ -1229,7 +1229,7 @@ async function swapDirect({fromBuild,fromRevision,nextBuild,nextRev,poseMode}){
   const program=({json:{files={},gameWasm}})=>{
     const guest=typeof gameWasm==='string'&&Object.hasOwn(files,gameWasm)?gameWasm:
       files['scripts/game.wasm']?'scripts/game.wasm':null
-    const key=guest??(files['orders.venom']?'orders.venom':'orders.psbc')
+    const key=guest??'orders.venom'
     return {guest:Boolean(guest),key,pin:files[key]}
   }
   const prev=program(prevM),next=program(nextM)

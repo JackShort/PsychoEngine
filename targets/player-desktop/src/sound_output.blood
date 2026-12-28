@@ -70,6 +70,8 @@ pub struct SoundOutput {
     /// `running`, `silent`, `reconnecting`, or why nothing is heard
     pub state: str
     pub conductor: sound.Conductor
+    graph: Option<sound.GraphBank> = .None
+    hearing: Vec<sound.WorldHearing> = []
     rate: f64
     ring: pe.ffi.sdl3.AudioRing
     dial: std.sync.Shared<SoundDial>
@@ -122,9 +124,20 @@ pub fn SoundOutput.open(mode: SoundMode, move plan: sound.SoundPlan, prefs: soun
     }
     let runs = thread is .Some(_)
     let s = SoundOutput {
-        mode, state: move state, conductor: sound.Conductor.new(move plan, prefs, rate), rate, ring, dial: move dial, letters: move letters
+        mode, state: move state, conductor: sound.Conductor.new(move plan, prefs, rate, true), rate, ring, dial: move dial, letters: move letters
         thread: move thread, here: move here, tape: sound.Tape.new(now), ended: Vec.new<u64>()
         connected: false, paused: false, unsure: false, retry_at: .None, calls: 0u64, called_at: now
+    }
+    if !s.conductor.plan.graph_source.is_empty() {
+        match move sound.GraphBank.compile(s.conductor.plan.graph_source) {
+            .Ok(bank) => { s.graph = .Some(move bank) }
+            .Err(message) => { s.state = "unavailable: ${message}" }
+        }
+        match move sound.WorldHearing.open(s.conductor.plan.graph_source) {
+            .Ok(.Some(h)) => { s.hearing.push(move h) }
+            .Ok(.None) => {}
+            .Err(message) => { s.state = "unavailable: ${message}" }
+        }
     }
     if mode == .Device && runs { s.connect(now) }
     move s
@@ -289,8 +302,18 @@ priv fn SoundOutput.send(mut s: SoundOutput) needs { pe.ffi.sdl3.Sdl3Raw } {
 
 /// What a tick lets us hear: where the listener is, and the events that it wrote into the log. `jumped` is
 /// true for a tick that does not follow the last one.
+fn SoundOutput.enter_graph(mut s: SoundOutput) {
+    if s.graph is .Some(g) && g.sample_assets.len() >= s.conductor.plan.sample_files.len() {
+        if std.mem.replace(mut s.graph, .None) is .Some(bank) {
+            s.conductor.install_device_graph(move bank)
+        }
+    }
+}
+
 pub fn SoundOutput.tick(mut s: SoundOutput, tick: u32, scene: sound.SoundScene, news: [sound.SoundNews], jumped: bool) needs { pe.ffi.sdl3.Sdl3Raw } {
     s.look()
+    s.enter_graph()
+    if jumped && !s.hearing.is_empty() { s.hearing[0u64].jump() }
     s.conductor.state(tick, scene, news, jumped)
     s.send()
 }
@@ -300,8 +323,24 @@ pub fn SoundOutput.tick(mut s: SoundOutput, tick: u32, scene: sound.SoundScene, 
 /// unobstructed first block through an intervening wall.
 fn SoundOutput.tick_world(mut s: SoundOutput, tick: u32, scene: sound.SoundScene, news: [sound.SoundNews], game: world.Arcade) needs { pe.ffi.sdl3.Sdl3Raw } {
     s.look()
-    s.conductor.state(tick, scene, news, false)
-    if scene.ear is .Some(ear) { probe_audio_occlusion(game, ear, mut s) }
+    s.enter_graph()
+    if !s.hearing.is_empty() && scene.ear is .Some(ear) {
+        // The room and ray probe resolves local positions into the opening
+        // frame itself. Keep the listener given to the mixer in that frame.
+        let local = ear.moved(probe_position([0.0f64;3], sound_origin(game)))
+        match move s.hearing[0u64].measure(game, tick, local, news) {
+            .Ok(batch) => {
+                let (marked, rows) = move batch
+                s.conductor.measured_state(tick, scene, marked.view_of(), false, move rows)
+            }
+            .Err(message) => {
+                s.state = "acoustic probe: ${message}"
+                s.conductor.state(tick, scene, news, false)
+            }
+        }
+    } else {
+        s.conductor.state(tick, scene, news, false)
+    }
     s.send()
 }
 
@@ -312,6 +351,7 @@ pub fn SoundOutput.set_named(mut s: SoundOutput, move sounds: Vec<sound.NamedSou
 /// The menu, a run, a pause and so on
 pub fn SoundOutput.phase(mut s: SoundOutput, phase: sound.SoundPhase, tick: u32) needs { pe.ffi.sdl3.Sdl3Raw } {
     s.look()
+    s.enter_graph()
     s.conductor.scene(phase, tick)
     s.send()
 }
@@ -319,6 +359,7 @@ pub fn SoundOutput.phase(mut s: SoundOutput, phase: sound.SoundPhase, tick: u32)
 /// A sound of the player's own, such as the click of a button
 pub fn SoundOutput.play(mut s: SoundOutput, cue: str) needs { pe.ffi.sdl3.Sdl3Raw } {
     s.look()
+    s.enter_graph()
     s.conductor.play(cue)
     s.send()
 }
@@ -326,6 +367,7 @@ pub fn SoundOutput.play(mut s: SoundOutput, cue: str) needs { pe.ffi.sdl3.Sdl3Ra
 fn SoundOutput.menu_sound(mut s: SoundOutput, data: std.json.Value) needs { pe.ffi.sdl3.Sdl3Raw } {
     if data.get_view("cue") is .Some(.Str { .. }) && sound.SoundAsk.read(data.encode()) is .Some(ask) {
         s.look()
+        s.enter_graph()
         s.conductor.play_request(ask)
         s.send()
     }
@@ -346,6 +388,17 @@ pub fn SoundOutput.set_seed(mut s: SoundOutput, seed: u32) {
 /// into the live mixer, binds it for `sample`/`ir.file` graph nodes, and bakes ready graphs.
 pub fn SoundOutput.load_file(mut s: SoundOutput, name: str, bytes: [u8]) -> Result<sound.Recording, str> needs { pe.ffi.sdl3.Sdl3Raw } {
     s.look()
+    if s.conductor.plan.sample_files.contains(name) && s.graph is .Some(_) {
+        let .Some(b) = std.mem.replace(mut s.graph, .None) else { return .Err("Missing sound bank") }
+        if b.bind_sample(name, bytes) is .Err(message) {
+            s.graph = .Some(move b)
+            return .Err(message.clone())
+        }
+        let rec = s.conductor.load_bank_sample(name, b.sample_assets[b.sample_assets.len() - 1u64])
+        s.graph = .Some(move b)
+        s.send()
+        return .Ok(rec)
+    }
     let rec = s.conductor.load_file(name, bytes)?
     s.send()
     .Ok(rec)

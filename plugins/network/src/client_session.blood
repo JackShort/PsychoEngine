@@ -1,0 +1,216 @@
+/// Client-owned scheduling of verified hot patches and their rollback.
+/// An acknowledgement and the local notification are generated together.
+namespace pe_network
+
+fn client_text(v: std.json.Value, key: str, fallback: str = "") -> str {
+    if v.get_view(key) is .Some(.Str { value }) { return value.clone() }
+    fallback.clone()
+}
+fn client_number(v: std.json.Value, key: str, fallback: f64 = 0.0) -> f64 {
+    if v.get_view(key) is .Some(n) { return n.as_f64() ?? fallback }
+    fallback
+}
+fn client_flag(v: std.json.Value, key: str, fallback: bool = false) -> bool {
+    if v.get_view(key) is .Some(.Bool { value }) { return value }
+    fallback
+}
+fn client_has(v: std.json.Value, key: str) -> bool {
+    if v.get_view(key) is .Some(value) { return !(value is .Null) }
+    false
+}
+fn client_raw(v: std.json.Value, key: str, fallback: str = "null") -> str {
+    if v.get_view(key) is .Some(value) && !(value is .Null) { return value.encode() }
+    fallback.clone()
+}
+fn client_json(raw: str) -> std.json.Value {
+    std.json.Value.parse(raw) catch { _ => std.json.Value.Null }
+}
+fn client_row(v: std.json.Value, key: str) -> std.json.Value {
+    match v.get_view(key) { .Some(x) => x.to_owned(), .None => .Null }
+}
+fn client_array(rows: [str]) -> str {
+    let out = "["
+    for i in 0u64..rows.len() {
+        if i != 0u64 { out.push(",") }
+        out.push(rows[i])
+    }
+    out.push("]")
+    out
+}
+
+fn client_overlay(mut dest: pe_codec.SortedMap<str>, v: std.json.Value, tables: bool) {
+    if v is .Object { keys, values } {
+        for i in 0u64..keys.len() {
+            let key = keys[i]
+            let item = values[i]
+            if tables && item is .Object { .. } && dest.get_view(key) is .Some(before) {
+                let nested = pe_codec.SortedMap.new<str>()
+                client_overlay(mut nested, client_json(before), false)
+                client_overlay(mut nested, item, false)
+                let _ = dest.insert(key.clone(), sorted_raw_json_map(nested))
+            } else {
+                let _ = dest.insert(key.clone(), item.encode())
+            }
+        }
+    }
+}
+
+struct ClientPatch {
+    id: str
+    version: u64
+    due: u64
+    status: str
+    content: str
+    tuning: str
+    tables: str
+}
+priv fn ClientPatch.read(v: std.json.Value) -> ClientPatch {
+    let id = client_text(v, "patchId")
+    let version = client_number(v, "version").to_u64()
+    let due = client_number(v, "applyTick").to_u64()
+    let status = client_text(v, "status", "scheduled")
+    let hash = client_raw(v, "digest")
+    let script = client_raw(v, "scriptSha256")
+    let has_script = client_flag(v, "hasScript")
+    let content = "\"patchId\":${json_str_lit(id)},\"version\":${version},\"applyTick\":${due},\"digest\":${hash}"
+    content.push(",\"hasScript\":${has_script},\"scriptSha256\":${script}")
+    let description = client_text(v, "description")
+    if description != "" { content.push(",\"description\":${json_str_lit(description)}") }
+    ClientPatch {
+        id: move id, version: version, due: due, status: move status, content: move content
+        tuning: client_raw(v, "tuning", "{}"), tables: client_raw(v, "tables", "{}")
+    }
+}
+priv fn ClientPatch.document(p: ClientPatch) -> str {
+    "{${p.content},\"status\":${json_str_lit(p.status)},\"tuning\":${p.tuning},\"tables\":${p.tables}}"
+}
+priv fn ClientPatch.after(p: ClientPatch, other: ClientPatch) -> bool {
+    p.due > other.due || (p.due == other.due && p.version > other.version)
+}
+struct PatchJournal {
+    applied: Vec<ClientPatch>
+    pending: Vec<ClientPatch>
+    rejected: Vec<str>
+    rollbacks: u64 = 0u64
+    tuning: pe_codec.SortedMap<str>
+    tables: pe_codec.SortedMap<str>
+}
+priv fn PatchJournal.new() -> PatchJournal {
+    PatchJournal {
+        applied: Vec.new<ClientPatch>(), pending: Vec.new<ClientPatch>(), rejected: Vec.new<str>()
+        tuning: pe_codec.SortedMap.new<str>(), tables: pe_codec.SortedMap.new<str>()
+    }
+}
+priv fn patch_rows(rows: [ClientPatch]) -> str {
+    let out = "["
+    for i in 0u64..rows.len() {
+        if i != 0u64 { out.push(",") }
+        out.push(rows[i].document())
+    }
+    out.push("]")
+    out
+}
+priv fn PatchJournal.summary(log: PatchJournal) -> str {
+    let out = "{\"applied\":${patch_rows(log.applied.view_of())},\"pending\":${patch_rows(log.pending.view_of())}"
+    out.push(",\"rejected\":${log.rejected.len()},\"rejections\":${client_array(log.rejected.view_of())},\"rollbacks\":${log.rollbacks}")
+    out.push(",\"activeTuning\":${sorted_raw_json_map(log.tuning)},\"activeTables\":${sorted_raw_json_map(log.tables)}}")
+    out
+}
+priv fn PatchJournal.apply(mut log: PatchJournal, mut patch: ClientPatch) {
+    patch.status = "applied"
+    client_overlay(mut log.tuning, client_json(patch.tuning), false)
+    client_overlay(mut log.tables, client_json(patch.tables), true)
+    log.applied.push(patch.clone())
+}
+priv fn PatchJournal.cancel(mut log: PatchJournal, id: str) -> bool {
+    for i in 0u64..log.pending.len() {
+        if log.pending[i].id == id {
+            let _ = log.pending.remove(i) catch { _ => return false }
+            return true
+        }
+    }
+    false
+}
+priv fn PatchJournal.schedule(mut log: PatchJournal, patch: ClientPatch) {
+    for i in 0u64..log.pending.len() { if log.pending[i].id == patch.id { return } }
+    let at = log.pending.len()
+    log.pending.push(patch.clone())
+    while at > 0u64 && log.pending[at - 1u64].after(patch) {
+        log.pending[at] = log.pending[at - 1u64].clone()
+        at -= 1u64
+    }
+    log.pending[at] = patch.clone()
+}
+priv fn PatchJournal.accept(mut log: PatchJournal, args: std.json.Value) -> str {
+    let p = client_row(args, "patch")
+    let tick = client_number(args, "tick").to_u64()
+    let ack = client_flag(args, "ack")
+    let .Ok(raw) = replica_query("verify", p) else { return "{\"accepted\":false}" }
+    let check = client_json(raw)
+    let id = client_raw(p, "patchId", "\"\"")
+    let version = client_raw(p, "version", "0")
+    let hash = client_raw(check, "actual")
+    let key = "\"patchId\":${id},\"version\":${version},\"digest\":${hash}"
+    if !client_flag(check, "ok") {
+        let reason = client_raw(check, "reason")
+        let expected = client_raw(check, "expected")
+        let rejection = "{${key},\"expected\":${expected},\"reason\":${reason},\"tick\":${tick}}"
+        log.rejected.push(rejection.clone())
+        let send = if ack { ",\"send\":{\"op\":\"hotpatch_ack\",${key},\"ok\":false,\"reason\":${reason}}" } else { "" }
+        return "{\"accepted\":false,\"rejection\":${rejection}${send}}"
+    }
+    let clean = ClientPatch.read(p)
+    for i in 0u64..log.applied.len() {
+        if log.applied[i].id == clean.id && log.applied[i].version == clean.version { return "{\"accepted\":true}" }
+    }
+    if clean.status == "applied" || tick >= clean.due {
+        let _ = log.cancel(clean.id)
+        log.apply(mut clean)
+    } else { log.schedule(clean) }
+    let send = if ack { ",\"send\":{\"op\":\"hotpatch_ack\",${key},\"ok\":true}" } else { "" }
+    "{\"accepted\":true,\"notify\":${clean.document()}${send}}"
+}
+priv fn PatchJournal.rollback(mut log: PatchJournal, msg: std.json.Value) -> str {
+    let id = client_text(msg, "patchId")
+    if id == "" || (!log.cancel(id) && client_text(msg, "kind") != "hotpatch_rollback") { return "null" }
+    log.rollbacks += 1u64
+    let out = pe_codec.SortedMap.new<str>()
+    client_overlay(mut out, msg, false)
+    let _ = out.insert("status", "\"rolled_back\"")
+    sorted_raw_json_map(out)
+}
+priv fn PatchJournal.advance(mut log: PatchJournal, at: u64) -> str {
+    let notices = Vec.new<str>()
+    while !log.pending.is_empty() && log.pending[0u64].due <= at {
+        let row = log.pending.remove(0u64) catch { _ => break }
+        log.apply(mut row)
+        notices.push(row.document())
+    }
+    client_array(notices.view_of())
+}
+
+pub struct NetSession {
+    patches: PatchJournal
+    view: ReplicaView
+    replay: ClientReplay
+    seat: ClientSeat
+}
+pub fn NetSession.new() -> NetSession {
+    NetSession { patches: PatchJournal.new(), view: ReplicaView.new(), replay: ClientReplay.new(), seat: ClientSeat.new() }
+}
+pub fn NetSession.command(mut s: NetSession, op: str, v: std.json.Value) -> Result<str, str> {
+    if op == "propose" || op == "dispatch" || op == "receipt" || op == "reject" || op == "align" {
+        return playback_receipt(op, v)
+    }
+    if op == "apply" { return s.replay.apply(v) }
+    if op == "repair" { return .Ok(s.replay.repair(v)) }
+    if op == "predict" { return s.replay.predict(v) }
+    if op == "resume" { return s.replay.resume(v) }
+    if op == "patches" { return .Ok(s.patches.summary()) }
+    if op == "patch" { return .Ok(s.patches.accept(v)) }
+    if op == "rollback" { return .Ok(s.patches.rollback(v)) }
+    if op == "due" { return .Ok(s.patches.advance((v.as_f64() ?? 0.0).to_u64())) }
+    if op == "seat_configure" { s.seat = ClientSeat.new() }
+    if op.starts_with("seat_") { return s.seat.command(op, v) }
+    s.view.call(op, v)
+}

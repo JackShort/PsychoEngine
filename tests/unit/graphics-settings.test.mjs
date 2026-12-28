@@ -11,7 +11,7 @@ import {
   QUALITY_MODES,
   ANTI_ALIASING_MODES,
   outputPreference,
-  sceneSize,
+  deviceProfile,sceneSize,
   shadowCacheBudget,
 } from '../../web/resolution.mjs'
 
@@ -33,7 +33,7 @@ function makeHost(saved = new Map()) {
     QUALITY_MODES,
     ANTI_ALIASING_MODES,
     outputPreference,
-    sceneSize,
+    deviceProfile,sceneSize,
     shadowCacheBudget,
     phone: () => false,
     outputOptions: () => ({ output: 'auto', displayRange: 'standard' }),

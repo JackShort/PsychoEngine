@@ -214,7 +214,7 @@ def exported(p, rev):
     manifest = json.loads((folder/"content/manifest.json").read_text())
     assert manifest["kind"] == "local-native" and manifest["build"] == p.build == web["build"]
     names = set(manifest["files"])
-    assert {"world.json", "interface.pui"} <= names and ("orders.venom" in names or "orders.psbc" in names), sorted(names)
+    assert {"world.json", "interface.pui", "orders.venom"} <= names, sorted(names)
     assert not [n for n in names if n.endswith(BROWSER_ONLY)], sorted(names)
     assert names == {n for n in web["files"] if not n.endswith(BROWSER_ONLY)}
     for name, item in manifest["files"].items():

@@ -1,0 +1,177 @@
+namespace pe_cinema
+
+priv fn live_test_sequence(text: str) -> SequencePlayer fails { CinemaError } {
+    let game = parse_json_str(r#"{"scene":"main","play":{"params":{"level":{"type":"number","min":0,"max":1,"writers":["sequence"]}},"triggers":{"bell":{"writers":["sequence"]},"hostOnly":{"writers":["host"]}}}}"#)?
+    let authored = parse_json_str(r#"{"id":"main","entities":[{"id":"camera","components":{"Transform":{"translation":[0,8,16]},"Camera":{"target":[0,1,0],"fov":52}}}]}"#)?
+    let scene = CinemaScene.from_project_json(game, authored)?
+    SequencePlayer.load(move scene, game, text)?
+}
+
+test "Realtime transport keeps fractional frames and half-open cuts while a take holds or reverses" {
+    let p = live_test_sequence(r#"{
+        "version":1,"title":"Walk","fps":[24,1],"aspect":[16,9],"sensorMm":36,
+        "shots":[
+            {"id":"entry","range":[0,10],"startTick":4,"speed":0,"muteEvents":true,
+             "tracks":{"eye":{"interpolation":"linear","keys":[{"frame":0,"value":[0,2,6]},{"frame":10,"value":[8,3,6]}]},"target":[0,1,0],"focalMm":35,"rain":0.2},
+             "params":{"level":{"interpolation":"linear","keys":[{"frame":0,"value":0},{"frame":10,"value":1}]}}},
+            {"id":"turn","range":[10,20],"camera":"camera","startTick":5,"speed":0.5,
+             "tracks":{"target":[4,2,0],"roll":0.02,"exposure":1.2,"focusMeters":4}}
+        ],
+        "cues":[{"frame":4,"cue":"spark"}],
+        "markers":[{"frame":7,"label":"Watch"},{"frame":16,"label":"Turn"}],
+        "subtitles":[{"range":[2,10],"text":"Welcome"}],
+        "triggers":[{"frame":3,"name":"bell","detail":{"stage":1}}]
+    }"#)?
+    assert p.director.take.rows.len() == 1u64
+    let seek = p.seek(2.5)?
+    assert seek.tick == 4u32 && seek.index == 0u64
+    let _ = p.present(seek)?
+    let eye = jread_vec3_f64(parse_json_str(p.camera)?, "eye", [0.0, 0.0, 0.0], "camera")?
+    assert eye[0u64] == 2.0 && eye[1u64] == 2.25 && eye[2u64] == 6.0
+    assert p.status().contains("\"subtitle\":\"Welcome\"")
+    assert p.status().contains("\"level\":0.25")
+    p.playing = true
+    let first = p.step(0.22)?
+    let events = p.present(first)?
+    assert events.contains("\"cue\":\"spark\"")
+    assert events.contains("\"label\":\"Watch\"")
+    assert events.contains("\"name\":\"bell\"")
+    let still = p.status()
+    assert p.status() == still && p.frame == first.frame
+    let next = p.step(0.15)?
+    assert next.index == 1u64 && next.tick == 6u32
+    assert std.f64.abs(next.take_tick - 6.725) < 0.000001
+    let turn = p.present(next)?
+    assert turn.contains("\"shot\":\"turn\"") && turn.contains("\"cues\":[]")
+    assert p.camera.contains("\"focus\":4")
+    assert p.seek(10.0)?.index == 1u64
+    p.set_rate(-1.0)?
+    let back = p.step(0.375)?
+    let rewound = p.present(back)?
+    assert back.index == 0u64 && rewound.contains("\"triggers\":[]") && rewound.contains("\"markers\":[]")
+    p.set_rate(0.0)?
+    assert p.step(0.5)?.frame == p.frame
+    assert (try p.set_rate(8.1)) is .Err(_)
+    assert (try p.step(-0.1)) is .Err(_)
+}
+
+test "Realtime transport validates cue writers and uses a bounded live pose for a long take" {
+    let raw = r#"{"version":1,"fps":[30000,1001],"shots":[{"id":"still","range":[0,30000],"camera":"camera"}]}"#
+    let p = live_test_sequence(raw)?
+    assert p.director.take.rows.len() == 1u64
+    p.playing = true
+    let frame = p.step(1.0)?
+    assert std.f64.abs(frame.take_tick - 60.0) < 0.000001
+    let _ = p.present(frame)?
+    assert p.status().contains("\"fps\":[30000,1001]")
+    assert (try live_test_sequence(r#"{"version":1,"shots":[{"id":"s","range":[0,5],"camera":"camera"}],"triggers":[{"frame":1,"name":"hostOnly"}]}"#)) is .Err(_)
+    assert (try live_test_sequence(r#"{"version":1,"shots":[{"id":"s","range":[0,5],"camera":"camera"}],"subtitles":[{"range":[0,3],"text":"A"},{"range":[2,4],"text":"B"}]}"#)) is .Err(_)
+}
+
+test "Realtime cameras use presentation defaults for missing live channels and keep authored lens and gains" {
+    let p = live_test_sequence(r#"{
+        "version":1,"fps":[24,1],"shots":[
+            {"id":"empty","range":[0,4]},
+            {"id":"half","range":[4,8],"tracks":{"eye":[4,5,8],"fov":35}},
+            {"id":"named","range":[8,12],"camera":"camera","tracks":{"nearMeters":0.25,"farMeters":400,"gain.ambient":0.5}}
+        ]
+    }"#)?
+    let start = p.seek(0.0)?
+    let _ = p.present(start)?
+    let blank = parse_json_str(p.camera)?
+    let default_eye = jread_vec3_f64(blank, "eye", [1.0, 1.0, 1.0], "camera")?
+    assert default_eye[0u64] == 0.0 && default_eye[1u64] == 4.0 && default_eye[2u64] == 7.0
+    assert jread_f64(blank, "fov", 0.0, "camera")? == 49.0
+    let half = p.seek(4.0)?
+    let _ = p.present(half)?
+    let partial = parse_json_str(p.camera)?
+    let eye = jread_vec3_f64(partial, "eye", [0.0, 0.0, 0.0], "camera")?
+    let target = jread_vec3_f64(partial, "target", [1.0, 1.0, 1.0], "camera")?
+    assert eye[0u64] == 4.0 && eye[1u64] == 5.0 && eye[2u64] == 8.0
+    assert target[0u64] == 0.0 && target[1u64] == 0.0 && target[2u64] == 0.0
+    assert jread_f64(partial, "fov", 0.0, "camera")? == 35.0
+    let named = p.seek(8.0)?
+    let _ = p.present(named)?
+    let camera = parse_json_str(p.camera)?
+    assert jread_f64(camera, "nearMeters", 0.0, "camera")? == 0.25
+    assert jread_f64(camera, "farMeters", 0.0, "camera")? == 400.0
+    let gains = jget(camera, "gains") ?? jnull()
+    assert jread_f64(gains, "ambient", 0.0, "gains")? == 0.5
+}
+
+priv fn live_test_letters(sample: std.json.Value, array: str, key: str) -> str fails { CinemaError } {
+    let result = ""
+    if jget(sample, array) is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            if key == "frame" {
+                let n = jread_u32(items[i], key, 99u32, array)?
+                result = "${result}${n}"
+            } else {
+                let part = jread_req_str(items[i], key, array)?
+                result = "${result}${part}"
+            }
+        }
+    } else { fail cin_err("missing sample events") }
+    result
+}
+
+priv fn live_test_step(mut p: SequencePlayer, start: f64, speed: f64, seconds: f64, stop: f64, markers: str, cues: str, triggers: str) fails { CinemaError } {
+    let seek = p.seek(start)?
+    let _ = p.present(seek)?
+    p.set_rate(speed)?
+    let next = p.step(seconds)?
+    let sample = parse_json_str(p.present(next)?)?
+    assert p.frame == stop
+    assert live_test_letters(sample, "markers", "label")? == markers
+    assert live_test_letters(sample, "cues", "cue")? == cues
+    assert live_test_letters(sample, "triggers", "frame")? == triggers
+}
+
+test "Realtime loops cross the seam once in playback order" {
+    let p = live_test_sequence(r#"{
+        "version":1,"fps":[10,1],"shots":[{"id":"walk","range":[0,10],"camera":"game"}],
+        "markers":[{"frame":0,"label":"A"},{"frame":1,"label":"B"},{"frame":4,"label":"C"},{"frame":9,"label":"D"}],
+        "cues":[{"frame":0,"cue":"one"},{"frame":9,"cue":"nine"},{"frame":0,"cue":"two"}],
+        "triggers":[{"frame":1,"name":"bell"},{"frame":9,"name":"bell"}]
+    }"#)?
+    p.director.take.rows[0u64].lens = .Some(GameLens {
+        eye: [0.0f32, 4.0f32, 7.0f32], target: [0.0f32, 0.0f32, 0.0f32], fov: 45.0f32, roll: 0.0f32
+        grade: .None, optics: .None, up: .None
+    })
+    p.looping = true
+    p.playing = true
+    live_test_step(mut p, 8.5, 1.0, 0.3, 1.5, "DAB", "nineonetwo", "91")?
+    live_test_step(mut p, 1.5, -1.0, 0.3, 8.5, "BAD", "onetwonine", "19")?
+    live_test_step(mut p, 0.0, 1.0, 1.0, 0.0, "BCDA", "nineonetwo", "19")?
+    live_test_step(mut p, 0.0, -1.0, 1.0, 0.0, "DCBA", "nineonetwo", "91")?
+    live_test_step(mut p, 1.0, 1.0, 2.0, 1.0, "CDAB", "nineonetwo", "91")?
+    live_test_step(mut p, 9.0, 1.0, 0.1, 0.0, "A", "onetwo", "")?
+    live_test_step(mut p, 0.0, -1.0, 0.1, 9.0, "D", "nine", "9")?
+    live_test_step(mut p, 10.0, 1.0, 0.1, 1.0, "B", "", "1")?
+    live_test_step(mut p, 4.0, 0.0, 1.0, 4.0, "", "", "")?
+    p.director.seq.shots[0u64].mute_events = true
+    live_test_step(mut p, 1.5, -1.0, 0.3, 8.5, "", "", "")?
+}
+
+test "Realtime subtitles share Cinema validation and return the original localized line at fractional frames" {
+    let p = live_test_sequence(r#"{
+        "version":1,"fps":[24,1],"shots":[{"id":"hold","range":[0,12]}],
+        "subtitles":[
+            {"range":[1,4],"text":{"en":"Wait","de":"Warte"}},
+            {"range":[4,8],"text":"Go"}
+        ]
+    }"#)?
+    assert p.director.seq.subtitles.len() == 2u64
+    assert p.status().contains("\"subtitle\":null")
+    let before = p.seek(3.75)?
+    let _ = p.present(before)?
+    let line = jget(parse_json_str(p.status())?, "subtitle") ?? jnull()
+    assert pe_codec.caption_in(line, "de") == "Warte"
+    assert pe_codec.caption_in(line, "en") == "Wait"
+    let turn = p.seek(4.0)?
+    let _ = p.present(turn)?
+    assert p.status().contains("\"subtitle\":\"Go\"")
+    let end = p.seek(8.0)?
+    let _ = p.present(end)?
+    assert p.status().contains("\"subtitle\":null")
+}

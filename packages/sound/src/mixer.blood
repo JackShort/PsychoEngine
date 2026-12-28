@@ -64,6 +64,8 @@ pub struct Mixer {
     own: Sides
     pub peak: f32
     pub loudest: f32
+    /// Channels over full scale after device limiting.
+    pub clipped: u64 = 0u64
     /// Voices that came to their end since someone last took them.
     ended: Vec<u64>
     /// Voices that came after their time.
@@ -80,6 +82,13 @@ priv fn Sides.clear(mut s: Sides) {
         s.left[i] = 0.0f32
         s.right[i] = 0.0f32
     }
+}
+
+fn Mixer.clear_output(mut m: Mixer) {
+    m.taken = PART
+    m.limiter = Limiter.new(m.rate.to_f32())
+    m.room.clear_history()
+    for i in 0u64..m.zones.len() { m.zones[i].clear_history() }
 }
 
 /// `reverb` is how much of the sound goes into the player's own room, from 0 to 1.
@@ -154,7 +163,7 @@ pub fn Mixer.enter_zone(mut m: Mixer, move zone: Room) {
 
 pub fn Mixer.leave_zone(mut m: Mixer) { m.zones.clear() }
 
-priv fn Mixer.place_of(m: Mixer, voice: u64) -> Option<u64> {
+fn Mixer.place_of(m: Mixer, voice: u64) -> Option<u64> {
     for i in 0u64..m.voices.len() { if m.voices[i].id == voice { return .Some(i) } }
     .None
 }
@@ -253,8 +262,19 @@ priv fn Mixer.play_voices(mut m: Mixer) {
     }
 }
 
-priv fn Mixer.next_part(mut m: Mixer) {
+priv fn Mixer.next_part(mut m: Mixer, mut guest: [Mixer]) {
     m.play_voices()
+    // Preview voices join the game at the five dry buses. The listener,
+    // ducking, room, zone and limiter still belong to a single output.
+    if guest.len() > 0u64 {
+        guest[0u64].play_voices()
+        for i in 0u64..(BUSES * PART) {
+            m.lanes.left[i] = m.lanes.left[i] + guest[0u64].lanes.left[i]
+            m.lanes.right[i] = m.lanes.right[i] + guest[0u64].lanes.right[i]
+            m.placed.left[i] = m.placed.left[i] + guest[0u64].placed.left[i]
+            m.placed.right[i] = m.placed.right[i] + guest[0u64].placed.right[i]
+        }
+    }
     let hz = m.rate.to_f32()
     m.to_room.clear()
     m.to_zone.clear()
@@ -262,6 +282,10 @@ priv fn Mixer.next_part(mut m: Mixer) {
     for i in 0u64..PART {
         let frame = m.frame + i
         let duck = m.duck.tick(frame, hz)
+        if guest.len() > 0u64 {
+            let at = guest[0u64].frame + i
+            duck = std.f32.min(duck, guest[0u64].duck.tick(at, hz))
+        }
         let send = m.zone_send.tick(frame, hz)
         for b in 0u64..BUSES {
             let gain = m.levels[b].tick(frame, hz)
@@ -284,6 +308,9 @@ priv fn Mixer.next_part(mut m: Mixer) {
                 m.to_zone.left[i] = m.to_zone.left[i] + l * send
                 m.to_zone.right[i] = m.to_zone.right[i] + r * send
             }
+            // Retain the dry post-fader block across short device reads.
+            m.lanes.left[PART * b + i] = l + pl
+            m.lanes.right[PART * b + i] = r + pr
             m.mix.left[i] = m.mix.left[i] + l + pl
             m.mix.right[i] = m.mix.right[i] + r + pr
         }
@@ -306,8 +333,14 @@ priv fn Mixer.next_part(mut m: Mixer) {
         m.ready[2u64 * i] = l
         m.ready[2u64 * i + 1u64] = r
     }
+    if m.peak > 1.0f32 {
+        for i in 0u64..(PART * 2u64) {
+            if std.f32.abs(m.ready[i]) > 1.0f32 { m.clipped += 1u64 }
+        }
+    }
     m.loudest = std.f32.max(m.loudest, m.peak)
     m.frame += PART
+    if guest.len() > 0u64 { guest[0u64].frame += PART }
     m.taken = 0u64
 }
 
@@ -318,11 +351,27 @@ pub fn Mixer.delivered(m: Mixer) -> u64 { m.frame - (PART - m.taken) }
 /// Fills a list with the next frames, `channels` values each. Channels after the second stay silent,
 /// and a single one carries the middle of both.
 pub fn Mixer.render(mut m: Mixer, mut out: [f32], channels: u64) {
+    let empty = Vec.new<Mixer>()
+    m.packet(mut out, channels, false, mut empty.view_of_mut())
+}
+
+fn Mixer.packet(mut m: Mixer, mut out: [f32], channels: u64, taps: bool, mut guest: [Mixer]) {
     let frames = out.len() / channels
     for f in 0u64..frames {
-        if m.taken == PART { m.next_part() }
+        if m.taken == PART { m.next_part(mut guest) }
         let l = m.ready[2u64 * m.taken]
         let r = m.ready[2u64 * m.taken + 1u64]
+        if taps {
+            out[f * channels] = l
+            out[f * channels + 1u64] = r
+            for b in 0u64..BUSES {
+                let at = f * channels + (b + 1u64) * 2u64
+                out[at] = m.lanes.left[PART * b + m.taken]
+                out[at + 1u64] = m.lanes.right[PART * b + m.taken]
+            }
+            m.taken += 1u64
+            continue
+        }
         m.taken += 1u64
         for c in 0u64..channels {
             out[f * channels + c] = if channels == 1u64 { (l + r) * 0.5f32 } else if c == 0u64 { l } else if c == 1u64 { r } else { 0.0f32 }

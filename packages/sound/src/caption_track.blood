@@ -1,0 +1,64 @@
+/// Caption timing for captured interfaces follows the game clock, independent
+/// of the presence of a physical output device. Language selection stays with
+/// the interface, so keep the complete caption instead of a translated string.
+namespace sound
+
+pub struct CaptionTrack {
+    cues: std.json.Value
+    route: LiveCues
+    seen: u64 = 0u64
+    caption: str = "\"\""
+    name: str = ""
+    until: f64 = 0.0f64
+}
+
+pub fn CaptionTrack.open(config:str) -> Result<CaptionTrack,str> {
+    let options=std.json.Value.parse(config) catch {std.json.Bad {..} => return .Err("Invalid caption configuration")}
+    let audio=playback_config(sound_part(options,"base"),sound_part(options,"overlay"))
+    let route=LiveCues.open(audio.encode())?
+    .Ok(CaptionTrack {cues:sound_part(audio,"cues"),route:move route})
+}
+
+priv fn CaptionTrack.hear(mut t:CaptionTrack,event:world.SimEvent) {
+    if event.kind!="audio" && t.route.mapped.get_view(event.kind) is .None {return}
+    let row=std.json.object()
+    row.push("kind",std.json.Value.Str {value:event.kind.clone()})
+    row.push("detail",std.json.Value.Str {value:event.detail.clone()})
+    let .Some(packet)=t.route.select(row.finish(),event.tick.to_u64()) else {return}
+    let name=sound_text(sound_part(packet,"cursor"),"instance") ?? ""
+    let action=sound_text(packet,"action") ?? ""
+    if action=="stop" && !name.is_empty() && name==t.name {t.until=0.0f64}
+    if (sound_says(packet,"cursor") && action!="play") || sound_says(packet,"parameter") ||
+        sound_says(packet,"stop") || sound_says(packet,"move") {return}
+    let .Some(id)=sound_text(packet,"cue") else {return}
+    let cue=sound_part(t.cues,id)
+    if !sound_says(cue,"caption") {return}
+    t.caption=sound_part(cue,"caption").encode()
+    t.name=move name
+    let duration=sound_number(cue,"captionMs") ?? 2000.0f64
+    t.until=event.tick.to_f64()+(if duration==0.0f64 {2000.0f64} else {duration})*0.06f64
+}
+
+/// Observe each event once, including repeated queries for the same tick.
+pub fn CaptionTrack.shown(mut t:CaptionTrack,tick:u32,events:[world.SimEvent]) -> str {
+    for i in t.seen..events.len() {t.hear(events[i])}
+    t.seen=events.len()
+    if tick.to_f64()<t.until {t.caption.clone()} else {"\"\""}
+}
+
+test "Playback preview captions keep mapping intervals, expiry and named stops" {
+    let config=r#"{"base":{"cues":{"door":{"caption":"Door"},"answer":{"caption":{"en":"Yes","de":"Ja"},"captionMs":1000}},"events":{"knock":{"cue":"door","minTicks":30}}}}"#
+    let .Ok(track)=CaptionTrack.open(config) else {assert false;return}
+    let events=Vec.new<world.SimEvent>()
+    events.push(world.SimEvent.new(10u32,"knock",""))
+    events.push(world.SimEvent.new(16u32,"knock",""))
+    assert track.shown(16u32,events.view_of())=="\"Door\""
+    assert track.shown(129u32,events.view_of())=="\"Door\""
+    assert track.shown(130u32,events.view_of())=="\"\""
+    events.push(world.SimEvent.new(150u32,"audio",r#"{"cue":"answer","action":"play","cursor":{"instance":"screen"}}"#))
+    events.push(world.SimEvent.new(151u32,"audio",r#"{"cue":"answer","action":"stop","cursor":{"instance":"other"}}"#))
+    let caption=std.json.Value.parse(track.shown(151u32,events.view_of())) catch {std.json.Bad {..} => {assert false;return}}
+    assert sound_text(caption,"de")==.Some("Ja")
+    events.push(world.SimEvent.new(155u32,"audio",r#"{"cue":"answer","action":"stop","cursor":{"instance":"screen"}}"#))
+    assert track.shown(155u32,events.view_of())=="\"\""
+}

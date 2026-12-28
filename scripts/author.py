@@ -103,7 +103,7 @@ def engine_record(engine, destination, program, parameters, ui):
         target="wasm32-unknown-unknown", graphics="WebGPU",
         engine=manifest.get("version"), cliSha256=hashlib.sha256(engine.read_bytes()).hexdigest(),
         moduleSha256=entries["player_bg.wasm"]["sha256"],
-        rulesSha256=(entries.get("orders.venom") or entries["orders.psbc"])["sha256"],
+        rulesSha256=entries["orders.venom"]["sha256"],
         bootSha256=entries["main.mjs"]["sha256"],
         authorSha256=digest(program), inputSha256=digest(parameters),
         behaviorSha256={name:digest(source) for name,source in parameters["modules"].items()},

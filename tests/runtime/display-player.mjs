@@ -11,7 +11,7 @@ import {connectDisplay} from '../../web/resolution.mjs'
 const client = process.env.PE_DISPLAY_PLAYER
   ? pathToFileURL(resolve(process.env.PE_DISPLAY_PLAYER) + '/')
   : new URL('../../target/client/', import.meta.url)
-const bindings = await import(new URL('player.js', client))
+export const bindings = await import(new URL('player.js', client))
 bindings.initSync({module: readFileSync(new URL('player_bg.wasm', client))})
 for (const name of ['delay','materials','connection','recover','second','later','hold']) {
   assert.equal(typeof bindings.GpuPolicy?.[name], 'function', 'Missing compiled GpuPolicy.' + name)

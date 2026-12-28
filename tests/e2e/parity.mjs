@@ -29,7 +29,7 @@ try {
     const native = run('dev.route', project, '--route', route)
     assert.equal(native.verdict, 'pass', route)
     const {recording, status} = native
-    const orders = fs.existsSync(path.join(app, 'orders.venom')) ? read('orders.venom') : read('orders.psbc')
+    const orders = read('orders.venom')
     const open = () => new Game(read('world.json').toString(), orders)
     const game = open()
     game.reset(recording.seed, recording.seat)

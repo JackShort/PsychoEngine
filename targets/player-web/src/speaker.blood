@@ -1,0 +1,179 @@
+/// Sound device transport. A return larger than the output slice is read back
+/// from the same call, never by running the game event or mixing a second time.
+namespace pe_player_web
+
+struct Speaker {
+    player:sound.Playback
+    response:str = ""
+    error:str = ""
+}
+
+priv fn speaker_copy(s:str,mut out:[u8]) -> u32 {
+    let b:[u8]=s
+    if out.len()>=b.len() && b.len()>0u64 {let _=std.slice.copy_bytes(mut out[0u64..b.len()],b)}
+    b.len().to_u32()
+}
+
+@export("pe_speaker_open")
+pub fn pe_speaker_open(config:[u8],mut err:[u8]) -> u64 {
+    match move sound.Playback.open(std.text.from_utf8_lossy(config)) {
+        .Ok(player) => std.hot.box_new<std.Box<Speaker>>(std.Box.new(Speaker {player:move player}))
+        .Err(e) => {let _=speaker_copy(e,mut err);0u64}
+    }
+}
+
+@export("pe_speaker_close")
+pub fn pe_speaker_close(h:u64) -> bool {std.hot.try_box_drop<std.Box<Speaker>>(h)}
+
+@export("pe_speaker_call")
+pub fn pe_speaker_call(h:u64,op:u32,text:[u8],mut out:[u8]) -> i64 {
+    let .Some(b)=std.hot.try_box_take<std.Box<Speaker>>(h) else {return -1i64}
+    defer {std.hot.box_put<std.Box<Speaker>>(h,move b)}
+    let p=b.view_of_mut()
+    let ans:Result<str,str> = match op {
+        0u32 => .Ok(p[0u64].player.requests_json())
+        1u32 => p[0u64].player.begin()
+        2u32 => p[0u64].player.control(std.text.from_utf8_lossy(text))
+        3u32 => .Ok(p[0u64].player.inspect())
+        _ => .Err("Invalid device operation")
+    }
+    match move ans {
+        .Ok(ret) => {
+            let count=speaker_copy(ret,mut out)
+            if count.to_u64()>out.len() {p[0u64].response=move ret}
+            count.to_i64()
+        }
+        .Err(e) => {p[0u64].error=move e;-1i64}
+    }
+}
+
+@export("pe_speaker_read")
+pub fn pe_speaker_read(h:u64,mut out:[u8]) -> u32 {
+    let .Some(b)=std.hot.try_box_take<std.Box<Speaker>>(h) else {return 0u32}
+    defer {std.hot.box_put<std.Box<Speaker>>(h,move b)}
+    speaker_copy(b.view_of()[0u64].response,mut out)
+}
+
+@export("pe_speaker_error")
+pub fn pe_speaker_error(h:u64,mut out:[u8]) -> u32 {
+    let .Some(b)=std.hot.try_box_take<std.Box<Speaker>>(h) else {return 0u32}
+    defer {std.hot.box_put<std.Box<Speaker>>(h,move b)}
+    speaker_copy(b.view_of()[0u64].error,mut out)
+}
+
+@export("pe_speaker_bind")
+pub fn pe_speaker_bind(h:u64,id:[u8],bytes:[u8]) -> bool {
+    let .Some(b)=std.hot.try_box_take<std.Box<Speaker>>(h) else {return false}
+    defer {std.hot.box_put<std.Box<Speaker>>(h,move b)}
+    let p=b.view_of_mut()
+    match p[0u64].player.bind(std.text.from_utf8_lossy(id),bytes) {
+        .Ok(()) => true
+        .Err(e) => {p[0u64].error=e.clone();false}
+    }
+}
+
+@export("pe_speaker_packet_size")
+pub fn pe_speaker_packet_size(h:u64,queued:u32,missed:u32) -> u32 {
+    let .Some(b)=std.hot.try_box_take<std.Box<Speaker>>(h) else {return 0u32}
+    defer {std.hot.box_put<std.Box<Speaker>>(h,move b)}
+    let p=b.view_of_mut()
+    p[0u64].player.packet_size(queued,missed)
+}
+
+@export("pe_speaker_render")
+pub fn pe_speaker_render(h:u64,frames:u32,mut out:[f32]) -> i64 {
+    let .Some(b)=std.hot.try_box_take<std.Box<Speaker>>(h) else {return -1i64}
+    defer {std.hot.box_put<std.Box<Speaker>>(h,move b)}
+    let p=b.view_of_mut()
+    let count=2u64*frames.to_u64()
+    if frames>8192u32 || count>out.len() {p[0u64].error="Audio device packet too large";return -1i64}
+    match p[0u64].player.render(frames,mut out[0u64..count]) {
+        .Ok(()) => count.to_i64()
+        .Err(e) => {p[0u64].error=e.clone();-1i64}
+    }
+}
+@export("pe_speaker_audition")
+pub fn pe_speaker_audition(h:u64,text:[u8],bytes:[u8],mut out:[u8]) -> i64 {
+    let .Some(b)=std.hot.try_box_take<std.Box<Speaker>>(h) else {return -1i64}
+    defer {std.hot.box_put<std.Box<Speaker>>(h,move b)}
+    let p=b.view_of_mut()
+    match move p[0u64].player.audition(std.text.from_utf8_lossy(text),bytes) {
+        .Ok(ret) => {
+            let count=speaker_copy(ret,mut out)
+            if count.to_u64()>out.len() {p[0u64].response=move ret}
+            count.to_i64()
+        }
+        .Err(e) => {p[0u64].error=move e;-1i64}
+    }
+}
+
+@export("pe_speaker_tap")
+pub fn pe_speaker_tap(h:u64,frames:u32,mut out:[f32]) -> i64 {
+    let .Some(b)=std.hot.try_box_take<std.Box<Speaker>>(h) else {return -1i64}
+    defer {std.hot.box_put<std.Box<Speaker>>(h,move b)}
+    let p=b.view_of_mut()
+    let count=12u64*frames.to_u64()
+    if frames>8192u32 || count>out.len() {p[0u64].error="Audio device packet too large";return -1i64}
+    match p[0u64].player.render_tap(frames,mut out[0u64..count]) {
+        .Ok(()) => count.to_i64()
+        .Err(e) => {p[0u64].error=e.clone();-1i64}
+    }
+}
+@export("pe_speaker_words")
+pub fn pe_speaker_words(text:[u8],locale:[u8],mut out:[u8]) -> u32 {
+    let caption=std.json.Value.parse(std.text.from_utf8_lossy(text)) catch {std.json.Bad {..} => return 0u32}
+    let all=interface.Fields.new()
+    if caption is .Str {value} {return speaker_copy(value,mut out)}
+    if caption is .Object {keys,values} {
+        for i in 0u64..keys.len() {
+            if values[i] is .Str {value} {let _=all.insert(keys[i].clone(),value.clone())}
+        }
+    }
+    let line=interface.Caption.Many(move all)
+    speaker_copy(line.read(std.text.from_utf8_lossy(locale)),mut out)
+}
+
+
+/// Record directly from the running session. Events and cursor state remain
+/// alongside the same world used for room tracking and occlusion queries.
+@export("pe_speaker_record_game")
+pub fn pe_speaker_record_game(h:u64,game_handle:u64,lens:[u8],mut out:[u8]) -> i64 {
+    let .Some(b)=std.hot.try_box_take<std.Box<Speaker>>(h) else {return -1i64}
+    defer {std.hot.box_put<std.Box<Speaker>>(h,move b)}
+    let p=b.view_of_mut()
+    let .Some(gb)=std.hot.try_box_take<std.Box<WebGameSession>>(game_handle) else {
+        p[0u64].error="Game capture requires a live game"
+        return -1i64
+    }
+    defer {std.hot.box_put<std.Box<WebGameSession>>(game_handle,move gb)}
+    let hud={let slots=gb.view_of_mut();slots[0u64].frame_hud_json()}
+    let games=gb.view_of()
+    let reply=p[0u64].player.record_game(games[0u64].run.state.play,games[0u64].run.state.tick,
+        games[0u64].run.events.view_of(),hud,std.text.from_utf8_lossy(lens),mut out)
+    match move reply {
+        .Ok(n) => n.to_i64()
+        .Err(e) => {p[0u64].error=e.clone();-1i64}
+    }
+}
+
+@export("pe_game_capture_caption")
+pub fn pe_game_capture_caption(handle:u64,text:[u8],mut out:[u8]) -> i64 {
+    let .Some(gb)=std.hot.try_box_take<std.Box<WebGameSession>>(handle) else {return -1i64}
+    defer {std.hot.box_put<std.Box<WebGameSession>>(handle,move gb)}
+    let games=gb.view_of_mut()
+    if text.len()>0u64 {
+        match move sound.CaptionTrack.open(std.text.from_utf8_lossy(text)) {
+            .Ok(track) => {games[0u64].capture_captions=.Some(move track)}
+            .Err(e) => {games[0u64].last_err=move e;return -1i64}
+        }
+    }
+    let .Some(track)=std.mem.replace(mut games[0u64].capture_captions,.None) else {
+        games[0u64].last_err="Caption capture is not configured"
+        return -1i64
+    }
+    let answer=track.shown(games[0u64].run.state.tick,games[0u64].run.events.view_of())
+    games[0u64].capture_captions=.Some(move track)
+    let n=speaker_copy(answer,mut out)
+    if n.to_u64()>out.len() {games[0u64].last_out=move answer}
+    n.to_i64()
+}

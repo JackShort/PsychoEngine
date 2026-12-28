@@ -1,0 +1,600 @@
+/// Device-independent sound endpoint. A host supplies verified recordings and
+/// accepts stereo packets. Scheduling, listener state, play controls, graph
+/// samples, mix levels and voice ownership belong to the same desktop mixer.
+namespace sound
+
+const MAX_IO: u64 = 9007199254740991u64
+
+fn io_cap(v: std.json.Value, key: str, fallback: u64) -> u64 {
+    let .Some(x) = sound_number(v,key) else { return fallback }
+    if x < 0.0f64 || x > MAX_IO.to_f64() || std.f64.floor(x) != x { return fallback }
+    x.to_u64()
+}
+
+fn io_small(a:u64,b:u64) -> u64 { if a < b { a } else { b } }
+fn io_large(a:u64,b:u64) -> u64 { if a > b { a } else { b } }
+
+fn io_merge(a:std.json.Value,b:std.json.Value,files:bool) -> std.json.Value {
+    let out = std.json.object()
+    if a is .Object { keys, values } {
+        for i in 0u64..keys.len() {
+            if b.get_view(keys[i]) is .Some(_) { continue }
+            if files && sound_text(values[i], "file") is .None { continue }
+            out.push(keys[i],values[i])
+        }
+    }
+    if b is .Object { keys, values } {
+        for i in 0u64..keys.len() { out.push(keys[i],values[i]) }
+    }
+    out.finish()
+}
+
+/// A presentation replacement keeps file cues. A graph overlay retains the
+/// gameplay event bank and replaces individual cues or graphs by name.
+pub fn playback_config(base:std.json.Value,overlay:std.json.Value) -> std.json.Value {
+    if overlay is .Null { return base.clone() }
+    let graphs = sound_part(base,"graphs")
+    let has_graphs = match graphs { .Object { keys, .. } => keys.len()>0u64, _ => false }
+    let rich = has_graphs || !(sound_part(base,"soundEvents") is .Null) || !(sound_part(base,"voiceLimits") is .Null)
+    let all = if rich { io_merge(base,overlay,false) } else { overlay.clone() }
+    let out = std.json.object()
+    if all is .Object { keys, values } {
+        for i in 0u64..keys.len() {
+            if keys[i]=="cues" || (rich && keys[i]=="graphs") { continue }
+            out.push(keys[i], values[i])
+        }
+    }
+    out.push("cues",io_merge(sound_part(base,"cues"),sound_part(overlay,"cues"),!rich))
+    if rich { out.push("graphs",io_merge(graphs,sound_part(overlay,"graphs"),false)) }
+    out.finish()
+}
+
+priv fn io_prefs(v:std.json.Value) -> SoundPrefs {
+    let p=SoundPrefs.new()
+    if v.get_view("sound") is .Some(.Bool { value }) { p.on=value }
+    p.volume=within(sound_number(v,"volume") ?? 0.76f64,0.0f64,1.0f64)
+    let keys=["music","ambient","effects","dialogue","ui"]
+    for i in 0u64..5u64 { p.levels[i]=within(sound_number(v,keys[i]) ?? 1.0f64,0.0f64,1.0f64) }
+    p
+}
+
+priv fn io_vec(v:std.json.Value,key:str) -> Option<[f64;3]> {
+    let .List { items }=sound_part(v,key) else {return .None}
+    if items.len()!=3u64 {return .None}
+    let p=[0.0f64;3]
+    for i in 0u64..3u64 {
+        let .Some(x)=items[i].as_f64() else {return .None}
+        if !std.f64.is_finite(x) {return .None}
+        p[i]=x
+    }
+    .Some(p)
+}
+
+pub fn playback_scene(v:std.json.Value) -> SoundScene {
+    let scene=SoundScene.new()
+    scene.tension=within(sound_number(v,"tension") ?? 0.0f64,0.0f64,1.0f64)
+    let cam=sound_part(v,"camera")
+    let carry=sound_part(v,"soundFrame")
+    scene.listener_cut=sound_says(carry,"cut") || (sound_says(cam,"cut") && !sound_says(carry,"carried"))
+    let gains=sound_part(cam,"gains")
+    let names=["music","ambient","effects","dialogue","ui","master"]
+    for i in 0u64..6u64 {scene.gains[i]=within(sound_number(gains,names[i]) ?? 1.0f64,0.0f64,4.0f64)}
+    if io_vec(cam,"eye") is .Some(eye) {
+        let target=io_vec(cam,"target") ?? [eye[0u64],eye[1u64],eye[2u64]-1.0f64]
+        let ear=Ear {eye,target,up:io_vec(cam,"up"),roll:sound_number(cam,"roll") ?? 0.0f64}
+        let offset=io_vec(sound_part(v,"soundFrame"),"offset") ?? [0.0f64;3]
+        scene.ear=.Some(ear.moved(offset))
+    }
+    scene
+}
+
+fn io_cursors(v:std.json.Value) -> Vec<NamedSound> {
+    let out=Vec.new<NamedSound>()
+    if v is .Object {keys,values} {
+        for i in 0u64..keys.len() {
+            let a=values[i]
+            let .Some(cue)=sound_text(a,"cue") else {continue}
+            let rate=io_cap(a,"sourceRate",0u64)
+            if rate==0u64 || rate>4294967295u64 {continue}
+            out.push(NamedSound {
+                name:keys[i].clone(),cue:cue.clone()
+                state:NamedState {
+                    playing:sound_says(a,"playing"), generation:io_cap(a,"generation",0u64).to_u32()
+                    revision:io_cap(a,"revision",0u64).to_u32(), tick:io_cap(a,"tick",0u64).to_u32()
+                    sample:io_cap(a,"sourceSample",0u64), fraction:sound_number(a,"sourceFraction") ?? 0.0f64
+                    source_rate:rate.to_u32(),frames:io_cap(a,"frames",0u64)
+                    speed:sound_number(a,"rate") ?? 1.0f64,looping:sound_says(a,"loop") || sound_says(a,"looping")
+                    gain:sound_number(a,"gain") ?? 1.0f64,at:sound_place(a),bus:sound_bus(a)
+                }
+            })
+        }
+    }
+    out
+}
+
+priv fn io_news(v:std.json.Value,tick:u32) -> Vec<SoundNews> {
+    let out=Vec.new<SoundNews>()
+    if v is .List {items} {
+        for i in 0u64..items.len() {
+            let e=items[i]
+            let .Some(kind)=sound_text(e,"kind") else {continue}
+            let val=sound_part(e,"detail")
+            let detail=match val {
+                .Null => "{}"
+                .Str {value} => value.clone()
+                _ => val.encode()
+            }
+            out.push(SoundNews {id:sound_text(e,"id")??"",tick:io_cap(e,"tick",tick.to_u64()).to_i64(),kind:kind.clone(),detail:move detail,voice:sound_text(e,"voice")??""})
+        }
+    }
+    out
+}
+
+priv struct PlaybackRequest {
+    id:str
+    limit:u64
+    direct:bool
+    sample:bool
+    bound:bool = false
+}
+
+pub struct Playback {
+    rate:u64
+    limits:std.json.Value
+    requests:Vec<PlaybackRequest>
+    admission_error:str = ""
+    decoded:u64 = 0u64
+    stream_bytes:u64 = 0u64
+    graph:Option<GraphBank>
+    last_cut:bool = false
+    pub conductor:Conductor
+    pub mixer:Mixer
+    probe:str
+    started:bool = false
+    spare:u64 = 128u64
+    missed:u32 = 0u32
+    tick:u32 = 0u32
+    delivered:u64 = 0u64
+    phase:SoundPhase = .Menu
+    paused:Option<u32> = .None
+    pending:Option<SoundPrefs> = .None
+    prefs:SoundPrefs
+    film:Option<FilmTrack> = .None
+    clip:Option<GameClip> = .None
+    budgets:std.json.Value
+    preview:Option<Audition> = .None
+    guest:Vec<Mixer>
+}
+
+pub fn Playback.open(text:str) -> Result<Playback,str> {
+    let options=std.json.Value.parse(text) catch {std.json.Bad {..} => return .Err("Invalid sound player options")}
+    let rate=io_cap(options,"rate",48000u64)
+    if rate<8000u64 || rate>192000u64 {return .Err("Invalid device sample rate")}
+    let config=playback_config(sound_part(options,"base"),sound_part(options,"overlay"))
+    if sound_part(options,"effects") is .Object {keys,values} {
+        let events=sound_part(config,"events")
+        let added=std.json.object()
+        for i in 0u64..keys.len() {
+            if sound_text(values[i],"cue") is .Some(cue) && !cue.is_empty() {
+                let extra=std.json.object()
+                extra.push("cue",std.json.Value.Str {value:cue.clone()})
+                added.push(keys[i],io_merge(sound_part(events,keys[i]),extra.finish(),false))
+            }
+        }
+        let over=std.json.object()
+        over.push("events",io_merge(events,added.finish(),false))
+        config=io_merge(config,over.finish(),false)
+    }
+    let take=sound_part(options,"film")
+    if !(take is .Null) {config=film_overlay(config,take)}
+    let encoded=config.encode()
+    let prefs=io_prefs(sound_part(options,"prefs"))
+    let limits=sound_part(options,"limits")
+    let max=io_large(io_cap(limits,"fileBytes",MAX_IO),io_cap(limits,"streamFileBytes",MAX_IO))
+    let entries=audio_budget_entries(config)
+    for i in 0u64..entries.len() {
+        if sound_text(entries[i].1,"file") is .Some(name) {
+            if !is_sound_name(name) {return .Err("Invalid audio asset identity")}
+        }
+    }
+    let plan=SoundPlan.read(encoded)?
+    let film:Option<FilmTrack> = .None
+    if !(take is .Null) {
+        film=.Some(FilmTrack.read(take,plan,rate)?)
+        prefs=SoundPrefs.new()
+        prefs.volume=1.0f64
+    }
+    let req=Vec.new<PlaybackRequest>()
+    let cap_files = io_cap(limits, "files", MAX_IO)
+    let count = io_small(plan.files.len(), cap_files)
+    let admission_error = ""
+    if count < plan.files.len() {
+        let skipped = plan.files.len() - count
+        admission_error = "Audio budget exceeded: ${skipped} files past the limit of ${count} (raise the audio limits in game.budgets.assets)"
+        if film is .Some(_) { return .Err(admission_error.clone()) }
+    }
+    for i in 0u64..count {
+        req.push(PlaybackRequest {id:plan.files[i].clone(),limit:max,direct:true,sample:false})
+    }
+    let graph:Option<GraphBank> = .None
+    if !plan.graph_plans.is_empty() {
+        let bank=GraphBank.compile(encoded)?
+        let budgets=sound_part(options,"budgets")
+        if !(budgets is .Null) {bank.limit_samples(budgets.encode())?}
+        let b=bank.limits
+        let cap=io_large(io_small(b.max_audio_file_bytes,b.max_audio_decoded_bytes),io_small(b.max_audio_stream_bytes,b.max_file_bytes))
+        for i in 0u64..plan.sample_files.len() {
+            let id=plan.sample_files[i]
+            if !is_sound_name(id) {return .Err("Invalid audio asset identity")}
+            let seen=false
+            for j in 0u64..req.len() {
+                if req[j].id==id {
+                    req[j].sample=true
+                    req[j].limit=io_small(req[j].limit,cap)
+                    seen=true
+                    break
+                }
+            }
+            if !seen {req.push(PlaybackRequest {id:id.clone(),limit:cap,direct:false,sample:true})}
+        }
+        graph=.Some(move bank)
+    }
+    let spatial=sound_part(sound_part(config,"graphMix"),"spatial")
+    let probe=if !(spatial is .Null) || !(sound_part(sound_part(config,"graphMix"),"zones") is .Null) {encoded.clone()} else {""}
+    let capture=sound_part(options,"clip")
+    let clip:Option<GameClip> = .None
+    if !(capture is .Null) {
+        if !(take is .Null) {return .Err("Invalid game capture range")}
+        clip=.Some(GameClip.read(capture,rate,probe)?)
+        prefs=SoundPrefs.new()
+        prefs.volume=0.82f64
+    }
+    let reverb=within(plan.reverb,0.0f64,1.0f64)
+    let conductor=Conductor.new(move plan,prefs,rate.to_f64(),true)
+    let mixer=Mixer.new(rate.to_f64(),reverb.to_f32())
+    .Ok(Playback {rate,prefs,budgets:sound_part(options,"budgets"),guest:Vec.new<Mixer>(),film:move film,clip:move clip,limits:move limits,requests:move req,admission_error:move admission_error,graph:move graph,conductor:move conductor,mixer:move mixer,probe:move probe})
+}
+
+pub fn Playback.requests_json(s:Playback) -> str {
+    let j=SoundJson.with_capacity(128u64)
+    j.raw("[")
+    for i in 0u64..s.requests.len() {
+        if i!=0u64 {j.raw(",")}
+        j.raw("{\"id\":");j.str_val(s.requests[i].id)
+        j.raw(",\"limit\":");j.u64_val(s.requests[i].limit);j.raw("}")
+    }
+    j.raw("]")
+    j.into_str()
+}
+
+priv fn io_recording_caps(s:Playback, bytes:u64, stream:bool) -> Result<(),str> {
+    let one = if stream { "streamFileBytes" } else { "fileBytes" }
+    let cap = io_cap(s.limits, one, MAX_IO)
+    if bytes > cap {
+        return .Err("Audio budget exceeded: ${bytes} bytes, limit ${cap} (raise the audio limits in game.budgets.assets)")
+    }
+    if stream && s.stream_bytes + bytes > io_cap(s.limits, "streamBytes", MAX_IO) {
+        return .Err("Audio budget exceeded: stream size (raise the audio limits in game.budgets.assets)")
+    }
+    .Ok(())
+}
+
+priv fn Playback.direct_clip(s:Playback, bytes:[u8], left:u64, seconds:f64) -> Result<Clip,str> {
+    match move parse_recording_stream(bytes)? {
+        .Some(info) => {
+            io_recording_caps(s, bytes.len(), true)?
+            if info.window > left {
+                return .Err("Audio budget exceeded: stream window (raise the audio limits in game.budgets.assets)")
+            }
+            .Ok(Clip.from_stream(move info))
+        }
+        .None => {
+            io_recording_caps(s, bytes.len(), false)?
+            decode_pcm_with_limits(bytes, left, seconds)
+        }
+    }
+}
+
+pub fn Playback.bind(mut s:Playback,id:str,bytes:[u8]) -> Result<(),str> {
+    if s.started {return .Err("Audio already started")}
+    for i in 0u64..s.requests.len() {
+        if s.requests[i].id!=id {continue}
+        if s.requests[i].bound {return .Err("Recording already delivered")}
+        if bytes.len()==0u64 {return .Err("Empty recording")}
+        if bytes.len()>s.requests[i].limit {
+            let cap=s.requests[i].limit
+            let n=bytes.len()
+            return .Err("Audio budget exceeded: ${n} bytes, limit ${cap} (raise the audio limits in game.budgets.assets)")
+        }
+        let decoded=0u64
+        let stream=0u64
+        let left=io_cap(s.limits,"decodedBytes",MAX_IO)-s.decoded
+        let duration=sound_number(s.limits,"seconds") ?? MAX_IO.to_f64()
+        let seconds=if duration>=0.0f64 {duration} else {MAX_IO.to_f64()}
+        if s.requests[i].sample {
+            // A graph sample can also be a direct cue. Use the same index for
+            // budget checks, graph installation and direct playback.
+            let asset=PcmAsset.decode(bytes)?
+            if s.requests[i].direct {
+                io_recording_caps(s,bytes.len(),asset.is_stream())?
+                if asset.is_stream() {stream=bytes.len()}
+                else {
+                    let time=asset.frames.to_f64()/asset.hz.to_f64()
+                    if time>seconds {
+                        return .Err("Audio budget exceeded: ${time} seconds, limit ${seconds} (raise the audio limits in game.budgets.assets)")
+                    }
+                }
+                decoded=asset.pcm_bytes()*2u64
+                if decoded>left {return .Err("Audio budget exceeded: decoded bytes (raise the audio limits in game.budgets.assets)")}
+            }
+            let .Some(b)=std.mem.replace(mut s.graph,.None) else {return .Err("Missing audio graph plan")}
+            let answer=b.bind_parsed_sample(id,move asset)
+            if answer is .Err(e) {s.graph=.Some(move b);return .Err(e.clone())}
+            let _=s.conductor.load_bank_sample(id,b.sample_assets[b.sample_assets.len()-1u64])
+            s.graph=.Some(move b)
+        } else {
+            let clip=s.direct_clip(bytes,left,seconds)?
+            if clip.stream is .Some(info) {stream=bytes.len();decoded=info.window}
+            else {decoded=clip.frames*clip.channels*4u64}
+            let _=s.conductor.install_recording(id,move clip)
+        }
+        s.decoded+=decoded
+        s.stream_bytes+=stream
+        s.requests[i].bound=true
+        let _=s.mixer.obey(mut s.conductor.orders)
+        return .Ok(())
+    }
+    .Err("Unrequested recording")
+}
+
+pub fn Playback.begin(mut s:Playback) -> Result<str,str> {
+    if s.started {return .Err("Audio already started")}
+    if s.film is .Some(_) || s.clip is .Some(_) {
+        for i in 0u64..s.requests.len() {
+            if !s.requests[i].bound {return .Err("missing audio: ${s.requests[i].id}")}
+        }
+    }
+    s.started=true
+    if std.mem.replace(mut s.graph, .None) is .Some(bank) {
+        s.conductor.install_device_graph(move bank)
+    }
+    if s.film is .Some(_) {
+        s.conductor.start_offline(0u32,GUARD_SAMPLES)
+    } else if s.clip is .Some(take) {
+        s.conductor.start_offline(take.base,GUARD_SAMPLES)
+    }
+    let _=s.mixer.obey(mut s.conductor.orders)
+    let j=SoundJson.with_capacity(64u64)
+    j.raw("{\"probe\":")
+    if s.probe.is_empty() {j.raw("null")} else {j.str_val(s.probe)}
+    j.raw("}")
+    .Ok(j.into_str())
+}
+
+pub fn Playback.packet_size(mut s:Playback,queued:u32,missed:u32) -> u32 {
+    if s.paused is .Some(_) || s.clip is .Some(_) {return 0u32}
+    if missed>s.missed {s.spare=io_small(s.spare+128u64,s.rate/12u64)}
+    s.missed=missed
+    let desired=io_small(io_large(256u64,s.rate/40u64+s.spare),s.rate-128u64)
+    let have=queued.to_u64()
+    if have+128u64>desired {return 0u32}
+    (io_small((desired-have+127u64)/128u64,4u64)*128u64).to_u32()
+}
+
+pub fn Playback.render(mut s:Playback,frames:u32,mut output:[f32]) -> Result<(),str> {
+    s.device_packet(frames,mut output,false)
+}
+
+/// The master output and one post-fader dry stereo pair per game bus.
+pub fn Playback.render_tap(mut s:Playback,frames:u32,mut output:[f32]) -> Result<(),str> {
+    s.device_packet(frames,mut output,true)
+}
+
+priv fn Playback.device_packet(mut s:Playback,frames:u32,mut output:[f32],taps:bool) -> Result<(),str> {
+    if !s.started {return .Err("Sound player is not ready")}
+    if s.clip is .Some(_) {return .Err("Game capture requires a replay tick")}
+    let channels=if taps {12u64} else {2u64}
+    if frames>8192u32 || output.len()!=frames.to_u64()*channels || (taps && s.film is .Some(_)) {
+        return .Err("Audio device packet too large")
+    }
+    if frames>0u32 {
+        if std.mem.replace(mut s.film,.None) is .Some(film) {
+            let answer=film.render(mut s,mut output)
+            s.film=.Some(move film)
+            if answer is .Err(reason) {return .Err(reason.clone())}
+        } else if s.paused is .Some(_) {
+            for i in 0u64..output.len() {output[i]=0.0f32}
+        } else {
+            s.mixer.packet(mut output,channels,taps,mut s.guest.view_of_mut())
+        }
+        s.delivered+=frames.to_u64()
+    }
+    .Ok(())
+}
+priv fn io_phase(name:str) -> SoundPhase {
+    if name=="playing" {return .Playing}
+    if name=="replay" {return .Replay}
+    if name=="paused" {return .Paused}
+    if name=="menu" {return .Menu}
+    .Over
+}
+
+pub fn Conductor.install_device_graph(mut c: Conductor, move bank: GraphBank) {
+    let ready = Vec.with_capacity<DeviceBank>(1u64)
+    let error = c.install_bank_clips(mut bank)
+    let device = DeviceBank.new(move bank)
+    device.error = move error
+    ready.push(move device)
+    c.orders.stream_op(StreamOp.Install { ready: move ready })
+}
+
+/// Room sends affect the current listener. Voice obstructions need the
+/// queued starts so their first measurement can be placed on that sample.
+pub fn Conductor.measured_state(mut c: Conductor, tick: u32, scene: SoundScene, news: [SoundNews],
+    jumped: bool, move rows: std.json.Value) {
+    c.place_rooms(rows)
+    c.state(tick,scene,news,jumped)
+    c.measurements(move rows)
+}
+
+pub fn Conductor.measurements(mut c: Conductor, move rows: std.json.Value) {
+    if rows is .List { items } && items.len() > 0u64 {
+        c.keep_paths(items)
+        c.orders.stream_op(StreamOp.Paths { rows: move rows })
+    }
+}
+
+pub fn Playback.control(mut s:Playback,text:str) -> Result<str,str> {
+    if !s.started {return .Err("Sound player is not ready")}
+    let v=std.json.Value.parse(text) catch {std.json.Bad {..} => return .Err("Invalid sound player command")}
+    let op=sound_text(v,"op") ?? ""
+    if s.film is .Some(take) {
+        if op=="film" {return .Ok(take.packet())}
+        return .Err("Film transport is offline")
+    }
+    if s.clip is .Some(take) {
+        if op=="clip" {return .Ok(take.status())}
+        return .Err("Game capture is offline")
+    }
+    let tick=io_cap(v,"tick",s.tick.to_u64()).to_u32()
+    let ended=s.mixer.take_ended()
+    s.conductor.look(s.mixer.frame,s.mixer.frame,ended.view_of())
+    let flush=false
+    // Hold the device cursor, including pending starts, effects and resampler
+    // history. A seek or new run still owns a fresh timeline.
+    let was_paused=s.paused is .Some(_)
+    let jumping=op=="state" && sound_says(v,"jump")
+    let phase=if op=="scene" {io_phase(sound_text(v,"phase") ?? "menu")} else {s.phase}
+    let holding=op=="scene" && phase==.Paused && (s.phase==.Playing || s.phase==.Replay)
+    let continuing=op=="scene" && s.paused==.Some(tick) && s.phase==phase && tick!=0u32
+    if was_paused && jumping {
+        // Prime the new timeline in silence. A later scene signal releases it.
+        s.paused=.Some(0u32)
+    }
+    if was_paused && !holding && op=="scene" {
+        s.paused=.None
+        if s.pending is .Some(next) {
+            let changed=next.on!=s.prefs.on || next.volume!=s.prefs.volume
+            for i in 0u64..5u64 {if next.levels[i]!=s.prefs.levels[i] {changed=true}}
+            if changed {
+                s.prefs=next
+                s.conductor.set_prefs(next)
+                flush=true
+            }
+            s.pending=.None
+        }
+    }
+    if holding {
+        s.paused=.Some(tick)
+    } else if continuing {
+        s.tick=tick
+    } else if op=="scene" {
+        s.tick=tick
+        s.phase=phase
+        s.conductor.scene(phase,tick)
+        flush=true
+    } else if op=="settings" && was_paused {
+        s.pending=.Some(io_prefs(sound_part(v,"prefs")))
+    } else if (op=="suspend" || op=="resume") && was_paused {
+        return .Ok("")
+    } else if op=="settings" {
+        let prefs=io_prefs(sound_part(v,"prefs"))
+        s.prefs=prefs
+        s.conductor.set_prefs(prefs)
+        flush=!prefs.on
+    } else if op=="suspend" {
+        s.conductor.suspend()
+        flush=true
+    } else if op=="resume" {
+        s.conductor.resume()
+    } else if op=="play" {
+        let cue=sound_text(v,"cue") ?? ""
+        let override=std.json.object()
+        override.push("cue",std.json.Value.Str {value:cue.clone()})
+        let e=io_merge(sound_part(v,"event"),override.finish(),false)
+        if SoundAsk.read(e.encode()) is .Some(ask) {s.conductor.play_request(ask)}
+    } else if op=="state" {
+        s.tick=tick
+        let state=sound_part(v,"state")
+        let rows=io_news(sound_part(v,"events"),tick)
+        let scene=playback_scene(state)
+        s.last_cut=scene.listener_cut
+        let cursors=io_cursors(sound_part(state,"soundCursors"))
+        s.conductor.set_named(move cursors)
+        flush=sound_says(v,"jump")
+        s.conductor.measured_state(tick,scene,rows.view_of(),flush,sound_part(v,"acoustics"))
+    } else {
+        return .Err("Invalid sound player command")
+    }
+    let _=s.mixer.obey(mut s.conductor.orders)
+    if !s.guest.is_empty() {s.follow_preview(v,flush)}
+    if flush && (op!="scene" || phase!=.Over) {s.mixer.clear_output()}
+    let paused=s.paused is .Some(_)
+    if s.conductor.captions.len()==0u64 && !flush && was_paused==paused {return .Ok("")}
+    let j=SoundJson.with_capacity(256u64)
+    j.raw("{\"captions\":[")
+    for i in 0u64..s.conductor.captions.len() {
+        if i!=0u64 {j.raw(",")}
+        let line=s.conductor.captions[i]
+        j.raw("[");j.raw(line.json);j.raw(",");j.f64_val(line.ms);j.raw("]")
+    }
+    s.conductor.captions.clear()
+    j.raw("],\"flush\":");j.bool_val(flush)
+    if paused!=was_paused {j.raw(",\"hold\":");j.bool_val(paused)}
+    j.raw("}")
+    .Ok(j.into_str())
+}
+
+pub fn Playback.inspect(s:Playback) -> str {
+    let c=s.conductor.counts
+    let j=SoundJson.with_capacity(256u64)
+    j.raw("{\"output\":\"running\",\"rate\":");j.u64_val(s.rate)
+    j.raw(",\"frames\":");j.u64_val(s.delivered)
+    j.raw(",\"underruns\":");j.u32_val(s.missed)
+    j.raw(",\"scheduled\":");j.u64_val(c.scheduled)
+    j.raw(",\"late\":");j.u64_val(c.late)
+    j.raw(",\"dropped\":");j.u64_val(c.dropped)
+    j.raw(",\"stolen\":");j.u64_val(c.stolen)
+    j.raw(",\"events\":");j.u64_val(c.events)
+    j.raw(",\"duplicates\":");j.u64_val(c.duplicates)
+    if s.conductor.ear is .Some(ear) {
+        j.raw(",\"listener\":{\"eye\":[")
+        for i in 0u64..3u64 {
+            if i>0u64 {j.raw(",")}
+            j.f64_val(ear.eye[i])
+        }
+        j.raw("],\"target\":[")
+        for i in 0u64..3u64 {
+            if i>0u64 {j.raw(",")}
+            j.f64_val(ear.target[i])
+        }
+        j.raw("],\"roll\":"); j.f64_val(ear.roll)
+        j.raw(",\"cut\":"); j.bool_val(s.last_cut); j.raw("}")
+    }
+    j.raw(",\"active\":");j.u64_val(s.conductor.voices.len())
+    s.device_report(mut j)
+    s.conductor.sound_report(mut j)
+    if !s.mixer.stream.device.is_empty() {
+        let live=s.mixer.stream.device[0u64]
+        j.raw(",\"stream\":");j.raw(live.stream.report_json(live.bank))
+        s.graph_report(live, mut j)
+    }
+    j.raw(",\"errors\":[")
+    if !s.admission_error.is_empty() { j.str_val(s.admission_error) }
+    if !s.mixer.stream.device.is_empty() && !s.mixer.stream.device[0u64].error.is_empty() {
+        if !s.admission_error.is_empty() { j.raw(",") }
+        j.str_val(s.mixer.stream.device[0u64].error)
+    }
+    j.raw("]")
+    s.audition_report(mut j)
+    if s.clip is .Some(take) {j.raw(",\"clip\":");take.report(s,mut j)}
+    if s.film is .Some(take) {j.raw(",\"film\":");take.report(s,mut j)}
+    j.raw(",\"outputRate\":");j.u64_val(s.rate)
+    if s.conductor.recording_inventory() is .Object {keys,values} {
+        for i in 0u64..keys.len() {
+            j.raw(",");j.str_val(keys[i]);j.raw(":");j.raw(values[i].encode())
+        }
+    }
+    j.raw("}")
+    j.into_str()
+}

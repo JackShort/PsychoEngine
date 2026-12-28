@@ -1,7 +1,23 @@
-import '../runtime/display-player.mjs'
+import {bindings,StreamPolicy} from '../runtime/display-player.mjs'
 import {test} from 'node:test'
 import assert from 'node:assert/strict'
-import {Resolution,Cadence,QualityController,QUALITY_TIERS,MAX_CANVAS_DIMENSION,shadowCacheBudget,quantizeScale,sceneSize,outputPreference} from '../../web/resolution.mjs'
+import {bootDisplay,deviceProfile,Resolution,Cadence,QualityController,QUALITY_TIERS,MAX_CANVAS_DIMENSION,shadowCacheBudget,quantizeScale,sceneSize,outputPreference} from '../../web/resolution.mjs'
+
+test('missing GPU timestamps preserve the empty sample span and all output fields',()=>{
+  const read=gpu=>{
+    const res=new Resolution('standard')
+    for(const frame of [1,2,120,240]){
+      res.update({frame,renderer:'spatial',bytes:4096,memoryBudgetMiB:256,
+        device:{timestampsAvailable:false},gpu,resolveWidth:1920,resolveHeight:1080})
+    }
+    return {scale:res.scale,memory:res.memory,changes:res.history}
+  }
+  const empty=read([])
+  assert.equal(empty.memory.bytes,4096)
+  assert.ok(Number.isFinite(empty.scale))
+  assert.deepEqual(read(null),empty)
+  assert.deepEqual(read(undefined),empty)
+})
 
 test('scene output preserves automatic profile sizing and native canvas dimensions',()=>{
   assert.equal(MAX_CANVAS_DIMENSION,16384)
@@ -419,4 +435,34 @@ test('asymmetric hysteresis dampens sawtooth scale chatter under oscillating bor
   assert.ok(r.promoteWindows>=10,`expected conservative promoteWindows after reversal, got ${r.promoteWindows}`)
   assert.ok(changes<=4,`expected anti-chatter hysteresis to cap scale churn (got ${changes} changes across 60 windows)`)
   assert.ok(r.scale>=0.50&&r.scale<=0.85,`expected TSR to ride cleanly in 0.50..0.85 (got ${r.scale})`)
+})
+
+test('worker boot and live surface use the compiled grid before any resize',()=>{
+  const screen={w:1920,h:1080,dpr:3,choice:'auto',mobile:false,cores:0,mode:'auto',fixed:NaN}
+  for(const [extra,profile,scale,rw,rh] of [
+    [{},'standard',0.88,3840,2160],
+    [{cores:4},'compact',0.73,1280,720],
+    [{mobile:true,cores:12},'mobile',0.66,1280,720],
+    [{choice:'ultra',mobile:true,cores:1,mode:'1080p',fixed:0.91},'ultra',0.91,1920,1080],
+    [{w:720,h:400,dpr:1.5,cores:16,mode:'4320p'},'compact',0.73,1080,600],
+  ]){
+    const raw={...screen,...extra}
+    const {w,h,dpr,choice,mobile,cores,mode}=raw
+    const initial=bootDisplay(bindings,raw)
+    const live=sceneSize(w,h,dpr,deviceProfile(choice,mobile,w,cores),mode)
+    assert.deepEqual(initial,{...live,profile,scale})
+    assert.deepEqual([initial.resolveWidth,initial.resolveHeight],[rw,rh])
+    assert.ok(initial.outputResolutions.includes(mode))
+  }
+  const stereo=sceneSize(7320,3200,3,'mobile','native',16384,true)
+  assert.deepEqual([stereo.width,stereo.height],[7320,3200])
+  assert.ok(stereo.resolveWidth*stereo.resolveHeight<1302000)
+})
+
+test('the exported player assigns worker lanes from the reported core count',()=>{
+  const policy=new StreamPolicy()
+  try{
+    assert.deepEqual([0,1,2,3,4,6,8,10,64].map(n=>policy.e.pe_worker_plan(n)),
+      [0,0,1,1,15,23,31,39,39])
+  }finally{policy.free?.()}
 })

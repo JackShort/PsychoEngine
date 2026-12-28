@@ -164,7 +164,11 @@ priv fn PlayedGame.sound_tick(p: PlayedGame, mut speaker: SoundOutput, news: [so
     if p.game.arcade() is .Some(a) { speaker.set_named(listener_cursors(a)) }
     let scene = heard_from(p.game)
     if p.game.arcade() is .Some(a) { scene.listener_cut = a.listener_jumps(p.game.tick()) }
-    speaker.tick(p.game.tick(), scene, news, jumped)
+    if !jumped && p.game.arcade() is .Some(game) {
+        speaker.tick_world(p.game.tick(), scene, news, game)
+    } else {
+        speaker.tick(p.game.tick(), scene, news, jumped)
+    }
 }
 
 priv fn PlayedGame.tell_phase(mut p: PlayedGame, mut speaker: SoundOutput) needs { pe.ffi.sdl3.Sdl3Raw } {
@@ -1569,8 +1573,7 @@ pub struct PlaySession {
     pub scene_reload_needed: bool
     pub live_format: Option<art.BlockFormat>
     pub live_scene: Option<LiveSealedScene>
-    /// Loaded audio file metadata `(id, channels, frames, rate)` and audio asset load diagnostics.
-    pub audio_files_meta: Vec<(str, u64, u64, f64)>
+    /// Audio asset load diagnostics.
     pub audio_errors: Vec<str>
 }
 
@@ -1701,7 +1704,6 @@ pub fn PlaySession.open(
         scene_reload_needed: false
         live_format: .None
         live_scene: .None
-        audio_files_meta: Vec.new<(str, u64, u64, f64)>()
         audio_errors: Vec.new<str>()
     }
     opened.refresh_cameras(project_for_snap,desktop_presentation(root,project_for_snap))
@@ -1939,99 +1941,6 @@ priv fn session_input_json_with_voters(
     }
     jb.push_byte(125u8)
     jb.into_str()
-}
-
-/// Measures 5-ray disc-fan physics occlusion from listener `eye` to sound `target`, returning
-/// `(gain, cutoff_hz)` matching `origin/main:crates/desktop/src/audio/occlusion.rs`.
-priv fn measure_audio_occlusion(
-    phys: world.Physics,
-    terrain: world.Terrain,
-    eye: [f64; 3],
-    target: [f64; 3],
-    transmission: f32,
-    lowpass: f32,
-) -> (f32, f32) {
-    let dx = target[0u64] - eye[0u64]
-    let dy = target[1u64] - eye[1u64]
-    let dz = target[2u64] - eye[2u64]
-    let dist = std.f64.sqrt(dx * dx + dy * dy + dz * dz)
-    if !std.f64.is_finite(dist) || dist < 0.1f64 {
-        return (1.0f32, sound.AUDIO_OPEN_HZ)
-    }
-    let dir: [f64; 3] = [dx / dist, dy / dist, dz / dist]
-    let up: [f64; 3] = if std.f64.abs(dir[1u64]) > 0.9f64 { [1.0f64, 0.0f64, 0.0f64] } else { [0.0f64, 1.0f64, 0.0f64] }
-    let ux = dir[1u64] * up[2u64] - dir[2u64] * up[1u64]
-    let uy = dir[2u64] * up[0u64] - dir[0u64] * up[2u64]
-    let uz = dir[0u64] * up[1u64] - dir[1u64] * up[0u64]
-    let ulen = std.f64.sqrt(ux * ux + uy * uy + uz * uz)
-    let u: [f64; 3] = if ulen > 1e-6f64 { [ux / ulen, uy / ulen, uz / ulen] } else { [1.0f64, 0.0f64, 0.0f64] }
-    let v: [f64; 3] = [
-        dir[1u64] * u[2u64] - dir[2u64] * u[1u64],
-        dir[2u64] * u[0u64] - dir[0u64] * u[2u64],
-        dir[0u64] * u[1u64] - dir[1u64] * u[0u64],
-    ]
-    let r = 0.15f64
-    let offsets: [[f64; 2]; 5] = [[0.0f64, 0.0f64], [r, 0.0f64], [-r, 0.0f64], [0.0f64, r], [0.0f64, -r]]
-    let origin: [f32; 3] = [eye[0u64].to_f32(), eye[1u64].to_f32(), eye[2u64].to_f32()]
-    let blocked: u32 = 0u32
-    for i in 0u64..5u64 {
-        let ox = offsets[i][0u64]
-        let oy = offsets[i][1u64]
-        let rx = dx + u[0u64] * ox + v[0u64] * oy
-        let ry = dy + u[1u64] * ox + v[1u64] * oy
-        let rz = dz + u[2u64] * ox + v[2u64] * oy
-        let rlen = std.f64.sqrt(rx * rx + ry * ry + rz * rz)
-        if rlen <= 0.06f64 { continue }
-        let filter = world.QueryFilter.default()
-        filter.terrain = false
-        filter.limit = 1u64
-        let ray = world.PhysicsQuery.Ray {
-            origin
-            direction: [(rx / rlen).to_f32(), (ry / rlen).to_f32(), (rz / rlen).to_f32()]
-            distance: (rlen - 0.05f64).to_f32()
-            filter
-        }
-        if phys.query(terrain, ray) is .Ok(hits) && !hits.is_empty() {
-            blocked += 1u32
-        }
-    }
-    let frac = blocked.to_f32() / 5.0f32
-    let gain = 1.0f32 - frac * (1.0f32 - transmission)
-    let cutoff = if frac <= 0.0f32 {
-        sound.AUDIO_OPEN_HZ
-    } else if frac >= 1.0f32 {
-        lowpass
-    } else {
-        sound.AUDIO_OPEN_HZ * std.f32.pow(lowpass / sound.AUDIO_OPEN_HZ, frac)
-    }
-    (std.f32.clamp(gain, 0.0f32, 1.0f32), std.f32.clamp(cutoff, sound.AUDIO_AIR_FLOOR_HZ, sound.AUDIO_OPEN_HZ))
-}
-
-/// Probes static/dynamic physics colliders along the sightline for all newly started spatial clips
-/// and active continuous spatial voices, sending `StreamOp.Obstruct` before the next mix block.
-fn probe_audio_occlusion(arcade: world.Arcade, ear: sound.Ear, mut speaker: SoundOutput) {
-    if !speaker.conductor.plan.graph_mix.occlusion_enabled { return }
-    let tr = speaker.conductor.plan.graph_mix.occlusion_transmission
-    let lp = speaker.conductor.plan.graph_mix.occlusion_lowpass
-    let origin = sound_origin(arcade)
-    let listener = probe_position(ear.eye,origin)
-    let targets = Vec.new<(str, [f64; 3])>()
-    for i in 0u64..speaker.conductor.placed_starts.len() {
-        let (id, pos) = speaker.conductor.placed_starts[i]
-        targets.push((id.clone(), pos))
-    }
-    for i in 0u64..speaker.conductor.active_spatial_voices.len() {
-        let (id, pos) = speaker.conductor.active_spatial_voices[i]
-        let seen = false
-        for k in 0u64..targets.len() { if targets[k].0 == id { seen = true; break } }
-        if !seen { targets.push((id.clone(), pos)) }
-    }
-    if targets.is_empty() { return }
-    for i in 0u64..targets.len() {
-        let (id, pos) = targets[i]
-        let (gain, cutoff) = measure_audio_occlusion(arcade.physics, arcade.terrain, listener, probe_position(pos,origin), tr, lp)
-        speaker.conductor.obstruct(id, gain, cutoff)
-    }
 }
 
 /// Steps all due ticks for one frame turn, feeding controls into `world.Run`, audio news/tension/gains
@@ -2312,17 +2221,9 @@ pub fn PlaySession.load_slot(
     .Ok(move loaded)
 }
 
-priv fn wav_channel_count(bytes: [u8]) -> u64 {
-    if bytes.len() >= 24u64 && bytes[0u64] == 82u8 && bytes[1u64] == 73u8 && bytes[2u64] == 70u8 && bytes[3u64] == 70u8 {
-        let ch = bytes[22u64].to_u64() | (bytes[23u64].to_u64() << 8u64)
-        if ch >= 1u64 && ch <= 8u64 { return ch }
-    }
-    2u64
-}
-
 /// Loads all audio files referenced by `speaker.conductor.plan` from either a sealed export's
 /// `audio/<id>.{wav,adpcm,stream}` directory or a source project's verified assets, populating
-/// `session.audio_files_meta` and `session.audio_errors`.
+/// the conductor inventory and `session.audio_errors`.
 pub fn load_session_audio_files(
     mut speaker: SoundOutput,
     root: str,
@@ -2371,11 +2272,8 @@ pub fn load_session_audio_files(
         }
         match move loaded {
             .Ok(bytes) => {
-                let ch = wav_channel_count(bytes.view_of())
                 match speaker.load_file(name, bytes.view_of()) {
-                    .Ok(rec) => if !rec.is_stream {
-                        session.audio_files_meta.push((name.clone(), ch, rec.frames, rec.rate))
-                    }
+                    .Ok(_) => {}
                     .Err(why) => session.audio_errors.push("audio/${name}: ${why}")
                 }
             }

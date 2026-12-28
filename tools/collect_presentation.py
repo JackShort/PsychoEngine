@@ -384,11 +384,11 @@ class Pack:
             need(listing["build"] == tag[1], "motion export build mismatch")
             need(record.get("manifest", digest(manifest)) == digest(manifest), "motion manifest mismatch")
             reference = {name:sha(listing["files"][file]["sha256"]) for name, file in
-                         [("client","player_bg.wasm"), ("code","orders.psbc"), ("scene","world.json"),
+                         [("client","player_bg.wasm"), ("code","orders.venom"), ("scene","world.json"),
                           ("manifest","scenery.json")]}
             record["motionManifest"] = digest(manifest)
             app = self.path(entry["export"]) / ("app-"+tag[1])
-            for k, file in (("client","player_bg.wasm"), ("code","orders.psbc"),
+            for k, file in (("client","player_bg.wasm"), ("code","orders.venom"),
                             ("scene","world.json"), ("manifest","scenery.json")):
                 need(digest(read(app/file,256 << 20)) == reference[k], f"changed motion source {file}")
         record["association"] = "export" if reference is not None else "supplied"

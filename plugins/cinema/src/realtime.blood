@@ -1,0 +1,394 @@
+/// Fractional-frame playback shared by the native and web hosts. This owns
+/// only the current pose, never a recording proportional to a take's length.
+namespace pe_cinema
+
+pub struct SequenceFrame {
+    pub frame: f64
+    pub previous: f64
+    pub turns: i32 = 0i32
+    pub index: u64
+    pub take_tick: f64
+    pub tick: u32
+    pub alpha: f32
+    pub playing: bool
+    pub muted: bool
+}
+
+struct TimelineTrigger {
+    frame: u32
+    name: str
+    detail: std.json.Value
+}
+
+pub struct SequencePlayer {
+    pub director: Director
+    pub frame: f64 = 0.0
+    pub rate: f64 = 1.0
+    pub playing: bool = false
+    pub looping: bool = false
+    pub sample: std.json.Value = .Null
+    pub camera: str = ""
+    pub params: std.json.Value = .Null
+    triggers: Vec<TimelineTrigger> = []
+}
+
+pub fn SequencePlayer.load(move scene: CinemaScene, game: std.json.Value, text: str) -> SequencePlayer fails { CinemaError } {
+    let doc = parse_json_str(text)?
+    let events = jget(doc, "triggers") ?? jnull()
+    let _ = jremove(mut doc, "triggers")
+    let seq = Sequence.from_json(doc)?
+    if seq.shots.len() > 4096u64 { fail cin_err("too many shots") }
+    if seq.cues.len() > 65536u64 || seq.markers.len() > 65536u64 {
+        fail cin_err("too many cues, markers or triggers")
+    }
+    // A removed scene camera uses the blank lens, still applying any explicit
+    // tracks. The native cinematic renderer keeps its stricter validation.
+    for i in 0u64..seq.shots.len() {
+        if seq.shots[i].camera is .Some(id) {
+            let found = if id == "game" { scene.has_play } else {
+                match scene.find_entity_index(id) {
+                    .Some(index) => scene.entities[index].camera is .Some(_)
+                    .None => false
+                }
+            }
+            if !found { seq.shots[i].camera = .None }
+        }
+    }
+    seq.validate(scene, false)?
+    let extent = seq.aspect ?? [16u32, 9u32]
+    let take = live_take(scene, seq)?
+    let director = Director { scene: move scene, seq: move seq, take: move take, opening_coordinates: true, width: extent[0u64], height: extent[1u64] }
+    let p = SequencePlayer { director: move director }
+    p.read_triggers(game, events)?
+    move p
+}
+
+/// Move the one live row into a new streaming frame. Static bindings keep
+/// their authored world positions. The host then supplies moving actors
+/// directly in the new frame. Repeated samples at the same origin are free.
+pub fn SequencePlayer.set_frame_shift(mut p: SequencePlayer, shift: [f32; 3]) {
+    let old = p.director.take.frames[0u64]
+    if old == shift { return }
+    let delta = pe_math.Vec3.from_array(shift).as_dvec3().sub(pe_math.Vec3.from_array(old).as_dvec3())
+    p.director.take.frames[0u64] = shift
+    for i in 0u64..p.director.take.rows[0u64].poses.len() {
+        p.director.take.rows[0u64].poses.with_val_mut(i, |mut pose: Pose| -> () {
+            pose.at = pose.at.add(delta)
+        })
+    }
+}
+
+priv fn SequencePlayer.read_triggers(mut p: SequencePlayer, game: std.json.Value, events: std.json.Value) fails { CinemaError } {
+    let end = p.director.seq.end()
+    if events is .List { items } {
+        if items.len() > 65536u64 { fail cin_err("too many cues, markers or triggers") }
+        let specs = jget(jget(game, "play") ?? jnull(), "triggers") ?? jnull()
+        for i in 0u64..items.len() {
+            check_unknown_fields(items[i], ["frame", "name", "detail"], "trigger")?
+            let name = jread_req_str(items[i], "name", "trigger")?
+            let frame = jread_u32(items[i], "frame", end, "trigger")?
+            if frame >= end { fail cin_err("trigger ${name} outside sequence") }
+            let .Some(spec) = jget(specs, name) else { fail cin_err("unknown runtime trigger ${name}") }
+            if jread_str_vec(spec, "writers", "trigger")? is .Some(writers) {
+                let allowed = writers.is_empty()
+                for j in 0u64..writers.len() {
+                    if writers[j] == "sequence" { allowed = true; break }
+                }
+                if !allowed { fail cin_err("sequence writer not allowed for trigger ${name}") }
+            }
+            p.triggers.push(TimelineTrigger { frame, name: move name, detail: jget(items[i], "detail") ?? jnull() })
+        }
+    } else if !(events is .Null) { fail cin_err("triggers must be a list") }
+}
+
+pub fn SequencePlayer.fps(p: SequencePlayer) -> f64 {
+    p.director.seq.fps[0u64].to_f64() / p.director.seq.fps[1u64].to_f64()
+}
+
+pub fn SequencePlayer.set_rate(mut p: SequencePlayer, rate: f64) fails { CinemaError } {
+    if !std.f64.is_finite(rate) || rate < -8.0 || rate > 8.0 { fail cin_err("sequence speed must be between -8 and 8") }
+    p.rate = rate
+}
+
+priv fn SequencePlayer.at(p: SequencePlayer, frame: f64, previous: f64, playing: bool) -> SequenceFrame {
+    let seq = p.director.seq
+    let cursor = pe_math.f64_min(frame, seq.end().to_f64() - 1.0e-6)
+    let lo = 0u64
+    let hi = seq.shots.len()
+    while lo + 1u64 < hi {
+        let mid = (lo + hi) / 2u64
+        if cursor >= seq.shots[mid].range[0u64].to_f64() { lo = mid } else { hi = mid }
+    }
+    let overlap = lo > 0u64 && cursor < seq.shots[lo - 1u64].range[1u64].to_f64()
+    let first = if overlap { lo - 1u64 } else { lo }
+    let index = if overlap && 2.0 * (cursor - seq.shots[lo].range[0u64].to_f64()) < seq.shots[lo].dissolve.to_f64() { first } else { lo }
+    let take_tick = pe_math.f64_max(0.0, seq.shots[index].time(seq, frame))
+    let tick = std.f64.floor(take_tick).to_u32()
+    SequenceFrame {
+        frame, previous, index, take_tick, tick, playing,
+        alpha: (take_tick - tick.to_f64()).to_f32()
+        muted: seq.shots[first].mute_events
+    }
+}
+
+pub fn SequencePlayer.seek(p: SequencePlayer, frame: f64) -> SequenceFrame fails { CinemaError } {
+    if !std.f64.is_finite(frame) { fail cin_err("sequence seek frame must be finite") }
+    let t = pe_math.f64_clamp(frame, 0.0, p.director.seq.end().to_f64())
+    p.at(t, t, p.playing)
+}
+
+pub fn SequencePlayer.step(p: SequencePlayer, seconds: f64) -> SequenceFrame fails { CinemaError } {
+    if !std.f64.is_finite(seconds) || seconds < 0.0 || seconds > 10.0 { fail cin_err("sequence dt must be between 0 and 10 seconds") }
+    let end = p.director.seq.end().to_f64()
+    let previous = p.frame
+    let turns = 0i32
+    let next = p.frame
+    let playing = p.playing
+    if playing && seconds > 0.0 && p.rate != 0.0 {
+        // Seeking to the end starts the next loop at the same instant as
+        // frame zero. Do not fire that event until it is crossed again.
+        if p.looping && previous == end { previous = 0.0 }
+        next = previous + seconds * p.fps() * p.rate
+        if p.looping {
+            turns = std.f64.floor(next / end).to_i32()
+            next -= end * turns.to_f64()
+        } else if next >= end || next <= 0.0 {
+            next = pe_math.f64_clamp(next, 0.0, end)
+            playing = false
+        }
+    }
+    let sample = p.at(next, previous, playing)
+    sample.turns = turns
+    sample
+}
+
+/// Each authored row appears at most once per step, even after many turns.
+/// Split a wrap at frame zero and sort by the first encounter in playback
+/// order. Keep the authored order for ties and steps without a wrap.
+priv fn SequenceFrame.visit(f: SequenceFrame, at: u32, index: u64, mut rows: Vec<(i64, u64)>) {
+    let x = at.to_f64()
+    // Reserve one u32 frame range for each side of the seam.
+    let second = 4_294_967_296i64
+    let order = 0i64
+    if f.turns > 0i32 {
+        if f.turns == 1i32 && x <= f.previous && x > f.frame { return }
+        order = at.to_i64()
+        if x <= f.previous { order += second }
+    } else if f.turns < 0i32 {
+        if f.turns == -1i32 && x >= f.previous && x < f.frame { return }
+        order = -at.to_i64()
+        if x >= f.previous { order += second }
+    } else if f.frame > f.previous {
+        if x <= f.previous || x > f.frame { return }
+    } else if x < f.frame || x >= f.previous { return }
+    rows.push((order, index))
+}
+
+priv fn SequenceFrame.in_order(f: SequenceFrame, mut rows: Vec<(i64, u64)>) {
+    if f.turns != 0i32 {
+        rows.sort_by(|a: (i64, u64), b: (i64, u64)| -> Ordering { a.0.cmp(b.0) })
+    }
+}
+
+priv fn SequencePlayer.crossings(p: SequencePlayer, f: SequenceFrame, mut out: JObj) {
+    let cues = Vec.new<std.json.Value>()
+    let markers = Vec.new<std.json.Value>()
+    let events = Vec.new<std.json.Value>()
+    let reverse = f.turns < 0i32 || (f.turns == 0i32 && f.frame < f.previous)
+    if !(reverse && f.muted) && (f.turns != 0i32 || std.f64.abs(f.frame - f.previous) > 1.0e-12) {
+        let order = Vec.new<(i64, u64)>()
+        let seq = p.director.seq
+        for i in 0u64..seq.cues.len() { f.visit(seq.cues[i].frame, i, mut order) }
+        f.in_order(mut order)
+        for i in 0u64..order.len() {
+            let c = seq.cues[order[i].1]
+            let row = JObj.new()
+            row.put("frame", ju32(c.frame))
+            row.put("cue", jstr(c.cue))
+            row.put("gain", jf64(c.gain))
+            row.put("pitch", jf64(c.pitch))
+            row.put("bus", match c.bus { .Some(v) => jstr(v), .None => jnull() })
+            row.put("at", match c.at { .Some(v) => jvec3_f32(v), .None => jnull() })
+            row.put("caption", match c.caption { .Some(v) => jstr(v), .None => jnull() })
+            cues.push(row.build())
+        }
+        order.clear()
+        for i in 0u64..seq.markers.len() { f.visit(seq.markers[i].frame, i, mut order) }
+        f.in_order(mut order)
+        for i in 0u64..order.len() {
+            let m = seq.markers[order[i].1]
+            let row = JObj.new()
+            row.put("frame", ju32(m.frame))
+            row.put("label", jstr(m.label))
+            markers.push(row.build())
+        }
+        order.clear()
+        for i in 0u64..p.triggers.len() { f.visit(p.triggers[i].frame, i, mut order) }
+        f.in_order(mut order)
+        for i in 0u64..order.len() {
+            let event = p.triggers[order[i].1]
+            let row = JObj.new()
+            row.put("frame", ju32(event.frame))
+            row.put("name", jstr(event.name))
+            row.put("detail", jclone(event.detail))
+            events.push(row.build())
+        }
+    }
+    out.put("cues", jlist(move cues))
+    out.put("markers", jlist(move markers))
+    out.put("triggers", jlist(move events))
+}
+
+pub fn SequencePlayer.status(p: SequencePlayer) -> str {
+    let seq = p.director.seq
+    let out = JObj.new()
+    out.put("loaded", jbool(true))
+    out.put("title", jstr(seq.title))
+    out.put("playing", jbool(p.playing))
+    out.put("frame", jf64(p.frame))
+    out.put("seconds", jf64(p.frame / p.fps()))
+    out.put("durationFrames", ju32(seq.end()))
+    out.put("durationSeconds", jf64(seq.end().to_f64() / p.fps()))
+    out.put("fps", ju32_pair(seq.fps[0u64], seq.fps[1u64]))
+    out.put("rate", jf64(p.rate))
+    out.put("looping", jbool(p.looping))
+    out.put("subtitle", match pe_codec.subtitle_at(seq.subtitles.view_of(), p.frame) {
+        .Some(text) => jclone(text)
+        .None => jnull()
+    })
+    out.put("sample", jclone(p.sample))
+    out.build().encode()
+}
+
+/// The live view resolves only bindings read by the timeline. A minute-long
+/// hold on a large scene must not allocate a row per tick or copy all actors.
+priv fn live_take(scene: CinemaScene, seq: Sequence) -> Take fails { CinemaError } {
+    let row = TakeRow.empty()
+    let shapes = pe_codec.SortedMap.new<SubjectShape>()
+    for i in 0u64..seq.shots.len() {
+        let targets = seq.shots[i].binds()
+        for j in 0u64..targets.len() {
+            let id = targets[j]
+            if shapes.contains(id) { continue }
+            let binding = match seq.bindings.get_view(id) {
+                .Some(b) => b.clone_binding()
+                .None => Binding.for_entity(id.clone())
+            }
+            if scene.find_entity_index(binding.entity) is .Some(entity) {
+                let _ = shapes.insert(id.clone(), scene.resolve_shape(binding)?)
+                let _ = row.poses.insert(id.clone(), Pose.from_dmat4(scene.entity_world_matrix(entity)))
+            }
+        }
+    }
+    let rows = Vec.new<TakeRow>()
+    rows.push(move row)
+    let frames = Vec.new<[f32; 3]>()
+    frames.push([0.0f32, 0.0f32, 0.0f32])
+    let jumps = Vec.new<u32>()
+    jumps.push(0u32)
+    let entered = Vec.new<u32>()
+    entered.push(0u32)
+    Take {
+        integrity: "", ticks: 0u32, hashes: Vec.new<str>(), event_hash: ""
+        rows: move rows, frames: move frames, jumps: move jumps
+        level_entered: move entered, level_changes: Vec.new<TakeLevelChange>()
+        shapes: move shapes, events: Vec.new<TakeEvent>()
+        catalog: world.AnimatedCatalog.empty()
+        rig_targets: pe_codec.SortedMap.new<RigBindingTarget>()
+        seconds_per_frame: seq.fps[1u64].to_f64() / seq.fps[0u64].to_f64()
+    }
+}
+
+priv fn live_layers(raw: str) -> std.json.Value fails { CinemaError } {
+    if raw == "null" { return jobj_empty() }
+    parse_json_str(raw)?
+}
+
+fn live_buses() -> [str; 6] {
+    ["music", "ambient", "effects", "dialogue", "ui", "master"]
+}
+
+priv fn live_camera(shot: Shot, cam: CameraSample, mut lighting: std.json.Value) -> std.json.Value {
+    let view = JObj.new()
+    view.put("eye", jvec3_f32(cam.eye.as_vec3().to_array()))
+    view.put("target", jvec3_f32(cam.target.as_vec3().to_array()))
+    view.put("fov", jf32(cam.fov.to_f32()))
+    view.put("roll", jf32(cam.roll.to_f32()))
+    view.put("cut", jbool(false))
+    view.put("focus", jf32(cam.focus.to_f32()))
+    if !cam.gains.is_empty() {
+        let gains = JObj.new()
+        for bus in live_buses() {
+            gains.put(bus, jf32((cam.gains.get_cloned(bus) ?? 1.0).to_f32()))
+        }
+        view.put("gains", gains.build())
+    }
+    if jget(lighting, "filmLights") is .Some(lights) {
+        view.put("filmLights", move lights)
+        let _ = jremove(mut lighting, "filmLights")
+    }
+    if cam.steady is .Some(steady) { view.put("up", jvec3_f32(steady.up.as_vec3().to_array())) }
+    if shot.tracks.contains("nearMeters") { view.put("nearMeters", jf32(cam.planes.near.to_f32())) }
+    if shot.tracks.contains("farMeters") { view.put("farMeters", jf32(cam.planes.far.to_f32())) }
+    let graded = shot.grade is .Some(_)
+    for i in 0u64..shot.tracks.len() {
+        if shot.tracks.key_at(i) is .Some(k) && k.starts_with("grade.") { graded = true; break }
+    }
+    if graded { view.put("grade", cam.grade.to_json()) }
+    view.build()
+}
+
+/// A removed attachment cannot be aimed at. The game's camera remains in
+/// control while the timeline still supplies the light, parameters and cues.
+pub fn SequencePlayer.missing_subject(p: SequencePlayer, f: SequenceFrame) -> bool {
+    let shot = p.director.seq.shots[f.index]
+    if shot.follow is .Some(id) && !p.director.take.rows[0u64].poses.contains(id) { return true }
+    if shot.look_at is .Some(id) && !p.director.take.rows[0u64].poses.contains(id) { return true }
+    false
+}
+
+priv fn SequencePlayer.resolve(p: SequencePlayer, f: SequenceFrame, fallback: bool) -> CameraSample fails { CinemaError } {
+    let shot = p.director.seq.shots[f.index]
+    if !fallback { return p.director.realtime(shot, f.frame)? }
+    let neutral = shot.clone_shot()
+    neutral.camera = .None
+    neutral.follow = .None
+    neutral.look_at = .None
+    neutral.framing = .None
+    neutral.stabilization = .None
+    neutral.lights.clear()
+    for key in ["eye", "target", "rotation", "clearance"] { let _ = neutral.tracks.remove(key) }
+    p.director.realtime(neutral, f.frame)?
+}
+
+/// Call after the host seeks/advances its simulation to ceil(frame.take_tick)
+/// and supplies its current lens and any moving subjects. Read-only status
+/// calls then return the same sample, without repeating event dispatch.
+pub fn SequencePlayer.present(mut p: SequencePlayer, f: SequenceFrame, game_camera: str = "") -> str fails { CinemaError } {
+    let shot = p.director.seq.shots[f.index]
+    let fallback = p.missing_subject(f)
+    let cam = p.resolve(f, fallback)?
+    let lighting = cam.lighting_json()
+    let view = if fallback && !game_camera.is_empty() { parse_json_str(game_camera)? } else {
+        live_camera(shot, cam, mut lighting)
+    }
+    let params = live_layers(cam.params_json)?
+    let row = JObj.new()
+    row.put("frame", jf64(f.frame))
+    row.put("seconds", jf64(f.frame / p.fps()))
+    row.put("shot", jstr(shot.id))
+    row.put("takeTick", jf64(f.take_tick))
+    row.put("tick", ju32(f.tick))
+    row.put("alpha", jf32(f.alpha))
+    row.put("camera", jclone(view))
+    row.put("lighting", move lighting)
+    row.put("params", jclone(params))
+    row.put("actors", live_layers(cam.actors_json)?)
+    p.crossings(f, mut row)
+    p.sample = row.build()
+    p.frame = f.frame
+    p.playing = f.playing
+    p.params = move params
+    p.camera = view.encode()
+    p.sample.encode()
+}

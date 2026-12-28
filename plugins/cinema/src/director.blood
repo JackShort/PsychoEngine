@@ -1048,12 +1048,16 @@ pub struct Director {
     pub scene: CinemaScene
     pub seq: Sequence
     pub take: Take
+    /// Embedded coordinates belong to the opening frame. A recorded film
+    /// authors positions in the frame at the start of each shot.
+    pub opening_coordinates: bool = false
     pub width: u32
     pub height: u32
 }
 
 @deterministic
 pub fn Director.moved(d: Director, shot: Shot, tick: u32) -> pe_math.DVec3 {
+    if d.opening_coordinates { return pe_math.Vec3.from_array(d.take.frames[tick.to_u64()]).as_dvec3() }
     let first = std.f64.ceil(shot.time(d.seq, shot.range[0u64].to_f64() + 0.5))
     let clamped = pe_math.f64_clamp(first, 0.0, d.take.ticks.to_f64()).to_u32()
     d.take.moved(clamped, tick)
@@ -1105,6 +1109,7 @@ priv fn Director.resolve_position(
         let at = binding.at.add(if shot.local { binding.q.mul_vec3(v) } else { v })
         let sum: f64 = 1.0
         for k in 1u32..=shot.damping_frames {
+            if d.take.ticks == 0u32 { break }
             let weight = 1.0 - k.to_f64() / (shot.damping_frames + 1u32).to_f64()
             let deltas: [f64; 2] = [-k.to_f64(), k.to_f64()]
             for di in 0u64..2u64 {
@@ -1136,7 +1141,7 @@ priv fn Director.resolve_position(
 }
 
 @deterministic
-pub fn Director.authored_at(d: Director, shot: Shot, frame: f64, raw: f64) -> CameraSample fails { CinemaError } {
+pub fn Director.authored_at(d: Director, shot: Shot, frame: f64, raw: f64, live: bool = false) -> CameraSample fails { CinemaError } {
     let seq = d.seq
     if raw < 0.0 || raw > d.take.ticks.to_f64() { fail cin_err("sampling outside take") }
     let tick = std.f64.ceil(raw).to_u32()
@@ -1145,7 +1150,10 @@ pub fn Director.authored_at(d: Director, shot: Shot, frame: f64, raw: f64) -> Ca
     let grade = d.scene.default_grade.clone_grade()
     let optics: Option<Optics> = .None
     let focal: f64 = 35.0
-    let eye = pe_math.DVec3.zero()
+    // Embedded playback accepts partly keyed lenses. Missing channels inherit
+    // from the chosen camera, or the same opening lens as a game cutscene.
+    let opening_fov = 49.0
+    let eye = if live { pe_math.DVec3 { x: 0.0, y: 4.0, z: 7.0 } } else { pe_math.DVec3.zero() }
     let target = pe_math.DVec3.zero()
     let roll: f64 = 0.0
     let game_up: Option<[f32; 3]> = .None
@@ -1185,6 +1193,7 @@ pub fn Director.authored_at(d: Director, shot: Shot, frame: f64, raw: f64) -> Ca
             optics = cam_comp.optics
             fov_f32 = cam_comp.fov
         }
+        opening_fov = fov_f32.to_f64()
         focal = 0.5 * sensor_height / ((seq.crop[3u64] - seq.crop[1u64]) * std.f64.tan(0.5 * f64_to_radians(fov_f32.to_f64())))
     }
     eye = d.resolve_position(shot, frame, raw, tick, shot.follow, "eye", eye)?
@@ -1199,14 +1208,14 @@ pub fn Director.authored_at(d: Director, shot: Shot, frame: f64, raw: f64) -> Ca
         .Some(rc) => .Some(pe_math.DQuat.from_array(rc.value(frame).to_array()).normalize())
         .None => .None
     }
-    let focus_default = shot.number("focusMeters", frame, 10.0)
+    let focus_default = if live { 1.0 } else { shot.number("focusMeters", frame, 10.0) }
     let at_pt = match aim {
         .Some(q) => eye.add(q.mul_vec3(pe_math.DVec3 { x: 0.0, y: 0.0, z: -1.0 }).scale(focus_default))
         .None => target
     }
     if clearance > 0.0 && d.scene.terrain.has_ground()
         && !d.scene.terrain.hole(eye.x.to_f32(), eye.z.to_f32())
-        && !d.scene.terrain.under_facing(eye.as_vec3(), at_pt.as_vec3()) {
+        && (live || !d.scene.terrain.under_facing(eye.as_vec3(), at_pt.as_vec3())) {
         let floor = d.scene.terrain.height(eye.x.to_f32(), eye.z.to_f32()).to_f64()
         correction = pe_math.f64_max(floor + clearance - eye.y, 0.0)
         eye.y = eye.y + correction
@@ -1215,7 +1224,7 @@ pub fn Director.authored_at(d: Director, shot: Shot, frame: f64, raw: f64) -> Ca
         let dir = q.mul_vec3(pe_math.DVec3 { x: 0.0, y: 0.0, z: -1.0 })
         let (side, up) = camera_basis(dir, 0.0)
         let axis = q.mul_vec3(pe_math.DVec3.unit_x())
-        roll = std.f64.atan2(axis.dot(up), axis.dot(side))
+        if !live { roll = std.f64.atan2(axis.dot(up), axis.dot(side)) }
         target = eye.add(dir.scale(focus_default))
     }
     if !eye.is_finite() || !target.is_finite()
@@ -1224,8 +1233,17 @@ pub fn Director.authored_at(d: Director, shot: Shot, frame: f64, raw: f64) -> Ca
         || dvec3_distance(eye, target) <= 0.01 {
         fail cin_err("invalid eye or target")
     }
-    focal = bounded_f64("focalMm", shot.number("focalMm", frame, focal), 1.0, 1000.0)?
-    let fov = bounded_f64("vertical field of view", 2.0 * f64_to_degrees(std.f64.atan(0.5 * sensor_height / focal)), 4.9999, 155.0001)?
+    let fov = if live {
+        let angle = if shot.tracks.contains("focalMm") {
+            focal = pe_math.f64_clamp(shot.number("focalMm", frame, focal), 4.0, 400.0)
+            let used = pe_math.f64_max(seq.crop[3u64] - seq.crop[1u64], 0.01)
+            2.0 * f64_to_degrees(std.f64.atan(0.5 * sensor_height / (used * focal)))
+        } else { shot.number("fov", frame, opening_fov) }
+        pe_math.f64_clamp(angle, 5.0, 155.0)
+    } else {
+        focal = bounded_f64("focalMm", shot.number("focalMm", frame, focal), 1.0, 1000.0)?
+        bounded_f64("vertical field of view", 2.0 * f64_to_degrees(std.f64.atan(0.5 * sensor_height / focal)), 4.9999, 155.0001)?
+    }
     let ap_def = match optics { .Some(o) => o.aperture.to_f64(), .None => seq.aperture }
     let aperture = bounded_f64("aperture", shot.number("aperture", frame, ap_def), 0.5, 128.0)?
     let shutter = bounded_f64("shutter", shot.number("shutter", frame, seq.shutter), 0.0, 360.0)?
@@ -1245,18 +1263,25 @@ pub fn Director.authored_at(d: Director, shot: Shot, frame: f64, raw: f64) -> Ca
     grade.validate()?
     let exposure = bounded_f64("exposure", shot.number("exposure", frame, env.exposure.to_f64()), 0.001, 64.0)?
     let sun_v = shot.vector("sun", frame, pe_math.Vec3.from_array(env.sun).as_dvec3())
-    if !sun_v.is_finite() || sun_v.length() <= 0.0001 { fail cin_err("sun direction must be nonzero") }
+    let sun = if live && sun_v.length() <= 0.0001 {
+        pe_math.Vec3.from_array(env.sun).as_dvec3()
+    } else {
+        if !sun_v.is_finite() || sun_v.length() <= 0.0001 { fail cin_err("sun direction must be nonzero") }
+        sun_v.normalize()
+    }
     let sun_strength = bounded_f64("strength", shot.number("strength", frame, env.sun_strength.to_f64()), 0.0, 200.0)?
     let rain = bounded_f64("rain", shot.number("rain", frame, env.rain.to_f64()), 0.0, 1.0)?
     let wind = bounded_f64("wind", shot.number("wind", frame, env.wind.to_f64()), -32.0, 32.0)?
     let fog = bounded_f64("fog", shot.number("fog", frame, env.fog.to_f64()), 0.0, 32.0)?
     let gains = pe_codec.SortedMap.new<f64>()
-    let buses = all_buses()
+    let buses = if live { live_buses() } else { all_buses() }
     for bi in 0u64..6u64 {
         let bname = buses[bi]
         let k = "gain.${bname}"
         if shot.tracks.contains(k) {
-            let gval = bounded_f64(k, shot.number(k, frame, 1.0), 0.0, 3.0)?
+            let gval = if live { pe_math.f64_clamp(shot.number(k, frame, 1.0), 0.0, 4.0) } else {
+                bounded_f64(k, shot.number(k, frame, 1.0), 0.0, 3.0)?
+            }
             let _ = gains.insert(bname.clone(), gval)
         }
     }
@@ -1271,7 +1296,7 @@ pub fn Director.authored_at(d: Director, shot: Shot, frame: f64, raw: f64) -> Ca
         let ao = JObj.new()
         for ai in 0u64..shot.actors.len() {
             if shot.actors.key_at(ai) is .Some(aid) && shot.actors.val_at_view(ai) is .Some(layer) {
-                if !d.scene.entities.is_empty() && d.scene.find_entity_index(aid) is .None {
+                if !live && !d.scene.entities.is_empty() && d.scene.find_entity_index(aid) is .None {
                     fail cin_err("actor ${aid} unavailable at tick ${tick}")
                 }
                 let pose_o = JObj.new()
@@ -1314,7 +1339,9 @@ pub fn Director.authored_at(d: Director, shot: Shot, frame: f64, raw: f64) -> Ca
                 let pv = ptrack.param_value(frame)
                 match d.scene.params.get_view(pname) {
                     .Some(spec) => {
-                        if spec.dim == 1u8 {
+                        if spec.boolean {
+                            po.put(pname.to_owned(), jbool(pv.x >= 0.5))
+                        } else if spec.dim == 1u8 {
                             let _ = bounded_f64(pname, pv.x, spec.min_val, spec.max_val)?
                             po.put(pname.to_owned(), jf64(pv.x))
                         } else if spec.dim == 2u8 {
@@ -1351,7 +1378,7 @@ pub fn Director.authored_at(d: Director, shot: Shot, frame: f64, raw: f64) -> Ca
         tick, entry:d.take.level_at(tick), raw, alpha, eye, target, roll: roll_val, steady, planes, fov, focal, aperture,
         focus: init_focus, shutter, width: d.width, height: d.height, crop: seq.crop,
         exposure, grade: move grade, correction,
-        sun: sun_v.normalize().to_array(), sun_strength, rain, wind, fog,
+        sun: sun.to_array(), sun_strength, rain, wind, fog,
         film_lights: Vec.new<LightCue>(), gains: move gains,
         framing_json: "null", params_json, actors_json
     }
@@ -1600,6 +1627,24 @@ priv fn Director.resolve_authored(d: Director, shot: Shot, frame: f64, move cam_
     }
     d.sample_lights(shot, frame, mut camera)?
     camera
+}
+
+/// Resolve the live simulation row at an exact (possibly fractional) sequence
+/// frame. Film rendering uses neighbouring rows and a shutter centre instead.
+@deterministic
+pub fn Director.realtime(d: Director, shot: Shot, frame: f64) -> CameraSample fails { CinemaError } {
+    let base = d.authored_at(shot, frame, 0.0, true)?
+    if shot.stabilization is .Some(ctl) {
+        let forward = base.target.sub(base.eye).normalize()
+        if (try ctl.seed(forward)) is .Ok(axis) {
+            // The presentation lens applies bank separately from its up vector.
+            base.steady = .Some(SteadyAxes.bank(ctl.mode, forward, axis, 0.0))
+        }
+    }
+    if shot.framing is .Some(fit) { d.fit_camera(shot, frame, mut base, fit)? }
+    base.focus = pe_math.f64_max(0.0, shot.number("focusMeters", frame, 0.0))
+    d.sample_lights(shot, frame, mut base)?
+    move base
 }
 
 @deterministic

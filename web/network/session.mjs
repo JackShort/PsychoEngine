@@ -1,6 +1,6 @@
 // The browser owns devices, the local view and a private invitation or room
 // join code. It has no host clock controls, source files or authoring session.
-import {LobbyClient,NetworkPeer} from './network.mjs'
+import {LobbyClient,NetworkPeer,networkBindings} from './network.mjs'
 import {SeatControls,connectInput} from './network-controls.mjs'
 import {NetworkEffects,openAudio} from './network-effects.mjs'
 
@@ -14,21 +14,40 @@ let phase='join',frames=0,lastFrame=0,viewport,resize=true,cut=true,camera,camer
 let residentScene
 let pendingSync=false,nextSync,lobbyPoll,grace,failed,receipts=0,lastReceipt,animation=0,lastPingAt=0
 const errors=[]
-const settings={locale:'',theme:'',scale:1,textScale:1,variables:{},
-  reducedMotion:matchMedia('(prefers-reduced-motion: reduce)').matches}
-const message=e=>String(e?.message||e||'Unknown player error').replace(/(?:peer|spec)_[0-9a-f]{32}/g,'[invitation]').slice(0,360)
-const record=e=>{if(errors.length<24)errors.push(message(e))}
+function page(op,values={}){
+  const plan=JSON.parse(networkBindings().pe_net_query('page',JSON.stringify({...values,op})))
+  if(plan?.error)throw Error(plan.error)
+  return plan
+}
+function context(p=peer){
+  if(!p||p.closed)return {phase}
+  return {phase,mode:p.mode,clock:p.clock?.state,serverTick:p.serverTick,tick:p.tick,
+    pending:p.pending,push:p.pushEnabled,status:p.status,spectator:p.spectator,seat:p.seat,
+    ended:p===peer?p.confirmedEnded:p.ended,controller:p.controller,disconnected:p.disconnected,
+    loading:view?.loading,dedicated:p.roster?.dedicated}
+}
+function phasePlan(mode=joinMode){
+  return page('phase',{context:context(),mode,available:!!(transportInfo?.lobby||activeEndpoint||activeJoinCode),
+    manifest:!!manifest,view:!!view,peer:!!peer,failed})
+}
+const cameraIds=()=>Object.keys(description?.cameras??{})
+const statusPlan=()=>page('status',{context:context(),roster:peer?.roster,ids:cameraIds()})
+const pacing=(now=performance.now())=>page('cadence',{context:context(),now,last:lastFrame,ping:lastPingAt,syncing:pendingSync})
+const defaults=page('model')
+const limits=page('limits')
+const settings=page('settings',{reduced:matchMedia('(prefers-reduced-motion: reduce)').matches})
+const message=e=>page('message',{text:String(e?.message||e||'Unknown player error')})
+const record=e=>{if(errors.length<limits.errors)errors.push(message(e))}
 const active=()=>phase==='playing'&&!dialog.open
-const running=()=>['queued','running'].includes(peer?.clock?.state)
 const text=(id,s)=>{const node=el(id);if(node&&node.textContent!==s)node.textContent=s}
 const focusGame=()=>surface.focus({preventScroll:true})
 const unlock=()=>{if(effects?.mixer.ctx?.state!=='running')effects?.mixer.unlock()}
 
 function savedName(){
-  try{return sessionStorage.getItem('pe_player_name')||''}catch{return ''}
+  try{return sessionStorage.getItem(limits.storage)||''}catch{return ''}
 }
 function saveName(name){
-  try{if(name)sessionStorage.setItem('pe_player_name',name)}catch{}
+  try{if(name)sessionStorage.setItem(limits.storage,name)}catch{}
 }
 function shareLink(){
   const u=new URL(location.href)
@@ -46,21 +65,20 @@ async function copyShareLink(btn){
   }catch{
     btn.textContent=activeJoinCode
   }
-  setTimeout(()=>{if(btn.textContent==='Copied!'||btn.textContent===activeJoinCode)btn.textContent=prev},1600)
+  setTimeout(()=>{if(btn.textContent==='Copied!'||btn.textContent===activeJoinCode)btn.textContent=prev},limits.share)
 }
 function connectOptions(endpointOverride=''){
-  const ep=(endpointOverride||activeEndpoint||el('endpoint')?.value||el('lobbyEndpoint')?.value||'').trim()
-  if(ep)return {transport:'ws',wsUrl:ep}
-  if(transportInfo?.transport==='ws')return {transport:'ws',wsUrl:transportInfo.wsPath||'./ws',datagram:transportInfo.datagram}
-  return {}
+  return page('transport',{info:transportInfo,override:endpointOverride,active:activeEndpoint,
+    address:el('endpoint')?.value,lobby:el('lobbyEndpoint')?.value})
 }
 function setJoinMode(mode){
-  joinMode=mode==='lobby'?'lobby':'invite'
+  const plan=phasePlan(mode)
+  joinMode=plan.mode
   el('tabLobby')?.setAttribute('aria-selected',String(joinMode==='lobby'))
   el('tabInvite')?.setAttribute('aria-selected',String(joinMode==='invite'))
-  if(phase==='join'){
-    el('lobbyCodeForm').hidden=joinMode!=='lobby'
-    el('joinForm').hidden=joinMode!=='invite'
+  if(plan.lobby||plan.invite){
+    el('lobbyCodeForm').hidden=!plan.lobby
+    el('joinForm').hidden=!plan.invite
     text('detail',joinMode==='lobby'
       ?'Enter the room join code from your host to pick a seat or spectate.'
       :'Enter the invitation your host gave you.')
@@ -74,30 +92,30 @@ function show(next,detail='',reason=''){
   if(dialog.open)dialog.close()
   phase=next
   document.body.dataset.phase=phase
-  document.body.dataset.role=peer?.spectator?'spectator':'player'
-  const playing=phase==='playing'
+  const plan=phasePlan()
+  document.body.dataset.role=plan.role
+  const playing=plan.show
   if(!playing){
     effects?.caption('',0)
     text('announcement','')
   }
   el('play').hidden=!playing
   el('gate').hidden=playing
-  const showTabs=phase==='join'&&Boolean(transportInfo?.lobby||activeEndpoint||activeJoinCode)
-  el('modeTabs').hidden=!showTabs
-  el('lobbyCodeForm').hidden=phase!=='join'||joinMode!=='lobby'
-  el('joinForm').hidden=phase!=='join'||joinMode!=='invite'
-  el('lobbyPanel').hidden=phase!=='lobby'
-  el('join').disabled=phase!=='join'||!manifest
-  el('enterLobby').disabled=phase!=='join'||!manifest
+  el('modeTabs').hidden=!plan.tabs
+  el('lobbyCodeForm').hidden=!plan.lobby
+  el('joinForm').hidden=!plan.invite
+  el('lobbyPanel').hidden=!plan.panel
+  el('join').disabled=!plan.join
+  el('enterLobby').disabled=!plan.join
   el('reason').hidden=!reason
-  el('reconnect').hidden=phase!=='reserved'
-  el('retry').hidden=phase!=='error'
-  el('another').hidden=!peer||!['reserved','error'].includes(phase)
+  el('reconnect').hidden=!plan.reconnect
+  el('retry').hidden=!plan.retry
+  el('another').hidden=!plan.another
   text('detail',detail)
   text('reason',reason)
 }
 function connectionError(reason){
-  if(phase==='error'||phase==='reserved'||phase==='leaving'||phase==='closed')return
+  if(!phasePlan().fail)return
   failed=message(reason)
   controls?.reset()
   effects?.mixer.suspend()
@@ -120,34 +138,22 @@ function destroy(){
 }
 function size(){
   const box=el('platform')
-  const w=Math.max(64,box.clientWidth),h=Math.max(64,box.clientHeight)
-  const ratio=Math.min(devicePixelRatio||1,2,16384/w,16384/h)
-  const width=Math.max(64,Math.round(w*ratio)),height=Math.max(64,Math.round(h*ratio))
   const css=getComputedStyle(box)
   const safeArea=['Top','Right','Bottom','Left'].map(k=>parseFloat(css['padding'+k])||0)
-  viewport={...settings,size:[w,h],pixelRatio:Math.max(.25,ratio),safeArea}
+  const plan=page('size',{width:box.clientWidth,height:box.clientHeight,ratio:devicePixelRatio,safeArea})
+  viewport={...settings,...plan.viewport}
   resize=false
-  return {width,height,resolveWidth:width,resolveHeight:height,scale:1}
+  return plan.size
 }
-function clockLabel(){
-  if(view?.loading)return 'Loading scene'
-  if(peer.status==='degraded')return 'Catching up'
-  if(peer.confirmedEnded)return 'Game complete'
-  const base=running()?'Playing'
-    :peer.clock?.state==='expired'?'Clock expired'
-    :peer.clock?.state==='paused'?'Host paused'
-    :peer.tick===0?(peer.roster?.dedicated?'Waiting for players':'Waiting for host'):'Connected'
-  return peer.spectator?'Spectating · '+base:base
-}
-function renderRosterUI(){
+function renderRosterUI(plan=statusPlan()){
   const roster=peer?.roster
-  const hasRoster=Boolean(roster&&Array.isArray(roster.seats))
+  const hasRoster=plan.roster
   const readyBtn=el('readyQuick')
   const rosterBadge=el('rosterBadge')
   const camQuick=el('cameraQuick')
-  const camIds=description?.cameras?Object.keys(description.cameras):[]
+  const camIds=cameraIds()
 
-  if(peer&&!peer.spectator&&!peer.confirmedEnded&&!running()){
+  if(plan.quick){
     const counts=hasRoster?` (${roster.readyCount}/${roster.minReady})`:''
     readyBtn.hidden=false
     readyBtn.classList.toggle('is-ready',Boolean(peer.ready))
@@ -157,7 +163,7 @@ function renderRosterUI(){
     readyBtn.hidden=true
   }
 
-  if(peer?.spectator&&camIds.length>1){
+  if(plan.camera){
     camQuick.hidden=false
     camQuick.textContent='Cam: '+(cameraId||camIds[0])
   }else{
@@ -165,7 +171,7 @@ function renderRosterUI(){
   }
 
   if(hasRoster){
-    const specCount=roster.spectators?.length||0
+    const specCount=plan.spectators
     rosterBadge.hidden=false
     rosterBadge.textContent=`${roster.claimedCount}/${roster.seats.length}`+(specCount?` · ${specCount} watching`:'')
   }else{
@@ -179,7 +185,7 @@ function renderRosterUI(){
     return
   }
   section.hidden=false
-  const specCount=roster.spectators?.length||0
+  const specCount=plan.spectators
   text('rosterSummary',`${roster.readyCount}/${roster.claimedCount} ready`+(specCount?` · ${specCount} watching`:''))
   el('copyDialogLink').hidden=!activeJoinCode
   const ul=el('rosterList')
@@ -209,7 +215,7 @@ function renderRosterUI(){
       pill.className='pill reserved'
       pill.textContent='Reserved'
       right.append(pill)
-    }else if(peer.spectator){
+    }else if(plan.claim){
       const claimBtn=document.createElement('button')
       claimBtn.type='button'
       claimBtn.className='primary'
@@ -241,7 +247,7 @@ function renderRosterUI(){
     specRow.hidden=true
   }
   const rd=el('readyDialog')
-  if(!peer.spectator&&!peer.confirmedEnded){
+  if(plan.ready){
     rd.hidden=false
     rd.classList.toggle('is-ready',Boolean(peer.ready))
     rd.textContent=peer.ready?'Ready ✓ (click to unready)':'Mark ready'
@@ -250,20 +256,21 @@ function renderRosterUI(){
   }
 }
 function updateStatus(){
-  text('status',clockLabel())
-  document.body.dataset.lag=String(peer.status==='degraded')
-  renderRosterUI()
+  const plan=statusPlan()
+  text('status',plan.clock)
+  document.body.dataset.lag=String(plan.lag)
+  renderRosterUI(plan)
   if(dialog.open){
     const rtt=peer.traffic?.rttMs
     const link=peer.pushEnabled?(rtt!=null?'WebSocket · '+rtt+' ms':'WebSocket'):'HTTP'
-    text('clock',clockLabel()+' · '+link+' · Tick '+peer.tick+' · '+(peer.serverTick-peer.tick)+' ticks behind')
+    text('clock',plan.clock+' · '+link+' · Tick '+peer.tick+' · '+(peer.serverTick-peer.tick)+' ticks behind')
   }
 }
 function populateCameras(){
   const row=el('cameraRow')
   const sel=el('cameraSelect')
-  const ids=description?.cameras?Object.keys(description.cameras):[]
-  if(ids.length<=1){
+  const ids=cameraIds()
+  if(!statusPlan().showCameras){
     row.hidden=true
     return
   }
@@ -277,21 +284,19 @@ function populateCameras(){
     sel.append(opt)
   }
 }
-function selectCamera(id){
-  if(!description?.cameras?.[id])return
-  cameraId=id
-  camera=description.cameras[id]
-  cut=true
+function changeCamera(method,id){
+  const plan=page('camera',{method,id,ids:cameraIds(),current:cameraId,default:manifest.presentation?.camera})
+  if(!plan)return
+  cameraId=plan.id
+  camera=description.cameras[cameraId]
+  cut=plan.cut
+  if(method==='initial')return
   const sel=el('cameraSelect')
-  if(sel&&sel.value!==id)sel.value=id
+  if(sel&&sel.value!==cameraId)sel.value=cameraId
   renderRosterUI()
 }
-function cycleCamera(){
-  const ids=description?.cameras?Object.keys(description.cameras):[]
-  if(ids.length<=1)return
-  const idx=ids.indexOf(cameraId)
-  selectCamera(ids[(idx+1)%ids.length])
-}
+const selectCamera=id=>changeCamera('select',id)
+const cycleCamera=()=>changeCamera('cycle')
 function session(){
   if(!active())return
   controls.reset()
@@ -303,7 +308,7 @@ function session(){
   sample()
 }
 async function toggleReady(){
-  if(!peer||peer.spectator||phase!=='playing')return
+  if(!phasePlan().ready)return
   const next=!peer.ready
   el('readyQuick').disabled=true
   el('readyDialog').disabled=true
@@ -319,10 +324,10 @@ async function toggleReady(){
   }
 }
 async function promoteSpectator(seat){
-  if(!peer?.spectator||phase!=='playing')return
+  if(!phasePlan().claim)return
   try{
     await peer.claimSeat({seat,name:peer.name})
-    document.body.dataset.role='player'
+    document.body.dataset.role=phasePlan().role
     controls.close()
     controls=new SeatControls(peer,{layout:manifest.presentation?.controls??description.controls,
       surface,entry,mirror:el('semantics'),active,unlock,execute:command,error:record})
@@ -352,60 +357,55 @@ function input(value){
   })
 }
 function sample(){
-  if(phase!=='playing'||peer?.spectator)return
+  if(!pacing().sample)return
   const levels=controls.sample()
   if(levels!==undefined)input(levels)
 }
 function command(name,data){
-  switch(name){
+  const plan=page('command',{name,data,settings,audio:effects.settings,
+    cameras:description.cameras,default:manifest.presentation?.camera})
+  switch(plan.action){
     case 'resume':dialog.close();break
-    case 'pause':case 'menu':case 'start':case 'restart':session();break
-    case 'axis':break
+    case 'menu':session();break
+    case 'ignore':break
     case 'audio':
-      for(const k in effects.settings)if(typeof data[k]===typeof effects.settings[k])effects.settings[k]=data[k]
+      Object.assign(effects.settings,plan.fields)
       effects.setSound(effects.settings.sound)
       break
     case 'settings':
-      for(const k of ['scale','textScale','reducedMotion','theme','locale'])
-        if(typeof data[k]===typeof settings[k])settings[k]=data[k]
+      Object.assign(settings,plan.fields)
       resize=true
       break
     case 'sound':effects.mixer.play(data.cue,data);break
-    case 'camera':{
-      const lens=data.id?description.cameras[data.id]:data.lens
-      if(lens&&(![lens.eye,lens.target].every(v=>Array.isArray(v)&&v.length===3&&v.every(Number.isFinite))||
-          Math.hypot(...lens.target.map((x,i)=>x-lens.eye[i]))<1e-4||!(lens.fov>=5&&lens.fov<=155))){
-        record('The camera definition is incomplete.');break
-      }
-      cameraId=data.id||manifest.presentation?.camera||''
-      camera=lens??description.cameras[manifest.presentation?.camera]
-      cut=!!data.cut
+    case 'camera':
+      cameraId=plan.id
+      camera=plan.lens??undefined
+      cut=plan.cut
       break
-    }
-    default:effects.caption('The host manages this action.')
+    case 'invalid':record(plan.reason);break
+    case 'unavailable':effects.caption(plan.reason);break
   }
 }
-function predict(){
-  if(peer.spectator)return
-  if(peer.pending||running())peer.predict(peer.serverTick+2)
-  else if(peer.tick===peer.serverTick)peer.align()
+function predict(plan=pacing()){
+  if(plan.predict!==undefined)peer.predict(plan.predict)
+  else if(plan.align)peer.align()
 }
 async function poll(){
-  if(phase!=='playing'||pendingSync)return
+  if(!pacing().sync)return
   pendingSync=true
   try{
     await peer.sync()
-    if(phase!=='playing')return
+    const plan=pacing()
+    if(!plan.frame)return
     effects.consume(peer)
-    predict()
-    if(peer.pushEnabled&&performance.now()-lastPingAt>=2000){
+    predict(plan)
+    if(plan.ping){
       lastPingAt=performance.now()
       peer.ping().then(()=>{if(phase==='playing')updateStatus()}).catch(()=>{})
     }
     updateStatus()
     if(document.hidden)sample()
-    const interval=peer.pushEnabled?300:(running()||peer.pending?28:76)
-    nextSync=setTimeout(poll,interval)
+    nextSync=setTimeout(poll,plan.interval)
   }catch(e){connectionError(e)}
   finally{pendingSync=false}
 }
@@ -417,14 +417,12 @@ function viewModel(mode){
     confirmed:peer.tick,serverTick:peer.serverTick,slot:peer.slot,events:effects.recent}
   return {phase:mode,cursor:controls.cursor,controller:controls.controller,title:description.name,description:description.description,
     cameras:description.cameras,view:camera,network:net,
-    display:{profile:'compact',scale:1,frameLimit:'auto',targetHz:60},settings:effects.settings,
-    hasSave:false,otherSaves:[],persistence:{mode:'network'},caption:'',
+    ...defaults,settings:effects.settings,
     touch:navigator.maxTouchPoints>0}
 }
 async function enterSeat(){
-  if(peer.spectator)return
-  const nodes=manifest.seatMenus?.[peer.seat]
-  if(!nodes?.length)return
+  const {nodes,timeout}=page('menu',{context:context(),nodes:manifest.seatMenus?.[peer.seat]})
+  if(!nodes.length)return
   const semantics=new Map()
   async function menu(events){
     await new Promise(requestAnimationFrame)
@@ -432,33 +430,29 @@ async function enterSeat(){
     if(!view.draw({camera,cut:true,interface:{model,viewport,events,timeMs:performance.now()}}))
       throw Error('The game menu is unavailable.')
     const packet=view.feedback
-    if(packet?.errors?.length)throw Error(packet.errors[0])
+    const {cameras}=page('menu',{packet:{errors:packet?.errors,commands:packet?.commands}})
     if(packet?.semantics){
       semantics.clear()
       for(const n of packet.semantics)semantics.set(n.id,n)
     }
-    for(const action of packet?.commands||[]){
-      if(action.kind==='platform'&&action.name==='camera')command(action.name,action.data||{})
-    }
+    for(const action of cameras)command(action.name,action.data||{})
   }
   await menu([])
   for(const node of nodes){
-    const until=performance.now()+1800
-    let item=semantics.get(node)
-    while((!item?.interactive||item.disabled)&&performance.now()<until){
+    const until=performance.now()+timeout
+    for(;;){
+      const plan=page('menu',{node,item:semantics.get(node),now:performance.now(),until})
+      if(plan.events){await menu(plan.events);break}
       await menu([])
-      item=semantics.get(node)
     }
-    if(!item?.interactive||item.disabled)throw Error('The game menu could not activate '+node+'.')
-    await menu([{type:'activate',node,source:'accessibility'}])
   }
 }
 function frame(now){
-  if(phase!=='playing')return
   try{
-    const frameDt=lastFrame>0?Math.min(0.1,(now-lastFrame)/1000):1/60
-    if(peer.mode==='projected')peer.stepPrediction(frameDt)
-    predict()
+    const plan=pacing(now)
+    if(!plan.frame)return
+    if(plan.smoothing!==undefined)peer.stepPrediction(plan.smoothing)
+    predict(plan)
     if(!view.ready()){
       updateStatus()
       sample()
@@ -468,15 +462,13 @@ function frame(now){
     if(residentScene!==view.level){
       residentScene=view.level
       description=peer.description
-      cameraId=manifest.presentation?.camera||Object.keys(description.cameras)[0]||''
-      camera=description.cameras[cameraId]
-      cut=true
+      changeCamera('initial')
       populateCameras()
       updateStatus()
     }
     if(resize){const {width,height,resolveWidth,resolveHeight,scale}=size();view.resize(width,height,scale,resolveWidth,resolveHeight)}
     const events=controls.drain()
-    const model=viewModel(peer.confirmedEnded?'result':'playing')
+    const model=viewModel(plan.result?'result':'playing')
     if(view.draw({camera,cut,interface:{model,viewport,events,timeMs:now}})){
       cut=false
       frames++
@@ -491,11 +483,7 @@ function frame(now){
   }
   animation=requestAnimationFrame(frame)
 }
-function seatDisplayName(){
-  if(peer.spectator)return 'Spectator'
-  return peer.roster?.seats?.[peer.seat]?.label
-    ||'Seat '+(peer.seat+1)
-}
+function seatDisplayName(){return statusPlan().label}
 function start(){
   failed=null
   grace=null
@@ -537,7 +525,7 @@ function start(){
   cut=true
   focusGame()
   animation=requestAnimationFrame(frame)
-  nextSync=setTimeout(poll,peer.pushEnabled?300:0)
+  nextSync=setTimeout(poll,pacing().initial)
 }
 function prepare(){
   const label=peer.name||peer.client
@@ -572,14 +560,13 @@ async function attachAndPlay(linkOrInvitation,connectOpts={}){
   try{
     peer=await NetworkPeer.connect(linkOrInvitation,manifest.handshake,{...connectOpts,manifest})
     description=peer.description
+    // Captions and device bindings share this page's compiled player.
+    connectInput(networkBindings())
     effects=new NetworkEffects(peer,manifest,description,context)
-    // The peer has already started this module for its own copy of the game.
-    connectInput(await import('./player.js'))
     controls=new SeatControls(peer,{layout:manifest.presentation?.controls??description.controls,
       surface,entry,mirror:el('semantics'),active,unlock,execute:command,error:record})
     prepare()
-    cameraId=manifest.presentation?.camera||Object.keys(description.cameras)[0]||''
-    camera=description.cameras[cameraId]
+    changeCamera('initial')
     text('detail','Preparing the game and your controls…')
     el('play').inert=true
     el('play').hidden=false
@@ -601,10 +588,8 @@ async function attachAndPlay(linkOrInvitation,connectOpts={}){
 function renderLobby(){
   if(!lobby?.roster)return
   const roster=lobby.roster
-  const statusStr=lobby.ended?'Game complete'
-    :['queued','running'].includes(lobby.clock?.state)?`In progress · Tick ${lobby.tick}`
-    :lobby.tick>0?`Tick ${lobby.tick}`:'Waiting in lobby'
-  text('lobbyMeta',`${statusStr} · ${lobby.code}`+(roster.dedicated?' · Dedicated server':''))
+  const plan=page('status',{context:context(lobby),code:lobby.code,roster})
+  text('lobbyMeta',plan.lobby)
   text('seatSummary',`${roster.openCount} open · ${roster.readyCount}/${roster.claimedCount} ready`)
   const list=el('seatList')
   list.replaceChildren()
@@ -658,9 +643,9 @@ function renderLobby(){
     list.append(card)
   }
   const specBar=el('spectatorBar')
-  if(roster.maxSpectators>0){
+  if(plan.watch){
     specBar.hidden=false
-    const count=roster.spectators?.length||0
+    const count=plan.spectators
     text('spectatorSummary',`${count} / ${roster.maxSpectators}`)
     const chips=el('lobbySpectators')
     chips.replaceChildren()
@@ -673,20 +658,21 @@ function renderLobby(){
       chips.append(chip)
     }
     const watch=el('watchBtn')
-    watch.disabled=count>=roster.maxSpectators
-    watch.textContent=count>=roster.maxSpectators?'Spectator slots full':'Watch as spectator'
+    watch.disabled=plan.full
+    watch.textContent=plan.full?'Spectator slots full':'Watch as spectator'
   }else{
     specBar.hidden=true
   }
 }
 function scheduleLobbyPoll(){
   clearTimeout(lobbyPoll)
-  if(phase!=='lobby'||!lobby||lobby.pushEnabled)return
+  const plan=page('status',{context:context(lobby)})
+  if(!lobby||!plan.poll)return
   lobbyPoll=setTimeout(async()=>{
     if(phase!=='lobby'||!lobby)return
     try{await lobby.refresh();renderLobby()}catch{}
     scheduleLobbyPoll()
-  },1200)
+  },plan.interval)
 }
 async function openLobby(code,endpointOverride=''){
   const cleanCode=code.trim()
@@ -759,7 +745,7 @@ async function spectateFromLobby(){
 }
 async function enterLobbyForm(event){
   event.preventDefault()
-  if(phase!=='join'||!manifest)return
+  if(!phasePlan().join)return
   const name=(el('displayName')?.value||'').trim()
   saveName(name)
   const code=(el('joinCode')?.value||'').trim()
@@ -768,7 +754,7 @@ async function enterLobbyForm(event){
 }
 async function join(event){
   event.preventDefault()
-  if(phase!=='join'||!manifest)return
+  if(!phasePlan().join)return
   const invitation=el('invitation').value.trim()
   el('invitation').value=''
   const endpointInput=el('endpoint')?.value.trim()||''
@@ -813,16 +799,17 @@ async function leave(){
   }
 }
 async function reconnect(){
-  if(!['error','reserved'].includes(phase))return
-  if(!peer||!view){location.reload();return}
-  if(failed==='leaving'){phase='playing';return leave()}
+  const {recover}=phasePlan()
+  if(recover==='ignore')return
+  if(recover==='reload'){location.reload();return}
+  if(recover==='leave'){phase='playing';return leave()}
   show('joining','Restoring the latest confirmed game…')
   effects.mixer.unlock()
   try{
-    if(peer.disconnected)await peer.reconnect()
+    if(recover==='reconnect')await peer.reconnect()
     else{
       await peer.sync()
-      if(!peer.spectator&&peer.controller&&!peer.confirmedEnded)await submit({})
+      if(phasePlan().clear)await submit({})
     }
     start()
   }catch(error){
@@ -881,16 +868,12 @@ el('another').addEventListener('click',()=>location.reload())
 el('sound').addEventListener('change',e=>effects.setSound(e.target.checked))
 dialog.addEventListener('close',()=>{if(active())focusGame()})
 addEventListener('keydown',event=>{
-  if(phase==='playing'&&event.code==='F2'){
-    event.preventDefault()
-    if(!event.repeat){
-      if(dialog.open){controls.arm(event);dialog.close()}
-      else session()
-    }
-  }else if(phase==='playing'&&peer?.spectator&&!dialog.open&&(event.code==='BracketLeft'||event.code==='BracketRight')){
-    event.preventDefault()
-    if(!event.repeat)cycleCamera()
-  }
+  const action=page('keyboard',{code:event.code,repeat:event.repeat,dialog:dialog.open,context:context()})
+  if(!action)return
+  event.preventDefault()
+  if(action==='resume'){controls.arm(event);dialog.close()}
+  if(action==='menu')session()
+  if(action==='cycle')cycleCamera()
 })
 addEventListener('resize',()=>{resize=true})
 addEventListener('pagehide',event=>{
@@ -903,19 +886,18 @@ document.addEventListener('visibilitychange',()=>{
   }
 })
 try{
-  if(!isSecureContext||!navigator.gpu||!surface.transferControlToOffscreen)throw Error('Use a browser with WebGPU in a secure context (localhost or HTTPS).')
   const reply=await fetch('./manifest.json',{cache:'no-store',mode:'same-origin',redirect:'error'})
   if(!reply.ok)throw Error('The local game package was not found.')
   manifest=await reply.json()
-  if(manifest.kind!=='local-network-game'||manifest.schema!==1)throw Error('Unsupported local game package.')
   try{
     const tr=await fetch('./transport.json',{cache:'no-store',mode:'same-origin',redirect:'error'})
     if(tr.ok)transportInfo=await tr.json()
   }catch{}
   const params=new URLSearchParams(location.search)
-  const queryWs=params.get('ws')||params.get('relay')||''
-  const queryCode=(params.get('code')||'').trim()
-  const queryName=(params.get('name')||savedName()).trim()
+  const {address:queryWs,code:queryCode,name:queryName,remote,open}=page('boot',{
+    supported:!!(isSecureContext&&navigator.gpu&&surface.transferControlToOffscreen),kind:manifest.kind,schema:manifest.schema,
+    ws:params.get('ws'),relay:params.get('relay'),code:params.get('code'),name:params.get('name'),
+    saved:savedName(),lobby:!!transportInfo?.lobby,transport:transportInfo?.transport})
   if(queryWs){
     activeEndpoint=queryWs
     if(el('endpoint'))el('endpoint').value=queryWs
@@ -927,15 +909,14 @@ try{
     if(el('displayName'))el('displayName').value=queryName
     if(el('lobbyName'))el('lobbyName').value=queryName
   }
-  const remote=Boolean(queryWs||transportInfo?.transport==='ws')
   text('eyebrowText',remote?'Multiplayer':'Local multiplayer')
   document.title=manifest.title+(remote?' · Multiplayer':' · Local multiplayer')
   text('heading',manifest.title)
-  if(queryCode){
+  if(open==='join'){
     el('joinCode').value=queryCode
     setJoinMode('lobby')
     await openLobby(queryCode,queryWs)
-  }else if(transportInfo?.lobby){
+  }else if(open==='lobby'){
     setJoinMode('lobby')
     show('join','Enter the room join code from your host to pick a seat or spectate.')
     el('joinCode').focus()

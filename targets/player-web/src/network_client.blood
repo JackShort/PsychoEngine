@@ -5,6 +5,8 @@ namespace pe_player_web
 struct NetClient {
     predictor: pe_network.ReplicaPredictor
     replica: pe_network.Replica
+    session: pe_network.NetSession
+    has_session: bool
     text: str = ""
 }
 @export("pe_net_new")
@@ -15,7 +17,10 @@ pub fn pe_net_new(kind: u32, first: [u8], second: [u8]) -> u64 {
     let replica = if kind == 1u32 {
         pe_network.Replica.seeded(std.text.from_utf8_lossy(first), std.text.from_utf8_lossy(second)) catch { _ => return 0u64 }
     } else { pe_network.Replica.new() }
-    let client = NetClient { predictor: pe_network.ReplicaPredictor.new(options), replica: move replica }
+    let client = NetClient {
+        session: pe_network.NetSession.new(), has_session: kind == 2u32
+        predictor: pe_network.ReplicaPredictor.new(options), replica: move replica
+    }
     std.hot.box_new<std.Box<NetClient>>(std.Box.new(move client))
 }
 @export("pe_net_free")
@@ -34,6 +39,7 @@ priv fn NetClient.receive(mut c: NetClient, op: str, data: [u8]) -> Result<str, 
         return .Ok(move frame)
     }
     let v = std.json.Value.parse(std.text.from_utf8_lossy(data)) catch { _ => return .Err("Invalid predictor payload") }
+    if c.has_session { return c.session.command(op, v) }
     c.predictor.command(op, v)
 }
 @export("pe_net_command")
@@ -123,6 +129,39 @@ pub fn pe_game_predict_move(handle: u64, raw: [u8], mut out: [u8]) -> i64 {
         .Ok(result) => {
             g[0].last_out = move result
             write_str_out(g[0].last_out, mut out).to_i64()
+        }
+    }
+}
+
+struct EventHandle { log: pe_network.EventLog, text: str = "" }
+
+@export("pe_net_events_new")
+pub fn pe_net_events_new(config: [u8]) -> u64 {
+    let v = std.json.Value.parse(std.text.from_utf8_lossy(config)) catch { _ => return 0u64 }
+    let log = EventHandle { log: pe_network.EventLog.new(v) }
+    std.hot.box_new<std.Box<EventHandle>>(std.Box.new(move log))
+}
+@export("pe_net_events_free")
+pub fn pe_net_events_free(handle: u64) -> bool { std.hot.try_box_drop<std.Box<EventHandle>>(handle) }
+@export("pe_net_events_text")
+pub fn pe_net_events_text(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(b) = std.hot.try_box_take<std.Box<EventHandle>>(handle) else { return 0u32 }
+    defer { std.hot.box_put<std.Box<EventHandle>>(handle, move b) }
+    write_str_out(b.view_of()[0].text, mut out)
+}
+@export("pe_net_events")
+pub fn pe_net_events(handle: u64, op: [u8], data: [u8], mut out: [u8]) -> i64 {
+    let .Some(b) = std.hot.try_box_take<std.Box<EventHandle>>(handle) else { return -1i64 }
+    defer { std.hot.box_put<std.Box<EventHandle>>(handle, move b) }
+    let t = b.view_of_mut()
+    let v = std.json.Value.parse(std.text.from_utf8_lossy(data)) catch {
+        _ => { t[0].text = "Invalid event payload"; return -1i64 }
+    }
+    match t[0].log.command(std.text.from_utf8_lossy(op),v) {
+        .Err(reason) => { t[0].text = move reason; -1i64 }
+        .Ok(text) => {
+            t[0].text = move text
+            write_str_out(t[0].text, mut out).to_i64()
         }
     }
 }

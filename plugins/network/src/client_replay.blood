@@ -1,0 +1,417 @@
+/// Lockstep verification, speculative replay and input scheduling. Game handles
+/// stay put while this plan requests steps on either the verified or visible game.
+namespace pe_network
+
+enum PlaybackStep { Idle, Load, Verify, Forward, Seek, Trim, Replay, Copy, Prepare, Predict }
+struct ClientCommit {
+    tick: u64
+    digest: str
+    commands: str
+    events: str
+}
+
+priv fn playback_command(v: std.json.Value) -> str {
+    if v is .Str { value } { return value.clone() }
+    v.encode()
+}
+priv fn ClientCommit.read(v: std.json.Value) -> ClientCommit {
+    let cmds = Vec.new<str>()
+    if v.get_view("commands") is .Some(.List { items }) {
+        for i in 0u64..items.len() { cmds.push(json_str_lit(playback_command(items[i]))) }
+    }
+    ClientCommit {
+        tick: client_count(v, "tick"), digest: client_text(v, "digest")
+        commands: client_array(cmds.view_of()), events: client_raw(v, "events", "[]")
+    }
+}
+priv fn on_axis(slot: std.json.Value, k: str) -> bool {
+    if slot.get_view("axes") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            if items[i] is .Str { value } && value == k { return true }
+        }
+    }
+    false
+}
+priv fn playback_controls(held: std.json.Value, slot: std.json.Value) -> pe_codec.SortedMap<str> {
+    let input = pe_codec.SortedMap.new<str>()
+    if held is .Object { keys, values } {
+        for i in 0u64..keys.len() {
+            if !on_axis(slot, keys[i]) {
+                let number = (values[i].as_f64() ?? 0.0) / 1000.0
+                let _ = input.insert(keys[i].clone(), pe_codec.fmt_f64_shortest(number))
+            }
+        }
+    }
+    input
+}
+priv fn playback_input(order: std.json.Value, tick: u64, slot: std.json.Value, held: std.json.Value, controller: bool) -> str {
+    let seat = client_raw(slot, "seat")
+    if !controller {
+        let seq = client_count(order, "sequence", tick)
+        let row = pe_codec.SortedMap.new<str>()
+        client_overlay(mut row, client_row(order, "command"), false)
+        let _ = row.insert("tick", "${tick}")
+        let _ = row.insert("id", "\"local-${seq}\"")
+        let _ = row.insert("seat", seat.clone())
+        return sorted_raw_json_map(row)
+    }
+    let input = playback_controls(held, slot)
+    if order.get_view("input") is .Some(.Object { keys, values }) {
+        for i in 0u64..keys.len() {
+            let k = keys[i]
+            if k == "uiEvents" {
+                let .List { items } = values[i] else { continue }
+                if items.len() == 0u64 { continue }
+                let rows = Vec.new<str>()
+                for j in 0u64..items.len() {
+                    let event = items[j]
+                    if event is .Object { .. } {
+                        let fields = pe_codec.SortedMap.new<str>()
+                        client_overlay(mut fields, event, false)
+                        let _ = fields.insert("seat", seat.clone())
+                        rows.push(sorted_raw_json_map(fields))
+                    } else { rows.push(event.encode()) }
+                }
+                let _ = input.insert(k.clone(), client_array(rows.view_of()))
+            } else { let _ = input.insert(k.clone(), values[i].encode()) }
+        }
+    }
+    "{\"tick\":${tick},\"id\":\"net-${tick}\",\"action\":\"input\",\"seat\":0,\"input\":${sorted_raw_json_map(input)}}"
+}
+
+struct Playback {
+    step: PlaybackStep = .Idle
+    updates: Vec<ClientCommit>
+    index: u64 = 0u64
+    start: u64 = 0u64
+    end: u64 = 0u64
+    head: u64 = 0u64
+    tick: u64 = 0u64
+    baseline: str = ""
+    target: str = ""
+    digest: str = ""
+    branch: bool = false
+    recording: bool = false
+    mismatch: Option<u64> = .None
+    event_ids: str = ""
+    gap: u64 = 0u64
+    forward: u64 = 0u64
+    levels: bool = false
+    slot: str = "{}"
+    orders: pe_codec.SortedMap<str>
+}
+priv fn Playback.new() -> Playback {
+    Playback { updates: Vec.new<ClientCommit>(), orders: pe_codec.SortedMap.new<str>() }
+}
+priv fn Playback.begin(mut run: Playback, args: std.json.Value) -> Result<str, str> {
+    let c = client_row(args, "context")
+    let s = client_row(args, "snapshot")
+    let tick = client_count(c, "tick")
+    let end = client_count(s, "to")
+    let from = client_count(s, "from")
+    run.start = tick
+    run.end = end
+    run.head = client_count(args, "head")
+    run.tick = run.head
+    run.baseline = client_text(args, "baseline")
+    run.target = client_text(s, "digest")
+    run.digest = client_text(args, "digest")
+    run.branch = client_flag(args, "controller")
+    if client_has(s, "recording") {
+        run.step = .Load
+        run.recording = true
+        if s.get_view("eventIds") is .Some(.List { .. }) { run.event_ids = client_raw(s, "eventIds") }
+        run.gap = client_count(s, "eventGap")
+        let text = playback_command(client_row(s, "recording"))
+        return .Ok("{\"io\":\"load\",\"text\":${json_str_lit(text)}}")
+    }
+    if end < tick { return .Ok("{\"action\":\"ignore\"}") }
+    if end == tick && from <= tick {
+        let fields = pe_codec.SortedMap.new<str>()
+        let server = client_max(client_count(c, "serverTick"), client_count(s, "serverTick"))
+        let _ = fields.insert("serverTick", "${server}")
+        client_copy(mut fields, s, ["clock", "status", "ownership"], false)
+        return .Ok("{\"action\":\"refresh\",\"fields\":${sorted_raw_json_map(fields)}}")
+    }
+    if from > tick { return .Err("Missing snapshot interval") }
+    if s.get_view("commits") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            if from == tick || client_count(items[i], "tick") > tick { run.updates.push(ClientCommit.read(items[i])) }
+        }
+    }
+    if run.head == tick && run.digest != run.baseline { run.mismatch = .Some(tick) }
+    let initial = run.baseline.clone()
+    run.verify(tick, initial)
+}
+priv fn Playback.advance(mut run: Playback, step: PlaybackStep) -> str {
+    let io = if step is .Verify { "verify" } else if step is .Forward { "forward" } else { "replay" }
+    let optional = if step is .Replay { ",\"optional\":true" } else { "" }
+    run.step = step.clone()
+    "{\"io\":\"${io}\",\"commands\":${run.updates[run.index].commands}${optional}}"
+}
+priv fn Playback.verify(mut run: Playback, tick: u64, digest: str) -> Result<str, str> {
+    if run.index == run.updates.len() { return run.finish(tick, digest) }
+    if run.updates[run.index].tick != tick + 1u64 { return .Err("Commit sequence gap") }
+    .Ok(run.advance(.Verify))
+}
+priv fn Playback.finish(mut run: Playback, tick: u64, digest: str) -> Result<str, str> {
+    run.step = .Idle
+    if tick != run.end || digest != run.target { return .Err("Invalid simulation baseline") }
+    let repair = run.recording || run.mismatch is .Some(_) || run.tick < run.end
+    let n = if run.recording { 1u64 } else { 0u64 }
+    let work = "{\"baselines\":${n},\"commits\":${run.updates.len()},\"forwardTicks\":${run.forward}}"
+    let out = "{\"action\":\"commit\",\"repair\":${repair},\"head\":${run.head},\"work\":${work}"
+    if run.mismatch is .Some(first) {
+        out.push(",\"correction\":{\"firstTick\":${first},\"restoreTick\":${tick},\"from\":${run.head}}")
+    }
+    out.push("}")
+    .Ok(move out)
+}
+priv fn Playback.next(mut run: Playback) -> Result<str, str> {
+    let tick = run.updates[run.index].tick
+    let digest = run.updates[run.index].digest.clone()
+    run.index += 1u64
+    run.verify(tick, digest)
+}
+priv fn Playback.restore(mut run: Playback, failed: bool) -> str {
+    run.step = .Copy
+    let n = if failed { 1u64 } else { 0u64 }
+    "{\"io\":\"copy\",\"fallbacks\":${n}}"
+}
+priv fn Playback.repair(mut run: Playback, v: std.json.Value) -> str {
+    if client_text(v, "mode") == "projected" { return "{\"done\":true}" }
+    if !client_flag(v, "previous") {
+        run.start = client_count(v, "tick")
+        run.end = run.start
+        run.baseline = client_text(v, "digest")
+        run.target = run.baseline.clone()
+        run.branch = client_flag(v, "controller")
+    }
+    run.head = client_count(v, "head")
+    run.index = 0u64
+    if !run.branch || run.recording { return run.restore(false) }
+    if run.start > run.head { return run.restore(true) }
+    run.step = .Seek
+    let seek = run.head != run.start
+    "{\"io\":\"seek\",\"at\":${run.start},\"seek\":${seek},\"optional\":true}"
+}
+priv fn Playback.replay(mut run: Playback, v: std.json.Value) -> str {
+    if run.index != run.updates.len() { return run.advance(.Replay) }
+    run.step = .Idle
+    if client_count(v, "tick") != run.end || client_text(v, "digest") != run.target { return run.restore(true) }
+    let back = run.head - run.start
+    "{\"work\":{\"branches\":1,\"rewindTicks\":${back},\"correctionTicks\":${run.updates.len()}}}"
+}
+priv fn Playback.predict(mut run: Playback, v: std.json.Value) -> Result<str, str> {
+    if client_flag(v, "closed") { return .Err("Network peer closed") }
+    let n = client_number(v, "to", -1.0)
+    if n < 0.0 || n > 9007199254740991.0 || std.f64.floor(n) != n { return .Err("Invalid prediction tick") }
+    let tick = client_count(v, "tick")
+    run.tick = client_count(v, "head")
+    if client_flag(v, "spectator") || client_flag(v, "disconnected") { return .Ok("{\"value\":${run.tick}}") }
+    if client_text(v, "mode") == "projected" { return .Ok("{\"smooth\":true,\"value\":${tick}}") }
+    let limit = tick + client_count(v, "max")
+    run.end = if limit < n.to_u64() { limit } else { n.to_u64() }
+    run.branch = client_flag(v, "controller")
+    run.levels = client_flag(v, "levels")
+    let slot = pe_codec.SortedMap.new<str>()
+    client_copy(mut slot, v, ["seat", "axes"])
+    run.slot = sorted_raw_json_map(slot)
+    let last = tick
+    let server = client_count(v, "serverTick")
+    if v.get_view("pending") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            last = client_max(client_count(items[i], "tick", server + 1u64), last + 1u64)
+            let _ = run.orders.insert("${last}", items[i].encode())
+        }
+    }
+    .Ok(run.forecast(v))
+}
+priv fn Playback.forecast(mut run: Playback, v: std.json.Value) -> str {
+    if run.tick >= run.end || client_flag(v, "ended") {
+        run.step = .Idle
+        return "{\"value\":${run.tick}}"
+    }
+    let next = run.tick + 1u64
+    let read = run.branch && run.orders.contains("${next}")
+    if run.levels || read {
+        run.step = .Prepare
+        return "{\"io\":\"prepare\",\"level\":${run.levels},\"controls\":${read}}"
+    }
+    run.schedule(std.json.Value.Null)
+}
+priv fn Playback.schedule(mut run: Playback, v: std.json.Value) -> str {
+    let next = run.tick + 1u64
+    if client_count(v, "pending") == next {
+        run.step = .Idle
+        return "{\"value\":${run.tick}}"
+    }
+    run.step = .Predict
+    let command = ""
+    if run.orders.get_view("${next}") is .Some(raw) {
+        let order = client_json(raw)
+        command = json_str_lit(playback_input(order, next, client_json(run.slot), client_row(v, "controls"), run.branch))
+    }
+    "{\"io\":\"predict\",\"commands\":[${command}]}"
+}
+priv fn playback_fields(plan: str, fields: str) -> str {
+    let changed = pe_codec.SortedMap.new<str>()
+    client_overlay(mut changed, client_json(plan), false)
+    client_overlay(mut changed, client_json(fields), false)
+    sorted_raw_json_map(changed)
+}
+
+struct ClientReplay {
+    forecast: pe_codec.SortedMap<str>
+    run: Playback
+}
+fn ClientReplay.new() -> ClientReplay {
+    ClientReplay { forecast: pe_codec.SortedMap.new<str>(), run: Playback.new() }
+}
+fn ClientReplay.apply(mut replay: ClientReplay, v: std.json.Value) -> Result<str, str> {
+    replay.run = Playback.new()
+    replay.run.begin(v)
+}
+fn ClientReplay.repair(mut replay: ClientReplay, v: std.json.Value) -> str {
+    replay.forecast = pe_codec.SortedMap.new<str>()
+    if !client_flag(v, "previous") { replay.run = Playback.new() }
+    replay.run.repair(v)
+}
+fn ClientReplay.predict(mut replay: ClientReplay, v: std.json.Value) -> Result<str, str> {
+    replay.run = Playback.new()
+    replay.run.predict(v)
+}
+fn ClientReplay.resume(mut replay: ClientReplay, v: std.json.Value) -> Result<str, str> {
+    if client_flag(v, "failed") { return .Ok(replay.run.restore(true)) }
+    let tick = client_count(v, "tick")
+    let digest = client_text(v, "digest")
+    if replay.run.step is .Load {
+        let plan = replay.run.finish(tick, digest)?
+        let n = client_count(v, "events")
+        if replay.run.event_ids != "" {
+            let ids = replay.run.event_ids.clone()
+            let .List { items } = client_json(ids) else { return .Err("Committed event count mismatch") }
+            if n < items.len() { return .Err("Committed event count mismatch") }
+            let start = n - items.len()
+            let emit = "{\"ids\":${ids},\"start\":${start},\"recovered\":true}"
+            return .Ok(playback_fields(plan, "{\"emit\":${emit},\"gap\":${replay.run.gap}}"))
+        }
+        return .Ok(playback_fields(plan, "{\"origin\":${n}}"))
+    }
+    if replay.run.step is .Verify {
+        let index = replay.run.index
+        let expected = replay.run.updates[index].tick
+        if digest != replay.run.updates[index].digest || expected != tick { return .Err("Committed mismatch at tick ${expected}") }
+        let events = replay.run.updates[index].events.clone()
+        let missed = false
+        if replay.forecast.remove("${tick}") is .Some(h) { missed = h != digest && h != "" }
+        if replay.run.mismatch is .None && (missed || (tick == replay.run.head && replay.run.digest != digest)) {
+            replay.run.mismatch = .Some(tick)
+        }
+        let run_forward = replay.run.mismatch is .None && tick > replay.run.head && replay.run.tick + 1u64 == tick
+        let task = if run_forward { replay.run.advance(.Forward) } else { replay.run.next()? }
+        return .Ok(playback_fields(task, "{\"emit\":{\"ids\":${events}}}"))
+    }
+    if replay.run.step is .Forward {
+        replay.run.forward += 1u64
+        replay.run.tick = tick
+        let index = replay.run.index
+        if digest != replay.run.updates[index].digest { replay.run.mismatch = .Some(replay.run.updates[index].tick) }
+        return replay.run.next()
+    }
+    if replay.run.step is .Seek {
+        if tick != replay.run.start || digest != replay.run.baseline || client_flag(v, "ended") { return .Ok(replay.run.restore(true)) }
+        if client_count(v, "horizon") > replay.run.start {
+            replay.run.step = .Trim
+            let held = playback_controls(client_row(v, "controls"), std.json.Value.Null)
+            return .Ok("{\"io\":\"trim\",\"held\":${sorted_raw_json_map(held)},\"optional\":true}")
+        }
+        return .Ok(replay.run.replay(v))
+    }
+    if replay.run.step is .Trim {
+        if tick != replay.run.start || client_count(v, "horizon") != replay.run.start { return .Ok(replay.run.restore(true)) }
+        return .Ok(replay.run.replay(v))
+    }
+    if replay.run.step is .Replay {
+        let index = replay.run.index
+        if tick != replay.run.updates[index].tick || digest != replay.run.updates[index].digest { return .Ok(replay.run.restore(true)) }
+        replay.run.index += 1u64
+        return .Ok(replay.run.replay(v))
+    }
+    if replay.run.step is .Copy {
+        replay.run.step = .Idle
+        let fallbacks = client_count(v, "fallbacks")
+        return .Ok("{\"work\":{\"restores\":1,\"restoreTicks\":${replay.run.end},\"branchFallbacks\":${fallbacks}}}")
+    }
+    if replay.run.step is .Prepare { return .Ok(replay.run.schedule(v)) }
+    if replay.run.step is .Predict {
+        if tick != replay.run.tick + 1u64 {
+            replay.run.step = .Idle
+            return .Ok("{\"value\":${tick}}")
+        }
+        let _ = replay.forecast.insert("${tick}", move digest)
+        replay.run.tick = tick
+        return .Ok(replay.run.forecast(v))
+    }
+    .Err("No network playback is pending")
+}
+
+fn playback_positive(v: std.json.Value, k: str, allow_zero: bool) -> Option<u64> {
+    let n = client_number(v, k, -1.0)
+    if n < 0.0 || (!allow_zero && n == 0.0) || n > 9007199254740991.0 || std.f64.floor(n) != n { return .None }
+    .Some(n.to_u64())
+}
+/// Reserve sequence numbers locally for projected input, and only at
+/// dispatch for lockstep. A validated migration receipt may change the tick.
+fn playback_receipt(op: str, v: std.json.Value) -> Result<str, str> {
+    let c = client_row(v, "context")
+    let projected = client_text(c, "mode") == "projected"
+    let head = client_count(c, "head")
+    if op == "align" {
+        let align = client_count(c, "pending") == 0u64 && head > client_count(c, "tick")
+        return .Ok("${align}")
+    }
+    if op == "reject" { return .Ok(if projected { "null" } else { "${head}" }) }
+    if op == "propose" && client_flag(c, "spectator") { return .Err("Spectators cannot submit gameplay input.") }
+    if client_flag(c, "disconnected") && op != "receipt" { return .Err("Reconnect this seat first.") }
+    if op == "propose" {
+        let proposal = pe_codec.SortedMap.new<str>()
+        let _ = proposal.insert("op", "\"input\"")
+        if v.get_view("tick") is .Some(_) {
+            let .Some(tick) = playback_positive(v, "tick", false) else { return .Err("Invalid input tick") }
+            let _ = proposal.insert("tick", "${tick}")
+        }
+        client_copy(mut proposal, v, ["condition"])
+        let key = if projected || client_flag(c, "controller") { "input" } else { "command" }
+        let _ = proposal.insert(key, client_raw(v, "action"))
+        let extra = ""
+        if projected && client_flag(c, "predictor") {
+            let local = client_count(c, "local")
+            let _ = proposal.insert("sequence", "${local}")
+            let server = client_count(c, "serverTick", client_count(c, "tick"))
+            let at = client_count(v, "tick", server + 1u64)
+            let next = local + 1u64
+            extra = ",\"local\":${next},\"at\":${at}"
+        }
+        return .Ok("{\"proposal\":${sorted_raw_json_map(proposal)}${extra}}")
+    }
+    if op == "dispatch" {
+        if projected && client_has(v, "sequence") { return .Ok(client_raw(v, "sequence")) }
+        return .Ok(client_raw(c, "sequence"))
+    }
+    let a = client_row(v, "accepted")
+    let error = "Invalid proposal receipt"
+    let .Some(requested) = playback_positive(a, "requestedTick", true) else { return .Err(error) }
+    let .Some(seq) = playback_positive(v, "sequence", true) else { return .Err(error) }
+    let last = client_count(c, "requested")
+    let conflict = requested <= last || (client_has(v, "tick") && client_count(v, "tick") != requested)
+    if client_number(a, "sequence", -1.0) != seq.to_f64() || (!client_flag(a, "recovered") && conflict) { return .Err(error) }
+    let sequence = client_max(client_count(c, "sequence"), seq + 1u64)
+    let local = client_max(client_count(c, "local"), sequence)
+    let latest = client_max(last, requested)
+    let server = client_max(client_count(c, "serverTick"), client_count(a, "tick"))
+    let repair = if !projected && requested <= head { ",\"repair\":${head}" } else { "" }
+    let out = "{\"tick\":${requested},\"sequence\":${sequence},\"local\":${local},\"requested\":${latest}"
+    out.push(",\"serverTick\":${server}${repair}}")
+    .Ok(move out)
+}

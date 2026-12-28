@@ -1,0 +1,188 @@
+/// Live sequence transport for the stock player and custom builds with
+/// cinema. The page supplies only commands, bytes and elapsed seconds.
+namespace pe_player_web
+
+priv fn sequence_doc(value: std.json.Value) -> std.json.Value fails { pe_cinema.CinemaError } {
+    if value is .Str { value: text } { return pe_cinema.parse_json_str(text)? }
+    pe_cinema.jclone(value)
+}
+
+priv fn sequence_scene(text: str, game: std.json.Value) -> std.json.Value fails { pe_cinema.CinemaError } {
+    let name = pe_cinema.jread_str(game, "scene", "main", "game")?
+    let root = pe_cinema.parse_json_str(text)?
+    if root.get_view("scene") is .Some(scene) && scene.is_object() {
+        return sequence_doc(scene)?
+    }
+    if root.get_view("scenes") is .Some(scenes) && scenes.get_view(name) is .Some(scene) {
+        return sequence_doc(scene)?
+    }
+    if root.get_view("files") is .Some(files) && files.get_view("scenes/${name}.scene.json") is .Some(scene) {
+        return sequence_doc(scene)?
+    }
+    pe_cinema.jobj_empty()
+}
+
+priv fn WebGameSession.play_head(mut g: WebGameSession, mut p: pe_cinema.SequencePlayer, f: pe_cinema.SequenceFrame) -> str fails { pe_cinema.CinemaError } {
+    let target = std.f64.ceil(f.take_tick).to_u32()
+    if target != g.run.state.tick {
+        if target < g.run.state.tick || target <= g.run.horizon {
+            if g.seek(target) is .Err(why) { fail pe_cinema.cin_err(why) }
+        } else {
+            let clamped = std.num.min<u32>(target, g.run.state.limit)
+            if clamped > g.run.state.tick && g.advance(clamped - g.run.state.tick) is .Err(why) {
+                fail pe_cinema.cin_err(why)
+            }
+        }
+    }
+    // The streamed origin is live state and can change during a seek.
+    // Refresh authored positions before replacing any already-rebased pose.
+    p.set_frame_shift(pe_render.ArmController.frame_shift(g.run.state.play))
+    let lens = interpolate_lens(g.run.state.play.previous_camera, g.run.state.play.camera, f.alpha)
+    p.director.take.rows[0u64].lens = .Some(pe_cinema.GameLens {
+        eye: lens.eye, target: lens.target, fov: lens.fov, roll: lens.roll
+        grade: .None, optics: .None, up: lens.up
+    })
+    let subjects = p.director.seq.shots[f.index].binds()
+    for i in 0u64..subjects.len() {
+        let id = subjects[i]
+        let .Some(shape) = p.director.take.shapes.get_view(id) else { continue }
+        if g.run.state.presentation(shape.entity, f.alpha) is .Some(pose) {
+            let live = pe_cinema.Pose {
+                at: pe_math.Vec3.from_array(pose.at.translation).as_dvec3()
+                q: pe_math.Quat.from_array(pose.at.rotation).as_dquat()
+                scale: pe_math.Vec3.from_array(pose.at.scale).as_dvec3()
+            }
+            let _ = p.director.take.rows[0u64].poses.insert(id.clone(), move live)
+        }
+    }
+    let fallback = if p.missing_subject(f) { g.camera_json(f.alpha) } else { "" }
+    p.present(f, fallback)?
+}
+
+/// Loading is transactional. Parsing and validation finish before replacing
+/// the transport, and a failed operation leaves the prior sample readable.
+fn WebGameSession.sequence_command(mut g: WebGameSession, op: u32, value: f64, text: str) -> str fails { pe_cinema.CinemaError } {
+    if op == 4u32 {
+        g.sequence = .None
+        return ""
+    }
+    if op == 1u32 {
+        let game = web_game_value(g.world_text) catch { std.json.Bad { .. } => fail pe_cinema.cin_err("cannot read sequence project") }
+        let scene = pe_cinema.CinemaScene.from_project_json(game, sequence_scene(g.world_text, game)?)?
+        let p = pe_cinema.SequencePlayer.load(move scene, game, text)?
+        let head = p.seek(0.0)?
+        let _ = g.play_head(mut p, head)?
+        let status = p.status()
+        g.sequence = .Some(move p)
+        return move status
+    }
+    let .Some(p) = std.mem.replace(mut g.sequence, .None) else {
+        if op == 0u32 { return "{\"loaded\":false}" }
+        fail pe_cinema.cin_err("no sequence loaded")
+    }
+    defer { g.sequence = .Some(move p) }
+    if op == 2u32 { p.playing = true }
+    else if op == 3u32 { p.playing = false }
+    else if op == 7u32 { p.set_rate(value)? }
+    else if op == 8u32 { p.looping = value != 0.0 }
+    else if op == 5u32 || op == 6u32 || op == 9u32 {
+        let head = if op == 9u32 { p.step(value)? } else {
+            p.seek(if op == 5u32 { value * p.fps() } else { value })?
+        }
+        return g.play_head(mut p, head)?
+    } else if op != 0u32 { fail pe_cinema.cin_err("unknown sequence command") }
+    p.status()
+}
+
+@export("pe_game_sequence")
+pub fn pe_game_sequence(handle: u64, op: u32, value: f64, bytes: [u8], mut out: [u8]) -> i64 {
+    let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(handle) else { return -1i64 }
+    defer { std.hot.box_put<std.Box<WebGameSession>>(handle, move gb) }
+    let gl = gb.view_of_mut()
+    let answer = gl[0u64].sequence_command(op, value, std.text.from_utf8_lossy(bytes)) catch {
+        pe_cinema.CinemaError { message } => {
+            gl[0u64].last_err = message.clone()
+            return -1i64
+        }
+    }
+    gl[0u64].last_out = move answer
+    let b: [u8] = gl[0u64].last_out
+    if out.len() >= b.len() && b.len() > 0u64 { let _ = std.slice.copy_bytes(mut out[0u64..b.len()], b) }
+    b.len().to_i64()
+}
+
+test "Realtime transport seeks the run and never commits the sequence parameter preview" {
+    let raw = r#"{
+      "scripts":{"game":""},
+      "game":{"schema":1,"id":"camera-trial","name":"Camera trial","scene":"main","rules":"game","seed":1,"tickLimit":600,
+        "environment":{"waterY":-10},"terrain":{"form":"void","water":"dry"},
+        "play":{"state":{},"controls":{"move":false,"actions":[]},
+          "params":{"level":{"type":"number","default":0.25,"min":0,"max":1,"writers":["sequence","host"]}}}},
+      "scene":{"schema":1,"scene":"main","entities":[{"id":"camera","name":"Camera","tags":[],"components":{
+        "Transform":{"translation":[0,8,16],"rotation":[0,0,0,1],"scale":[1,1,1]},
+        "Camera":{"target":[0,1,0],"fov":52}}}]}
+    }"#
+    let .Ok(g) = WebGameSession.open(raw, []) else { assert false; return }
+    let seq = r#"{"version":1,"fps":[24,1],"shots":[
+        {"id":"a","range":[0,10],"camera":"camera","speed":0,"muteEvents":true,"startTick":4,"params":{"level":0.75}},
+        {"id":"b","range":[10,20],"camera":"game","startTick":5,"speed":0.5}
+    ]}"#
+    let before = g.params_json_str()
+    let loaded = g.sequence_command(1u32, 0.0, seq)?
+    assert g.run.state.tick == 4u32 && loaded.contains("\"level\":0.75")
+    assert g.params_json_str() == before
+    let _ = g.sequence_command(2u32, 0.0, "")?
+    let sample = g.sequence_command(9u32, 0.5, "")?
+    assert g.run.state.tick == 8u32 && sample.contains("\"shot\":\"b\"")
+    let _ = g.sequence_command(6u32, 2.5, "")?
+    assert g.run.state.tick == 4u32
+    let snapshot = g.sequence_command(0u32, 0.0, "")?
+    assert (try g.sequence_command(7u32, 9.0, "")) is .Err(_)
+    assert snapshot == g.sequence_command(0u32, 0.0, "")?
+    let _ = g.sequence_command(4u32, 0.0, "")?
+    assert g.sequence is .None && g.params_json_str() == before
+}
+
+test "Realtime authored cameras and aim tracks stay in the opening frame when a streamed origin moves" {
+    let raw = r#"{
+      "scripts":{"game":""},
+      "game":{"schema":1,"id":"frame-test","name":"Frame test","scene":"main","rules":"game","seed":1,"tickLimit":600,
+        "environment":{"waterY":-10},"terrain":{"form":"void","water":"dry"},
+        "play":{"state":{},"controls":{"move":false,"actions":[]}}},
+      "scene":{"schema":1,"scene":"main","entities":[{"id":"camera","name":"Camera","tags":[],"components":{
+        "Transform":{"translation":[0,8,16],"rotation":[0,0,0,1],"scale":[1,1,1]},
+        "Camera":{"target":[0,1,0],"fov":52}}}]}
+    }"#
+    let .Ok(g) = WebGameSession.open(raw, []) else { assert false; return }
+    let seq = r#"{"version":1,"fps":[24,1],"shots":[
+        {"id":"a","range":[0,5],"camera":"camera","speed":0,"muteEvents":true,"startTick":4},
+        {"id":"b","range":[5,10],"tracks":{"eye":[4,8,12],"target":[2,4,6]},"speed":0,"muteEvents":true,"startTick":4},
+        {"id":"c","range":[10,15],"tracks":{"eye":[4,8,12]},"lookAt":"camera","speed":0,"muteEvents":true,"startTick":4}
+    ]}"#
+    let _ = g.sequence_command(1u32, 0.0, seq)?
+    let grid = world.CellGrid.new(16u32)
+    assert grid.add_origin("main", world.CellCoord.zero()) is .Ok(_)
+    g.run.state.play.runtime.levels = .Some(world.LevelRuntime {
+        active_level:"main", entered_tick:0u32, loader:world.LevelLoaderMachine.new("main")
+        pending_carry:[], grid:.Some(move grid)
+        stream:.Some(world.StreamLive.new(world.CellCoord.new(4i32,-1i32,2i32)))
+        frame_shift:[64.0f64,-16.0f64,32.0f64], transitions:0u32
+    })
+    let named = pe_cinema.parse_json_str(g.sequence_command(6u32, 1.0, "")?)?
+    let first = pe_cinema.jget(named, "camera") ?? pe_cinema.jnull()
+    let eye = pe_cinema.jread_vec3_f64(first, "eye", [0.0,0.0,0.0], "camera")?
+    let target = pe_cinema.jread_vec3_f64(first, "target", [0.0,0.0,0.0], "camera")?
+    assert eye[0u64] == -64.0 && eye[1u64] == 24.0 && eye[2u64] == -16.0
+    assert target[0u64] == -64.0 && target[1u64] == 17.0 && target[2u64] == -32.0
+    let keyed = pe_cinema.parse_json_str(g.sequence_command(6u32, 5.0, "")?)?
+    let second = pe_cinema.jget(keyed, "camera") ?? pe_cinema.jnull()
+    let at = pe_cinema.jread_vec3_f64(second, "eye", [0.0,0.0,0.0], "camera")?
+    let aim = pe_cinema.jread_vec3_f64(second, "target", [0.0,0.0,0.0], "camera")?
+    assert at[0u64] == -60.0 && at[1u64] == 24.0 && at[2u64] == -20.0
+    assert aim[0u64] == -62.0 && aim[1u64] == 20.0 && aim[2u64] == -26.0
+    let attached = pe_cinema.parse_json_str(g.sequence_command(6u32, 10.0, "")?)?
+    let third = pe_cinema.jget(attached, "camera") ?? pe_cinema.jnull()
+    let mounted = pe_cinema.jread_vec3_f64(third, "target", [0.0,0.0,0.0], "camera")?
+    assert mounted[0u64] == -64.0 && mounted[1u64] == 24.0 && mounted[2u64] == -16.0
+    assert g.run.state.tick == 4u32
+}

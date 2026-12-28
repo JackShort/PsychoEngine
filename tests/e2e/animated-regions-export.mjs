@@ -3,7 +3,7 @@
 // survive export for both region physics and standalone socket reads.
 import assert from 'node:assert/strict'
 import {execFileSync} from 'node:child_process'
-import {existsSync,mkdirSync,mkdtempSync,readFileSync,rmSync} from 'node:fs'
+import {mkdirSync,mkdtempSync,readFileSync,rmSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import test from 'node:test'
@@ -78,7 +78,7 @@ async function player(call,project,revision,name=''){
   initSync({module:readFileSync(join(dir,'player_bg.wasm'))})
   const world=readFileSync(join(dir,'world.json'),'utf8')
   const ordersPath=join(dir,'orders.venom')
-  const ordersBytes=readFileSync(existsSync(ordersPath)?ordersPath:join(dir,'orders.psbc'))
+  const ordersBytes=readFileSync(ordersPath)
   const game=new Game(world,ordersBytes)
   game.reset(JSON.parse(world).game.seed,0)
   return {game,build}

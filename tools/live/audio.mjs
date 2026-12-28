@@ -5,13 +5,10 @@ import {createHash,randomBytes} from 'node:crypto'
 import {registerGameTap} from './audio-worklet.mjs'
 import {installGameAudio} from './audio-page.mjs'
 
-export function audioHook(manifest){
-  const player=manifest.files['player_bg.wasm']
+export function audioHook(){
   const worklet='('+registerGameTap.toString()+')()'
   return '\n;('+installGameAudio.toString()+')(\n'+
-    '()=>typeof audio!=="undefined"?audio:null,'+
-    'import.meta.url,'+JSON.stringify(worklet)+','+
-    JSON.stringify({sha256:player?.sha256,worklet:!!manifest.files['audio-worklet.mjs']})+')\n'
+    '()=>typeof audio!=="undefined"?audio:null,'+JSON.stringify(worklet)+')\n'
 }
 
 export function audioHost(page,config){

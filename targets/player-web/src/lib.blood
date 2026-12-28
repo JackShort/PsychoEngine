@@ -2841,6 +2841,12 @@ pub fn pe_game_camera(handle: u64, alpha: f32, mut out: [u8]) -> u32 {
     let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(handle) else { return 0u32 }
     defer { std.hot.box_put<std.Box<WebGameSession>>(handle, move gb) }
     let gl = gb.view_of_mut()
+    // #if pe-cinema
+    if gl[0u64].sequence is .Some(player) {
+        gl[0u64].last_out = player.camera.clone()
+        return write_str_out(gl[0u64].last_out, mut out)
+    }
+    // #endif pe-cinema
     let base_json = gl[0u64].camera_json(alpha)
     let .Some(authored) = gl[0u64].run.template else { return 0u32 }
     let script = gl[0u64].run.module.inner.script_source
@@ -2885,6 +2891,9 @@ pub fn pe_game_views(handle: u64, alpha: f32, width: u32, height: u32, mut out: 
     let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(handle) else { return 0u32 }
     defer { std.hot.box_put<std.Box<WebGameSession>>(handle, move gb) }
     let gl = gb.view_of_mut()
+    // #if pe-cinema
+    if gl[0u64].sequence is .Some(_) { return write_str_out("[]", mut out) }
+    // #endif pe-cinema
     gl[0u64].last_out = gl[0u64].run.state.play.runtime.game_views(alpha, width, height)
     write_str_out(gl[0u64].last_out, mut out)
 }
@@ -2904,6 +2913,9 @@ pub fn pe_game_missed_cuts(handle: u64, shown: u32, mut out: [u8]) -> u32 {
     defer { std.hot.box_put<std.Box<WebGameSession>>(handle, move gb) }
     let gl = gb.view_of_mut()
     let tick = gl[0u64].run.state.tick
+    // #if pe-cinema
+    if gl[0u64].sequence is .Some(_) { return write_str_out("", mut out) }
+    // #endif pe-cinema
     gl[0u64].last_out = gl[0u64].run.state.play.runtime.missed_cuts(shown, tick)
     write_str_out(gl[0u64].last_out, mut out)
 }
@@ -3686,6 +3698,32 @@ pub fn pe_sound_probe_clocked(probe_handle: u64, game_handle: u64, lx: f32, ly: 
     let tick = if clock > 0xffffffffu64 { games[0u64].run.state.tick } else { clock.to_u32() }
     match move ps[0u64].measure(games[0u64].run.state.play, tick,
         [lx, ly, lz], std.text.from_utf8_lossy(sounds_json)) {
+        .Ok(rows) => {
+            ps[0u64].last_out = move rows
+            ps[0u64].last_err = ""
+            write_str_out(ps[0u64].last_out, mut out).to_i64()
+        }
+        .Err(e) => {
+            ps[0u64].last_err = move e
+            -1i64
+        }
+    }
+}
+
+@export("pe_sound_probe_events")
+pub fn pe_sound_probe_events(probe_handle: u64, game_handle: u64,
+    sounds_json: [u8], mut out: [u8]) -> i64 {
+    let .Some(pb) = std.hot.try_box_take<std.Box<WebSoundProbe>>(probe_handle) else { return -1i64 }
+    defer { std.hot.box_put<std.Box<WebSoundProbe>>(probe_handle, move pb) }
+    let ps = pb.view_of_mut()
+    let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(game_handle) else {
+        ps[0u64].last_err = "SoundProbe requires a live game"
+        return -1i64
+    }
+    defer { std.hot.box_put<std.Box<WebGameSession>>(game_handle, move gb) }
+    let games = gb.view_of()
+    match move ps[0u64].measure_events(games[0u64].run.state.play, games[0u64].run.state.tick,
+        std.text.from_utf8_lossy(sounds_json)) {
         .Ok(rows) => {
             ps[0u64].last_out = move rows
             ps[0u64].last_err = ""
