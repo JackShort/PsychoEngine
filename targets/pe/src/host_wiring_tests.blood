@@ -16,14 +16,21 @@ priv fn hw_json_str(json: str, key: str) -> str {
     engine.j_opt_str(v, key) ?? ""
 }
 
-priv fn hw_setup_project(name: str) -> (str, engine.EngineService, StockPluginBundle, str, str)
+priv fn hw_setup_project(name: str, playable: bool = false) -> (str, engine.EngineService, StockPluginBundle, str, str)
 needs { engine.Errands, std.sys.Fs, std.sys.Process, std.test.Asserts } {
     let root = "${HOST_WIRING_DIR}/${name}-${std.sys.Process.pid()}"
     let _ = try std.sys.Fs.remove_tree(root)
     assert (try std.sys.Fs.make_dir_all("${root}/assets/in")).is_ok()
-    let p = engine.Project.blank("hw-${name}", "Host Wiring ${name}")
+    let p = if playable {
+        engine.Project.starting("hw-${name}", "Host Wiring ${name}")
+    } else {
+        engine.Project.blank("hw-${name}", "Host Wiring ${name}")
+    }
     assert p.put_record("scripts/game.venom", .Some(engine.NEW_PROJECT_SCRIPT.clone())) is .Ok(_)
     let scene = "{\"schema\":1,\"scene\":\"main\",\"entities\":[{\"id\":\"floor\",\"name\":\"Floor\",\"components\":{\"Transform\":{\"translation\":[0,-0.5,0]},\"Visual\":{\"kind\":\"box\",\"size\":[8,1,8],\"color\":\"#8c8c94\",\"roughness\":0.9}}},{\"id\":\"lamp\",\"name\":\"Lamp\",\"components\":{\"Transform\":{\"translation\":[0,2.5,0]},\"Visual\":{\"kind\":\"sphere\",\"size\":[0.4,0.4,0.4],\"color\":\"#fff4dd\",\"roughness\":0.5},\"Light\":{\"color\":\"#fff4dd\",\"lumens\":1000,\"radius\":8}}},{\"id\":\"camera\",\"name\":\"Camera\",\"components\":{\"Transform\":{\"translation\":[0,1.6,5]},\"Camera\":{\"target\":[0,1,0],\"fov\":60}}}]}"
+    if playable {
+        scene = scene.replace("\"name\":\"Lamp\",\"components\":{", "\"name\":\"Lamp\",\"components\":{\"Driver\":{\"visibility\":\"all\"},")
+    }
     assert p.put_record("scenes/main.scene.json", .Some(scene)) is .Ok(_)
     assert engine.write_project_dir(root, p) is .Ok(_)
     let svc = engine.EngineService.local(root, p)
@@ -150,14 +157,30 @@ test "host_wiring ImportersAssetCooker cooks GLB, glTF, OBJ, USDA, and ZIP into 
     }
 }
 
+priv fn hw_network_build(mut svc: engine.EngineService, session: str) -> str
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, pe.ffi.codecs.CodecsRaw, std.test.Asserts } {
+    let result = execute_sync_build_create(mut svc, "{\"session\":\"${session}\",\"requestKey\":\"host-test-build\"}")
+    let id = match result {
+        .Ok(text) => hw_json_str(text, "build")
+        .Err(f) => {
+            std.test.assert_eq("network sealed build", f.message, "ok")
+            ""
+        }
+    }
+    assert !id.is_empty()
+    id
+}
+
 test "host_wiring all 22 plugins run full AuthorCtx loop, commit revisions, and materialize previews and exports" {
     provide {
         std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live,
+        pe.ffi.codecs.CodecsRaw,
         pe.ffi.sqlite.SqliteRaw, pe_script.ScriptDlRaw, pe_script.LibraryScripts.Live,
         pe.ffi.wgpu.WgslRaw, NativeShaderCompiler, AuthorCache.Live, engine.Errands.Folder(script_libraries()),
     } {
-        let (root, svc, bundle, sid, _) = hw_setup_project("all22")
+        let (root, svc, bundle, sid, _) = hw_setup_project("all22", true)
         defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let build = hw_network_build(mut svc, sid)
 
         let run_ok = |op: str, extra: str| -> str {
             let args = if extra.is_empty() { "{\"session\":\"${sid}\"}" } else { "{\"session\":\"${sid}\",${extra}}" }
@@ -220,12 +243,21 @@ test "host_wiring all 22 plugins run full AuthorCtx loop, commit revisions, and 
         let r17 = run_ok("sequence.create", "\"sequence\":\"intro\",\"timeline\":{\"version\":1,\"fps\":[24,1],\"shots\":[{\"id\":\"s1\",\"range\":[0,6],\"camera\":\"camera\"}]},\"requestKey\":\"rk-seq\"")
         std.test.assert_eq("cinema", if r17.starts_with("ERR:") { r17 } else { "ok" }, "ok")
         assert r17.contains("\"frames\":6")
-        // 18. network + `network.export` materializing `dist/` manifest!
-        let r18 = run_ok("network.open", "\"network\":\"arena\",\"build\":\"b-1\",\"seed\":1,\"mode\":\"projected\",\"seats\":[{\"axes\":[\"moveX\",\"moveY\"],\"entities\":[\"p0\"]}],\"requestKey\":\"rk-net\"")
-        std.test.assert_eq("network.open", if r18.starts_with("ERR:") { r18 } else { "ok" }, "ok")
+        // 18. Publish a complete sealed game, then re-read every staged byte.
+        let r18 = run_ok("network.open", "\"network\":\"arena\",\"build\":\"${build}\",\"seed\":1,\"mode\":\"projected\",\"seats\":[{\"axes\":[\"moveX\",\"moveY\"],\"entities\":[\"lamp\"]}],\"requestKey\":\"rk-net\"")
+        std.test.assert_eq("network.open ${r18}", if r18.starts_with("ERR:") { r18 } else { "ok" }, "ok")
         let r18_exp = run_ok("network.export", "\"network\":\"arena\",\"path\":\"dist/arena-v1\",\"requestKey\":\"rk-net-exp\"")
-        std.test.assert_eq("network.export", if r18_exp.starts_with("ERR:") { r18_exp } else { "ok" }, "ok")
+        std.test.assert_eq("network.export ${r18_exp}", if r18_exp.starts_with("ERR:") { r18_exp } else { "ok" }, "ok")
         assert (std.sys.Fs.exists("${root}/dist/arena-v1/manifest.json") catch { _ => false })
+        for name in ["index.html", "network.mjs", "player.js", "player_bg.wasm", "world.json", "orders.venom", "interface.pui"] {
+            assert (std.sys.Fs.exists("${root}/dist/arena-v1/${name}") catch { _ => false })
+        }
+        let checked = run_ok("network.verify", "\"network\":\"arena\",\"path\":\"dist/arena-v1\"")
+        assert checked.contains("\"verified\":true") && !hw_json_str(checked, "manifestSha256").is_empty()
+        assert hw_json_str(checked, "manifestSha256") == hw_json_str(r18_exp, "manifestSha256")
+        assert (try std.sys.Fs.write("${root}/dist/arena-v1/player.js", std.bytes.of_str("tampered"))).is_ok()
+        let damaged = run_ok("network.verify", "\"network\":\"arena\",\"path\":\"dist/arena-v1\"")
+        assert damaged.starts_with("ERR:network.verify:digest_mismatch:")
         // 19. modeler (`model.build` via `Ask.Script` recipe -> materializes `.engine/previews/*.png` + `model.export` -> `dist/crate.glb`!)
         let box_src = "pub fn model() needs { Recipe } {\n    part(\"body\", box(1.0, 1.0, 1.0))\n}"
         let r19 = run_ok("model.build", "\"id\":\"crate\",\"source\":${std.json.encode(box_src)},\"requestKey\":\"rk-mod\"")
@@ -240,7 +272,7 @@ test "host_wiring all 22 plugins run full AuthorCtx loop, commit revisions, and 
         assert r20.contains("\"triangles\":12")
         // 21. fluid-studio (`fluid.build` -> materializes `.engine/previews/*.png` + `fluid.bake` + `fluid.export` -> `dist/puff.png` + `dist/puff.json`!)
         let r21 = run_ok("fluid.build", "\"id\":\"puff\",\"source\":\"fluid({ cell: 0.08, seconds: 0.5, fps: 12 })\\nsource(\\\"fire\\\", sphere(0.25).at(0, 0.25, 0), { fuel: 1, heat: 1200, smoke: 0.5 })\",\"quality\":\"draft\",\"moments\":[0.25,0.5],\"requestKey\":\"rk-fl\"")
-        std.test.assert_eq("fluid.build", if r21.starts_with("ERR:") { r21 } else { "ok" }, "ok")
+        std.test.assert_eq("fluid.build: ${r21}", if r21.starts_with("ERR:") { r21 } else { "ok" }, "ok")
         let r21_bk = run_ok("fluid.bake", "\"id\":\"puff\",\"as\":\"puff-film\",\"frames\":4,\"size\":512,\"view\":\"front\",\"requestKey\":\"rk-flb\"")
         std.test.assert_eq("fluid.bake: ${r21_bk}", if r21_bk.starts_with("ERR:") { r21_bk } else { "ok" }, "ok")
         let r21_exp = run_ok("fluid.export", "\"asset\":\"puff-film\",\"path\":\"dist/puff.png\"")
@@ -330,19 +362,21 @@ test "host_wiring network.listen, standby, play, pause, close spawn real OS Room
     provide {
         std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess,
         std.sys.Net.Live, std.sys.Clock.Live,
+        pe.ffi.codecs.CodecsRaw,
         pe.ffi.sqlite.SqliteRaw, pe_script.ScriptDlRaw, pe_script.LibraryScripts.Live,
         pe.ffi.wgpu.WgslRaw, NativeShaderCompiler, AuthorCache.Live, engine.Errands.Folder(script_libraries()),
     } {
-        let (root, svc, bundle, sid, _) = hw_setup_project("net-host")
+        let (root, svc, bundle, sid, _) = hw_setup_project("net-host", true)
         defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let build = hw_network_build(mut svc, sid)
 
         let net_host = NetworkListenerHost.new()
         let r_create = match execute_plugin_with_network_host(
             mut svc, mut net_host, bundle, "network.open",
-            "{\"session\":\"${sid}\",\"network\":\"room-live\",\"build\":\"b-1\",\"seed\":1,\"mode\":\"projected\",\"seats\":[{\"axes\":[\"moveX\",\"moveY\"],\"entities\":[\"p0\"]}],\"requestKey\":\"nh-open\"}",
+            "{\"session\":\"${sid}\",\"network\":\"room-live\",\"build\":\"${build}\",\"seed\":1,\"mode\":\"projected\",\"seats\":[{\"axes\":[\"moveX\",\"moveY\"],\"entities\":[\"lamp\"]}],\"requestKey\":\"nh-open\"}",
         ) {
             .Ok(r) => r
-            .Err(_) => { net_host.close_all(); assert false; return }
+            .Err(f) => { net_host.close_all(); std.test.assert_eq("network request failed ${f.code} ${f.message}", f.code, ""); return }
         }
         assert r_create.contains("\"room-live\"")
 
@@ -352,7 +386,7 @@ test "host_wiring network.listen, standby, play, pause, close spawn real OS Room
             "{\"session\":\"${sid}\",\"network\":\"room-live\",\"transport\":\"ws\",\"lobby\":true,\"standby\":true,\"datagram\":true,\"ttlSeconds\":120,\"requestKey\":\"nh-lst\"}",
         ) {
             .Ok(r) => r
-            .Err(_) => { net_host.close_all(); assert false; return }
+            .Err(f) => { net_host.close_all(); std.test.assert_eq("network request failed ${f.code} ${f.message}", f.code, ""); return }
         }
         assert r_lst.contains("\"hostBound\":true") && net_host.len() == 1u64
         let port = net_host.listeners[0u64].port
@@ -400,6 +434,8 @@ test "host_wiring network.listen, standby, play, pause, close spawn real OS Room
             "{\"session\":\"${sid}\",\"network\":\"room-live\",\"listener\":\"${lst_id}\",\"ticks\":5,\"requestKey\":\"nh-play\"}",
         ) { .Ok(r) => r, .Err(f) => { net_host.close_all(); std.test.assert_eq("network.play: ${f.code}: ${f.message}", f.code, ""); return } }
         assert net_host.listeners[0u64].rt.room.tick() == 5u32 && net_host.listeners[0u64].playing
+        assert !net_host.listeners[0u64].rt.room.server.recording_json.is_empty()
+        assert !net_host.listeners[0u64].rt.room.server.world.game_digest.is_empty()
 
         let _ = match execute_plugin_with_network_host(
             mut svc, mut net_host, bundle, "network.pause",

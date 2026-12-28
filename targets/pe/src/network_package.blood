@@ -1,0 +1,293 @@
+/// Immutable multiplayer presentations. Accept only sealed, cooked media and the
+/// multiplayer shell. Invitations and transport credentials never enter the bundle.
+namespace pe
+
+priv const NET_SHELL: [(str, str); 8] = [
+    ("network.mjs", "network.mjs"), ("network-render.mjs", "network-render.mjs"),
+    ("pipelines.mjs", "pipelines.mjs"), ("network/session.mjs", "network-session.mjs"),
+    ("network/controls.mjs", "network-controls.mjs"), ("network/effects.mjs", "network-effects.mjs"),
+    ("network/style.css", "network.css"), ("network/index.html", "index.html"),
+]
+
+priv fn network_gpu_file(name: str) -> bool {
+    if name == "levels.json" { return true }
+    let local = name.clone()
+    if name.starts_with("levels/") {
+        let .Some((id, rest)) = engine.split_once_byte(name[7u64..name.len()], 47u8) else { return false }
+        if id.len() != 20u64 { return false }
+        let bytes: [u8] = id
+        for b in bytes { if !((b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8)) { return false } }
+        local = rest
+    }
+    if local == "scenery.json" || local == "world.sky" || local == "background.sky" { return true }
+    let .Some((folder, base)) = engine.split_once_byte(local, 47u8) else { return false }
+    if !((folder == "scenery" && base.ends_with(".mesh")) || (folder == "materials" && base.ends_with(".mat"))) { return false }
+    if base.len() > 256u64 { return false }
+    let bytes: [u8] = base
+    for b in bytes {
+        if !((b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+            || b == 95u8 || b == 45u8 || b == 46u8) { return false }
+    }
+    true
+}
+
+fn network_cooked_file(name: str) -> bool {
+    match name {
+        "player.js" | "player_bg.wasm" | "world.json" | "orders.venom" | "scripts/game.wasm"
+        | "navigation.tiles" | "audio.mjs" | "audio-graphs.mjs" | "audio-worklet.mjs"
+        | "audio-utf8.mjs" | "input.mjs" | "interface.pui" | "credits.txt"
+        | "THIRD-PARTY-NOTICES.txt" | "ubuntu-font-license.txt" | "hack-font-license.txt" => true
+        _ => network_gpu_file(name) || (name.starts_with("audio/") && name.ends_with(".wav") &&
+            name.len() > 10u64 && world.valid_id(name[6u64..(name.len() - 4u64)]))
+    }
+}
+
+priv fn network_shell_file(name: str) -> bool {
+    for (_, dst) in NET_SHELL { if name == dst { return true } }
+    false
+}
+
+priv fn network_field(v: std.json.Value, key: str, fallback: str) -> str {
+    match v.get_view(key) { .Some(item) => std.json.encode<std.json.Value>(item), .None => fallback.clone() }
+}
+
+priv fn network_effects(args: std.json.Value) -> Result<str, engine.EngineFault> {
+    let .Some(effects) = args.get_view("effects") else { return .Ok("{}") }
+    let .Object { keys, values } = effects else { return .Err(engine.EngineFault.new("invalid_request", "effects must be an object")) }
+    if keys.len() > 64u64 { return .Err(engine.EngineFault.new("invalid_request", "at most 64 committed event bindings")) }
+    for i in 0u64..keys.len() {
+        if !world.valid_id(keys[i]) || keys[i] == "audio" { return .Err(engine.EngineFault.new("invalid_request", "choose a non-audio game event name")) }
+        let .Object { keys: options, .. } = values[i] else { return .Err(engine.EngineFault.new("invalid_request", "expected a presentation effect")) }
+        let present = false
+        for j in 0u64..options.len() {
+            match options[j] {
+                "cue" => {
+                    if !world.valid_id(engine.j_req_str(values[i], "cue")?) { return .Err(engine.EngineFault.new("invalid_request", "invalid effect cue")) }
+                    present = true
+                }
+                "label" => {
+                    let label = engine.j_req_str(values[i], "label")?
+                    let b: [u8] = label
+                    if b.len() > 180u64 { return .Err(engine.EngineFault.new("invalid_request", "invalid effect label")) }
+                    for k in 0u64..b.len() {
+                        if b[k] < 32u8 || b[k] == 127u8 || (k > 0u64 && b[k-1u64] == 194u8 && b[k] >= 128u8 && b[k] <= 159u8) {
+                            return .Err(engine.EngineFault.new("invalid_request", "invalid effect label"))
+                        }
+                    }
+                    present = true
+                }
+                "durationMs" => {
+                    let ms = match values[i].get_view("durationMs") { .Some(n) => n.as_u64() ?? 0u64, .None => 0u64 }
+                    if ms < 250u64 || ms > 5000u64 { return .Err(engine.EngineFault.new("invalid_request", "choose 250 to 5000 ms")) }
+                }
+                _ => return .Err(engine.EngineFault.new("invalid_request", "unknown event binding option"))
+            }
+        }
+        if !present { return .Err(engine.EngineFault.new("invalid_request", "choose a label or cue")) }
+    }
+    .Ok(std.json.encode<std.json.Value>(effects))
+}
+
+priv fn network_seat_menus(args: std.json.Value, seats: u64) -> Result<str, engine.EngineFault> {
+    let .Some(menus) = args.get_view("seatMenus") else { return .Ok("[]") }
+    let .List { items: paths } = menus else { return .Err(engine.EngineFault.new("invalid_request", "seatMenus needs a list of local menu paths")) }
+    if paths.len() != seats { return .Err(engine.EngineFault.new("invalid_request", "provide one menu path per seat")) }
+    for i in 0u64..paths.len() {
+        let .List { items } = paths[i] else { return .Err(engine.EngineFault.new("invalid_request", "each seat has a list of node IDs")) }
+        if items.len() > 8u64 { return .Err(engine.EngineFault.new("invalid_request", "each seat can activate up to eight interface nodes")) }
+        for j in 0u64..items.len() {
+            if !world.valid_id(items[j].as_str() ?? "") { return .Err(engine.EngineFault.new("invalid_request", "invalid interface node ID")) }
+        }
+    }
+    .Ok(std.json.encode<std.json.Value>(menus))
+}
+
+/// An untrusted package name must never become a file-system path outside the
+/// project. Read and verify the bytes on every lookup, including verification.
+fn network_exact(root: str, folder: str, name: str, entry: std.json.Value) -> Result<Vec<u8>, engine.EngineFault> needs { std.sys.Fs } {
+    let size = engine.j_opt_u64(entry, "bytes", 0u64)?
+    let data = engine.read_project_file(root, "${folder}/${name}", size)?
+    if data.len() != size || engine.j_req_str(entry, "sha256")? != pe_codec.sha256(data.view_of()) {
+        return .Err(engine.EngineFault.new("digest_mismatch", "network media digest mismatch for ${name}"))
+    }
+    .Ok(move data)
+}
+
+fn network_manifest_at(root: str, folder: str, seal: str) -> Result<str, engine.EngineFault> needs { std.sys.Fs } {
+    let bytes = engine.read_project_file(root, "${folder}/manifest.json", 4294967296u64)?
+    if pe_codec.sha256(bytes.view_of()) != seal { return .Err(engine.EngineFault.new("digest_mismatch", "network manifest changed")) }
+    .Ok(std.text.from_utf8_lossy(bytes.view_of()))
+}
+
+fn network_source_manifest(root: str, build: str, seal: str) -> Result<std.json.Value, engine.EngineFault> needs { std.sys.Fs } {
+    let manifest = engine.parse_json_obj(network_manifest_at(root, ".engine/builds/${build}", seal)?)?
+    if engine.j_req_str(manifest, "build")? != build { return .Err(engine.EngineFault.new("build_mismatch", "wrong network build")) }
+    let .Some(files) = manifest.get_view("files") else { return .Err(engine.EngineFault.new("invalid_build", "missing sealed build files")) }
+    if !(files.get_view(engine.NOTICES_FILENAME) is .Some(notice) && !engine.j_opt_bool(notice, "startup", true)) {
+        return .Err(engine.EngineFault.new("invalid_build", "missing deferred THIRD-PARTY-NOTICES.txt, rebuild with build.create before exporting"))
+    }
+    .Ok(move manifest)
+}
+
+fn network_package_catalog(root: str, folder: str, seal: str, cfg: std.json.Value) -> Result<str, engine.EngineFault> needs { std.sys.Fs } {
+    let text = network_manifest_at(root, folder, seal)?
+    let manifest = engine.parse_json_obj(text)?
+    if engine.j_req_str(manifest, "kind")? != "local-network-game" || engine.j_opt_u64(manifest, "schema", 0u64)? != 1u64 {
+        return .Err(engine.EngineFault.new("invalid_package", "unknown network package schema"))
+    }
+    if engine.j_req_str(manifest, "build")? != engine.j_req_str(cfg, "build")? ||
+       network_field(manifest, "handshake", "") != network_field(cfg, "handshake", "") ||
+       network_field(manifest, "seats", "") != network_field(cfg, "seats", "") {
+        return .Err(engine.EngineFault.new("build_mismatch", "network package and room require the same build and seat layout"))
+    }
+    let .Some(files) = manifest.get_view("files") else { return .Err(engine.EngineFault.new("invalid_package", "network package has no files")) }
+    for key in ["player.js", "player_bg.wasm", "world.json", "orders.venom", "interface.pui", "input.mjs", "audio.mjs", "THIRD-PARTY-NOTICES.txt"] {
+        if files.get_view(key) is .None { return .Err(engine.EngineFault.new("invalid_package", "network package missing ${key}")) }
+    }
+    for (_, name) in NET_SHELL {
+        if files.get_view(name) is .None { return .Err(engine.EngineFault.new("invalid_package", "network package missing ${name}")) }
+    }
+    if engine.j_opt_bool(manifest, "typedScripts", false) &&
+        (engine.j_opt_str(manifest, "gameWasm") != .Some("scripts/game.wasm") || files.get_view("scripts/game.wasm") is .None) {
+        return .Err(engine.EngineFault.new("invalid_package", "network package missing the compiled game"))
+    }
+    let .Object { keys, values } = files else { return .Err(engine.EngineFault.new("invalid_package", "invalid network file catalog")) }
+    for i in 0u64..keys.len() {
+        let name = keys[i]
+        if !(network_cooked_file(name) || network_shell_file(name)) || engine.j_req_str(values[i], "path")? != name {
+            return .Err(engine.EngineFault.new("invalid_package", "unexpected network file ${name}"))
+        }
+        let bytes = network_exact(root, folder, name, values[i])?
+        if name == "index.html" && !std.text.from_utf8_lossy(bytes.view_of()).contains("<link rel=\"license\" href=\"./THIRD-PARTY-NOTICES.txt\">") {
+            return .Err(engine.EngineFault.new("invalid_package", "missing or inconsistent THIRD-PARTY-NOTICES.txt link"))
+        }
+    }
+    .Ok(text)
+}
+
+priv struct NetworkCatalog {
+    files: engine.JsonOut
+    count: u64 = 0u64
+}
+
+priv fn NetworkCatalog.install(mut c: NetworkCatalog, staging: str, name: str, move bytes: Vec<u8>) -> Result<(), engine.EngineFault> needs { std.sys.Fs } {
+    let sha = pe_codec.sha256(bytes.view_of())
+    let size = bytes.len()
+    write_file_atomic(engine.resolve_project_path(staging, name)?, bytes)?
+    if c.count > 0u64 { c.files.push_byte(44u8) }
+    c.files.push_str(name)
+    c.files.push_raw(":{\"path\":")
+    c.files.push_str(name)
+    c.files.push_raw(",\"bytes\":${size},\"sha256\":\"${sha}\",\"type\":")
+    c.files.push_str(engine.mime_for_path(name))
+    c.files.push_byte(125u8)
+    c.count += 1u64
+    .Ok(())
+}
+
+priv fn network_directory(root: str, parent: str) -> Result<str, engine.EngineFault> needs { std.sys.Fs } {
+    let parts = engine.sanitize_rel_path(parent)?.split("/")
+    let path = root.clone()
+    for i in 0u64..parts.len() {
+        path = "${path}/${parts[i]}"
+        let exists = std.sys.Fs.exists(path) catch { _ => return .Err(engine.EngineFault.new("io_error", "cannot stat ${parent}")) }
+        if !exists {
+            std.sys.Fs.create_dir_mode(path, 493u32) catch {
+                _ => return .Err(engine.EngineFault.new("io_error", "cannot create ${parent}"))
+            }
+        }
+        let st = std.sys.Fs.lstat(path) catch { _ => return .Err(engine.EngineFault.new("io_error", "cannot stat ${parent}")) }
+        if !(st.kind is .Dir) { return .Err(engine.EngineFault.new("invalid_path", "network export requires real directories under dist")) }
+    }
+    .Ok(path)
+}
+
+fn host_network_package(
+    svc: engine.EngineService, root: str, op: str, source: str, input: str, dry: bool,
+) -> Result<str, engine.EngineFault> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let cfg = engine.parse_json_obj(source)?
+    let args = engine.parse_json_obj(input)?
+    let folder = engine.sanitize_rel_path(engine.j_req_str(args, "path")?)?
+    if !folder.starts_with("dist/") || folder.contains(":") { return .Err(engine.EngineFault.new("invalid_path", "use dist/<multiplayer>")) }
+    if op == "network.verify" { return network_package_catalog(root, folder, engine.j_req_str(cfg, "expected")?, cfg) }
+
+    let build = engine.j_req_str(cfg, "build")?
+    let seal = engine.j_req_str(cfg, "seal")?
+    let revision = engine.j_req_str(cfg, "revision")?
+    let .Some(pinned) = svc.jobs.seals.get_view(build) else { return .Err(engine.EngineFault.new("unknown_build", "no sealed build '${build}' for this room")) }
+    if pinned.manifest_sha256 != seal || pinned.revision != revision { return .Err(engine.EngineFault.new("build_mismatch", "network room no longer matches the sealed build")) }
+    let .Some(.List { items: seats }) = cfg.get_view("seats") else { return .Err(engine.EngineFault.new("invalid_request", "missing room seats")) }
+    let menus = network_seat_menus(args, seats.len())?
+    let effects = network_effects(args)?
+    let manifest = network_source_manifest(root, build, seal)?
+    let .Some(files) = manifest.get_view("files") else { return .Err(engine.EngineFault.new("invalid_build", "missing sealed files")) }
+    let .Object { keys, values } = files else { return .Err(engine.EngineFault.new("invalid_build", "expected sealed build file catalog")) }
+    if files.get_view("interface.pui") is .None { return .Err(engine.EngineFault.new("invalid_build", "network play requires a compiled portable interface")) }
+    let app = ".engine/builds/${build}/app-${build}"
+    let renderer = engine.j_opt_str(manifest, "renderer") ?? "spatial"
+    let (parent, _) = engine.rsplit_once_byte(folder, 47u8) ?? ("dist", "")
+    let base = network_directory(root, if dry { ".engine" } else { parent })?
+    let tmp = ".network-${std.sys.Process.pid()}-${std.perf.now_ns()}"
+    let stage_rel = if dry { ".engine/${tmp}" } else { "${parent}/${tmp}" }
+    let stage = "${base}/${tmp}"
+    std.sys.Fs.create_dir_mode(stage, 448u32) catch { _ => return .Err(engine.EngineFault.new("io_error", "cannot stage network game")) }
+    defer { let _ = try std.sys.Fs.remove_tree(stage) }
+
+    let catalog = NetworkCatalog { files: engine.JsonOut.with_capacity(4096u64) }
+    let title = "null"
+    for i in 0u64..keys.len() {
+        let name = keys[i]
+        if !network_cooked_file(name) { continue }
+        let data = network_exact(root, app, name, values[i])?
+        if name == "world.json" {
+            let scene = engine.parse_json_obj(std.text.from_utf8_lossy(data.view_of()))?
+            let .Some(game) = scene.get_view("game") else { return .Err(engine.EngineFault.new("invalid_build", "network player requires a game")) }
+            let .Some(play) = game.get_view("play") else { return .Err(engine.EngineFault.new("invalid_build", "network player requires a scripted game")) }
+            if !play.is_object() { return .Err(engine.EngineFault.new("invalid_build", "network player requires a scripted game")) }
+            if play.get_view("levels") is .Some(levels) && !(levels is .Null) &&
+               (files.get_view("levels.json") is .None || renderer == "planar") {
+                return .Err(engine.EngineFault.new("invalid_build", "network levels require a cooked 3D scene index"))
+            }
+            title = network_field(game, "name", "null")
+        }
+        catalog.install(stage, name, move data)?
+    }
+    let home = engine.discover_engine_home(.None)
+    for (src, dst) in NET_SHELL {
+        let data = engine.read_project_file(home, "web/${src}", 67108864u64)?
+        catalog.install(stage, dst, move data)?
+    }
+    let out = engine.JsonOut.with_capacity(1024u64)
+    out.push_raw("{\"kind\":\"local-network-game\",\"schema\":1,\"build\":")
+    out.push_str(build)
+    out.push_raw(",\"revision\":")
+    out.push_str(revision)
+    for key in ["project", "presentation", "typedScripts", "gameWasm"] {
+        out.push_raw(",\"${key}\":")
+        out.push_raw(network_field(manifest, key, "null"))
+    }
+    for key in ["handshake", "seats"] {
+        out.push_raw(",\"${key}\":")
+        out.push_raw(network_field(cfg, key, "null"))
+    }
+    out.push_raw(",\"renderer\":")
+    out.push_str(renderer)
+    out.push_raw(",\"title\":${title},\"seatMenus\":${menus},\"effects\":${effects},\"requiresHost\":true,\"files\":{")
+    out.push_raw(catalog.files.into_str())
+    out.push_raw("}}")
+    let text = out.into_str()
+    let sha = pe_codec.sha256_str(text)
+    write_file_atomic("${stage}/manifest.json", std.bytes.of_str(text))?
+    let _ = network_package_catalog(root, stage_rel, sha, cfg)?
+    if dry { return .Ok(text) }
+    let dest = engine.resolve_project_path(root, folder)?
+    let exists = std.sys.Fs.exists(dest) catch { _ => return .Err(engine.EngineFault.new("io_error", "cannot stat ${folder}")) }
+    if exists {
+        if network_package_catalog(root, folder, sha, cfg) is .Err(_) {
+            return .Err(engine.EngineFault.new("seal_conflict", "existing destination differs, use a fresh directory"))
+        }
+    } else {
+        std.sys.Fs.rename(stage, dest) catch { _ => return .Err(engine.EngineFault.new("io_error", "cannot publish network game at ${folder}")) }
+    }
+    .Ok(text)
+}

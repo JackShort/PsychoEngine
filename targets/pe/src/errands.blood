@@ -78,7 +78,7 @@ priv fn safe_join_under(root: str, rel: str) -> Result<str, engine.EngineFault> 
 }
 
 /// Materializes `ctx.kept` previews into `<root>/.engine/previews/` (and `assets/data/` for modeler),
-/// exports into `<root>/dist/...` (`model.export`, `fluid.export`, `network.export`), and Cinema
+/// exports into `<root>/dist/...` (`model.export`, `fluid.export`), and Cinema
 /// film master frames/WAV/manifest into `<root>/.engine/films/<plan>/` so `film.encode` can run FFmpeg.
 pub fn materialize_plugin_kept_files(
     root: str,
@@ -121,7 +121,7 @@ pub fn materialize_plugin_kept_files(
         }
     }
 
-    // 2. Materialize explicit exports to `dist/` (or `exports/`) for `model.export`, `fluid.export`, `network.export`.
+    // 2. Materialize explicit exports to `dist/` (or `exports/`) for `model.export`, `fluid.export`.
     let parsed_out = engine.parse_json_obj(out_json)
     if op == "model.export" {
         if parsed_out is .Ok(ov) {
@@ -169,19 +169,6 @@ pub fn materialize_plugin_kept_files(
                                 written.push(fpath)
                             }
                         }
-                    }
-                }
-            }
-        }
-    } else if op == "network.export" {
-        if parsed_out is .Ok(ov) {
-            if engine.j_opt_str(ov, "path") is .Some(out_dir) {
-                if engine.j_opt_str(ov, "manifestDigest") is .Some(dig) {
-                    if find_kept_bytes(kept, dig) is .Some(bytes) {
-                        let mrel = "${out_dir}/manifest.json"
-                        let full = safe_join_under(root, mrel)?
-                        write_file_atomic(full, bytes)?
-                        written.push(mrel)
                     }
                 }
             }
@@ -3033,6 +3020,15 @@ fn execute_plugin_job_loop_with(
                         .Ok(resp_json) => pe_plugin.Answer.Text { text: resp_json }
                         .Err(f) => pe_plugin.Answer.Text { text: cinema_gpu_error_json(f) }
                     }
+                } else if ask is .Script { library, source, input } && library == "network.package"
+                    && (op == "network.export" || op == "network.verify") {
+                    if op == "network.export" && !dry {
+                        if sess_opt is .None { return .Err(engine.EngineFault.new("session_required", "A network export needs an active project session.")) }
+                        if !svc.jobs.hold.ours { return .Err(host_held_elsewhere()) }
+                        let _ = engine.extract_request_key(args)?
+                    }
+                    let manifest = host_network_package(svc, root, op, source, input, dry)?
+                    pe_plugin.Answer.Text { text: move manifest }
                 } else if ask is .Script { library, source, input } && library == "network.game"
                     && (network_game_op(op)) {
                     let result = compiled_op(mut svc, source, "__room_project", input)?
@@ -3250,7 +3246,12 @@ needs { AuthorCache, engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process, s
                 }
             }
             if !net_id.is_empty() {
-                if svc.store.branch_head("main") is .Ok(head) {
+                let args = engine.parse_json_obj(payload)?
+                let branch = if engine.j_opt_str(args, "session") is .Some(sid) {
+                    let session = svc.store.get_session(svc.actor, sid)?
+                    session.branch.clone()
+                } else { "main" }
+                if svc.store.branch_head(branch) is .Ok(head) {
                     if svc.store.read_revision(head) is .Ok(proj) {
                         doc_opt = match proj.record("documents/network-room-${net_id}.json") {
                             .Some(d) => .Some(d)
@@ -3260,7 +3261,7 @@ needs { AuthorCache, engine.Errands, std.sys.Env, std.sys.Fs, std.sys.Process, s
                 }
             }
         }
-        return net.after_network_command(op, payload, out, doc_opt)
+        return net.after_network_command(op, payload, out, doc_opt, svc)
     }
     .Ok(out)
 }

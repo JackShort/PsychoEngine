@@ -112,21 +112,6 @@ priv fn export_record_path(slug: str) -> str {
     "documents/network-export-${slug}.json"
 }
 
-priv fn sanitize_slug(raw: str) -> str {
-    let b: [u8] = raw
-    let out = Vec.with_capacity<u8>(b.len() + 4u64)
-    for i in 0u64..b.len() {
-        let c = b[i]
-        let ok = (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || c == 45u8 || c == 95u8
-        out.push(if ok { c } else { 45u8 })
-    }
-    if out.is_empty() { return "export" }
-    if !(out[0u64] >= 48u8 && out[0u64] <= 57u8 || out[0u64] >= 65u8 && out[0u64] <= 90u8 || out[0u64] >= 97u8 && out[0u64] <= 122u8) {
-        return "e${std.text.from_utf8_lossy(out.view_of())}"
-    }
-    std.text.from_utf8_lossy(out.view_of())
-}
-
 // ============================================================================
 // 2. Persistent Local Game Services Serialization (`network.services/enqueue/flush/cancel`)
 // ============================================================================
@@ -1336,60 +1321,62 @@ pub fn execute_network_author_command(
         return "{\"network\":${json_str_lit(net_id)},\"recording\":${rec},\"eventHash\":${json_str_lit(ev_hash)},\"diagnostic\":${doc.room.interventions > 0u32},\"sampleTick\":${doc.room.tick()}${ll}}"
     }
 
-    if cmd == "network.export" {
+    if cmd == "network.export" || cmd == "network.verify" {
         let raw_path = arg_req_str(args, "path")?
         if !raw_path.starts_with("dist/") || raw_path.len() <= 5u64 {
-            fail pe_plugin.refused("invalid_path", "export path must be a subdirectory under `dist/`", "{}")
+            fail pe_plugin.refused("invalid_path", "choose a multiplayer subdirectory under dist/", "{}")
         }
-        let slug = sanitize_slug(str_slice_from(raw_path, 5u64))
-        let f_index = "<!doctype html><title>PsychoEngine Multiplayer</title><script type=\"module\" src=\"./network.mjs\"></script>"
-        let f_net = "// PsychoEngine sealed network bootstrap (${doc.room.config.build})\nexport const PROTOCOL = \"${PROTOCOL}\";\n"
-        let f_player = "// PsychoEngine player entry (${doc.room.config.revision})\n"
-        let b1: [u8] = f_index
-        let b2: [u8] = f_net
-        let b3: [u8] = f_player
-        let manifest = "{\"kind\":\"psycho-network-package\",\"schema\":1,\"build\":${json_str_lit(doc.room.config.build)},\"revision\":${json_str_lit(doc.room.config.revision)},\"seal\":${json_str_lit(doc.room.config.seal)},\"seats\":${seats_array_json(doc.room.config.seats.view_of())},\"files\":{\"index.html\":{\"path\":\"index.html\",\"bytes\":${b1.len()},\"sha256\":${json_str_lit(pe_codec.sha256_str(f_index))}},\"network.mjs\":{\"path\":\"network.mjs\",\"bytes\":${b2.len()},\"sha256\":${json_str_lit(pe_codec.sha256_str(f_net))}},\"player.js\":{\"path\":\"player.js\",\"bytes\":${b3.len()},\"sha256\":${json_str_lit(pe_codec.sha256_str(f_player))}}}}"
-        let mb: [u8] = manifest
-        let mvec = Vec.with_capacity<u8>(mb.len())
-        push_bytes(mut mvec, mb)
-        let manifest_sha = pe_codec.sha256_str(manifest)
-        let kept_dig = ctx.keep("json", move mvec)
-        let total_bytes = b1.len() + b2.len() + b3.len() + mb.len()
-        let receipt_stored = "{\"path\":${json_str_lit(raw_path)},\"build\":${json_str_lit(doc.room.config.build)},\"revision\":${json_str_lit(doc.room.config.revision)},\"manifestSha256\":${json_str_lit(manifest_sha)},\"manifestDigest\":${json_str_lit(kept_dig)},\"files\":4,\"bytes\":${total_bytes},\"verified\":true,\"seats\":${seats_array_json(doc.room.config.seats.view_of())},\"requiresHost\":true}"
-        let receipt_reply = "{\"path\":${json_str_lit(raw_path)},\"build\":${json_str_lit(doc.room.config.build)},\"manifestSha256\":${json_str_lit(manifest_sha)},\"manifestDigest\":${json_str_lit(kept_dig)},\"files\":4,\"bytes\":${total_bytes},\"verified\":true,\"seats\":${seats_array_json(doc.room.config.seats.view_of())},\"requiresHost\":true}"
-        ctx.lean = true
-        ctx.write(export_record_path(slug), receipt_stored)
-        return receipt_reply
-    }
-
-    if cmd == "network.verify" {
-        let raw_path = arg_req_str(args, "path")?
-        if !raw_path.starts_with("dist/") || raw_path.len() <= 5u64 {
-            fail pe_plugin.refused("invalid_path", "verify path must be under `dist/`", "{}")
-        }
-        let slug = sanitize_slug(str_slice_from(raw_path, 5u64))
-        let .Some(rec_raw) = ctx.record(export_record_path(slug))? else {
-            fail pe_plugin.refused("not_found", "no exported multiplayer package found at `${raw_path}`", "{}")
-        }
-        let rv = std.json.Value.parse(rec_raw) catch {
-            _ => fail pe_plugin.refused("corrupt_receipt", "corrupt export receipt", "{}")
-        }
-        let rec_build = arg_opt_str(rv, "build").unwrap_or("")
-        let rec_sha = arg_opt_str(rv, "manifestSha256").unwrap_or("")
-        let kept_dig = arg_opt_str(rv, "manifestDigest").unwrap_or("")
-        if rec_build != doc.room.config.build {
-            fail pe_plugin.refused("build_mismatch", "exported package build `${rec_build}` does not match room build `${doc.room.config.build}`", "{}")
-        }
-        if !kept_dig.is_empty() {
-            if ctx.stored(kept_dig, "json")? is .Some(mbytes) {
-                let actual_sha = pe_codec.sha256_str(std.text.from_utf8_lossy(mbytes.view_of()))
-                if actual_sha != rec_sha {
-                    fail pe_plugin.refused("digest_mismatch", "exported package manifest digest mismatch", "{}")
-                }
+        let record = export_record_path(pe_codec.sha256_str(raw_path))
+        let cfg = doc.room.config
+        let expected = ""
+        let saved = ""
+        if cmd == "network.verify" {
+            let .Some(text) = ctx.record(record)? else {
+                fail pe_plugin.refused("not_found", "no exported multiplayer package found at '${raw_path}'", "{}")
+            }
+            let rv = std.json.Value.parse(text) catch { _ => fail pe_plugin.refused("corrupt_receipt", "corrupt export receipt", "{}") }
+            if arg_req_str(rv, "build")? != cfg.build || arg_req_str(rv, "path")? != raw_path {
+                fail pe_plugin.refused("build_mismatch", "exported package does not match the room build", "{}")
+            }
+            expected = arg_req_str(rv, "manifestSha256")?
+            saved = arg_req_str(rv, "manifestDigest")?
+            let .Some(bytes) = ctx.stored(saved, "json")? else {
+                fail pe_plugin.refused("not_found", "missing package manifest in the project", "{}")
+            }
+            if pe_codec.sha256(bytes.view_of()) != expected {
+                fail pe_plugin.refused("digest_mismatch", "exported package manifest digest mismatch", "{}")
             }
         }
-        return "{\"path\":${json_str_lit(raw_path)},\"build\":${json_str_lit(rec_build)},\"revision\":${json_str_lit(doc.room.config.revision)},\"manifestSha256\":${json_str_lit(rec_sha)},\"files\":${arg_opt_u64(rv, "files").unwrap_or(4u64)},\"bytes\":${arg_opt_u64(rv, "bytes").unwrap_or(0u64)},\"verified\":true,\"requiresHost\":true}"
+        let seats = seats_array_json(cfg.seats.view_of())
+        let request = "{\"build\":${json_str_lit(cfg.build)},\"revision\":${json_str_lit(cfg.revision)},\"seal\":${json_str_lit(cfg.seal)},\"seats\":${seats},\"handshake\":${cfg.handshake_json()},\"expected\":${json_str_lit(expected)}}"
+        let manifest = ctx.script("network.package", request, args_json)?
+        let sha = pe_codec.sha256_str(manifest)
+        if cmd == "network.verify" && expected != sha {
+            fail pe_plugin.refused("digest_mismatch", "exported package manifest digest mismatch", "{}")
+        }
+        let parsed = parse_args_obj(manifest)?
+        let .Some(.Object { keys, values }) = parsed.get_view("files") else {
+            fail pe_plugin.refused("invalid_package", "missing network catalog", "{}")
+        }
+        let size = 0u64
+        for i in 0u64..keys.len() { size += arg_opt_u64(values[i], "bytes") ?? 0u64 }
+        if cmd == "network.export" {
+            let bytes = Vec.with_capacity<u8>(manifest.len())
+            let data: [u8] = manifest
+            push_bytes(mut bytes, data)
+            saved = ctx.keep("json", move bytes)
+        }
+        let renderer = arg_opt_str(parsed, "renderer") ?? "spatial"
+        let body = "\"path\":${json_str_lit(raw_path)},\"build\":${json_str_lit(cfg.build)},\"kind\":\"local-network-game\",\"renderer\":${json_str_lit(renderer)},\"manifestSha256\":${json_str_lit(sha)},\"manifestDigest\":${json_str_lit(saved)},\"files\":${keys.len()},\"bytes\":${size},\"verified\":true,\"seats\":${seats},\"requiresHost\":true"
+        let report = "{${body},\"revision\":${json_str_lit(cfg.revision)}}"
+        if cmd == "network.export" {
+            ctx.lean = true
+            ctx.write(record, report)
+            return "{${body}}"
+        }
+        return report
     }
+
 
     if cmd == "network.listen" {
         let transport = arg_opt_str(args, "transport").unwrap_or("ws")

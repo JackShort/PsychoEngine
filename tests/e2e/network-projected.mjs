@@ -3,10 +3,10 @@
 // datagram continuity, and networked 3D spatial audio wiring.
 //
 // Run:
-//   node tests/e2e/network-projected.mjs [projected] [multiroom] [migration] [spatial] [gameplay] [seats] [defaults]
+//   node tests/e2e/network-projected.mjs [projected] [multiroom] [migration] [spatial] [gameplay] [seats] [defaults] [package]
 import assert from 'node:assert/strict'
 import {spawn, spawnSync} from 'node:child_process'
-import {randomUUID} from 'node:crypto'
+import {createHash, randomUUID} from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -738,6 +738,94 @@ async function testDefaultOwnership(ctx) {
   }
 }
 
+async function testNetworkPackage() {
+  console.log('8) Verify the sealed multiplayer player, typed game and every installed file...')
+  const ops = projectedProjectOps()
+  ops.find(x => x.field === 'play').value.state = {steps: 0}
+  ops.find(x => x.op === 'script.set').source = [
+    '@derive(std.Json)',
+    'pub struct State { pub steps: u32 = 0u32 }',
+    'pub fn step(mut s: State, mut f: pe.Frame) {',
+    '    s.steps += 1u32',
+    '    f.set_translation("p0", [s.steps.to_f32(), 0.0f32, 0.0f32])',
+    '}',
+  ].join('\n')
+  const ctx = createProjectedProject('package', ops)
+  const {network, handshake} = ctx.write('network.open', {build: ctx.build, seed: 17, mode: 'lockstep'})
+  const put = (op, args, err) => ctx.write('network.' + op, {network, ...args}, err)
+  const get = (op, args) => ctx.read('network.' + op, {network, ...args})
+  const folder = 'dist/presentation'
+  const destination = path.join(ctx.project, folder)
+  const read = name => fs.readFileSync(path.join(destination, name))
+  const sha = value => createHash('sha256').update(value).digest('hex')
+  const effects = {ping: {label: 'Point', durationMs: 600}}
+  const seatMenus = [['start']]
+  const options = {path: folder, effects, seatMenus}
+  try {
+    put('export', {path: 'dist/../outside'}, /unsafe|invalid|path/)
+    put('export', {path: folder, effects: {audio: {label: 'bad'}}}, /non-audio|invalid/)
+    put('export', {path: folder, effects: {ping: {label: 'bad', durationMs: 67}}}, /250|invalid/)
+    put('export', {path: folder, seatMenus: []}, /seat|menu/)
+    assert.ok(!fs.existsSync(destination))
+    const report = put('export', options)
+    assert.equal(report.verified, true)
+    assert.equal(report.requiresHost, true)
+    assert.equal(report.build, ctx.build)
+    const text = read('manifest.json')
+    const manifest = JSON.parse(text)
+    assert.equal(report.manifestSha256, sha(text))
+    assert.equal(manifest.kind, 'local-network-game')
+    assert.deepEqual(manifest.handshake, handshake)
+    assert.deepEqual(manifest.seatMenus, seatMenus)
+    assert.deepEqual(manifest.effects, effects)
+    assert.equal(manifest.gameWasm, 'scripts/game.wasm')
+    const names = Object.keys(manifest.files)
+    for (const required of ['world.json', 'orders.venom', 'player.js', 'player_bg.wasm', 'scripts/game.wasm', 'interface.pui',
+      'audio.mjs', 'network.mjs', 'network-session.mjs', 'network-controls.mjs', 'network-effects.mjs', 'network.css',
+      'network-render.mjs', 'index.html', 'pipelines.mjs', 'THIRD-PARTY-NOTICES.txt']) assert.ok(names.includes(required), required)
+    assert.ok(!names.includes('scripts/game.venom'))
+    assert.ok(!text.includes(ctx.project) && !text.includes(ctx.session))
+    let bytes = 0
+    for (const [name, entry] of Object.entries(manifest.files)) {
+      const data = read(name)
+      assert.equal(name, entry.path)
+      assert.equal(data.length, entry.bytes)
+      assert.equal(entry.sha256, sha(data))
+      bytes += entry.bytes
+    }
+    assert.equal(report.bytes, bytes)
+    assert.equal(report.files, names.length)
+    const verified = get('verify', {path: folder})
+    assert.equal(verified.verified, true)
+    assert.equal(verified.manifestSha256, report.manifestSha256)
+    assert.equal(verified.revision, ctx.playRevision)
+    const player = await import(pathToFileURL(path.join(destination, 'player.js')).href)
+    player.initSync({module:read('player_bg.wasm')})
+    const game = new player.Game(read('world.json').toString(), read('orders.venom'))
+    try {
+      game.attachGameWasm(await player.instantiateGameWasm(read(manifest.gameWasm)))
+      game.reset(17, 0)
+      game.advance(9)
+      assert.equal(JSON.parse(game.playState()).steps, 9)
+      put('advance', {ticks: 9, settle: true})
+      const {recording} = get('recording', {})
+      assert.equal(recording.digest, game.digest())
+    } finally {
+      game.free()
+    }
+    put('export', {...options, effects: {ping: {label: 'Different'}}}, /different|differs|conflict/)
+    assert.equal(sha(read('manifest.json')), report.manifestSha256)
+    const payload = read(manifest.gameWasm)
+    payload[33] ^= 1
+    fs.writeFileSync(path.join(destination, manifest.gameWasm), payload)
+    cli('network.verify', {session: ctx.session, network, path: folder}, /digest|changed/)
+    put('export', options, /different|differs|conflict/)
+    console.log('   OK: verified', names.length, 'files,', bytes, 'bytes, typed Wasm digest and tamper rejection')
+  } finally {
+    put('close', {})
+  }
+}
+
 async function main() {
   const sdk = await loadNetworkModule()
   const ctx = createProjectedProject('main')
@@ -748,6 +836,7 @@ async function main() {
   if (wanted('gameplay')) await testGameplayAuthority(sdk)
   if (wanted('seats')) await testSeatAuthority()
   if (wanted('defaults')) await testDefaultOwnership(createProjectedProject('defaults'))
+  if (wanted('package')) await testNetworkPackage()
   console.log('ALL PROJECTED NETWORK CHECKS PASSED')
 }
 

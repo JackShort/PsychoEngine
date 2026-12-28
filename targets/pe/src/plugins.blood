@@ -1039,6 +1039,7 @@ pub linear struct HostNetworkListener {
     pub playing: bool
     pub target_tick: u32
     pub rt: pe_network.RoomHostRuntime
+    games: Vec<NetworkGame> = Vec.new<NetworkGame>()
     pub tcp_listener: Option<std.os.Fd>
     pub udp_peer: Option<pe_network.OsUdpDatagramPeer>
     pub relay_client: Option<pe_network.RelayClient>
@@ -1635,14 +1636,17 @@ pub fn HostNetworkListener.pump_once(mut l: HostNetworkListener, now_sec: u64) -
 
 /// Advances the live `RoomHostRuntime` by `ticks` when `network.play` is invoked!
 pub fn HostNetworkListener.play_ticks(mut l: HostNetworkListener, ticks: u32) -> Result<u32, engine.EngineFault> {
-    l.playing = true
-    l.target_tick = l.rt.room.tick() + ticks
-    for _ in 0u32..ticks {
-        let _ = l.rt.room.advance(1u32, false) catch {
-            e => return .Err(engine.EngineFault.new("network_play_failed", e.message))
-        }
+    if l.is_standby { return .Err(engine.EngineFault.new("no_listener", "a standby must take over before playing")) }
+    let result = if !l.games.is_empty() {
+        try l.rt.room.advance_game(ticks, false, mut l.games[0u64])
+    } else {
+        try l.rt.room.advance(ticks, false)
     }
-    .Ok(l.rt.room.tick())
+    if result is .Err(e) { return .Err(engine.EngineFault.new("network_play_failed", e.message)) }
+    if !l.games.is_empty() { l.games[0u64].save(mut l.rt.room) }
+    l.playing = true
+    l.target_tick = l.rt.room.tick()
+    .Ok(l.target_tick)
 }
 
 /// Stops and releases all OS TCP/UDP sockets and relay connections owned by `l`.
@@ -1650,8 +1654,9 @@ pub fn HostNetworkListener.close(move l: HostNetworkListener) needs { std.sys.Ne
     let HostNetworkListener {
         network_id: _, listener_id: _, transport: _, url: _, ws_url: _, port: _, datagram_port: _,
         datagram_info_json: _, is_standby: _, following_url: _, standby_token: _, takeover_seconds: _,
-        playing: _, target_tick: _, rt: _, tcp_listener, udp_peer, relay_client,
+        playing: _, target_tick: _, rt: _, games, tcp_listener, udp_peer, relay_client,
     } = move l
+    for i in 0u64..games.len() { games[i].close() }
     match move tcp_listener {
         .Some(fd) => std.sys.Net.close_quiet(move fd)
         .None => ()
@@ -1699,9 +1704,32 @@ pub fn NetworkListenerHost.after_network_command(
     args_json: str,
     reply_json: str,
     doc_json_opt: Option<str>,
+    svc: engine.EngineService,
 ) -> Result<str, engine.EngineFault> needs { std.sys.Net, std.sys.Clock } {
     if cmd == "network.listen" || cmd == "network.standby" {
         let (listener, patched) = spawn_network_host_listener(cmd, args_json, reply_json, doc_json_opt)?
+        if !listener.is_standby {
+            let build = listener.rt.room.config.build.clone()
+            let .Some(seal) = svc.jobs.seals.get_view(build) else {
+                listener.close()
+                return .Err(engine.EngineFault.new("unknown_build", "no sealed build '${build}' for this room"))
+            }
+            if seal.revision != listener.rt.room.config.revision || seal.manifest_sha256 != listener.rt.room.config.seal {
+                listener.close()
+                return .Err(engine.EngineFault.new("build_mismatch", "room build no longer matches its sealed revision"))
+            }
+            let project = match svc.store.read_revision(seal.revision) {
+                .Ok(p) => move p
+                .Err(e) => { listener.close(); return .Err(move e) }
+            }
+            match NetworkGame.open(project, mut listener.rt.room, network_source_only) {
+                .Ok(game) => listener.games.push(move game)
+                .Err(why) => {
+                    listener.close()
+                    return .Err(engine.EngineFault.new("game_failed", why))
+                }
+            }
+        }
         let _ = h.remove_network(listener.network_id)
         h.listeners.push(move listener)
         return .Ok(patched)
