@@ -44,8 +44,8 @@ pub fn step(state: str, input: str) -> Result<str, str> {
 }"##
 }
 
-test "cutscene_vote: v1 range/tracks, holdInput, skipBy all, multi-seat fireP2, voters persistence, and skipVotes" {
-    let world_json = r##"{
+priv fn split_vote_scene() -> str {
+    r##"{
         "game": {
             "schema": 1, "id": "split", "name": "Split", "scene": "main", "seed": 1, "tickLimit": 600, "rules": "game",
             "environment": {}, "terrain": {"form": "void", "water": "dry"},
@@ -71,6 +71,10 @@ test "cutscene_vote: v1 range/tracks, holdInput, skipBy all, multi-seat fireP2, 
             ]
         }
     }"##
+}
+
+test "cutscene_vote: v1 range/tracks, holdInput, skipBy all, multi-seat fireP2, voters persistence, and skipVotes" {
+    let world_json = split_vote_scene()
     let read = read_world(world_json)
     std.test.assert_eq("read_world issues", read.issues.len(), 0u64)
     let script_src = cutscene_vote_fixture_script()
@@ -175,4 +179,41 @@ test "cutscene_vote: majority threshold and seat-departure vote pruning match or
     let _ = rt.advance(3u32, c, poses)
     assert !rt.is_active()
     assert rt.skip_isolation.spent_control == .Some("fire")
+}
+
+test "cutscene_vote: local rosters enter the recording only when a vote needs them" {
+    let read = read_world(split_vote_scene())
+    let source = cutscene_vote_fixture_script()
+    let module = VenomScriptModule.for_script(source, "game")
+    let .Ok(run) = Run.start_with(read.project, source, move module, NoPlugins {}, 1u32) else { assert false; return }
+    assert run.control(r#"{"voters":[1,0,1]}"#) == .Ok(0u32)
+    assert run.inputs.commands.is_empty()
+    for levels in [r#"{"fireP2":1,"voters":[0,1]}"#, "{}", r#"{"fire":1}"#, "{}", r#"{"fireP2":1}"#] {
+        assert run.control(levels) is .Ok(_)
+        assert run.step() is .Ok(_)
+    }
+    assert run.inputs.commands.len() == 5u64
+    for i in 0u64..5u64 {
+        assert run.inputs.commands[i].id == "axes-${i+1u64}"
+        assert !run.inputs.commands[i].input_json.contains("voters")
+    }
+    assert run.voting() == .Some("fire")
+    assert run.control("{}") == .Ok(6u32)
+    assert run.step() is .Ok(_)
+    let votes = run.inputs.at_tick(6u32)
+    assert votes.len() == 2u64 && votes[1u64].id == "voters-6"
+    assert votes[1u64].input_json == r#"{"voters":[0,1]}"#
+    assert run.name_voters([0u32, 1u32]) is .None
+    assert run.control(r#"{"voters":[1,0]}"#) == .Ok(6u32)
+    assert run.step() is .Ok(_) && run.inputs.count_at_tick(7u32) == 0u64
+    assert run.control(r#"{"voters":[0]}"#) == .Ok(7u32)
+    assert run.step() is .Ok(_)
+    assert run.inputs.at_tick(8u32)[0u64].input_json == r#"{"voters":[0]}"#
+    assert run.control(r#"{"fire":1}"#) is .Ok(_)
+    assert run.step() is .Ok(_) && !run.state.play.runtime.sequences.is_active()
+    let digest = run.digest()
+    let rec = run.recording_text()
+    assert run.seek(0u32) is .Ok(_)
+    assert run.seek(9u32) == .Ok(digest)
+    assert run.recording_text() == rec
 }

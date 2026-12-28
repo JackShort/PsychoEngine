@@ -59,9 +59,49 @@ pub fn Run.control_after<M: GameplayModule, P: PluginSet>(
     after_tick: u32,
     input_json: str,
 ) -> Result<u32, str> {
+    let parsed = read_input_full(input_json)?
+    if !r.is_game { return .Err("control requires a scripted scene") }
+    if r.state.result is .Some(_) { return .Err("match_finished") }
+    if after_tick < r.state.tick || after_tick >= r.state.limit { return .Err("invalid_input_tick") }
+    let text = ""
+    if parsed.voters is .Some(names) {
+        let value = std.json.Value.parse(input_json) catch { _ => return .Err("invalid input JSON") }
+        let .Object { keys, values } = value else { return .Err("input needs a record of normalized axes") }
+        let jb = JsonBuf.with_capacity(input_json.len())
+        jb.push_byte(123u8)
+        let comma = false
+        for i in 0u64..keys.len() {
+            if keys[i] == "voters" { continue }
+            if comma { jb.push_byte(44u8) }
+            jb.push_key(keys[i])
+            jb.push_raw(values[i].encode())
+            comma = true
+        }
+        jb.push_byte(125u8)
+        text = jb.into_str()
+        r.taken = .Some(names.clone())
+    }
+    r.forget_future()
+    if after_tick == r.state.tick && r.state.play.controls.matches_input(parsed) {
+        return .Ok(r.state.tick)
+    }
     let target = after_tick + 1u32
     let row = r.inputs.count_at_tick(target)
-    r.issue(Command.input("ctrl-${target}-${row}", target, r.state.player, input_json))
+    let id = if row == 0u64 { "axes-${target}" } else { "axes-${target}-${row}" }
+    let levels = if text.is_empty() { input_json } else { text }
+    r.issue(Command.input(id, target, 0u8, levels))
+}
+
+/// A newly started vote or a roster edit requires a command in the definitive input log.
+priv fn Run.needs_voter_command<M: GameplayModule, P: PluginSet>(r: Run<M, P>) -> bool {
+    if r.state.tick < r.horizon { return false }
+    if r.taken is .Some(seats) { return r.name_voters(seats.view_of()) is .Some(_) }
+    false
+}
+
+pub fn Run.control<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>, input_json: str) -> Result<u32, str> {
+    let tick = r.state.tick
+    r.control_after(tick, input_json)
 }
 
 /// Something that a step alone does not handle (`crates/world/src/run/ahead.rs::more_than_steps`).
@@ -69,6 +109,7 @@ priv fn Run.more_than_steps<M: GameplayModule, P: PluginSet>(r: Run<M, P>) -> bo
     r.paused_error is .Some(_) || r.state.result is .Some(_) || !r.is_game
         || r.state.play.runtime.levels is .Some(_) || !r.interventions.is_empty()
         || r.applied_programs < r.program_epochs.len() || r.profile.enabled
+        || r.needs_voter_command()
 }
 
 /// Begin the next ticks, `ticks` at most, with the inputs that are there. Returns `.None` if
@@ -226,7 +267,7 @@ pub fn Run.publish_row<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>, move r
 /// This is non-consuming so a player can avoid waiting for stale work
 /// (`crates/world/src/run/ahead.rs::Run::can_take_ahead`, ER-113 `937884a19`).
 pub fn Run.can_take_ahead<M: GameplayModule, P: PluginSet>(r: Run<M, P>, ahead: Ahead<M, P>) -> bool {
-    if r.state.tick >= ahead.until || !(r.state.result is .None) || !(r.paused_error is .None) {
+    if r.state.tick >= ahead.until || !(r.state.result is .None) || !(r.paused_error is .None) || r.needs_voter_command() {
         return false
     }
     let remaining = ahead.read.len() - ahead.head

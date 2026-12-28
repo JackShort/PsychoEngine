@@ -259,6 +259,8 @@ pub struct Run<M, P> {
     pub step_budget: u64
     pub paused_error: Option<str> = .None
     pub profile: RuntimeProfile = RuntimeProfile.empty()
+    /// Connected local players. A voter command records the effective roster during a vote.
+    taken: Option<Vec<u32>> = .None
     /// Bounded off-frame retirement queue for evicted replay snapshot states (`parallel.rs::retire`, `b1a54a25b`).
     evicted: RetireBin<Vec<SimState>> = RetireBin.closed<Vec<SimState>>()
     exchange: ProgressExchange
@@ -561,6 +563,7 @@ pub fn Run.step_compiled<S: pe.Program + ProgramFork, P: PluginSet + std.Storabl
 ) -> Result<(), str> {
     r.hand_progress()
     if !(r.state.result is .None) { return .Err("match_finished") }
+    r.hand_voters()?
     let next_tick = r.state.tick + 1u32
     let cmds = r.inputs.at_tick(next_tick)
     let observation = r.profile.begin()
@@ -910,6 +913,13 @@ pub fn Run.enqueue<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>, move cmd: 
         if r.inputs.commands[i].tick == t { on_tick += 1u64 }
     }
     if on_tick + 1u64 > 128u64 { return .Err("too_many_orders") }
+    r.forget_future()
+    cmd.tick = t
+    r.inputs.push(move cmd)
+    .Ok(t)
+}
+
+fn Run.forget_future<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>) {
     if r.state.tick < r.horizon {
         r.inputs.cut(r.state.tick)
         r.program_epochs.truncate(r.applied_programs)
@@ -919,9 +929,47 @@ pub fn Run.enqueue<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>, move cmd: 
         }
         r.horizon = r.state.tick
     }
-    cmd.tick = t
-    r.inputs.push(move cmd)
-    .Ok(t)
+}
+
+/// Which control is collecting skip votes at the next simulation tick.
+pub fn Run.voting<M: GameplayModule, P: PluginSet>(r: Run<M, P>) -> Option<str> {
+    let seq = r.state.play.runtime.sequences
+    if seq.pending_play is .Some(n) && n.at_tick <= r.state.tick + 1u32 && !r.state.play.runtime.frozen("scripts") {
+        if n.skip_by != "one" && n.active_skip_control is .Some(name) { return .Some(name.clone()) }
+        return .None
+    }
+    if seq.playing_id is .Some(_) && seq.skip_by != "one" && seq.active_skip_control is .Some(name) { return .Some(name.clone()) }
+    .None
+}
+
+/// The host supplies eligible, sorted seats. Only roster changes become input commands.
+pub fn Run.name_voters<M: GameplayModule, P: PluginSet>(r: Run<M, P>, seats: [u32]) -> Option<Command> {
+    if r.voting() is .None { return .None }
+    let seq = r.state.play.runtime.sequences
+    let next = r.state.tick + 1u32
+    let starting = if seq.pending_play is .Some(n) { n.at_tick <= next && !r.state.play.runtime.frozen("scripts") } else { false }
+    if !starting && seq.voters is .Some(known) && known.len() == seats.len() {
+        let same = true
+        for i in 0u64..seats.len() { if seats[i] != known[i] { same = false; break } }
+        if same { return .None }
+    }
+    let jb = JsonBuf.with_capacity(32u64 + seats.len()*4u64)
+    jb.push_raw("{\"voters\":[")
+    for i in 0u64..seats.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        jb.push_u32(seats[i])
+    }
+    jb.push_raw("]}")
+    .Some(Command.input("voters-${next}", next, 0u8, jb.into_str()))
+}
+
+/// Called by plain and guest-driven players immediately before reading the next tick's inputs.
+pub fn Run.hand_voters<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>) -> Result<(), str> {
+    if r.state.tick >= r.horizon && r.taken is .Some(seats) {
+        let cmd = r.name_voters(seats.view_of())
+        if cmd is .Some(row) { let _ = r.enqueue(move row)? }
+    }
+    .Ok(())
 }
 
 pub fn Run.input<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>, move cmd: Command) -> Result<u32, str> {
@@ -931,6 +979,7 @@ pub fn Run.input<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>, move cmd: Co
 pub fn Run.step<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>) -> Result<(), str> {
     r.hand_progress()
     if !(r.state.result is .None) { return .Err("match_finished") }
+    r.hand_voters()?
     let next_tick = r.state.tick + 1u32
     let cmds = r.inputs.at_tick(next_tick)
     let observation = r.profile.begin()
