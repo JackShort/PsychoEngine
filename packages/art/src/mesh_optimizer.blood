@@ -942,3 +942,136 @@ test "mesh optimizer rounds products once even when binary64 rounds onto a midpo
     assert std.f32.to_bits(q_fma(0.5f32, least, 0.0f32)) == 0u32
     assert std.f32.to_bits(q_fma(1.5f32, least, 0.0f32)) == 2u32
 }
+
+/// Grid fallback for a mesh whose topology blocks enough edge collapses.
+/// This is the unlocked, full-error meshopt_simplifySloppy path used by the
+/// source importer. Representatives always come from the existing vertices.
+pub fn mesh_grid_reduce(vertices: [ModelVertex], indices: [u32], target_indices: u64) -> Vec<u32> {
+    if vertices.is_empty() || indices.is_empty() || indices.len()%3u64!=0u64 || target_indices<3u64 { return [] }
+    for i in indices { if i.to_u64()>=vertices.len() { return [] } }
+    if target_indices>=indices.len() { return [i for i in indices] }
+    let points = Vec.with_capacity<pe_math.Vec3>(vertices.len())
+    let lo = pe_math.Vec3.from_array(vertices[0u64].pos)
+    let hi = lo
+    for v in vertices {
+        let p = pe_math.Vec3.from_array(v.pos)
+        if !p.is_finite() { return [] }
+        lo = lo.min(p)
+        hi = hi.max(p)
+        points.push(p)
+    }
+    let extent = hi.sub(lo).max_element()
+    if !(extent>0.0f32 && extent.is_finite()) { return [] }
+    let inverse = 1.0f32/extent
+    for i in 0u64..points.len() { points[i] = points[i].sub(lo).scale(inverse) }
+
+    // Aim for two faces per cell. A few interpolated guesses followed by
+    // bisection bound the work even for flat or heavily clustered data.
+    let target = target_indices/3u64
+    let (low,high) = (1u32,1025u32)
+    let (few,many) = (0u64,indices.len()/3u64)
+    let guess = (std.f32.sqrt((target_indices/6u64).to_f32())+0.5f32).to_u32()
+    let ids = Vec.filled<u32>(points.len(),0u32)
+    for pass in 0u32..15u32 {
+        if few>=target || high-low<=1u32 { break }
+        let edge = std.num.min(high-1u32,std.num.max(low+1u32,guess))
+        grid_labels(mut ids,points.view_of(),edge)
+        let count = 0u64
+        for i in 0u64..(indices.len()/3u64) {
+            let at = 3u64*i
+            let a = ids[indices[at].to_u64()]
+            let b = ids[indices[at+1u64].to_u64()]
+            let c = ids[indices[at+2u64].to_u64()]
+            if a!=b && a!=c && b!=c { count += 1u64 }
+        }
+        let x = edge.to_f32()
+        let left = x-low.to_f32()
+        let right = x-high.to_f32()
+        let a = few.to_f32()
+        let b = count.to_f32()
+        let c = many.to_f32()
+        let y = target.to_f32()
+        let num = (b-y)*right*left*(c-a)
+        let den = (c-y)*right*(a-b)+(a-y)*left*(b-c)
+        if count<=target { low=edge; few=count } else { high=edge; many=count }
+        if pass<5u32 && den!=0.0f32 {
+            guess = pe_math.f32_clamp(x+num/den+0.5f32,1.0f32,1024.0f32).to_u32()
+        } else { guess=(low+high)/2u32 }
+    }
+    if few==0u64 { return [] }
+    grid_labels(mut ids,points.view_of(),low)
+    let representatives = grid_representatives(points.view_of(),indices,mut ids)
+    grid_triangles(indices,ids.view_of(),representatives.view_of())
+}
+
+priv fn grid_labels(mut ids: Vec<u32>, points: [pe_math.Vec3], edge: u32) {
+    let scale = (edge-1u32).to_f32()
+    for i in 0u64..points.len() {
+        let p = points[i].scale(scale).add(pe_math.Vec3.splat(0.5f32))
+        ids[i] = (p.x.to_u32()<<20u32) | (p.y.to_u32()<<10u32) | p.z.to_u32()
+    }
+}
+
+priv fn grid_representatives(points: [pe_math.Vec3], indices: [u32], mut ids: Vec<u32>) -> Vec<u32> {
+    let by_id = Map.new<u32,u32>()
+    let shape = Vec.new<QForm>()
+    for i in 0u64..ids.len() {
+        let id = ids[i]
+        if by_id.get_cloned(id) is .Some(cell) { ids[i]=cell }
+        else {
+            let cell = shape.len().to_u32()
+            by_id.insert(id,cell)
+            ids[i] = cell
+            shape.push(QForm.zero())
+        }
+    }
+    for i in 0u64..(indices.len()/3u64) {
+        let at = 3u64*i
+        let a = indices[at].to_u64()
+        let b = indices[at+1u64].to_u64()
+        let c = indices[at+2u64].to_u64()
+        let single = ids[a]==ids[b] && ids[a]==ids[c]
+        let plane = QForm.triangle(points[a],points[b],points[c],if single { 3.0f32 } else { 1.0f32 })
+        shape[ids[a].to_u64()].add(plane)
+        if !single {
+            shape[ids[b].to_u64()].add(plane)
+            shape[ids[c].to_u64()].add(plane)
+        }
+    }
+    let picked = Vec.filled<u32>(shape.len(),Q_NONE)
+    let error = Vec.filled<f32>(shape.len(),0.0f32)
+    for i in 0u64..points.len() {
+        let slot = ids[i].to_u64()
+        let value = shape[slot].distance(points[i])
+        if picked[slot]==Q_NONE || value<error[slot] {
+            picked[slot]=i.to_u32()
+            error[slot]=value
+        }
+    }
+    move picked
+}
+
+@derive(Copy, Eq, Hash)
+priv struct GridTriangle { a: u32, b: u32, c: u32 }
+
+priv fn grid_triangles(indices: [u32], cells: [u32], picked: [u32]) -> Vec<u32> {
+    let seen = Map.new<GridTriangle,bool>()
+    let out = Vec.new<u32>()
+    for i in 0u64..(indices.len()/3u64) {
+        let at = 3u64*i
+        let a = picked[cells[indices[at].to_u64()].to_u64()]
+        let b = picked[cells[indices[at+1u64].to_u64()].to_u64()]
+        let c = picked[cells[indices[at+2u64].to_u64()].to_u64()]
+        if a==b || a==c || b==c { continue }
+        // Rotate without reversing the winding. Opposite faces are distinct.
+        let face = if b<a && b<c { GridTriangle { a:b, b:c, c:a } }
+            else if c<a && c<b { GridTriangle { a:c, b:a, c:b } }
+            else { GridTriangle { a,b,c } }
+        if seen.get_cloned(face) is .Some(_) { continue }
+        seen.insert(face,true)
+        out.push(face.a)
+        out.push(face.b)
+        out.push(face.c)
+    }
+    move out
+}

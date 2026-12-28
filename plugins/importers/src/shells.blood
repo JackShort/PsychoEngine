@@ -1,0 +1,140 @@
+/// Preserve the large connected surfaces of a coarse rigid or skinned mesh.
+/// Tiny loose shells can disappear as a whole before a plank or a box loses
+/// one of its faces. UV seams and split normals do not disconnect a surface.
+namespace pe_importers
+
+const TORN_SHELL_ERROR: f32 = 0.03f32
+
+@derive(Copy, Eq, Hash)
+priv struct ShellPosition { x: u32, y: u32, z: u32 }
+
+@derive(Copy)
+priv struct Shell {
+    index: u32
+    lo: pe_math.Vec3
+    hi: pe_math.Vec3
+    area: f64 = 0.0f64
+    count: u64 = 0u64
+}
+
+priv struct ShellSet {
+    groups: Vec<Shell> = []
+    /// One entry per triangle, so gathering retains the input order exactly.
+    group_at: Vec<u32>
+}
+
+priv fn shell_root(mut parent: Vec<u32>, vertex: u32) -> u32 {
+    let v = vertex
+    while v != parent[v.to_u64()] {
+        let next = parent[parent[v.to_u64()].to_u64()]
+        parent[v.to_u64()] = next
+        v = next
+    }
+    v
+}
+
+priv fn shell_vertices(vertices: [art.ModelVertex]) -> Vec<u32> {
+    let first = Map.new<ShellPosition,u32>()
+    let parent = Vec.with_capacity<u32>(vertices.len())
+    for i in 0u64..vertices.len() {
+        let p = vertices[i].pos
+        let key = ShellPosition {
+            x: std.f32.to_bits(canonical_f32_zero(p[0u64]))
+            y: std.f32.to_bits(canonical_f32_zero(p[1u64]))
+            z: std.f32.to_bits(canonical_f32_zero(p[2u64]))
+        }
+        if first.get_cloned(key) is .Some(root) { parent.push(root) }
+        else {
+            let id = i.to_u32()
+            first.insert(key, id)
+            parent.push(id)
+        }
+    }
+    move parent
+}
+
+priv fn split_shells(vertices: [art.ModelVertex], indices: [u32]) -> ShellSet {
+    let parent = shell_vertices(vertices)
+    let n = indices.len()/3u64
+    for face in 0u64..n {
+        let at = face*3u64
+        let a = shell_root(mut parent,indices[at])
+        for k in 1u64..3u64 {
+            let b = shell_root(mut parent,indices[at+k])
+            if a>b { parent[a.to_u64()] = b; a = b }
+            else if b>a { parent[b.to_u64()] = a }
+        }
+    }
+    let out = ShellSet { group_at:Vec.with_capacity<u32>(n) }
+    let by_root = Map.new<u32,u32>()
+    for face in 0u64..n {
+        let at = face*3u64
+        let root = shell_root(mut parent,indices[at])
+        let a = pe_math.Vec3.from_array(vertices[indices[at].to_u64()].pos)
+        let b = pe_math.Vec3.from_array(vertices[indices[at+1u64].to_u64()].pos)
+        let c = pe_math.Vec3.from_array(vertices[indices[at+2u64].to_u64()].pos)
+        let slot = match by_root.get_cloned(root) {
+            .Some(i) => i
+            .None => {
+                let i = out.groups.len().to_u32()
+                by_root.insert(root,i)
+                out.groups.push(Shell { index:i, lo:a, hi:a })
+                i
+            }
+        }
+        out.group_at.push(slot)
+        let j = slot.to_u64()
+        out.groups[j].area += b.sub(a).cross(c.sub(a)).length().to_f64()
+        out.groups[j].count += 3u64
+        out.groups[j].lo = out.groups[j].lo.min(a).min(b).min(c)
+        out.groups[j].hi = out.groups[j].hi.max(a).max(b).max(c)
+    }
+    move out
+}
+
+priv fn ShellSet.gather(s: ShellSet, indices: [u32], keep: [bool]) -> Vec<u32> {
+    let selected = Vec.new<u32>()
+    for i in 0u64..s.group_at.len() {
+        if !keep[s.group_at[i].to_u64()] { continue }
+        for k in 0u64..3u64 { selected.push(indices[3u64*i+k]) }
+    }
+    move selected
+}
+
+/// Ignore shells smaller than two percent of the piece diagonal. A single
+/// connected surface has no island to discard, so use the ordinary reducer.
+fn large_shells(vertices: [art.ModelVertex], indices: [u32]) -> Vec<u32> {
+    let s = split_shells(vertices,indices)
+    if s.groups.len()<2u64 { return [] }
+    let (lo,hi) = (s.groups[0u64].lo,s.groups[0u64].hi)
+    for group in s.groups {
+        lo = lo.min(group.lo)
+        hi = hi.max(group.hi)
+    }
+    let small = hi.sub(lo).length()*0.02f32
+    let keep = Vec.with_capacity<bool>(s.groups.len())
+    for group in s.groups { keep.push(group.hi.sub(group.lo).length()>=small) }
+    s.gather(indices,keep.view_of())
+}
+
+/// After simplification, trim at most four percent of the total surface
+/// and never remove a shell larger than 0.3 percent on its own.
+fn trimmed_shells(vertices: [art.ModelVertex], indices: [u32], budget: u64) -> Vec<u32> {
+    if indices.is_empty() { return [] }
+    let set = split_shells(vertices,indices)
+    set.groups.sort_by(|a,b| if a.area>b.area { .Less } else if a.area<b.area { .Greater } else { a.index.cmp(b.index) })
+    let total = 0.0f64
+    for group in set.groups { total += group.area }
+    let keep = Vec.filled<bool>(set.groups.len(),true)
+    let remaining = indices.len()
+    let lost = 0.0f64
+    for i in 0u64..set.groups.len() {
+        let group = set.groups[set.groups.len()-i-1u64]
+        if remaining<=budget || lost+group.area>total*0.04f64 || group.area>total*0.003f64 { break }
+        lost += group.area
+        remaining -= group.count
+        keep[group.index.to_u64()] = false
+    }
+    if remaining==0u64 || remaining>std.num.max(4u64*budget,6000u64) { return [] }
+    set.gather(indices,keep.view_of())
+}

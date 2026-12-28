@@ -216,6 +216,25 @@ priv fn ReductionInput.simplify(
     (move out, report.result_error)
 }
 
+/// A second simplification over the largest connected shells avoids reducing
+/// a loose plank or a face of a prop to scattered fragments. Preserve the
+/// ordinary result if neither protected candidate meets its size bound.
+priv fn ReductionInput.keep_shells(
+    data: ReductionInput, vertices: [art.ModelVertex], indices: [u32],
+    limit: u64, flags: u32, chain: bool,
+) -> Vec<u32> fails { ImportError } {
+    let large = large_shells(vertices,indices)
+    if large.is_empty() { return [] }
+    let firm = art.MESHOPT_OPT_REGULARIZE | art.MESHOPT_OPT_PRUNE
+    for pass in 0u64..2u64 {
+        let options = if pass==0u64 { firm } else { flags }
+        let (shorter,_) = data.simplify(large.view_of(),limit,0.02f32,options)?
+        let kept = trimmed_shells(vertices,shorter.view_of(),limit)
+        if !kept.is_empty() && (kept.len()<=2u64*limit || (pass==1u64 && !chain)) { return move kept }
+    }
+    []
+}
+
 /// Cache ordering and first-use vertex packing apply even without decimation.
 /// Carry the source map through both fine and coarse passes.
 fn import_reduce(
@@ -238,6 +257,16 @@ fn import_reduce(
         let (initial, off) = input.simplify(indices, limit, max_error, flags)?
         error = off
         selected = move initial
+        let stuck = selected.is_empty() || selected.len()>2u64*limit
+        if !strict && (stuck || (coarse && off>TORN_SHELL_ERROR)) {
+            let kept = if coarse { input.keep_shells(vertices,indices,limit,flags,chain)? }
+                else { Vec.new<u32>() }
+            if !kept.is_empty() { selected = move kept }
+            else if stuck {
+                let grid = art.mesh_grid_reduce(vertices,indices,limit)
+                if !grid.is_empty() { selected = move grid }
+            }
+        }
         if selected.is_empty() && !strict && indices.len() >= 3u64 {
             selected = [indices[0u64], indices[1u64], indices[2u64]]
         }
