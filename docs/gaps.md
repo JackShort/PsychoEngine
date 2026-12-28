@@ -46,10 +46,6 @@ Rust 0.2.2 and Venom 0.2.0 through 4c007b1bd and 020fd8015. In a playing Chrome 
 
 Venom 0.2.0, confirmed through 020fd8015. Repeat pe_game_begin_open, pe_game_finish_open and close on the same Wasm instance, including rejected games. In targets/player-web/src/lib.blood the final try_box_take<GameOpening> moves the payload but never retires its table slot. The old direct open entry and Rust return the game without this intermediary. Release consumed slots once, reject stale tickets and preserve the returned game. The isolated native regression passes locally. Check repeated opens in a real export, including failure and reuse.
 
-### ER-228 · Codex (Heralds of Destruction) · Browser export can pair incompatible glue and WebAssembly
-
-Rust 0.2.2 at 789410474 and Venom 0.2.0 through 020fd8015. Retain an older target/client and deploy newer web modules, then check the installed client for pe_worker_plan, the sound mixer and display functions. A 54,158,330-byte Rust client shares the current script mark but lacks required player functions. It fails 24 tests including audio and timing. Older Venom modules can also lack the required exports. Check pack::frontend and web_client_sources in the actual exporter. Rebuilding the matching client resolves the tests. Test refusal and remediation for incompatible pairs without rejecting supported feature subsets.
-
 ### ER-225 · Codex (Heralds of Destruction) · Pinned scale changes can miss the render target
 
 Rust 0.2.2 at 789410474 and Venom 0.2.0 integrating over 4aa11d3e2. At 7680×4320 hold the display extent fixed and change the requested scale from 0.800 to 0.801. web/runtime.mjs configureTarget checks for a change greater than .002, so an internal grid change of 8×4 pixels can be skipped. In Venom targets/player-web/src/scene_render.blood also check creation and resize against the even-grid, mobile and device constraints in Rust crates/render/src/render.rs. Source finding, GPU reproduction in progress. Compare the actual derived extents in the compiled renderer and skip only identical targets.

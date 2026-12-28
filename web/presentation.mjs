@@ -75,7 +75,7 @@ export class StreamPolicy {
   constructor(bindings) {
     this.e = bindings
     this.buffer = new ArrayBuffer(0)
-    this.display = JSON.parse(bindings.pe_display_settings('{"catalog":true}'))
+    this.display = JSON.parse(bindings.pe_display_catalog())
   }
   rows(n, Type = Float64Array) {
     const bytes = n * Type.BYTES_PER_ELEMENT

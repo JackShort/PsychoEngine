@@ -5,13 +5,20 @@ use crate::scalability::GraphicsSettings;
 use serde_json::{Value, json};
 use wasm_bindgen::prelude::wasm_bindgen;
 
+/// A separate entry point lets the exporter distinguish older settings
+/// implementations that silently ignore a catalog request.
+#[wasm_bindgen]
+pub fn pe_display_catalog() -> String {
+    catalog::catalog().to_string()
+}
+
 #[wasm_bindgen]
 pub fn pe_display_settings(request: &str) -> String {
     let Ok(input) = serde_json::from_str::<Value>(request) else {
         return json!({"error":"Invalid graphics settings"}).to_string();
     };
     if input["catalog"] == true {
-        return catalog::catalog().to_string();
+        return pe_display_catalog();
     }
     if let Some(values) = input.get("preferences") {
         return catalog::preferences(values).to_string();

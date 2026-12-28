@@ -7,6 +7,8 @@ use flate2::{Compression,write::GzEncoder};
 use super::{desktop::{Os,Player},project::{atomic,local,cook_keeping,put,settle}};
 use world::{Project,Release};
 
+#[path="pack_client.rs"]
+mod client_abi;
 #[path="pack_reuse.rs"]
 mod reuse;
 pub(crate) use reuse::{Previous, ReuseMode};
@@ -357,6 +359,7 @@ pub fn frontend()->Result<BTreeMap<String,Vec<u8>>>{
    }
    for name in ["arcade.html","platform.html"]{files.insert(name.into(),fs::read(web.join(name))?);}
    ensure!(files.contains_key(NOTICES),"missing web/{NOTICES}");
+   client_abi::verify(&files,&client,web_threads_enabled())?;
    Ok(files)
 }
 pub fn export_for(p:&Project,project_dir:&Path,dest:&Path)->Result<Value>{
