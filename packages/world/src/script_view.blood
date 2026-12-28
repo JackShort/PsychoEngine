@@ -283,10 +283,12 @@ fn ScriptView.refresh(mut v: ScriptView, plan: ScriptPlan, store: ScriptStore) {
     for a in plan.order {
         let i = a.to_u64()
         let own = plan.actors[i]
-        let seen = store.live[i] && (own.receive || own.bindings.len() > 0u64)
+        // Driver.receive controls the ordered recipient list. A live actor
+        // still has a name and generation even without a local behavior.
+        let live = store.live[i]
         v.actors[i].generation = store.generations[i]
-        v.actors[i].flags = (if store.live[i] { pe.ACTOR_LIVE } else { 0u32 }) | (if seen { pe.ACTOR_SEEN } else { 0u32 })
-        if seen { v.order.push(a) }
+        v.actors[i].flags = if live { pe.ACTOR_LIVE | pe.ACTOR_SEEN } else { 0u32 }
+        if live && (own.receive || !own.bindings.is_empty()) { v.order.push(a) }
         let held: Vec<u32> = []
         if store.live[i] { for k in store.components[i].keys_view() { held.push(v.words.add(k)) } }
         v.actors[i].components = v.links_of(held)
@@ -317,8 +319,8 @@ fn ScriptView.begin(mut v: ScriptView, plan: ScriptPlan, store: ScriptStore, see
     v.notes.clear()
     v.controls.clear()
     let bits = pe.ACTOR_BODY | pe.ACTOR_LIGHT | pe.ACTOR_EMITTER
-    for a in v.order {
-        let i = a.to_u64()
+    // Direct reads of a non-recipient see the same current components.
+    for i in 0u64..v.actors.len() {
         v.actors[i].flags = (v.actors[i].flags & (pe.ACTOR_LIVE | pe.ACTOR_SEEN)) | (seen.parts[i] & bits)
     }
     for c in seen.controls { v.controls.push(pe.ControlRow { name: v.words.add(c.name), seat: c.seat, value: c.value, subtick: c.subtick, flags: c.flags }) }

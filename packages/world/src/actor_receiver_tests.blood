@@ -1,0 +1,81 @@
+/// A silent Driver still belongs to the world. The ordered audience is
+/// smaller than the set of valid names, including after a slot changes life.
+namespace world
+
+@derive(std.Json)
+struct ReceiverProbe {
+    order: str = ""
+    visible: bool = false
+    parts: bool = false
+    old: pe.Id = pe.Id { index: 4294967295u32, generation: 0u32 }
+    stale: bool = false
+    revived: bool = false
+}
+
+priv fn probe_receivers(mut state: ReceiverProbe, mut f: pe.Frame) {
+    state.order = ""
+    for i in 0u64..f.count() { state.order.push(f.name(f.actor(i))) }
+    let ship = f.ref("mothership")
+    state.visible = f.valid(ship) && f.has("mothership", "Transform") && f.has_tag(ship, "flag")
+    state.parts = f.has(ship, "Light") && f.has(ship, "Body") && f.has(ship, "Emitter")
+        && f.has(ship, "counter") && f.read<pe.Id, Counter>(ship, "counter") is .Some(c) && c.n == 7i64
+    if f.tick == 1u32 {
+        f.set_translation("mothership", [4.0f32, 5.0f32, 6.0f32])
+        state.old = f.spawn("copy")
+    }
+    if f.tick == 2u32 { f.destroy(state.old) }
+    if f.tick == 3u32 {
+        state.stale = !f.valid(state.old) && !f.valid("reserve")
+        let _ = f.spawn("copy")
+    }
+    if f.tick == 4u32 {
+        state.revived = !f.valid(state.old) && f.valid("reserve") && f.ref("reserve").generation != state.old.generation
+        f.set_translation(ship, [8.0f32, 9.0f32, 10.0f32])
+    }
+}
+
+struct ReceiverGame {}
+impl ToyScripts<ReceiverProbe, Motion> for ReceiverGame {
+    fn root(_self: ReceiverGame) -> pe.WorldHooks<ReceiverProbe> {
+        pe.WorldHooks.of<ReceiverProbe>({ => ReceiverProbe {} }, probe_receivers)
+    }
+    fn motion(_self: ReceiverGame) -> pe.Hooks<Motion, Choice> { pe.Hooks.none<Motion, Choice>() }
+}
+
+priv fn receiver_plan() -> ScriptPlan fails { ScriptFault } {
+    let ship = ScriptActor.of("mothership")
+    ship.receive = false
+    ship.tags = ["flag"]
+    ship.light = true
+    ship.body = true
+    ship.emitter = true
+    let _ = ship.components.insert("counter", json_object([("n", number_json(7i64))]))
+    let spare = ScriptActor.of("reserve")
+    spare.receive = false
+    spare.pool = "copy"
+    let local = toy_actor("b", "", 0i64)
+    local.receive = false
+    let list: Vec<ScriptActor> = [ScriptActor.of("z"), move ship, move spare, move local, ScriptActor.of("a")]
+    plan_of(toy_config()?, list)?
+}
+
+test "direct lookup of silent actors preserves broadcasts, local bindings, components and lifetime through reload" {
+    let s = stage_of(receiver_plan()?, toy<ReceiverGame, ReceiverProbe, Motion>(ReceiverGame {}))?
+    fine(s.step())
+    assert changes(s) == ["mothership.translation 4.0 5.0 6.0", "reserve.snap 1.0 0.0 0.0"]
+    let first = state(mut s, "world")?
+    assert first.contains("\"order\":\"abz\"") && first.contains("\"visible\":true") && first.contains("\"parts\":true")
+    let saved = match s.run.save() { .Ok(text) => move text, .Err(error) => fail script_fault(error) }
+    fine(s.advance(3u32))
+    assert changes(s) == ["mothership.translation 8.0 9.0 10.0"]
+    let expected = state(mut s, "world")?
+    assert expected.contains("\"stale\":true") && expected.contains("\"revived\":true")
+    assert expected.contains("\"order\":\"abz\"")
+    let restored = stage_of(receiver_plan()?, toy<ReceiverGame, ReceiverProbe, Motion>(ReceiverGame {}))?
+    fine(restored.run.restore(saved))
+    restored.seen.tick = 1u32
+    fine(restored.reload(receiver_plan()?, toy<ReceiverGame, ReceiverProbe, Motion>(ReceiverGame {})))
+    fine(restored.advance(3u32))
+    assert state(mut restored, "world")? == expected
+    assert changes(restored) == changes(s)
+}
