@@ -244,6 +244,36 @@ priv const ACP_ABC: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0
 // 1. `tests/atlas.rs` + `draw/pages.rs`
 // ---------------------------------------------------------------------------
 
+test "ER-187 a replacement UI pipeline receives cached glyphs and images again" {
+    let bytes = acp_pkg_with_pic(32u32, 16u32, "#pic{width:32px;height:16px}")?
+    let s = Surface.load(bytes.view_of())?
+    let children = Vec.new<Piece>()
+    children.push(Piece.element("image", j_obj_kv([("id", j_str("pic")), ("src", j_str("pic"))]), "", Vec.new<Piece>()))
+    children.push(Piece.element("text", j_empty_obj(), "Ready for takeoff 123", Vec.new<Piece>()))
+    let roots = Vec.new<Piece>()
+    roots.push(Piece.element("screen", j_empty_obj(), "", move children))
+    s.update_pieces(move roots, Viewport.default(), 0.0f32, .None)?
+    let atlas = Atlas.from_package(s.package)?
+    atlas.prepare(s)?
+    let original = atlas.patches.len()
+    assert original > 1u64 && atlas.glyph_count() > 0u64
+    let generation = atlas.generation
+    atlas.new_target(s.package)?
+    assert atlas.generation == generation && atlas.patches.len() == original
+    atlas.finish_upload()
+    atlas.prepare(s)?
+    assert atlas.patches.is_empty()
+    atlas.new_target(s.package)?
+    assert atlas.generation == generation + 1u32
+    assert !atlas.current(s, .All)
+    assert atlas.patches.len() == 1u64 && atlas.patches[0u64].page is .None
+    atlas.prepare(s)?
+    assert atlas.patches.len() == original
+    atlas.finish_upload()
+    atlas.prepare(s)?
+    assert atlas.patches.is_empty() && atlas.color_patches.is_empty()
+}
+
 test "atlas_replacing_art_resizes_and_preserves_text_and_planar_uvs" {
     let css = "#pic{width:86px;height:52px}"
     let small = acp_pkg_with_pic(256u32, 128u32, css)?

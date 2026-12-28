@@ -1,0 +1,305 @@
+/// Page input decisions, independent of browser event objects. The page supplies
+/// timestamps and device fields, and performs the requested DOM effects.
+namespace pe_player_web
+
+struct SurfacePress {
+    time: f64, x: f64, y: f64, button: i64, count: u32
+}
+
+priv fn surface_flag(v: std.json.Value, key: str) -> bool { j_bool_or(v, key, false) }
+priv fn surface_number(v: std.json.Value, key: str) -> f64 { j_f64_or(v, key, 0.0) }
+
+priv fn surface_fraction(v: std.json.Value) -> Option<f64> {
+    let .Some(t) = v.get_view("time") else { return .None }
+    let .Some(base) = v.get_view("lastTick") else { return .None }
+    let .Some(end) = t.as_f64() else { return .None }
+    let .Some(start) = base.as_f64() else { return .None }
+    .Some(std.num.clamp((end - start) / (1000.0 / 60.0), 0.0, 0.999))
+}
+
+priv fn WebInputRules.surface_modifiers(r: WebInputRules, v: std.json.Value) -> u32 {
+    r.modifiers_bits(surface_flag(v,"shift"), surface_flag(v,"ctrl"), surface_flag(v,"alt"), surface_flag(v,"meta"))
+}
+
+priv fn WebInputRules.surface_capture(mut r: WebInputRules, v: std.json.Value, down: bool, press: bool, system: bool) -> str {
+    let mask = r.surface_modifiers(v)
+    let result = if press && surface_flag(v,"repeat") { Option<str>.None }
+        else { r.capture_key(page_text(v,"code"), down, mask) }
+    let jb = world.JsonBuf.with_capacity(64u64)
+    jb.push_byte(123u8)
+    if press {
+        jb.push_key("prevent")
+        jb.push_bool(!system)
+    }
+    if result is .Some(code) {
+        if press { jb.push_byte(44u8) }
+        if code == "Escape" { jb.push_raw("\"cancel\":true") }
+        else {
+            jb.push_key("bind")
+            if code == "Backspace" { jb.push_raw("null") } else { jb.push_str(code) }
+        }
+    }
+    jb.push_byte(125u8)
+    jb.into_str()
+}
+
+priv fn surface_character(s: str) -> bool {
+    // A browser key contains a single printable UTF-16 code unit when it is
+    // one non-supplementary Unicode scalar, even on a non-Latin layout.
+    let b: [u8] = s
+    if b.is_empty() { return false }
+    (b.len() == 1u64 && b[0u64] < 128u8) || (b.len() == 2u64 && b[0u64] >= 192u8 && b[0u64] < 224u8)
+        || (b.len() == 3u64 && b[0u64] >= 224u8 && b[0u64] < 240u8)
+}
+
+struct SurfaceKey {
+    report: bool = false
+    arm: bool = false
+    prevent: bool = false
+    pause: bool = false
+    code: str = ""
+    text: str = ""
+}
+
+priv fn SurfaceKey.json(k: SurfaceKey) -> str {
+    let jb = world.JsonBuf.with_capacity(128u64)
+    jb.push_byte(123u8)
+    let comma = false
+    for i in 0u64..4u64 {
+        let flags = [k.report, k.arm, k.prevent, k.pause]
+        let names = ["report", "arm", "prevent", "pause"]
+        if flags[i] {
+            if comma { jb.push_byte(44u8) }
+            jb.push_key(names[i])
+            jb.push_bool(true)
+            comma = true
+        }
+    }
+    if !k.code.is_empty() {
+        if comma { jb.push_byte(44u8) }
+        jb.push_key("key")
+        jb.push_str(k.code)
+        if k.code != "Escape" { jb.push_raw(",\"gesture\":true") }
+        if !k.text.is_empty() { jb.push_raw(",\"text\":"); jb.push_str(k.text) }
+    }
+    jb.push_byte(125u8)
+    jb.into_str()
+}
+
+priv fn WebInputRules.surface_key(mut r: WebInputRules, v: std.json.Value) -> str {
+    let code = page_text(v,"code")
+    let repeat = surface_flag(v,"repeat")
+    let meta = surface_flag(v,"meta")
+    let alt = surface_flag(v,"alt")
+    let chord = surface_flag(v,"ctrl") || meta
+    let system = chord || alt
+    if surface_flag(v,"listening") { return r.surface_capture(v,true,true,system) }
+    let editing = surface_flag(v,"editing")
+    if editing && surface_flag(v,"editor") {
+        if world.editor_key(code, surface_flag(v,"ctrl"), alt, meta) is .Some((key, control)) {
+            let out = world.JsonBuf.with_capacity(72u64)
+            out.push_raw("{\"prevent\":true,\"editor\":")
+            out.push_str(key)
+            out.push_raw(",\"control\":")
+            out.push_bool(control)
+            out.push_byte(125u8)
+            return out.into_str()
+        }
+    }
+    let held = r.surface_modifiers(v)
+    let bound = surface_flag(v,"playing") && r.is_bound(code, held)
+    let result = SurfaceKey {}
+    if bound && !repeat {
+        r.input.queue.set_subtick(surface_fraction(v))
+        r.input.key_down(code, world.Modifiers { bits: held })
+        r.input.queue.set_subtick(.None)
+        result.report = true
+    }
+    let popup = alt && !chord && !editing && (code == "ArrowDown" || code == "ArrowUp")
+    if system && !popup && world.Modifiers.code(code) is .None { return result.json() }
+    if code == "Escape" {
+        if surface_flag(v,"locked") {
+            result.prevent = true
+            result.pause = true
+            return result.json()
+        }
+        if v.get_view("sinceRelease") is .Some(t) && t.as_f64() is .Some(ms) && ms < 150.0 { return result.json() }
+    }
+    result.arm = !editing
+    let character = page_text(v,"character")
+    let printable = surface_character(character)
+    if editing && printable { return result.json() }
+    result.prevent = code == "Tab" || code == "Space" || code == "Enter" || code == "Backspace" || code.starts_with("Arrow")
+    if !repeat && !bound {
+        result.code = code.clone()
+        if printable && character != " " { result.text = character.clone() }
+    }
+    result.json()
+}
+
+priv fn surface_lens(v: std.json.Value, lens: std.json.Value) -> str {
+    // The same validated lens as native. Preserve authored values when
+    // handing the selection to the UI instead of rounding camera positions.
+    let invalid = "{\"error\":\"Invalid camera lens\"}"
+    let out = world.JsonBuf.with_capacity(256u64)
+    out.push_byte(123u8)
+    let comma = false
+    for name in ["eye","target","fov","focus","roll","up","probeTarget","grade","optics","nearMeters","farMeters","arm","viewmodelFov","viewmodelNearMeters","viewmodel"] {
+        if lens.get_view(name) is .Some(value) {
+            if name == "arm" && (value is .Null || value is .Bool { value: false }) { continue }
+            if comma { out.push_byte(44u8) }
+            out.push_key(name)
+            out.push_raw(value.encode())
+            comma = true
+        } else if name == "focus" || name == "roll" {
+            if comma { out.push_byte(44u8) }
+            out.push_key(name)
+            out.push_byte(48u8)
+            comma = true
+        }
+    }
+    out.push_byte(125u8)
+    let chosen = out.into_str()
+    if world.PresentationLens.read(chosen) is .Err(_) { return invalid }
+    let reply = world.JsonBuf.with_capacity(chosen.len + 48u64)
+    reply.push_raw("{\"cut\":")
+    reply.push_bool(surface_flag(v,"cut"))
+    reply.push_raw(",\"camera\":")
+    reply.push_raw(chosen)
+    reply.push_byte(125u8)
+    reply.into_str()
+}
+
+priv fn surface_camera(v: std.json.Value) -> str {
+    let id = page_text(v,"id")
+    if id.is_empty() {
+        if v.get_view("lens") is .Some(lens) && lens.is_object() { return surface_lens(v,lens) }
+    } else if v.get_view("cameras") is .Some(cameras) && cameras.get_view(id) is .Some(lens) && lens.is_object() {
+        return surface_lens(v,lens)
+    }
+    let out = world.JsonBuf.with_capacity(128u64)
+    out.push_raw("{\"cut\":")
+    out.push_bool(surface_flag(v,"cut"))
+    out.push_raw(",\"default\":true")
+    out.push_byte(125u8)
+    out.into_str()
+}
+
+priv fn WebInputRules.surface_rebind(mut r: WebInputRules, v: std.json.Value) -> str {
+    r.clear_capture()
+    let invalid = "{\"error\":\"Expected a binding reference and key\"}"
+    let .Some(d) = v.get_view("request") else { return invalid }
+    let id = page_text(d,"ref")
+    if surface_flag(d,"listen") && !id.is_empty() && v.get_view("refs") is .Some(.List { items }) {
+        for i in 0u64..items.len() {
+            if items[i] is .Str { value } && value == id {
+                let out = world.JsonBuf.with_capacity(96u64)
+                out.push_raw("{\"listening\":")
+                out.push_str(id)
+                out.push_byte(125u8)
+                return out.into_str()
+            }
+        }
+    }
+    if surface_flag(d,"reset") || d.get_view("remap") is .Some(.Object { .. })
+        || (!id.is_empty() && d.get_view("key") is .Some(_)) { return "{\"send\":true}" }
+    invalid
+}
+
+fn WebInputRules.surface_intent(mut r: WebInputRules, v: std.json.Value) -> str {
+    match page_text(v,"kind") {
+        "key" => return r.surface_key(v)
+        "capture" => return r.surface_capture(v,surface_flag(v,"down"),false,false)
+        "entry" => {
+            match page_text(v,"inputType") {
+                "deleteContentBackward" => return "{\"key\":\"Backspace\"}"
+                "deleteContentForward" | "deleteByCut" => return "{\"key\":\"Delete\"}"
+                "insertLineBreak" => return "{\"key\":\"Enter\"}"
+                _ => {}
+            }
+            let data = page_text(v,"text")
+            if data.is_empty() { return "{}" }
+            let out = world.JsonBuf.with_capacity(data.len + 16u64)
+            out.push_raw("{\"text\":")
+            out.push_str(data)
+            out.push_byte(125u8)
+            return out.into_str()
+        }
+        "button" => {
+            let down = surface_flag(v,"down")
+            let held = r.surface_modifiers(v)
+            if down { r.input.queue.set_subtick(surface_fraction(v)) }
+            r.input.point_button(surface_number(v,"button").to_u32(), .None, down, world.Modifiers { bits: held })
+            if down { r.input.queue.set_subtick(.None) }
+        }
+        "click" => {
+            let x = surface_number(v,"x")
+            let y = surface_number(v,"y")
+            let time = surface_number(v,"time")
+            let button = surface_number(v,"button").to_i64()
+            let count = 1u32
+            if r.previous_press is .Some(last) && time - last.time < 450.0 && last.button == button {
+                let dx = x - last.x
+                let dy = y - last.y
+                if std.f64.sqrt(dx * dx + dy * dy) < 6.0 { count = last.count % 3u32 + 1u32 }
+            }
+            r.previous_press = .Some(SurfacePress { time, x, y, button, count })
+            return "{\"clicks\":${count}}"
+        }
+        "camera" => return surface_camera(v)
+        "axis" => {
+            let name = page_text(v,"name")
+            if world.valid_id(name) {
+                r.input.axis(name,std.num.clamp(surface_number(v,"value"),-1.0,1.0))
+                return "{\"report\":true}"
+            }
+        }
+        "rebind" => return r.surface_rebind(v)
+        "phase" => {
+            let replay = page_text(v,"previous") == "replay" && surface_number(v,"tick") < surface_number(v,"until")
+            if world.menu_transition(page_text(v,"command"), page_text(v,"phase"), replay) is .Some(next) {
+                return "{\"phase\":\"${next}\"}"
+            }
+        }
+        "speed" => {
+            let rate = surface_number(v,"rate")
+            let out = world.JsonBuf.with_capacity(32u64)
+            out.push_raw("{\"speed\":")
+            out.push_f64(world.presentation_speed(rate))
+            out.push_byte(125u8)
+            return out.into_str()
+        }
+        _ => {}
+    }
+    "{}"
+}
+
+@export("pe_input_queue_action")
+pub fn pe_input_queue_action(length: u32, motion: u32, same_pointer: u32) -> u32 {
+    world.menu_queue_action(length, motion != 0u32, same_pointer != 0u32)
+}
+
+test "surface key routing keeps the editor and system shortcuts separate" {
+    let r = WebInputRules.new()
+    let a = r.page("{\"op\":\"surface\",\"kind\":\"key\",\"editor\":true,\"editing\":true,\"meta\":true,\"code\":\"ArrowDown\"}")
+    assert a is .Ok(ans) && ans == "{\"prevent\":true,\"editor\":\"End\",\"control\":true}"
+    assert r.page("{\"op\":\"surface\",\"kind\":\"key\",\"ctrl\":true,\"code\":\"KeyS\"}") is .Ok(keep) && keep == "{}"
+    assert r.page("{\"op\":\"surface\",\"kind\":\"key\",\"sinceRelease\":149,\"code\":\"Escape\"}") is .Ok(fresh) && fresh == "{}"
+    assert r.page("{\"op\":\"surface\",\"kind\":\"key\",\"locked\":true,\"code\":\"Escape\"}") is .Ok(locked)
+        && locked == "{\"prevent\":true,\"pause\":true}"
+}
+
+test "surface camera clip checks and click sequences" {
+    let r = WebInputRules.new()
+    let times = [1u32,2u32,3u32,4u32,454u32]
+    let clicks = [1u32,2u32,3u32,1u32,1u32]
+    for i in 0u64..5u64 {
+        let time = times[i]
+        let count = clicks[i]
+        assert r.page("{\"op\":\"surface\",\"kind\":\"click\",\"time\":${time}}") is .Ok(a) && a == "{\"clicks\":${count}}"
+    }
+    let bad = r.page("{\"op\":\"surface\",\"kind\":\"camera\",\"lens\":{\"eye\":[0,0,0],\"target\":[0,0,1],\"fov\":55,\"nearMeters\":1,\"farMeters\":1}}")
+    assert bad is .Ok(msg) && msg == "{\"error\":\"Invalid camera lens\"}"
+    let valid = r.page("{\"op\":\"surface\",\"kind\":\"camera\",\"lens\":{\"eye\":[0,0,0],\"target\":[0,0,1],\"fov\":55}}")
+    assert valid is .Ok(ok) && ok == "{\"cut\":false,\"camera\":{\"eye\":[0,0,0],\"target\":[0,0,1],\"fov\":55,\"focus\":0,\"roll\":0}}"
+}

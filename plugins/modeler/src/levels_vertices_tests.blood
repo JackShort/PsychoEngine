@@ -26,3 +26,27 @@ test "imported finest vertices survive repeated model levels and removal" {
         assert identity==file.model.mesh_id
     }
 }
+
+test "model levels retain source bounds and include the protruding resident shell" {
+    let lab=ModelerLab.new()
+    let made=lab.call_json("model.mesh",cube_mesh_args_json("extent",0.5,"[]"))
+    let .Some(bytes)=lab.blobs.get_cloned("${j_str(made,"digest")}.model") else {assert false;return}
+    let file=art.ModelFile.read(bytes)?
+    let set=mesh_set_from_model_file(file,0,true)
+    let shell=file.stream.vertices.clone()
+    shell[0].pos=[-4.0f32,2.5f32,0.0f32]
+    file.model.pieces[0].min[2]= -7.0f32
+    file.model.pieces[0].max[2]=8.0f32
+    let (lo,hi)=piece_bounds(set.pieces[0],shell,.Some(file.clone()),0)
+    assert lo[0]== -4.0f32 && hi[1]==2.5f32 && lo[2]== -7.0f32 && hi[2]==8.0f32
+    let out=cook_layers("extent",set,[LevelWant{triangles:.Some(8),shell:.Some(false)}],[],.Some(move file))?
+    let cooked=art.ModelFile.read(out.bytes)?
+    let part=cooked.model.pieces[0]
+    assert part.min[2]== -7.0f32 && part.max[2]==8.0f32
+    for stream in [cooked.detail,cooked.stream] {
+        for i in stream.indices {
+            let v=stream.vertices[i.to_u64()]
+            for k in 0..3 {assert v.pos[k]>=part.min[k] && v.pos[k]<=part.max[k]}
+        }
+    }
+}

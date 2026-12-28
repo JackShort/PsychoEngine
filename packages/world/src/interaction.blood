@@ -1,0 +1,55 @@
+/// Input decisions shared by native and browser presentation. Neither the
+/// clock nor operating system resources are consulted here.
+namespace world
+
+/// 0 appends, 1 refuses, 2 discards the oldest and 3 replaces the last.
+/// Keep room for releases when pointer movement would flood a menu.
+pub fn menu_queue_action(length: u32, motion: bool, same_pointer: bool) -> u32 {
+    if length >= 100u32 { return if motion { 1u32 } else { 2u32 } }
+    if motion && same_pointer { return 3u32 }
+    0u32
+}
+
+/// Option with a movement key selects a word. Command with an arrow
+/// moves to the edge of the line or the whole field.
+pub fn editor_key(code: str, ctrl: bool, alt: bool, meta: bool) -> Option<(str, bool)> {
+    let chord = ctrl || meta
+    let movement = match code {
+        "ArrowLeft" | "ArrowRight" | "ArrowUp" | "ArrowDown" | "Home" | "End" | "PageUp" | "PageDown"
+        | "Backspace" | "Delete" => true
+        _ => false
+    }
+    if !(movement || (chord && (code == "Enter" || (code == "KeyA" && !alt)))) { return .None }
+    if meta {
+        match code {
+            "ArrowLeft" => return .Some(("Home", false))
+            "ArrowRight" => return .Some(("End", false))
+            "ArrowUp" => return .Some(("Home", true))
+            "ArrowDown" => return .Some(("End", true))
+            _ => {}
+        }
+    }
+    .Some((code.clone(), chord || alt))
+}
+
+pub fn menu_transition(command: str, phase: str, replay_pending: bool) -> Option<str> {
+    if command == "pause" && (phase == "playing" || phase == "replay") { return .Some("paused") }
+    if command == "resume" && phase == "paused" { return .Some(if replay_pending { "replay" } else { "playing" }) }
+    .None
+}
+
+pub fn presentation_speed(rate: f64) -> f64 {
+    if rate == 0.0 || !std.f64.is_finite(rate) { return 1.0 }
+    std.num.clamp(rate, 0.1, 16.0)
+}
+
+test "input decisions preserve a release at capacity and editor text on a repeat" {
+    assert menu_queue_action(100u32, true, true) == 1u32
+    assert menu_queue_action(100u32, false, false) == 2u32
+    assert menu_queue_action(99u32, true, true) == 3u32
+    assert editor_key("ArrowUp", false, false, true) is .Some((key, ctrl)) && key == "Home" && ctrl
+    assert editor_key("Enter", false, false, false) is .None
+    assert presentation_speed(-1.0) == 0.1 && presentation_speed(0.0) == 1.0 && presentation_speed(100.0) == 16.0
+    assert menu_transition("resume", "paused", true) == .Some("replay")
+    assert menu_transition("pause", "menu", false) is .None
+}
