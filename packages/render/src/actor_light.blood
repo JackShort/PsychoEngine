@@ -297,8 +297,26 @@ priv fn ActorLight.gather(mut l: ActorLight, lists: InstanceLists, states: Actor
         l.nudges[actor.to_u64()] = true
         l.changed.push(actor)
     }
-    // In the order of the list.
-    l.changed.sort_by({ a: u32, b: u32 => a.cmp(b) })
+    l.order_changed()
+}
+
+/// Both kinds of edits enter the list at most once per actor. Collect a
+/// dense set in scene order directly from those same flags. Few edits can
+/// instead be ordered in place without a separate index permutation.
+priv fn ActorLight.order_changed(mut l: ActorLight) {
+    let n = l.changed.len()
+    if n < 64u64 || n * 8u64 < l.changes.len() {
+        l.changed.sort_unstable()
+        return
+    }
+    let next = 0u64
+    for i in 0u64..l.changes.len() {
+        if l.changes[i] || l.nudges[i] {
+            l.changed[next] = i.to_u32()
+            next += 1u64
+        }
+    }
+    assert next == n
 }
 
 /// Takes over what has changed since the last picture. `lists` have been prepared for this one, `shown` is
@@ -892,4 +910,39 @@ priv fn PartFinish.ray_tint(f: PartFinish, state: pe_math.Vec3) -> pe_math.Vec3 
     if f.imported { return base }
     // A texture says what is metal.
     base.scale(1.0f32 - (if f.surface is .None { f.metallic } else { 1.0f32 }) * 0.25f32)
+}
+
+test "actor lighting orders sparse repeats, nudges and full refresh exactly once" {
+    let cast = SceneCast { actors: [], shown: [], controllers: [], slabs: SlabRows.new(), posed: 0u32 }
+    let light = ActorLight.new(cast, [])
+    let count = 1024u64
+    light.changes = Vec.filled<bool>(count, false)
+    light.nudges = Vec.filled<bool>(count, false)
+    for n in [0u64, 1u64, 17u64, 63u64, 64u64, 127u64, 128u64, 129u64, 832u64, count] {
+        for k in 0u64..n {
+            let i = (k * 397u64 + 815u64) % count
+            if k % 3u64 == 0u64 {
+                light.nudges[i] = true
+                light.changed.push(i.to_u32())
+            } else {
+                light.touch(i.to_u32())
+                light.touch(i.to_u32())
+            }
+        }
+        let expected = light.changed.clone()
+        expected.sort_by({ a: u32, b: u32 => a.cmp(b) })
+        light.order_changed()
+        assert light.changed.len() == n && light.changed == expected
+        for i in light.changed {
+            light.changes[i.to_u64()] = false
+            light.nudges[i.to_u64()] = false
+        }
+        light.changed.clear()
+    }
+    light.touch(963u32)
+    light.forget()
+    light.forget()
+    light.order_changed()
+    assert light.changed.len() == count
+    for i in 0u64..count { assert light.changed[i] == i.to_u32() }
 }

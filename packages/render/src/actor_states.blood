@@ -236,14 +236,21 @@ priv fn ActorStates.follow(mut s: ActorStates, k: u64, poses: world.Poses) {
     }
     let .Some(new) = poses.val_at_view(place.to_u64()) else { return }
     let to = PoseLook.of(new)
-    let from = to
-    if poses.before_at(place.to_u64()) is .Some(old) { from = PoseLook.of(old) }
-    // A body that is switched off hides its actor, and nothing blends towards that.
-    if poses.is_off(place.to_u64()) { to.visible = false }
-    let moves = from != to && from.visible && to.visible
-    if from != to || s.moves[k] || !s.rows[k].known || s.rows[k].visible != to.visible { s.stir(k) }
+    // Without a saved pose, before_at is exactly new. The only
+    // remaining change can be the physics visibility mask.
+    let hidden = poses.is_off(place.to_u64()) && to.visible
+    if hidden { to.visible = false }
+    let changed = hidden
+    let moves = false
+    if poses.saved_before_at(place.to_u64()) is .Some(old) {
+        let from = PoseLook.of(old)
+        changed = from != to
+        moves = changed && from.visible && to.visible
+        if moves { s.moving.push(MovingRow { row: k.to_u32(), from, to }) }
+    }
+    if changed || s.moves[k] || !s.rows[k].known || s.rows[k].visible != to.visible { s.stir(k) }
     s.moves[k] = moves
-    if moves { s.moving.push(MovingRow { row: k.to_u32(), from, to }) } else { s.write(k, to.state()) }
+    if !moves { s.write(k, to.state()) }
 }
 
 /// The world has gone on by a tick. It knows who changed, and nobody else is looked at but those that
