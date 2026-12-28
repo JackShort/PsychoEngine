@@ -12,6 +12,7 @@ struct ImportLevels {
     coarse: u64
     threshold: f32
     lock_borders: bool
+    preserve_shells: bool = false
     max_error: Option<f32>
     between: Vec<BetweenLevel>
 }
@@ -44,6 +45,7 @@ fn ImportLevels.read(settings: std.json.Value) -> ImportLevels fails { ImportErr
         fail .InvalidData { reason: "triangles must be in 1..100000000, coarseTriangles in 1..100000000 and threshold in 1..1048576" }
     }
     let lock_borders = level_flag(settings, "lockBorders", false)?
+    let preserve_shells = level_flag(settings, "preserveShells", false)?
     let max_error: Option<f32> = .None
     if settings.get_view("maxCoarseError") is .Some(value) && !value.is_null() {
         let .Some(e) = value.as_f64() else {
@@ -85,7 +87,7 @@ fn ImportLevels.read(settings: std.json.Value) -> ImportLevels fails { ImportErr
             limit = below
         }
     }
-    ImportLevels { fine, coarse, threshold: threshold.to_f32(), lock_borders, max_error, between }
+    ImportLevels { fine, coarse, threshold: threshold.to_f32(), lock_borders, preserve_shells, max_error, between }
 }
 
 fn import_piece_budget(request: u64, count: u64, total: u64) -> u64 {
@@ -221,7 +223,7 @@ priv fn ReductionInput.simplify(
 /// ordinary result if neither protected candidate meets its size bound.
 priv fn ReductionInput.keep_shells(
     data: ReductionInput, vertices: [art.ModelVertex], indices: [u32],
-    limit: u64, flags: u32, chain: bool,
+    limit: u64, flags: u32, limit_fallback: bool,
 ) -> Vec<u32> fails { ImportError } {
     let large = large_shells(vertices,indices)
     if large.is_empty() { return [] }
@@ -230,7 +232,7 @@ priv fn ReductionInput.keep_shells(
         let options = if pass==0u64 { firm } else { flags }
         let (shorter,_) = data.simplify(large.view_of(),limit,0.02f32,options)?
         let kept = trimmed_shells(vertices,shorter.view_of(),limit)
-        if !kept.is_empty() && (kept.len()<=2u64*limit || (pass==1u64 && !chain)) { return move kept }
+        if !kept.is_empty() && (kept.len()<=2u64*limit || (pass==1u64 && !limit_fallback)) { return move kept }
     }
     []
 }
@@ -259,7 +261,8 @@ fn import_reduce(
         selected = move initial
         let stuck = selected.is_empty() || selected.len()>2u64*limit
         if !strict && (stuck || (coarse && off>TORN_SHELL_ERROR)) {
-            let kept = if coarse { input.keep_shells(vertices,indices,limit,flags,chain)? }
+            let limit_fallback = chain && !plan.preserve_shells
+            let kept = if coarse { input.keep_shells(vertices,indices,limit,flags,limit_fallback)? }
                 else { Vec.new<u32>() }
             if !kept.is_empty() { selected = move kept }
             else if stuck {
@@ -438,11 +441,12 @@ fn level_report(
         }
     }
     if welded > 0u64 { out = imp_json_obj_set(out, "weldedVertices", j_u64(welded)) }
-    if plan.lock_borders || plan.max_error is .Some(_) {
+    if plan.lock_borders || plan.max_error is .Some(_) || plan.preserve_shells {
         let policy = std.json.object()
         policy.push("lockBorders", j_bool(plan.lock_borders))
         policy.push("maxCoarseError", if plan.max_error is .Some(maximum) { report_f32(maximum) } else { .Null })
         policy.push("achievedError", report_f32(error))
+        if plan.preserve_shells { policy.push("preserveShells", j_bool(true)) }
         out = imp_json_obj_set(out, "coarsePolicy", policy.finish())
     }
     if !model.steps.is_empty() {
