@@ -1068,7 +1068,7 @@ function completeLater(){
 // A pointer sample for a tick already computing would invalidate all
 // outstanding work. Accept it exactly once at the first unsent tick, as on
 // desktop. Carry held inputs into further catch-up steps, never the pulse.
-function scheduleLive(data){
+function scheduleLive(data,resumeUntil=0){
   const held=JSON.stringify(data.input)
   let first=0
   if(data.pulse||controlKey!==held){
@@ -1077,13 +1077,15 @@ function scheduleLive(data){
     if(first)queuedThrough=first
     controlKey=data.pulse?null:held
   }
-  const {release:after,count}=frameClock.release(first)
+  const {release:after,count}=resumeUntil
+    ? {release:data.pulse&&first&&first<resumeUntil,count:0}
+    : frameClock.release(first)
   if(after){
-    ticks.start(g,after)
+    if(!resumeUntil)ticks.start(g,after)
     const release=ticks.queue_live(g,held,queuedThrough)
     if(release){queuedThrough=release;controlKey=held}
   }
-  ticks.start(g,count)
+  if(!resumeUntil)ticks.start(g,count)
   return first
 }
 
@@ -1091,9 +1093,14 @@ async function render(data) {
   // The page asked for this picture before it heard that the save is open.
   if (!renderer || suspended || data.opening&&!saveOpening.replay) { send('skip'); return }
   const before = now()
-  const worker=ticks?.can_predict(g)?ticks:null
+  // After an interruption there is no submitted prefix to publish. Pay
+  // the due ticks in full before resuming speculative playback. Keep
+  // uninterrupted pointer sampling on the ordinary one-tick pipeline.
+  const resume=ticks&&ticksRetired
+  const worker=ticks?.can_predict(g)&&!resume?ticks:null
   const plan=frameClock.begin(data,g.tick(),g.ended(),hold,levels,timeline,source.game.play,worker,tickRuntime?.pe_cpu_async?.())
-  const {steps,predict,pipeline}=plan
+  const {rate,steps,predict,pipeline}=plan
+  if(steps)ticksRetired=false
   const batch=ticks&&renderer._scenePainter?frameClock.overlap(g):0
   let inputTick=0
   if(plan.cancelHold)hold=null
@@ -1108,7 +1115,12 @@ async function render(data) {
   }else if(steps){
     if(levels)level=await stepLevels(data,steps)
     else if(pipeline)ticks.publish_live(g,steps)
-    else {
+    else if(resume&&plan.controls&&queuedThrough>g.tick()&&rate===1&&data.stopAtTick===undefined){
+      // Commands recorded before a save still own their ticks. Append
+      // this sample once and release pulses inside a long catch-up.
+      inputTick=scheduleLive(data,g.tick()+steps)
+      if(!batch)advance(steps)
+    }else {
       if(plan.pulse){
         g.controls(JSON.stringify({...data.input,...data.pulse}))
         controlKey=null
@@ -1272,7 +1284,7 @@ function resolveControls(proposal,init=false){
 async function handle(data) {
   const {op,id}=data
   // A load, edit or command can change a run at the same tick.
-  if(ticks&&op!=='frame'&&op!=='unseen')ticks.stop()
+  if(ticks&&op!=='frame'&&op!=='unseen'){ticks.stop();ticksRetired=true}
   switch (op) {
     case 'init': return start(data)
     case 'frame': return render(data)
@@ -1439,6 +1451,7 @@ try{
   readWorker=new URL(import.meta.url).search===readerURL.search
 }catch{}
 let ticks,tickRuntime,tickWorker,pageWorker,discardWorker
+let ticksRetired=false
 let queuedThrough=0
 const drawWorkers=[]
 function startDrawWorkers(bindings,module,memory,count){

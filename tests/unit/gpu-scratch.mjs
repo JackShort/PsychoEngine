@@ -1,10 +1,9 @@
 // Reproduce the moving city's upload sizes in the real Wasm allocator. Feed
 // synthetic descriptors at the read boundary to keep this test GPU-independent.
 import assert from 'node:assert/strict'
-import {readFileSync} from 'node:fs'
-import {ABI_VERSION, HEADER_WORDS, createGpuDriver, initSync} from '../../web/player.mjs'
+import {bindings, wasm} from '../runtime/display-player.mjs'
 
-const wasm = initSync({module:readFileSync(new URL('../../target/client/player_bg.wasm',import.meta.url))})
+const {ABI_VERSION, HEADER_WORDS, createGpuDriver} = bindings
 const native = wasm.exports
 const sizes = []
 const blocks = new Map()

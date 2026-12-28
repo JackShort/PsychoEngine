@@ -92,7 +92,7 @@ async function renderWorker(id){
     '// worker-'+id,
     'const self={},messages=[],postMessage=data=>messages.push(data)',
     runtime,
-    'export {syncSequence,messages,render}',
+    'export {syncSequence,messages,render,handle}',
     'export function setClock(clock,policy){frameClock=clock;GpuPolicy=policy}',
     'export function attach(queue){ticks=queue;tickRuntime={pe_cpu_async:()=>true}}',
     'export function setup(game,draw){',
@@ -109,6 +109,41 @@ async function renderWorker(id){
   worker.setClock(clock,GpuPolicy)
   return worker
 }
+
+test('snapshots retire predicted work without dropping elapsed time or delaying the next input',async()=>{
+  const worker=await renderWorker('resume')
+  const samples=[],published=[]
+  let tick=0
+  worker.setup({
+    tick:()=>tick,ended:()=>false,advance_profiled:n=>tick+=n,
+    controls:raw=>{samples.push([tick+1,JSON.parse(raw)]);return tick+1},
+    save:()=>String(tick),hud:()=>JSON.stringify({tick})
+  },()=>false)
+  worker.attach({
+    can_predict:()=>true,stop(){},start(){return true},
+    publish_live(_g,n){published.push(n);return tick+=Math.min(n,1)},
+    advance_live(){assert.fail('the interactive queue publishes an already started prefix')},
+    queue_live(){return tick+1}
+  })
+  const frame=(sequence,n,turn)=>worker.handle({op:'frame',sequence,speed:1,elapsed:n/60,
+    width:320,height:180,scale:1,camera:{fov:90},input:{turn}})
+  const save=()=>worker.handle({op:'save',id:'recovery'})
+  await save()
+  worker.messages.length=0
+  await frame(1,1,1)
+  await save()
+  await frame(2,4,0)
+  await save()
+  await frame(3,14,1)
+  await save()
+  assert.deepEqual(worker.messages.filter(x=>x.type==='snapshot').map(x=>x.tick),[1,5,19])
+  assert.deepEqual(samples,[[1,{turn:1}],[2,{turn:0}],[6,{turn:1}]])
+  assert.deepEqual(published,[])
+  await frame(4,1,0)
+  await frame(5,1,0)
+  assert.deepEqual(published,[1])
+  assert.equal(tick,21)
+})
 
 test('skipped draws acknowledge only the simulation ticks that consumed input', async () => {
   const worker=await renderWorker('skip')
@@ -158,7 +193,8 @@ test('threaded mouse samples follow started ticks and preview only pending look'
   const worker=await renderWorker('pointer')
   const rows=[],draws=[]
   let tick=0,until=0,stalled=false
-  worker.setup({tick:()=>tick,ended:()=>false,game_camera:()=>JSON.stringify({fov:65})},(_,raw)=>{
+  worker.setup({tick:()=>tick,ended:()=>false,game_camera:()=>JSON.stringify({fov:65}),
+    advance_profiled:n=>tick+=n,save:()=>String(tick),hud:()=>JSON.stringify({tick})},(_,raw)=>{
     draws.push(JSON.parse(raw))
     return false
   })
@@ -207,6 +243,13 @@ test('threaded mouse samples follow started ticks and preview only pending look'
   // after the controls already sent, even with a cold queue.
   until=tick
   assert.equal((await frame(1,5)).inputTick,sampled.inputTick+1)
+  await worker.handle({op:'save',id:'recovery'})
+  const snapshot=worker.messages.pop()
+  const next=await frame(8,6)
+  assert.equal(next.tick,snapshot.tick+8)
+  assert.equal(next.inputTick,sampled.inputTick+2)
+  assert.equal(rows.at(-2)[1].lookDX,6)
+  assert.deepEqual(rows.at(-1),[next.inputTick+1,{pressed:1}])
 })
 
 test('worker draws native samples, advances only one clock, and emits crossed cues once', async () => {
