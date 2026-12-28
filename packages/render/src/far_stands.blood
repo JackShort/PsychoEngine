@@ -119,6 +119,19 @@ struct StandField {
     sunlight: [pe_math.Vec4; 5] = [pe_math.Vec4.splat(0.0f32); 5]
 }
 
+fn StandField.precompiled(mut k: Keeper) -> StandField fails { pe_gpu_abi.AbiError } {
+    let s = StandField {}
+    s.precompile_baker(mut k)?
+    move s
+}
+
+/// Precompiles `StandBaker` and `StandLayouts` upfront when opening a streamed world
+/// so the first distant stand-in bake incurs zero mid-flight pipeline compilation.
+fn StandField.precompile_baker(mut s: StandField, mut k: Keeper) fails { pe_gpu_abi.AbiError } {
+    if s.baker is .None { s.baker = .Some(StandBaker.new(mut k)?) }
+    if s.layout is .None { s.layout = .Some(StandLayouts.new(mut k)?) }
+}
+
 fn StandField.stale(s: StandField, textures: TextureStore, pixels: f32) -> bool {
     if s.retry || s.expired { return true }
     if s.pictures.is_empty() { return false }
@@ -165,8 +178,7 @@ fn StandField.make(
             // shared pool may be smaller than the per-feature limit.
             let width = (edge * STAND_FRAMES).to_u64()
             if k.left(.Textures) < stand_bytes(edge) + width * width * 11u64 { continue }
-            if s.baker is .None { s.baker = .Some(StandBaker.new(mut k)?) }
-            if s.layout is .None { s.layout = .Some(StandLayouts.new(mut k)?) }
+            s.precompile_baker(mut k)?
             let .Some(baker) = s.baker else { continue }
             let .Some(layout) = s.layout else { continue }
             s.painted += 1u64
@@ -247,4 +259,13 @@ fn StandField.upload(mut s: StandField, mut k: Keeper, plan: StandPlan, mut take
     let cb = far_upload_buffer(mut k, "far cells", cells.view_of(), gpu.BUF_STORAGE)?
     let group = k.dev.create_bind_group(layout.cells.id, pe_gpu_abi.BG_LAYOUT_EXPLICIT, 2u32, [whole(0u32, cb)])?
     s.table = .Some(StandTable { rows: vb, rows_bytes: rows.len(), cells: cb, cells_bytes: cells.len(), group })
+}
+
+test "er238: StandField.precompiled warms StandBaker and StandLayouts idempotently" {
+    let k = Keeper.new(64u32, 32u32, 1u64 << 28u64)
+    let s = StandField.precompiled(mut k)?
+    assert s.baker is .Some(_) && s.layout is .Some(_)
+    let before = k.dev.stream.cmd_count
+    s.precompile_baker(mut k)?
+    assert k.dev.stream.cmd_count == before
 }

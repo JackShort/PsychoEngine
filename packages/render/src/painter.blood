@@ -116,6 +116,8 @@ pub struct Painter {
     blank: Blank
     /// Puts pictures together, for each half of the history
     together: (pe_gpu_abi.RenderPipeline, [pe_gpu_abi.BindGroup; 2])
+    /// Precompiled temporal scale variants: `[native (finer = false), upscaling (finer = true)]`
+    temporal_variants: [pe_gpu_abi.RenderPipeline; 2]
     alone: (pe_gpu_abi.RenderPipeline, pe_gpu_abi.BindGroup)
     finish: Finish
     pixels: Option<pe_gpu_abi.Buffer>
@@ -294,6 +296,81 @@ fn signal_views(signals: Signals, canvas: Canvas, blank: Blank) -> SignalViews {
     SignalViews { feedback, skin, glossy_notes, indirect }
 }
 
+/// Computes the opening `oe_forward_absent` mask across declared lamps, faces, profiles,
+/// fog volumes, ground tiles, reflection probes, and sky so `Surfaces.new` and opening
+/// fade/material pipelines do not synchronously recompile mid-flight (ER-238).
+fn opening_forward_absent(p: Picture, options: PainterOptions) -> u32 {
+    let absent = p.lacking()
+    if options.opening_lamp_faces > 0u64 {
+        absent &= ~(FWD_ABSENT_LAMPS | FWD_ABSENT_LOCAL_DEPTH)
+    }
+    if !p.profiles.is_empty() {
+        absent &= ~FWD_ABSENT_LAMPS
+    }
+    if p.painted || p.tiles is .Some(_) {
+        absent &= ~FWD_ABSENT_GROUND_TILES
+    }
+    absent
+}
+
+priv fn collect_prefab_node_lights(node: world.PrefabNode) -> ForwardPrefabNode {
+    let out = ForwardPrefabNode.empty()
+    if node.components.get_view("Light") is .Some(lv) {
+        if world.LightSpec.from_payload(lv) is .Ok(l) {
+            out.lights.push(ForwardLightDecl {
+                shadow_mapped: (l.shadow ?? .Proxy) == .Map
+                has_source_shape: l.source is .Some(_)
+            })
+        } else {
+            out.override_mentions_light = true
+        }
+    }
+    for i in 0u64..node.overrides.len() {
+        if node.overrides.val_at_view(i) is .Some(ov) && ov.get_view("Light") is .Some(_) {
+            out.override_mentions_light = true
+            break
+        }
+    }
+    for i in 0u64..node.children.len() {
+        if node.children.val_at_view(i) is .Some(ch) {
+            out.children.push(collect_prefab_node_lights(ch))
+        }
+    }
+    out
+}
+
+/// Computes the full opening `oe_forward_absent` mask across a project's declared levels,
+/// lamps, prefabs, fog volumes, ground surfaces, reflection probes, and sky.
+pub fn project_opening_absent(p: world.Project, tier: QualityTier) -> u32 {
+    let desc = ForwardSceneDesc.empty()
+    desc.has_levels_config = match p.game.play { .Some(pl) => !(pl.levels is .None), .None => false }
+    let env = p.game.environment
+    desc.has_air_volumes = match env.atmosphere { .Some(a) => !a.volumes.is_empty(), .None => false }
+    desc.has_ground_surfaces = match p.game.terrain { .Some(tr) => !(tr.surfaces is .None), .None => false }
+    desc.has_reflection_probes = !env.reflection_probes.is_empty()
+    desc.has_sky = env.sky is .Some(_)
+    for e in p.scene.entities {
+        if e.light is .Some(l) {
+            desc.entity_lights.push(ForwardLightDecl {
+                shadow_mapped: (l.shadow ?? .Proxy) == .Map
+                has_source_shape: l.source is .Some(_)
+            })
+        }
+    }
+    for i in 0u64..p.scene.prefabs.len() {
+        if p.scene.prefabs.val_at_view(i) is .Some(pf) {
+            if pf.root.light is .Some(l) {
+                desc.prefab_lights.push(ForwardLightDecl {
+                    shadow_mapped: (l.shadow ?? .Proxy) == .Map
+                    has_source_shape: l.source is .Some(_)
+                })
+            }
+            if pf.tree { desc.prefab_trees.push(collect_prefab_node_lights(pf.node)) }
+        }
+    }
+    ForwardFeatures.classify(desc, false).for_profile(tier.is_compact()).raw_mask()
+}
+
 /// Everything for pictures of `p`, whose lens says at which size it is drawn.
 pub fn Painter.new(mut k: Keeper, p: Picture, options: PainterOptions) -> Painter fails { TextureError, KeepError, ShaderError, TableError, pe_gpu_abi.AbiError } {
     Painter.over(mut k, p, options, p.traced())?
@@ -340,7 +417,8 @@ pub fn Painter.over(
     wear.entries(signals.feedback, mut reads)
     if probes is .Some(b) { reads.push(whole(63u32,b)) }
     let worn = worn_of(reads.view_of())
-    let surfaces = Surfaces.new(mut k.dev, signals, module, p.lacking(), reads.view_of(), crowd)?
+    let opening_absent = opening_forward_absent(p, options)
+    let surfaces = Surfaces.new(mut k.dev, signals, module, opening_absent, reads.view_of(), crowd)?
     let casters = ShadowCast.new(mut k, module, light, frame, crowd, worn.view_of())?
 
     let bounce_reads: Vec<pe_gpu_abi.BindGroupEntry> = [
@@ -353,7 +431,7 @@ pub fn Painter.over(
         frame, sun: light.sun.pair, nearer: samplers.nearer, clouds: blank.flat, nodes: light.bounced.card.rows, lamps: light.lamps.rows, cells: light.lamps.cells
         atlas: light.lamps.shadows.atlas, book: light.lamps.shadows.book, profiles: light.lamps.shadows.profiles, tables: light.lamps.shadows.tables
         smooth: samplers.smooth, tile: samplers.tile
-    }, light.sky, blank.flat)?
+    }, light.sky, blank.flat, p.air.wants_cloud_programs())?
     scenery.order_scene(mut k, p.scenery, air.visibility, frame, air.pyramid.fine)?
     let outlook = air.outlook()
 
@@ -410,8 +488,10 @@ pub fn Painter.over(
         source = sp.result(canvas.composed)
         installed = .Some(move sp)
     }
+    let temporal_native = temporal(mut k.dev, screen, false, false)?
+    let temporal_upscale = temporal(mut k.dev, screen, true, false)?
     let scale = width.to_f32() / shown[0u64].to_f32()
-    let together = temporal(mut k.dev, screen, scale < 0.99f32, false)?
+    let together = if scale < 0.99f32 { temporal_upscale } else { temporal_native }
     let alone = covering(mut k.dev, screen, "spatial_resolve", HDR)?
     let alone_group = drawing(mut k.dev, alone, 0u32, [whole(0u32, frame), view(1u32, source), sampler(4u32, samplers.smooth)])?
     let finish = Finish.new(mut k, screen, FinishInputs { frame, exposure, motion: canvas.motion, pictures: canvas.history, blank: blank.flat, between: samplers.smooth, size: shown })?
@@ -421,16 +501,22 @@ pub fn Painter.over(
             whole(0u32, frame), view(1u32, source), view(2u32, canvas.motion), sampler(4u32, samplers.smooth), view(5u32, canvas.history[1u64 - i]), whole(15u32, exposure),
         ])?)
     }
+    let layer_programs = LayerPrograms.new(mut k, screen, pe_gpu_abi.FMT_RGBA8UNORM)?
     let under = LayerReads { frame, history: canvas.history, motion: canvas.motion, sampler: samplers.smooth, bloom: [finish.bloom.half, finish.bloom.quarter], exposure }
     let extras = PainterExtras.new(mut k, frame, light, outlook, samplers, skin_view, p.tier, options.smooth, height.to_f32())?
+    if signals.scatter { extras.skin.precompile(mut k.dev, frame, canvas.depth)? }
+    extras.clear.precompile(mut k, screen)?
     extras.clear.ensure_scene(mut k)?
+    if p.air.wants_storm_programs(p.now) {
+        extras.storm.programs = .Some(StormPrograms.new(mut k.dev, extras.plugin_layout)?)
+    }
     extras.screen.programs = move installed
     let out = Painter {
         drawn: [width, height], shown, smooth: options.smooth, signals, last: move last, settled: 0u32, lit: 0u32, count: 0u32, frame
         light: move light, scenery: move scenery, crowd: move crowd, canvas: move canvas, module, reads: move reads, surfaces, wear: move wear, casters: move casters
         coverage: depth.coverage, solid: depth.solid, pierced: depth.pierced, sky: (sky, sky_group), air: move air, outlook, bounce, bounce_reads: move bounce_reads, contact, near, glossy: move glossy, glossy_reads: move glossy_reads
-        compose: (compose, compose_groups, compose_more), compose_reads: move compose_reads, samplers, blank, together: (together, [joins[0u64], joins[1u64]]), alone: (alone, alone_group)
-        finish: move finish, pixels: .None, screen, under, veil: blank.flat, glass: GlassPass {}, beside: [indirect, near_seen], feedback_view, particles: [], scene: []
+        compose: (compose, compose_groups, compose_more), compose_reads: move compose_reads, samplers, blank, together: (together, [joins[0u64], joins[1u64]]), temporal_variants: [temporal_native, temporal_upscale], alone: (alone, alone_group)
+        finish: move finish, pixels: .None, screen, under, veil: blank.flat, glass: GlassPass {}, beside: [indirect, near_seen], feedback_view, particles: [], layers: [layer_programs], scene: []
         extras: move extras, atlas: move atlas
         present_to_swapchain: false, surface_white: 0.0f32, last_shown_turn: 0u64, hdr_reader_pipe: .None, hdr_read_leases: []
     }
@@ -619,12 +705,12 @@ fn Painter.draw_deformed(
             // change the book without recording any of its shadow draws.
             t.light.lamps.enter(mut f)
         } else if moves && gather_lamps {
-            let still = t.scene[0u64].lists.keys.clone()
-            let movers = t.scene[0u64].lists.movers.clone()
-            t.commit_frame_lamps(mut k, mut f, p, q, ask.skip, lamp_rows.view_of(), still.view_of(), movers.view_of())?
+            let sways = !t.scenery.casts.is_empty() || !t.scenery.props.is_empty() || (q.offline && t.scene[0u64].lists.has_wind)
+            commit_frame_lamps_split(mut t.light.lamps, mut t.extras.lamps, sways, mut k, mut f, p, q, ask.skip, lamp_rows.view_of(), t.scene[0u64].lists.keys.view_of(), t.scene[0u64].lists.movers.view_of())?
         } else {
             // Static scenery and parked maps need no per-model caster lists.
-            t.commit_frame_lamps(mut k, mut f, p, q, ask.skip, lamp_rows.view_of(), [], [])?
+            let sways = !t.scenery.casts.is_empty() || !t.scenery.props.is_empty() || (q.offline && moves && t.scene[0u64].lists.has_wind)
+            commit_frame_lamps_split(mut t.light.lamps, mut t.extras.lamps, sways, mut k, mut f, p, q, ask.skip, lamp_rows.view_of(), [], [])?
         }
     }
     t.light.bounced.grids.hurry = how.unseen && !t.preparing_targets
@@ -680,7 +766,7 @@ fn Painter.draw_deformed(
     }
     if moves {
         t.scene[0u64].send(mut k, t.light, state)?
-        t.scene[0u64].bind(mut k, t.signals, t.module, absent, t.frame, t.solid.0, t.casters, t.light, t.reads.view_of())?
+        t.scene[0u64].bind(mut k, t.signals, t.module, t.surfaces.absent, t.frame, t.solid.0, t.casters, t.light, t.reads.view_of())?
         t.scene[0u64].dress(mut k, t.light, MaterialSurroundings { ids, signals: t.signals, module: t.module, absent: t.surfaces.absent, size: t.drawn, depth: t.canvas.depth, reads: t.reads.clone() })?
         t.prepare_haze_materials(mut k)?
     }
@@ -824,7 +910,7 @@ fn Painter.draw_deformed(
     let before_skin = e.stream.cmd_count
     t.record_skin_diffusion(mut k, mut e, spread_skin)?
     if before_skin != e.stream.cmd_count { t.journal.add(.Subsurface) }
-    if ids { t.glass.rest(mut e) } else { t.draw_clear(mut k, mut e, absent, q.has(SHADE_REFRACTION))? }
+    if ids { t.glass.rest(mut e) } else { t.draw_clear(mut k, mut e, t.surfaces.absent, q.has(SHADE_REFRACTION))? }
     t.contact.record(mut e)
     t.journal.add(.Occlusion)
     if !secondary && t.near is .Some(near) && frame_word_at(f, OFF_FRAME_SETTINGS + 12u64) != 3u32 && p.debug == 0u32 { near.record(mut e, turn) }
@@ -1277,7 +1363,6 @@ pub fn Painter.resize_targets(mut t: Painter, mut k: Keeper, drawn_in: [u32; 2],
         t.pixels = .None
     }
 
-    let (old_drawn, old_shown) = (t.drawn, t.shown)
     let (width, height) = (drawn[0u64], drawn[1u64])
     let next_canvas = Canvas.new(mut k, t.signals, width, height, shown)?
     if t.extras.storm.composed_img is .Some((old_img, old_view)) {
@@ -1370,15 +1455,8 @@ pub fn Painter.resize_targets(mut t: Painter, mut k: Keeper, drawn_in: [u32; 2],
         sampler: t.samplers.smooth, bloom: [t.finish.bloom.half, t.finish.bloom.quarter], exposure: t.under.exposure,
     }
 
-    let was_upscaling = (old_drawn[0u64].to_f32() / old_shown[0u64].to_f32()) < 0.99f32
     let is_upscaling = (drawn[0u64].to_f32() / shown[0u64].to_f32()) < 0.99f32
-    if was_upscaling != is_upscaling {
-        let next_together = temporal(mut k.dev, t.screen, is_upscaling, false) catch {
-            e => { old_canvas.leave(mut k); fail e }
-        }
-        k.let_go([t.together.0.lease])
-        t.together.0 = next_together
-    }
+    t.together.0 = t.temporal_variants[if is_upscaling { 1u64 } else { 0u64 }]
 
     while !t.aloft.is_empty() {
         if (try t.aloft.pop()) is .Ok(old) { old.leave(mut k) } else { break }
@@ -1777,4 +1855,120 @@ priv fn SceneParticles.draw_again(mut s: SceneParticles, mut k: Keeper, mut e: p
     s.card.send(mut k, s.flights, s.air)?
     s.card.move_on(mut e, s.programs, mut s.flights, false)
     s.card.sort(mut e, s.programs)
+}
+
+priv fn count_pipeline_ops(d: pe_gpu_abi.GpuDevice) -> u32 {
+    let n = 0u32
+    let at = 0u64
+    while at < d.stream.cmds.len() {
+        let head = d.stream.cmds[at]
+        let op = head & 0xffffu32
+        if op == pe_gpu_abi.OP_CREATE_RENDER_PIPELINE || op == pe_gpu_abi.OP_CREATE_COMPUTE_PIPELINE
+            || op == pe_gpu_abi.OP_WIDE_RENDER_PIPELINE || op == pe_gpu_abi.OP_WIDE_COMPUTE_PIPELINE {
+            n += 1u32
+        }
+        let words = (head >> 16u32).to_u64()
+        if words == 0u64 { break }
+        at += words
+    }
+    n
+}
+
+priv fn er238_test_conditions(rain: f32) -> Conditions {
+    Conditions {
+        exposure: 1.0f32
+        display: [pe_math.Vec4.zero(); 5]
+        weather: pe_math.vec4(0.0f32, 0.0f32, rain, -10.0f32)
+        fog: 0.0f32
+        land: pe_math.Vec4.zero()
+        trail: pe_math.Vec4.zero()
+        lake: pe_math.Vec4.zero()
+    }
+}
+
+test "er238: Painter.over precompiles skin, refractive blur, both temporal variants, LayerPrograms, storm, and clouds" {
+    let env = world.Environment.default()
+    env.clouds = 0.0f32
+    env.rain = 0.5f32
+    env.atmosphere = .Some(world.Atmosphere { clouds: .Some(world.Clouds.default()) })
+    let air = PictureAir.of(env)
+    assert air.prewarm_clouds && air.prewarm_storm
+    let p = Picture {
+        lens: Lens { eye: pe_math.vec3(0.0f32, 2.0f32, 5.0f32), target: pe_math.vec3(0.0f32, 1.0f32, 0.0f32), near: 0.1f32, far: 100.0f32, width: 64u32, height: 32u32 }
+        sky: SkyLight {
+            sun: pe_math.vec4(0.0f32, 1.0f32, 0.0f32, 1.0f32), direct: pe_math.Vec4.one(), solar: pe_math.Vec4.one(), lunar: pe_math.Vec4.zero(), aerial: pe_math.Vec4.zero()
+            ambient_gain: 1.0f32, exposure_gain: 1.0f32, ambient: pe_math.Vec3.one(), diffuse: [pe_math.Vec4.zero(); 9]
+            table: Vec.filled<u8>(4u64 * 4u64 * 8u64, 0u8), table_size: [4u32, 4u32]
+        }
+        now: er238_test_conditions(0.5f32)
+        scenery: art.Geometry.new(), models: Models.none(), absent: FWD_ABSENT_ALL, air: move air
+    }
+    let k = Keeper.new(64u32, 32u32, 1u64 << 30u64)
+    let t = Painter.new(mut k, p, PainterOptions { skin: true })?
+    // 1. SkinLight precompiled whenever signals.scatter is enabled.
+    assert t.signals.scatter && t.extras.skin.pass is .Some(_)
+    // 2. Refractive blur pipelines [scene_first, scene_level] & sampler precompiled.
+    assert t.extras.clear.blur is .Some(_) && t.extras.clear.filter is .Some(_)
+    // 3. LayerPrograms precompiled upfront.
+    assert t.layers.len() == 1u64
+    // 4. CloudPrograms precompiled from authored atmosphere.clouds even when initial coverage is 0.
+    assert t.air.cloud_programs is .Some(_)
+    // 5. StormPrograms precompiled when weather/storm is active.
+    assert t.extras.storm.programs is .Some(_)
+    // 6. Both temporal scale variants precompiled and swapping scale on resize compiles zero pipelines.
+    assert t.temporal_variants[0u64].id != t.temporal_variants[1u64].id
+    assert t.together.0.id == t.temporal_variants[0u64].id
+    k.sent(1u64)
+    k.finished(1u64)
+    let before = count_pipeline_ops(k.dev)
+    t.resize_targets(mut k, [32u32, 16u32], [64u32, 32u32])?
+    assert t.together.0.id == t.temporal_variants[1u64].id
+    assert count_pipeline_ops(k.dev) == before
+    k.sent(2u64)
+    k.finished(2u64)
+    t.resize_targets(mut k, [64u32, 32u32], [64u32, 32u32])?
+    assert t.together.0.id == t.temporal_variants[0u64].id
+    assert count_pipeline_ops(k.dev) == before
+
+    // 7. When signals.scatter is false and weather/clouds are disabled, neither SkinLight nor StormPrograms nor CloudPrograms compile.
+    let quiet = world.Environment.default()
+    quiet.clouds = 0.0f32
+    quiet.rain = 0.0f32
+    quiet.atmosphere = .Some(world.Atmosphere { clouds: .Some(world.Clouds { enabled: .Some(false) }) })
+    let pq = Picture {
+        lens: p.lens, sky: SkyLight { table: Vec.filled<u8>(4u64 * 4u64 * 8u64, 0u8), ..p.sky }
+        now: er238_test_conditions(0.0f32), scenery: art.Geometry.new(), models: Models.none(), absent: FWD_ABSENT_ALL, air: PictureAir.of(quiet)
+    }
+    let k2 = Keeper.new(64u32, 32u32, 1u64 << 30u64)
+    let t2 = Painter.new(mut k2, pq, PainterOptions { skin: false })?
+    assert !t2.signals.scatter && t2.extras.skin.pass is .None
+    assert t2.air.cloud_programs is .None
+    assert t2.extras.storm.programs is .None
+    assert t2.layers.len() == 1u64 && t2.extras.clear.blur is .Some(_)
+}
+
+test "er238: ThinSurfaces builds eagerly on wear_scene_materials for deferred masters and attach_lamps widens absent upfront" {
+    let box = Placed { mesh: 0u32, place: pe_math.Mat4.identity(), tag: 1u32, look: Look {} }
+    let mesh = art.build_primitive(art.VisualSpec.new("box", [1.0f32, 1.0f32, 1.0f32]))?
+    let p = Picture {
+        lens: Lens { eye: pe_math.vec3(0.0f32, 2.0f32, 5.0f32), target: pe_math.vec3(0.0f32, 1.0f32, 0.0f32), near: 0.1f32, far: 100.0f32, width: 64u32, height: 32u32 }
+        sky: SkyLight {
+            sun: pe_math.vec4(0.0f32, 1.0f32, 0.0f32, 1.0f32), direct: pe_math.Vec4.one(), solar: pe_math.Vec4.one(), lunar: pe_math.Vec4.zero(), aerial: pe_math.Vec4.zero()
+            ambient_gain: 1.0f32, exposure_gain: 1.0f32, ambient: pe_math.Vec3.one(), diffuse: [pe_math.Vec4.zero(); 9]
+            table: Vec.filled<u8>(4u64 * 4u64 * 8u64, 0u8), table_size: [4u32, 4u32]
+        }
+        now: er238_test_conditions(0.0f32), scenery: art.Geometry.new(), models: Models { meshes: [move mesh], placed: [box] }, absent: FWD_ABSENT_ALL
+    }
+    let k = Keeper.new(64u32, 32u32, 1u64 << 30u64)
+    let t = Painter.new(mut k, p, PainterOptions {})?
+    t.let_models_move(mut k, p.models)?
+    let lib = world.MaterialLibrary {}
+    let m = world.MasterMaterial { surface: .Some("return oe_surface(p);") }
+    let _ = lib.masters.insert("stone", move m)
+    t.take_materials(mut k, lib, "", MaterialSetup {})?
+    assert !t.scene[0u64].wear.is_empty() && !t.scene[0u64].wear[0u64].thin.is_empty()
+    // Attaching streamed lamps precompiles StandBaker + widens absent bits before frame 0.
+    t.attach_lamps(mut k, SceneLamps.new([], ProfileSet.none(), true), [], .Standard, true)?
+    assert (t.surfaces.absent & (FWD_ABSENT_LAMPS | FWD_ABSENT_LAMP_SHAPES | FWD_ABSENT_LOCAL_DEPTH)) == 0u32
+    assert !t.extras.far_field.stands.is_empty() && t.extras.far_field.stands[0u64].baker is .Some(_)
 }

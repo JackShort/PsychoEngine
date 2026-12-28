@@ -102,6 +102,38 @@ pub fn Painter.wear_scene_materials(mut t: Painter, mut k: Keeper, move table: G
         table: move table, programs: move programs, shown: MaterialGroups.new(.Scene), sun: [], lamps: [], thin: [], notes: [], starts, places: []
         behind: [view(0u32, t.veil), view(1u32, t.canvas.depth), sampler(2u32, t.samplers.smooth)], ranges: [], noted: []
     })
+    t.ensure_thin_surfaces(mut k)?
+}
+
+/// Eagerly builds `ThinSurfaces` (the 3 deferred custom light passes + `custom_resolve`)
+/// during scene open when any custom deferred master exists so the first visible custom
+/// material frame incurs zero mid-flight pipeline compilation.
+fn Painter.ensure_thin_surfaces(mut t: Painter, mut k: Keeper) fails { KeepError, pe_gpu_abi.AbiError } {
+    if t.scene.is_empty() || t.scene[0u64].wear.is_empty() { return }
+    let thin_count = t.scene[0u64].wear[0u64].programs.thin_masters()
+    if thin_count == 0u32 { return }
+    let layered = false
+    for i in 0u64..t.scene[0u64].wear[0u64].programs.active.len() {
+        if (t.scene[0u64].wear[0u64].programs.active[i].plan.need & NEED_LAYER) != 0u32 {
+            layered = true
+            break
+        }
+    }
+    if !t.scene[0u64].wear[0u64].thin.is_empty() {
+        let ok = t.scene[0u64].wear[0u64].thin[0u64].serves(t.drawn, layered, t.surfaces.absent)
+            && t.scene[0u64].wear[0u64].thin[0u64].programs.matches(t.signals, t.module, t.surfaces.absent)
+        if ok { return }
+        t.scene[0u64].wear[0u64].retain_thin_programs(mut k)
+    }
+    let reads = [t.reads[i] for i in 0u64..t.reads.len()]
+    t.scene[0u64].entries(mut reads)
+    t.scene[0u64].light_entries(mut reads)
+    let held = std.mem.replace(mut t.scene[0u64].wear[0u64].retained_thin, Option<ThinPrograms>.None)
+    let made = ThinSurfaces.resized(mut k, t.signals, t.module, t.surfaces.absent, t.drawn, layered, reads.view_of(), mut held) catch {
+        e => { t.scene[0u64].wear[0u64].retained_thin = move held; fail e }
+    }
+    t.scene[0u64].wear[0u64].retained_thin = move held
+    t.scene[0u64].wear[0u64].thin.push(move made)
 }
 
 /// `take_materials` with its failure in words.

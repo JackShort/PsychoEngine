@@ -14,6 +14,10 @@ pub struct PictureAir {
     pub volumes: Vec<FogVolume> = Vec.new<FogVolume>()
     /// `.None` for a sky without them
     pub clouds: Option<PlanetClouds> = .None
+    /// True when the environment declares clouds (`atmosphere.clouds` with `enabled != false` or `weather.clouds > 0`)
+    pub prewarm_clouds: bool = false
+    /// True when weather/storm precipitation or lightning is active in the project environment
+    pub prewarm_storm: bool = false
     /// The sky that the project brings, in place of the one that is worked out
     pub own: Option<OwnSky> = .None
     /// True for an authored image, including the time before its bytes arrive.
@@ -32,11 +36,42 @@ pub struct PictureAir {
     pub bends: Vec<BendSample> = Vec.new<BendSample>()
 }
 
+/// Whether an environment opens with volumetric clouds, explicitly declares a
+/// cloud layer (`atmosphere.clouds` without `enabled: false`), or could ever have them.
+/// Mirrors `crates/render/src/surfaces_later.rs::cloudy`.
+pub fn environment_wants_clouds(e: world.Environment, ever: bool) -> bool {
+    let has_authored_sky = e.sky is .Some(_)
+    let clouds_cfg: Option<world.Clouds> = match e.atmosphere {
+        .Some(a) => a.clouds
+        .None => .None
+    }
+    let perm = match clouds_cfg {
+        .Some(c) => match c.enabled { .Some(en) => en, .None => !has_authored_sky }
+        .None => !has_authored_sky
+    }
+    if !perm { return false }
+    let authored_clouds = match clouds_cfg {
+        .Some(c) => c.enabled != .Some(false)
+        .None => false
+    }
+    let w = e.weather()
+    let coverage = if ever || authored_clouds { 1.0f32 } else { pe_math.f32_clamp(w.clouds, 0.0f32, 1.0f32) }
+    let cfg = clouds_cfg ?? world.Clouds.default()
+    let density = if ever || authored_clouds { 1.0f32 } else { pe_math.f32_clamp(w.cloud_density ?? cfg.density, 0.0f32, 4.0f32) }
+    let cirrus = pe_math.f32_clamp(w.cirrus ?? cfg.cirrus, 0.0f32, 1.0f32)
+    (coverage > 0.0001f32 && density > 0.0001f32) || cirrus > 0.0001f32
+}
+
 /// The air of a level when it opens, without the clouds, which `pe_atmosphere.ResolvedClouds` works
 /// out. The picture of its sky is for whoever can read files to add.
 pub fn PictureAir.of(e: world.Environment) -> PictureAir {
     let w = e.weather()
-    let air = PictureAir { weather: FogWeather { snow: w.snow, lightning: w.lightning, wetness: w.wetness, snow_cover: w.snow_cover }, ambient_gain: 1.0f32 - 0.18f32 * w.rain - 0.11f32 * w.snow }
+    let air = PictureAir {
+        weather: FogWeather { snow: w.snow, lightning: w.lightning, wetness: w.wetness, snow_cover: w.snow_cover }
+        prewarm_clouds: environment_wants_clouds(e, false)
+        prewarm_storm: w.rain > 0.0f32 || w.snow > 0.0f32 || w.lightning > 0.0f32
+        ambient_gain: 1.0f32 - 0.18f32 * w.rain - 0.11f32 * w.snow
+    }
     if e.sky is .Some(s) {
         air.panorama = s.asset is .Some(_)
         air.own = .Some(OwnSky { tint: art.linear(art.to_rgb(s.tint)), brightness: s.brightness, ambient: s.ambient, yaw: s.yaw })
@@ -50,9 +85,20 @@ pub fn PictureAir.of(e: world.Environment) -> PictureAir {
     air
 }
 
+/// Whether `Painter.over` should precompile `CloudPrograms` upfront for this air.
+fn PictureAir.wants_cloud_programs(a: PictureAir) -> bool {
+    a.prewarm_clouds || (a.clouds is .Some(c) && c.active)
+}
+
+/// Whether `Painter.over` should precompile `StormPrograms` upfront for this air and weather.
+fn PictureAir.wants_storm_programs(a: PictureAir, now: Conditions) -> bool {
+    a.prewarm_storm || now.weather.z > 0.0f32 || a.weather.snow > 0.0f32 || a.weather.lightning > 0.0f32
+}
+
 /// The parts of the forward shader that this air needs, as `FWD_ABSENT_…`.
 fn PictureAir.features(a: PictureAir) -> u32 {
-    (if a.volumes.is_empty() { 0u32 } else { FWD_ABSENT_AIR_CELLS }) | (if a.own is .Some(_) { FWD_ABSENT_SKY_IMAGE } else { 0u32 })
+    (if a.volumes.is_empty() { 0u32 } else { FWD_ABSENT_AIR_CELLS })
+        | (if a.own is .Some(_) || a.panorama || !a.sky.base.is_empty() { FWD_ABSENT_SKY_IMAGE } else { 0u32 })
 }
 
 /// Images that several programs read, and that change while a scene runs.
@@ -94,6 +140,8 @@ struct SceneAir {
     inputs: FogInputs
     haze: HazeShadow
     store: CloudStore
+    /// Precompiled cloud programs held until the first active cloud frame wakes `CloudView`.
+    cloud_programs: Option<CloudPrograms> = .None
     /// At most one
     clouds: Vec<SkyClouds>
     /// The sky of the project, at most one
@@ -108,7 +156,7 @@ struct SceneAir {
 }
 
 fn SceneAir.new(
-    mut k: Keeper, screen: pe_gpu_abi.ShaderModule, tier: QualityTier, size: [u32; 2], depth: pe_gpu_abi.ImageView, inputs: FogInputs, clear: pe_gpu_abi.ImageView, blank: pe_gpu_abi.ImageView,
+    mut k: Keeper, screen: pe_gpu_abi.ShaderModule, tier: QualityTier, size: [u32; 2], depth: pe_gpu_abi.ImageView, inputs: FogInputs, clear: pe_gpu_abi.ImageView, blank: pe_gpu_abi.ImageView, prewarm_clouds: bool = false,
 ) -> SceneAir fails { KeepError, ShaderError, pe_gpu_abi.AbiError } {
     let visibility = k.dev.create_shader_module("visibility", visibility_text()?)?
     let pyramid_programs = PyramidPrograms.new(mut k.dev, visibility)?
@@ -117,9 +165,10 @@ fn SceneAir.new(
     let grid = FogGrid.new(mut k, tier.froxels())?
     let groups = grid.bind(mut k, programs, inputs, pyramid.coarse)?
     let compact = tier.is_compact()
+    let cloud_programs: Option<CloudPrograms> = if prewarm_clouds { .Some(CloudPrograms.new(mut k.dev)?) } else { .None }
     SceneAir {
         visibility, pyramid_programs, pyramid: move pyramid, programs, grid: move grid, groups: move groups, inputs, haze: HazeShadow.new(compact)
-        store: CloudStore.new(compact), clouds: [], own: [], decals: GroundDecals.new(compact), bends: FoliageBends.new(), clear, blank, size, depth
+        store: CloudStore.new(compact), cloud_programs: move cloud_programs, clouds: [], own: [], decals: GroundDecals.new(compact), bends: FoliageBends.new(), clear, blank, size, depth
     }
 }
 
@@ -173,7 +222,13 @@ fn SceneAir.enter(
         if shown {
             let of = CloudInputs { frame: a.inputs.frame, clear: a.clear, tile: a.inputs.tile }
             let first = a.clouds.is_empty()
-            if first { a.clouds.push(SkyClouds { programs: CloudPrograms.new(mut k.dev)?, view: CloudView.new(mut k, a.size[0u64], a.size[1u64])? }) }
+            if first {
+                let cloud_progs = match a.cloud_programs.take() {
+                    .Some(ready) => move ready
+                    .None => CloudPrograms.new(mut k.dev)?
+                }
+                a.clouds.push(SkyClouds { programs: move cloud_progs, view: CloudView.new(mut k, a.size[0u64], a.size[1u64])? })
+            }
             let _ = a.store.wake(mut k, mut e, a.clouds[0u64].programs, of, c.seed, c.sky_coupled)?
             if first { a.clouds[0u64].bind(mut k, a.store, of, a.depth, smooth)? }
         }
@@ -329,4 +384,31 @@ pub fn Painter.write_sky_report(t: Painter, p: Picture, mut w: std.json.Writer) 
     w.field_u64("packetBytes", if staged > 0u32 { art.BACKDROP_DECODED } else { 0u64 })
     w.end_object()
     w.end_object()
+}
+
+test "er238: environment_wants_clouds prewarms authored cloud decks without widening clear or disabled skies" {
+    let e = world.Environment.default()
+    e.sky = .None
+    e.clouds = 0.0f32
+    e.atmosphere = .None
+    assert !environment_wants_clouds(e, false)
+    assert environment_wants_clouds(e, true)
+    assert !PictureAir.of(e).prewarm_clouds
+
+    // Explicitly authored `atmosphere.clouds` prewarms at startup even if initial coverage is 0.
+    e.atmosphere = .Some(world.Atmosphere { clouds: .Some(world.Clouds.default()) })
+    assert environment_wants_clouds(e, false)
+    assert PictureAir.of(e).prewarm_clouds
+
+    // Explicitly disabled cloud deck stays dormant for both opening and background prewarm.
+    e.atmosphere = .Some(world.Atmosphere { clouds: .Some(world.Clouds { enabled: .Some(false) }) })
+    assert !environment_wants_clouds(e, false)
+    assert !environment_wants_clouds(e, true)
+    assert !PictureAir.of(e).prewarm_clouds
+
+    // Positive weather.clouds prewarms clouds even without atmosphere.clouds block.
+    e.atmosphere = .None
+    e.clouds = 0.35f32
+    assert environment_wants_clouds(e, false)
+    assert PictureAir.of(e).prewarm_clouds
 }

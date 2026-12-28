@@ -1433,7 +1433,8 @@ fn prepare_desktop_guest_tick(
     }
 }
 
-/// Loads rules script source from either the project's script map or a sealed build's `orders.venom`.
+/// Loads rules script source from either the project's script map or a sealed build's `orders.venom`
+/// (including compressed-only `orders.venom.br` and remapped paths via `desktop_sealed_bytes`, ER-244).
 priv fn session_load_script_source(root: str, build: str, proj: world.Project) -> str needs { std.sys.Fs } {
     if proj.scripts.get_cloned(proj.game.rules) is .Some(src) && !src.trim().is_empty() {
         return src
@@ -1441,12 +1442,18 @@ priv fn session_load_script_source(root: str, build: str, proj: world.Project) -
     let mtxt = text_or("${root}/manifest.json", "")
     if !mtxt.is_empty() {
         if (try std.json.Value.parse(mtxt)) is .Ok(mv) {
-            if mv.get_view("files") is .Some(fv) {
-                if fv.get_view("orders.venom") is .Some(item) {
-                    if opt_str_field(item, "path") is .Some(rel) && !rel.is_empty() {
-                        let from_man = text_or("${root}/${rel}", "")
-                        if !from_man.is_empty() { return from_man }
+            if mv.get_view("files") is .Some(fv) && fv.get_view("orders.venom") is .Some(item) {
+                if opt_str_field(item, "sha256") is .Some(_) || desktop_transfer(mv, "orders.venom") is .Some(_) {
+                    if desktop_sealed_bytes(root, mv, "orders.venom") is .Ok(data) {
+                        if (try std.text.from_utf8(data)) is .Ok(from_man) && !from_man.is_empty() {
+                            return from_man
+                        }
                     }
+                    return ""
+                }
+                if opt_str_field(item, "path") is .Some(rel) && !rel.is_empty() {
+                    let from_man = text_or("${root}/${rel}", "")
+                    if !from_man.is_empty() { return from_man }
                 }
             }
         }
@@ -3358,11 +3365,8 @@ priv fn LiveWindowPicture.show(
 
 priv fn LiveWindowPicture.send(mut g: LiveWindowPicture, b: NativeGpuBackend) -> Result<(), str> needs { pe.ffi.wgpu.WgpuRaw } {
     let ctx = b.wgpu_ctx
-    // The first picture discovers the actual surface kinds in view.
-    // Let Dawn start independent pipelines before waiting for their layouts.
-    if b.total_frames == 0u32 && std.os.target_os() == 1u8 {
-        let _ = g.keeper.dev.stream.overlap_pipelines()
-    }
+    // `send_stream` overlaps queued pipeline creations ahead of auto-layout bind groups
+    // across startup (`open_window_graphics`), frame 0, captures, and level transitions.
     let (status, report) = send_stream(ctx, mut g.keeper)
     if status == 0i32 && report.validation_errors == 0u32 { return .Ok(()) }
     if b.is_device_lost() { return .Err("the graphics card was lost: ${last_words(ctx)}") }

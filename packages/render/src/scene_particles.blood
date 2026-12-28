@@ -73,6 +73,31 @@ priv fn moved_entry(from: [pe_gpu_abi.BindGroupEntry], at: u32, to: u32) -> pe_g
     pe_gpu_abi.BindGroupEntry { binding: to, res_kind: pe_gpu_abi.RES_BUFFER, res_id: 0u32, offset: 0u32, size: 0u32 }
 }
 
+/// Collects the active `SpriteLook` and any distinct `(lamps, films, detail)` variants
+/// declared by the scene's emitters so `Painter.bring` prewarms them before frame 0.
+priv fn declared_sprite_looks(sources: [FlightSource], active: SpriteLook) -> Vec<SpriteLook> {
+    let out = Vec.new<SpriteLook>()
+    let push_unique = |mut list: Vec<SpriteLook>, item: SpriteLook| {
+        for i in 0u64..list.len() { if list[i] == item { return } }
+        list.push(item)
+    }
+    push_unique(mut out, active)
+    let any_lamps = active.lamps
+    let any_films = active.films
+    for i in 0u64..sources.len() {
+        let .Some(c) = sources[i].emitter.simulation else { continue }
+        let lamps = c.scene_light
+        let films = c.sheet is .Some(_)
+        if lamps { any_lamps = true }
+        if films { any_films = true }
+        push_unique(mut out, SpriteLook { lamps, films, detail: films && active.detail })
+    }
+    if any_lamps || any_films {
+        push_unique(mut out, SpriteLook { lamps: any_lamps, films: any_films, detail: any_films && active.detail })
+    }
+    out
+}
+
 /// `films` tells the layer of a film by the name of its surface.
 pub fn Painter.bring(mut t: Painter, mut k: Keeper, move plan: ParticlePlan, book: world.EmitterBook, films: |str| -> Option<u32>) fails { KeepError, ShaderError, pe_gpu_abi.AbiError } {
     let ParticlePlan { sources, air, limits } = move plan
@@ -81,7 +106,10 @@ pub fn Painter.bring(mut t: Painter, mut k: Keeper, move plan: ParticlePlan, boo
     flights.place_films(films)
     let look = SpriteLook { lamps: flights.scene_lit, films: flights.has_films(), detail: t.wear.has_finer() }
     let programs = ParticlePrograms.new(mut k)?
-    programs.prepare(mut k, look)?
+    let looks = declared_sprite_looks(sources.view_of(), look)
+    programs.prepare_all(mut k, looks.view_of())?
+    if t.layers.is_empty() { t.layers.push(LayerPrograms.new(mut k, t.screen, pe_gpu_abi.FMT_RGBA8UNORM)?) }
+    t.ensure_thin_surfaces(mut k)?
     let card = ParticleCard.new(mut k, flights, air, limits.binding)?
     let water = Mirror.new(mut k, "particle water records", NO_WATER, gpu.BUF_STORAGE)?
     card.read_from(mut k, programs, FlightReads { frame: t.frame, water: water.buffer, boxes: t.light.bounced.card.rows, depth: t.canvas.depth })?
@@ -240,4 +268,34 @@ pub fn SceneParticles.frame_report(s: SceneParticles) -> ParticleFrameReport {
         air_sprites: s.air.sprites.len()
         has_films: s.flights.has_films()
     }
+}
+
+test "er238: Painter.bring prewarms declared SpriteLook emitter variants" {
+    let p = Picture {
+        lens: Lens { eye: pe_math.vec3(0.0f32, 2.0f32, 5.0f32), target: pe_math.vec3(0.0f32, 1.0f32, 0.0f32), near: 0.1f32, far: 100.0f32, width: 64u32, height: 32u32 }
+        sky: SkyLight {
+            sun: pe_math.vec4(0.0f32, 1.0f32, 0.0f32, 1.0f32), direct: pe_math.Vec4.one(), solar: pe_math.Vec4.one(), lunar: pe_math.Vec4.zero(), aerial: pe_math.Vec4.zero()
+            ambient_gain: 1.0f32, exposure_gain: 1.0f32, ambient: pe_math.Vec3.one(), diffuse: [pe_math.Vec4.zero(); 9]
+            table: Vec.filled<u8>(4u64 * 4u64 * 8u64, 0u8), table_size: [4u32, 4u32]
+        }
+        now: Conditions {
+            exposure: 1.0f32, display: [pe_math.Vec4.zero(); 5], weather: pe_math.vec4(0.0f32, 0.0f32, 0.0f32, -10.0f32)
+            fog: 0.0f32, land: pe_math.Vec4.zero(), trail: pe_math.Vec4.zero(), lake: pe_math.Vec4.zero()
+        }
+        scenery: art.Geometry.new(), models: Models.none(), absent: FWD_ABSENT_ALL
+    }
+    let k = Keeper.new(64u32, 32u32, 1u64 << 30u64)
+    let t = Painter.new(mut k, p, PainterOptions {})?
+    assert t.layers.len() == 1u64
+    let plain_cfg = world.EmitterConfig { scene_light: false }
+    let lit_cfg = world.EmitterConfig { scene_light: true }
+    let s0 = FlightSource { id: "a", root: "a", direct: true, moves: false, local: pe_math.Mat4.identity(), position: [0.0f32; 3], emitter: world.Emitter { kind: "smoke", rate: 4.0f32, color: "#cccccc", simulation: .Some(move plain_cfg) } }
+    let s1 = FlightSource { id: "b", root: "b", direct: true, moves: false, local: pe_math.Mat4.identity(), position: [1.0f32, 0.0f32, 0.0f32], emitter: world.Emitter { kind: "spark", rate: 4.0f32, color: "#ffaa44", simulation: .Some(move lit_cfg) } }
+    let limits = FlightLimits { slots: 4096u32, per_emitter: 512u32, binding: 1u64 << 24u64 }
+    let air = Air.new(world.Project.new(world.Game.default("t", "T"), world.SceneData.new("main")), [], limits, 0u32, false)
+    let plan = ParticlePlan { sources: [move s0, move s1], air: move air, limits }
+    t.bring(mut k, move plan, world.EmitterBook.new([]), |_: str| Option<u32>.None)?
+    assert t.particles.len() == 1u64
+    assert t.particles[0u64].programs.has_look(SpriteLook { lamps: false, films: false, detail: false })
+    assert t.particles[0u64].programs.has_look(SpriteLook { lamps: true, films: false, detail: false })
 }

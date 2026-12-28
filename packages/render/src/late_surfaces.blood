@@ -20,14 +20,19 @@ fn SceneModels.active_surface_programs(m: SceneModels) -> SurfaceKindSet {
     held
 }
 
+/// Background prewarm priority: actor-fade transparent passes (`Sheer`, `Blend`)
+/// come ahead of unused opaque kinds (`Deep`, `Living`, `Hair`, `Coat`) so fading
+/// actors hit warm pipelines before the first fade frame (ER-238).
+priv const LATE_SURFACE_ORDER: [u64; 7] = [5u64, 6u64, 0u64, 1u64, 2u64, 3u64, 4u64]
+
 /// Viewmodel and ordinary blended geometry use the same compiled program
 /// here. The pass still binds the viewmodel's own transforms and depth.
 pub fn Painter.next_surface_program(t: Painter, switching: bool, coats: bool) -> Option<u32> {
     if t.scene.is_empty() { return .None }
     let held = t.scene[0u64].active_surface_programs()
     let left = possible_surface_kinds_for(held, switching, coats, false).without(held)
-    for i in 0u64..7u64 {
-        if left.has(SURFACE_KIND_ALL[i]) { return .Some(i.to_u32()) }
+    for idx in LATE_SURFACE_ORDER {
+        if left.has(SURFACE_KIND_ALL[idx]) { return .Some(idx.to_u32()) }
     }
     .None
 }
@@ -90,10 +95,68 @@ pub fn SceneCast.fading_surface_kinds(c: SceneCast, entities: [world.Entity]) ->
 }
 
 /// Use the same specialization and cache as drawing and background compilation.
+/// Ensures `PainterClear` blur/filter state and opening/driven-actor fade `ClearProgram`
+/// entries are initialized with `t.surfaces.absent` so the first fade frame compiles nothing.
 pub fn Painter.admit_opening_surfaces(mut t: Painter, mut k: Keeper, wanted: SurfaceKindSet) fails { pe_gpu_abi.AbiError } {
+    t.extras.clear.precompile(mut k, t.screen)?
     for i in 0u64..7u64 {
         if !wanted.has(SURFACE_KIND_ALL[i]) { continue }
         let .Some(pending) = t.prepare_surface_program(mut k, i.to_u32())? else { continue }
         t.admit_surface_program(mut k, pending)
     }
+    if t.scene.is_empty() { return }
+    let full_absent = t.surfaces.absent
+    for idx in 0u64..2u64 {
+        let .Some(c) = t.scene[0u64].clear[idx] else { continue }
+        if (c.absent & ~full_absent) != 0u32 {
+            let left = c.absent & full_absent
+            let pipeline = clear_pipeline(mut k.dev, t.module, CLEAR_ENTRIES[idx], left)?
+            let _ = c.unbound(mut k, true)
+            k.let_go([c.pipeline.lease])
+            c = ClearProgram { absent: left, pipeline }
+        }
+        if c.group is .None {
+            let all = [t.reads[n] for n in 0u64..t.reads.len()]
+            t.scene[0u64].entries(mut all)
+            c.group = .Some(k.dev.create_bind_group(c.pipeline.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 0u32, all.view_of())?)
+        }
+        if c.behind is .None {
+            if t.extras.clear.copy is .Some(copy) {
+                if t.extras.clear.filter is .Some(filter) {
+                    c.behind = .Some(k.dev.create_bind_group(c.pipeline.id, pe_gpu_abi.BG_LAYOUT_RENDER_AUTO, 1u32, [view(0u32, copy.seen), view(1u32, t.canvas.depth), sampler(2u32, filter)])?)
+                }
+            }
+        }
+        t.scene[0u64].clear[idx] = .Some(c)
+    }
+}
+
+test "er238: next_surface_program prioritizes Sheer and Blend ahead of unused opaque kinds" {
+    let mesh = art.build_primitive(art.VisualSpec.new("box", [1.0f32, 1.0f32, 1.0f32]))?
+    let box = Placed { mesh: 0u32, place: pe_math.Mat4.identity(), tag: 1u32, look: Look {} }
+    let p = Picture {
+        lens: Lens { eye: pe_math.vec3(0.0f32, 2.0f32, 5.0f32), target: pe_math.vec3(0.0f32, 1.0f32, 0.0f32), near: 0.1f32, far: 100.0f32, width: 64u32, height: 32u32 }
+        sky: SkyLight {
+            sun: pe_math.vec4(0.0f32, 1.0f32, 0.0f32, 1.0f32), direct: pe_math.Vec4.one(), solar: pe_math.Vec4.one(), lunar: pe_math.Vec4.zero(), aerial: pe_math.Vec4.zero()
+            ambient_gain: 1.0f32, exposure_gain: 1.0f32, ambient: pe_math.Vec3.one(), diffuse: [pe_math.Vec4.zero(); 9]
+            table: Vec.filled<u8>(4u64 * 4u64 * 8u64, 0u8), table_size: [4u32, 4u32]
+        }
+        now: Conditions {
+            exposure: 1.0f32, display: [pe_math.Vec4.zero(); 5], weather: pe_math.vec4(0.0f32, 0.0f32, 0.0f32, -10.0f32)
+            fog: 0.0f32, land: pe_math.Vec4.zero(), trail: pe_math.Vec4.zero(), lake: pe_math.Vec4.zero()
+        }
+        scenery: art.Geometry.new(), models: Models { meshes: [move mesh], placed: [box] }, absent: FWD_ABSENT_ALL
+    }
+    let k = Keeper.new(64u32, 32u32, 1u64 << 30u64)
+    let t = Painter.new(mut k, p, PainterOptions {})?
+    t.let_models_move(mut k, p.models)?
+    t.admit_opening_surfaces(mut k, SurfaceKindSet.one(.Solid))?
+    // First background pick must be Sheer (5), then Blend (6), BEFORE Deep/Living/Hair/Coat!
+    assert t.next_surface_program(true, true) == .Some(5u32)
+    t.admit_opening_surfaces(mut k, SurfaceKindSet.one(.Sheer))?
+    assert t.scene[0u64].clear[0u64] is .Some(c0) && c0.group is .Some(_) && c0.behind is .Some(_)
+    assert t.next_surface_program(true, true) == .Some(6u32)
+    t.admit_opening_surfaces(mut k, SurfaceKindSet.one(.Blend))?
+    assert t.scene[0u64].clear[1u64] is .Some(c1) && c1.group is .Some(_) && c1.behind is .Some(_)
+    assert t.next_surface_program(true, true) == .Some(1u32)
 }

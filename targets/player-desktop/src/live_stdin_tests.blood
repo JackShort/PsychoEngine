@@ -1341,3 +1341,49 @@ test "standalone sidecars locate nested content and read controls from the same 
         assert desktop_control_layout(root, interface.j_empty_obj()) == "null"
     }
 }
+
+test "er244: session_load_script_source reads compressed-only orders.venom.br and rejects tampering" {
+    provide { std.sys.MemFs } {
+        let plain = "pub fn step(state: str, _input: str) -> Result<str, str> { .Ok(state) }\n"
+        // Valid RFC 7932 Brotli stream: uncompressed meta-block (WBITS=16, ISLAST=0, MNIBBLES=0,
+        // MLEN-1=71, ISUNCOMPRESSED=1) followed by empty last meta-block (0x03).
+        let wire = Vec.with_capacity<u8>(plain.len() + 4u64)
+        let hdr: u32 = ((plain.len().to_u32() - 1u32) << 4u32) | (1u32 << 20u32)
+        wire.push((hdr & 0xffu32).to_u8())
+        wire.push(((hdr >> 8u32) & 0xffu32).to_u8())
+        wire.push(((hdr >> 16u32) & 0xffu32).to_u8())
+        wire.push_bytes(std.bytes.of_str(plain).view_of())
+        wire.push(3u8)
+
+        let plain_sha = pe_codec.sha256(plain)
+        let br_sha = pe_codec.sha256(wire.view_of())
+        let proj = world.Project.new(world.Game.default("orders-br", "Orders Br"), world.SceneData.new("main"))
+
+        // 1. Default compressed-only `orders.venom.br` with empty `proj.scripts`.
+        let root1 = "/sealed-orders-default"
+        std.sys.Fs.make_dir_all(root1)?
+        let man1 = "{\"schema\":1,\"build\":\"b1\",\"files\":{\"orders.venom\":{\"bytes\":${plain.len()},\"sha256\":\"${plain_sha}\",\"brotli\":{\"only\":1,\"direct\":1,\"bytes\":${wire.len()},\"sha256\":\"${br_sha}\"}}}}"
+        std.sys.Fs.write("${root1}/manifest.json", std.bytes.of_str(man1))?
+        std.sys.Fs.write("${root1}/orders.venom.br", wire.clone())?
+        std.test.assert_eq("default compressed-only orders.venom.br", session_load_script_source(root1, "b1", proj), plain)
+
+        // 2. Remapped compressed-only path `files/orders.br`.
+        let root2 = "/sealed-orders-remapped"
+        std.sys.Fs.make_dir_all("${root2}/files")?
+        let man2 = "{\"schema\":1,\"build\":\"b2\",\"files\":{\"orders.venom\":{\"path\":\"files/orders\",\"bytes\":${plain.len()},\"sha256\":\"${plain_sha}\",\"brotli\":{\"only\":1,\"direct\":1,\"bytes\":${wire.len()},\"sha256\":\"${br_sha}\"}}}}"
+        std.sys.Fs.write("${root2}/manifest.json", std.bytes.of_str(man2))?
+        std.sys.Fs.write("${root2}/files/orders.br", wire.clone())?
+        std.test.assert_eq("remapped compressed-only orders.venom.br", session_load_script_source(root2, "b2", proj), plain)
+
+        // 3. Tampered `.br` refuses to fall back to unsealed `orders.venom`.
+        std.sys.Fs.write("${root1}/orders.venom", std.bytes.of_str("unsealed fallback must not run"))?
+        std.sys.Fs.write("${root1}/orders.venom.br", std.bytes.of_str("corrupted"))?
+        std.test.assert_eq("tampered orders.venom.br rejected", session_load_script_source(root1, "b1", proj), "")
+
+        // 4. Unsealed project without `manifest.json` keeps direct `orders.venom` fallback.
+        let root3 = "/unsealed-orders"
+        std.sys.Fs.make_dir_all(root3)?
+        std.sys.Fs.write("${root3}/orders.venom", std.bytes.of_str(plain))?
+        std.test.assert_eq("unsealed orders.venom fallback", session_load_script_source(root3, "", proj), plain)
+    }
+}

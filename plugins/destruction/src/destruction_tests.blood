@@ -1289,4 +1289,35 @@ test "destruction precompiles shared programs without packet storage" {
     assert debris_commands(dev, pe_gpu_abi.OP_CREATE_SHADER_MODULE) == 0u32
     assert debris_commands(dev, pe_gpu_abi.OP_CREATE_COMPUTE_PIPELINE) == 0u32
     assert debris_commands(dev, pe_gpu_abi.OP_WIDE_RENDER_PIPELINE) == 0u32
+    assert fx.compile_count == 1u64
+
+    // Level switch (`reset_scene`) reusing the same device + plugin_frame_layout hits cache with zero compiles.
+    dev.begin_frame()
+    fx.reset_scene()
+    assert fx.precompile(mut dev, frame) is .Ok(_)
+    assert fx.start(mut dev, frame, 134217728u64) is .Ok(_)
+    assert fx.compile_count == 1u64
+    assert debris_commands(dev, pe_gpu_abi.OP_CREATE_SHADER_MODULE) == 0u32
+    assert debris_commands(dev, pe_gpu_abi.OP_CREATE_COMPUTE_PIPELINE) == 0u32
+    assert debris_commands(dev, pe_gpu_abi.OP_WIDE_RENDER_PIPELINE) == 0u32
+
+    // Switching to a second layout compiles once for that layout, and switching back hits cache.
+    dev.begin_frame()
+    let frame2 = pe_render.plugin_frame_layout(mut dev)?
+    assert fx.precompile(mut dev, frame2) is .Ok(_)
+    assert fx.compile_count == 2u64
+    dev.begin_frame()
+    assert fx.precompile(mut dev, frame) is .Ok(_)
+    assert fx.compile_count == 2u64
+    assert debris_commands(dev, pe_gpu_abi.OP_CREATE_COMPUTE_PIPELINE) == 0u32
+    assert debris_commands(dev, pe_gpu_abi.OP_WIDE_RENDER_PIPELINE) == 0u32
+
+    // A new GpuDevice invalidates stale leases and compiles fresh programs cleanly.
+    let dev2 = pe_gpu_abi.GpuDevice.new(1280u32, 720u32, 2u64)
+    dev2.begin_frame()
+    let frame_new = pe_render.plugin_frame_layout(mut dev2)?
+    assert fx.precompile(mut dev2, frame_new) is .Ok(_)
+    assert fx.compile_count == 3u64
+    assert debris_commands(dev2, pe_gpu_abi.OP_CREATE_COMPUTE_PIPELINE) == 1u32
+    assert debris_commands(dev2, pe_gpu_abi.OP_WIDE_RENDER_PIPELINE) == 2u32
 }

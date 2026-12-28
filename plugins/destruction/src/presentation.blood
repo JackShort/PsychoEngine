@@ -13,38 +13,127 @@ pub fn DebrisFrame.sample(game: DestructionState) -> DebrisFrame {
     move frame
 }
 
-/// Keep the opening programs until the first debris packet. No packet
-/// buffers, per-view groups or draws are needed while the scene is intact.
+/// Device + `@group(0)` `plugin_frame_layout` cache key for shared `DebrisPrograms`.
+@derive(Copy, Eq, Show)
+priv struct DebrisProgramKey {
+    device_gen: u64
+    frame_id: u32
+    frame_lease: gpu.ResourceId
+}
+
+priv struct CachedDebrisPrograms {
+    key: DebrisProgramKey
+    programs: DebrisPrograms
+}
+
+priv fn debris_program_key(d: pe_gpu_abi.GpuDevice, frame: pe_gpu_abi.BindGroupLayout) -> DebrisProgramKey {
+    DebrisProgramKey { device_gen: d.device_gen, frame_id: frame.id, frame_lease: frame.lease }
+}
+
+priv fn copy_debris_programs(p: DebrisPrograms) -> DebrisPrograms {
+    DebrisPrograms {
+        pose_pipe: p.pose_pipe
+        shade_pipe: p.shade_pipe
+        draw_pipe: p.draw_pipe
+        pose_bgl: p.pose_bgl
+        shade_bgl: p.shade_bgl
+        draw_bgl: p.draw_bgl
+    }
+}
+
+priv fn debris_programs_live(d: pe_gpu_abi.GpuDevice, p: DebrisPrograms) -> bool {
+    d.leases.is_live(p.pose_pipe.lease) && d.leases.is_live(p.shade_pipe.lease) && d.leases.is_live(p.draw_pipe.lease)
+        && d.leases.is_live(p.pose_bgl.lease) && d.leases.is_live(p.shade_bgl.lease) && d.leases.is_live(p.draw_bgl.lease)
+}
+
+/// Keep compiled `DebrisPrograms` cached by `(device, plugin_frame_layout)` across
+/// `replace_scene` / level switches so debris pipelines compile once per layout and
+/// require zero packet buffers until the first debris packet arrives.
 pub struct DestructionPresentation {
-    programs: Option<DebrisPrograms> = .None
+    cached: Vec<CachedDebrisPrograms> = []
+    active_key: Option<DebrisProgramKey> = .None
     instances: Vec<DestructionRenderInst> = []
     fault: Option<str> = .None
     pub active: bool = false
+    pub compile_count: u64 = 0u64
 }
 
-/// Join the scene's opening pipeline batch. A direct renderer or preview
-/// without an opening phase can still initialize on its first packet.
+priv fn DestructionPresentation.prune_dead(mut p: DestructionPresentation, d: pe_gpu_abi.GpuDevice) {
+    let keep = Vec.with_capacity<CachedDebrisPrograms>(p.cached.len())
+    let prior = std.mem.replace(mut p.cached, Vec.new<CachedDebrisPrograms>())
+    for entry in move prior {
+        if entry.key.device_gen == d.device_gen
+            && d.leases.is_live(entry.key.frame_lease)
+            && debris_programs_live(d, entry.programs)
+        {
+            keep.push(move entry)
+        }
+    }
+    p.cached = move keep
+}
+
+priv fn DestructionPresentation.lookup_cached(
+    p: DestructionPresentation, d: pe_gpu_abi.GpuDevice, key: DebrisProgramKey,
+) -> Option<DebrisPrograms> {
+    if !d.leases.is_live(key.frame_lease) { return .None }
+    for i in 0u64..p.cached.len() {
+        let entry: view CachedDebrisPrograms = p.cached[i]
+        if entry.key == key && debris_programs_live(d, entry.programs) {
+            return .Some(copy_debris_programs(entry.programs))
+        }
+    }
+    .None
+}
+
+/// Clears per-scene packet storage across `replace_scene` / level switches while
+/// keeping cached `DebrisPrograms` warm for the same device + `plugin_frame_layout`.
+pub fn DestructionPresentation.reset_scene(mut p: DestructionPresentation) {
+    p.instances.clear()
+    p.active_key = .None
+    p.active = false
+    p.fault = .None
+}
+
+/// Join the scene's opening pipeline batch, reusing cached `DebrisPrograms` whenever
+/// the device + `plugin_frame_layout` match a live entry (mirroring Rust `DebrisPrograms::precompile`).
 pub fn DestructionPresentation.precompile(
     mut p: DestructionPresentation, mut d: pe_gpu_abi.GpuDevice, frame: pe_gpu_abi.BindGroupLayout,
 ) -> Result<(), str> {
-    if !p.instances.is_empty() || p.programs is .Some(_) { return .Ok(()) }
+    let key = debris_program_key(d, frame)
+    if !p.instances.is_empty() {
+        let inst_ok = p.active_key == .Some(key)
+            && d.leases.is_live(key.frame_lease)
+            && d.leases.is_live(p.instances[0u64].pose_pipe.lease)
+            && d.leases.is_live(p.instances[0u64].shade_pipe.lease)
+            && d.leases.is_live(p.instances[0u64].draw_pipe.lease)
+        if inst_ok { return .Ok(()) }
+        p.instances.clear()
+        p.active_key = .None
+    }
+    if p.lookup_cached(d, key) is .Some(_) { return .Ok(()) }
+    p.prune_dead(d)
     let programs = DebrisPrograms.link(mut d, frame) catch {
         why => return .Err("compile debris: ${why}")
     }
-    p.programs = .Some(move programs)
+    p.compile_count += 1u64
+    p.cached.push(CachedDebrisPrograms { key, programs: move programs })
     .Ok(())
 }
 
 fn DestructionPresentation.start(
     mut p: DestructionPresentation, mut d: pe_gpu_abi.GpuDevice, frame: pe_gpu_abi.BindGroupLayout, binding: u64,
 ) -> Result<(), str> {
+    let key = debris_program_key(d, frame)
     p.precompile(mut d, frame)?
-    let .Some(programs) = std.mem.replace(mut p.programs, .None) else { return .Err("missing debris programs") }
+    if !p.instances.is_empty() && p.active_key == .Some(key) { return .Ok(()) }
+    let .Some(programs) = p.lookup_cached(d, key) else { return .Err("missing debris programs") }
     let limit = debris_packet_limit(binding, binding, 65535u32)
     let inst = programs.allocate(mut d, limit) catch {
         why => return .Err("create debris: ${why}")
     }
+    p.instances.clear()
     p.instances.push(move inst)
+    p.active_key = .Some(key)
     .Ok(())
 }
 
@@ -55,8 +144,10 @@ pub fn DestructionPresentation.prepare(
     p.active = false
     p.fault = .None
     if packets.is_empty() { return .Ok(()) }
-    let fresh = p.instances.is_empty()
-    if fresh { p.start(mut k.dev, painter.plugin_frame_layout(), binding)? }
+    let layout = painter.plugin_frame_layout()
+    let key = debris_program_key(k.dev, layout)
+    let fresh = p.instances.is_empty() || p.active_key != .Some(key)
+    if fresh { p.start(mut k.dev, layout, binding)? }
     let frame = painter.frame_view(picture, fresh)
     frame.tick = tick
     frame.alpha = alpha

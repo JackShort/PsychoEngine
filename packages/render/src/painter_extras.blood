@@ -472,6 +472,62 @@ pub fn SceneLamps.shadow_faces(lamps: SceneLamps, streamed_tables: bool) -> u64 
     std.num.min(faces, LAMP_VIEWS)
 }
 
+/// Forward-shader lamp feature bits declared across all sources in `lamps` (or streamed world cells).
+fn SceneLamps.declared_features(lamps: SceneLamps, streamed_tables: bool) -> u32 {
+    if streamed_tables {
+        return FWD_ABSENT_LAMPS | FWD_ABSENT_LAMP_SHAPES | FWD_ABSENT_LOCAL_DEPTH
+    }
+    let feats = if lamps.sources.is_empty() { 0u32 } else { FWD_ABSENT_LAMPS }
+    for i in 0u64..lamps.sources.len() {
+        let spec = lamps.sources[i].spec.light
+        if spec.source is .Some(_) { feats = feats | FWD_ABSENT_LAMP_SHAPES }
+        if (spec.shadow ?? .Proxy) == .Map { feats = feats | FWD_ABSENT_LOCAL_DEPTH }
+    }
+    feats
+}
+
+/// Widens `t.surfaces.absent` upfront (during scene open / `attach_lamps`) so opening
+/// surfaces, fade passes, and custom deferred resolve pipelines never recompile mid-flight.
+fn Painter.widen_forward_features(mut t: Painter, mut k: Keeper, features: u32) fails { KeepError, pe_gpu_abi.AbiError } {
+    if (t.surfaces.absent & features) == 0u32 { return }
+    let next_absent = t.surfaces.absent & ~features
+    let next_surfaces = Surfaces.new(mut k.dev, t.signals, t.module, next_absent, t.reads.view_of(), t.crowd)?
+    t.surfaces.give_back(mut k)
+    t.surfaces = move next_surfaces
+    if !t.scene.is_empty() {
+        for i in 0u64..t.scene[0u64].lit.len() {
+            let entry = t.scene[0u64].lit[i]
+            if (entry.absent & ~next_absent) != 0u32 {
+                let left = entry.absent & next_absent
+                let pipeline = forward_pipeline(mut k.dev, t.signals, t.module, t.signals.lit_vertex(), entry.program.entry_point(), .Surface, left, crowd_layout())?
+                if entry.group is .Some(g) { k.let_go([g.lease]) }
+                k.let_go([entry.pipeline.lease])
+                t.scene[0u64].lit[i] = LitPieces { program: entry.program, absent: left, pipeline, group: .None }
+            }
+        }
+        for ci in 0u64..2u64 {
+            if t.scene[0u64].clear[ci] is .Some(c) && (c.absent & ~next_absent) != 0u32 {
+                let left = c.absent & next_absent
+                let pipeline = clear_pipeline(mut k.dev, t.module, CLEAR_ENTRIES[ci], left)?
+                let _ = c.unbound(mut k, true)
+                k.let_go([c.pipeline.lease])
+                t.scene[0u64].clear[ci] = .Some(ClearProgram { absent: left, pipeline })
+            }
+        }
+        t.ensure_thin_surfaces(mut k)?
+    }
+}
+
+/// Precompiles the distant-model impostor baker (`StandBaker`) and shared `StandLayouts`
+/// when opening a streamed world so the first distant stand-in bake compiles zero pipelines.
+pub fn Painter.precompile_far_stands(mut t: Painter, mut k: Keeper) fails { pe_gpu_abi.AbiError } {
+    if t.extras.far_field.stands.is_empty() {
+        t.extras.far_field.stands.push(StandField.precompiled(mut k)?)
+    } else {
+        t.extras.far_field.stands[0u64].precompile_baker(mut k)?
+    }
+}
+
 /// Attaches a `SceneLamps` driver (flicker, sway, IES profiles, emissive ordering, streamed cells)
 /// to `Painter`. Replaces profile textures/tables on the card if `profiles` is non-empty, and
 /// reserves streamed reach-table space in `light.lamps.cells` when `streamed_tables` is true.
@@ -484,8 +540,10 @@ pub fn Painter.attach_lamps(
     streamed_tables: bool,
 ) fails { KeepError, ShaderError, pe_gpu_abi.AbiError } {
     let need_rebind = false
+    let declared = lamps.declared_features(streamed_tables)
     let settled = lamps.settled()
     let want_faces = std.num.max(t.light.lamps.shadows.plan.faces, lamps.shadow_faces(streamed_tables))
+    if streamed_tables { t.precompile_far_stands(mut k)? }
     if want_faces > t.light.lamps.shadows.plan.faces {
         let new_plan = LampPlan.new(move settled, LampBudget.new(tier), want_faces)
         t.light.lamps.shadows = LampShadows.new(mut k, move new_plan, profiles, tier)?
@@ -530,6 +588,7 @@ pub fn Painter.attach_lamps(
     t.extras.lamps.sources = .Some(move lamps)
     t.extras.lamps.sampled_this_frame = false
     if need_rebind { t.rebind_lamp_resources(mut k)? }
+    if (t.surfaces.absent & declared) != 0u32 { t.widen_forward_features(mut k, declared)? }
 }
 
 /// Convenience helper: extracts all lamps and IES profiles from a `world.Project` and attaches them.
@@ -719,9 +778,12 @@ fn Painter.prepare_frame_lamps(
 }
 
 /// Assign and prepare lamps against the atlas bound for this display.
-/// Growth or shrinkage requested here takes effect on the next display.
-fn Painter.commit_frame_lamps(
-    mut t: Painter,
+/// Takes disjoint lamp/extras borrows so `Painter.draw_deformed` can pass `keys` and `movers`
+/// slices directly without per-frame Vec cloning.
+fn commit_frame_lamps_split(
+    mut lamps: LampLight,
+    mut extra_lamps: PainterLamps,
+    sways: bool,
     mut k: Keeper,
     mut f: FrameBlock,
     p: Picture,
@@ -733,27 +795,25 @@ fn Painter.commit_frame_lamps(
 ) fails { KeepError, ShaderError, pe_gpu_abi.AbiError } {
     let compact = q.compact
     let clusters_on = q.has(SHADE_LIGHT_CLUSTERS)
-    t.light.lamps.layout = ClusterLayout.for_view(compact, clusters_on, q.extended_light_grid)
-    t.light.lamps.assign(mut k, rows, p.lens.target)?
-    t.light.lamps.enter(mut f)
+    lamps.layout = ClusterLayout.for_view(compact, clusters_on, q.extended_light_grid)
+    lamps.assign(mut k, rows, p.lens.target)?
+    lamps.enter(mut f)
     let traces = q.has(SHADE_MESH_TRACING)
     let view = LampShadowView.of(f)
-    if q.offline && view.first { t.light.lamps.shadows.plan.clear() }
-    let sways = !t.scenery.casts.is_empty() || !t.scenery.props.is_empty() ||
-        (q.offline && !t.scene.is_empty() && t.scene[0u64].lists.has_wind)
-    let overridden = if t.extras.lamps.sources is .Some(s) { s.overridden } else { false }
+    if q.offline && view.first { lamps.shadows.plan.clear() }
+    let overridden = if extra_lamps.sources is .Some(s) { s.overridden } else { false }
     let frame = LampFrame {
         wind: sways && p.now.weather.x != 0.0f32, hold: !q.offline, maps: view.maps,
         overrides: overridden || !p.extra_boxes.is_empty(), skip
     }
-    t.light.lamps.shadows.plan.plan(rows, lamp_camera(p.lens, p.lens.sight()), still, moving, frame)
-    if !q.offline && traces { t.light.lamps.lists.budget_mesh_lamps(mut t.light.lamps.shadows.plan.modes, rows, CLUSTER_MAX_MESH_LAMPS) }
-    t.light.lamps.shadows.prepare(mut k, mut f, t.light.lamps.cells)?
-    if t.extras.lamps.reach_place is .Some(place) {
-        let taken = std.mem.replace(mut t.extras.lamps.sources, Option<SceneLamps>.None)
+    lamps.shadows.plan.plan(rows, lamp_camera(p.lens, p.lens.sight()), still, moving, frame)
+    if !q.offline && traces { lamps.lists.budget_mesh_lamps(mut lamps.shadows.plan.modes, rows, CLUSTER_MAX_MESH_LAMPS) }
+    lamps.shadows.prepare(mut k, mut f, lamps.cells)?
+    if extra_lamps.reach_place is .Some(place) {
+        let taken = std.mem.replace(mut extra_lamps.sources, Option<SceneLamps>.None)
         if taken is .Some(s) {
-            let res = try s.enter_tables(mut k, mut f, mut t.extras.lamps.reach_tables, t.light.lamps.cells, place)
-            t.extras.lamps.sources = .Some(move s)
+            let res = try s.enter_tables(mut k, mut f, mut extra_lamps.reach_tables, lamps.cells, place)
+            extra_lamps.sources = .Some(move s)
             if res is .Err(err) { fail err }
         }
     }
@@ -847,16 +907,23 @@ fn Painter.compute_flesh_reach(t: Painter, p: Picture) -> f32 {
     reach
 }
 
+/// Precompiles `SkinLight` during `Painter.over` whenever `Signals.scatter` is enabled
+/// so the first close-up skin frame incurs zero mid-flight pipeline compilation (ER-238).
+fn PainterSkin.precompile(
+    mut s: PainterSkin, mut d: pe_gpu_abi.GpuDevice, frame: pe_gpu_abi.Buffer, depth: pe_gpu_abi.ImageView,
+) fails { ShaderError, pe_gpu_abi.AbiError } {
+    if s.pass is .Some(_) { return }
+    let .Some(scatter_view) = s.scatter_view else { return }
+    let sl = SkinLight.new(mut d)?
+    let bg = sl.bind(mut d, frame, scatter_view, depth)?
+    s.pass = .Some((sl, bg))
+}
+
 /// Ensures `SkinLight` pipeline & bind group exist and records `"skin diffusion"` right before transparents.
 fn Painter.record_skin_diffusion(mut t: Painter, mut k: Keeper, mut e: pe_gpu_abi.CommandEncoder, active: bool) fails { ShaderError, pe_gpu_abi.AbiError } {
     t.extras.skin.last_active = active
     if !active { return }
-    let .Some(scatter_view) = t.extras.skin.scatter_view else { return }
-    if t.extras.skin.pass is .None {
-        let sl = SkinLight.new(mut k.dev)?
-        let bg = sl.bind(mut k.dev, t.frame, scatter_view, t.canvas.depth)?
-        t.extras.skin.pass = .Some((sl, bg))
-    }
+    t.extras.skin.precompile(mut k.dev, t.frame, t.canvas.depth)?
     if t.extras.skin.pass is .Some((sl, bg)) {
         sl.record(mut e, bg, t.canvas.color)
         t.extras.last_passes.push("skin diffusion")
@@ -1140,6 +1207,22 @@ priv fn rebuild_scene_materials_shown(mut w: SceneMaterials, mut k: Keeper, read
 
 /// Prepares the transparent veil, refractive scene copy, built-in clear pipelines, AND wires
 /// `SceneMaterials.look_through` + `MaterialGroups` so custom translucent/refractive materials bind `@group(1)`!
+/// Precompiles the `[scene_first, scene_level]` refractive blur pipelines and linear sampler
+/// upfront in `Painter.over` so glass and refractive materials never compile mid-flight (ER-238).
+fn PainterClear.precompile(mut g: PainterClear, mut k: Keeper, screen: pe_gpu_abi.ShaderModule) fails { pe_gpu_abi.AbiError } {
+    if g.blur is .None {
+        g.blur = .Some([
+            covering(mut k.dev, screen, "scene_first", pe_gpu_abi.FMT_RGBA16FLOAT)?
+            covering(mut k.dev, screen, "scene_level", pe_gpu_abi.FMT_RGBA16FLOAT)?
+        ])
+    }
+    if g.filter is .None {
+        g.filter = .Some(k.dev.create_wide_sampler(pe_gpu_abi.SamplerWide {
+            mag: pe_gpu_abi.LINEAR, min: pe_gpu_abi.LINEAR, mip: pe_gpu_abi.LINEAR
+        })?)
+    }
+}
+
 /// Reserve the one-texel scene read by translucent pipelines until a
 /// refracting surface first needs a copy at the full picture resolution.
 fn PainterClear.ensure_scene(mut g: PainterClear, mut k: Keeper) fails { KeepError, pe_gpu_abi.AbiError } {
@@ -1425,12 +1508,18 @@ fn Painter.record_haze(mut t: Painter, mut e: pe_gpu_abi.CommandEncoder, f: Fram
 // 11. Storm (`storm_passes.blood`)
 // ---------------------------------------------------------------------------
 
-/// Allocates `StormPrograms` (all 10 real WGSL storm shaders), `Storm` resources, and a copyable
-/// HDR composed target (`DRAWN | TEX_COPY_SRC`), rebinding downstream resolve & screen passes.
-pub fn Painter.enable_storm(mut t: Painter, mut k: Keeper, widest: u32) fails { KeepError, ShaderError, pe_gpu_abi.AbiError } {
+/// Precompiles the 10 `StormPrograms` shaders & pipelines during scene open without
+/// allocating runtime storm buffers or replacing `canvas.composed` until storm is active (ER-238).
+pub fn Painter.precompile_storm(mut t: Painter, mut k: Keeper) fails { ShaderError, pe_gpu_abi.AbiError } {
     if t.extras.storm.programs is .None {
         t.extras.storm.programs = .Some(StormPrograms.new(mut k.dev, t.extras.plugin_layout)?)
     }
+}
+
+/// Allocates `StormPrograms` (all 10 real WGSL storm shaders), `Storm` resources, and a copyable
+/// HDR composed target (`DRAWN | TEX_COPY_SRC`), rebinding downstream resolve & screen passes.
+pub fn Painter.enable_storm(mut t: Painter, mut k: Keeper, widest: u32) fails { KeepError, ShaderError, pe_gpu_abi.AbiError } {
+    t.precompile_storm(mut k)?
     if t.extras.storm.storm is .None {
         t.extras.storm.storm = .Some(Storm.new(mut k, widest)?)
     }
