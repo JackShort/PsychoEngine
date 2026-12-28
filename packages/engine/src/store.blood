@@ -5,7 +5,49 @@
 /// (`save_to_disk` / `load_from_disk` / `sync_workspace`) is cleanly scoped to `needs { std.sys.Fs }`.
 namespace engine
 
-pub const PIECE_CHUNK_BYTES: u64 = 16384u64
+/// The journal keeps small trees whole. Large trees use the same 64-byte
+/// rolling window as the native journal. Cuts fall on arbitrary bytes,
+/// including the interior of a UTF-8 scalar. Decode only the complete tree.
+const PIECE_WHOLE: u64 = 65536u64
+const PIECE_MIN: u64 = 8192u64
+pub const PIECE_CHUNK_BYTES: u64 = 131072u64
+
+@overflow(wrap)
+priv fn piece_gear() -> [u64; 256] {
+    let table = [0u64; 256]
+    let seed = 0u64
+    for i in 0u64..256u64 {
+        seed += 0x9e37_79b9_7f4a_7c15u64
+        let z = seed
+        z = (z ^ (z >> 30u64)) * 0xbf58_476d_1ce4_e5b9u64
+        z = (z ^ (z >> 27u64)) * 0x94d0_49bb_1331_11ebu64
+        table[i] = z ^ (z >> 31u64)
+    }
+    table
+}
+
+@overflow(wrap)
+priv fn piece_ends(raw: [u8]) -> Vec<u64> {
+    if raw.len() < PIECE_WHOLE { return [raw.len()] }
+    let ends = Vec.with_capacity<u64>(1u64 + raw.len() / 32768u64)
+    let gear = piece_gear()
+    let start = 0u64
+    while raw.len() - start > PIECE_MIN {
+        let hash = 0u64
+        let least = start + PIECE_MIN
+        for i in (least - 64u64)..least { hash = (hash << 1u64) + gear[raw[i].to_u64()] }
+        let end = std.num.min(start + PIECE_CHUNK_BYTES, raw.len())
+        let at = least
+        while at < end && (hash >> 49u64) != 0u64 {
+            hash = (hash << 1u64) + gear[raw[at].to_u64()]
+            at += 1u64
+        }
+        ends.push(at)
+        start = at
+    }
+    if start < raw.len() { ends.push(raw.len()) }
+    move ends
+}
 pub const MAX_COMMIT_MSG_BYTES: u64 = 400u64
 
 /// Content-addressed chunked blob store (`pieces.rs` parity) deduplicating large project JSON trees
@@ -13,8 +55,8 @@ pub const MAX_COMMIT_MSG_BYTES: u64 = 400u64
 pub struct PieceStore {
     /// Full tree digest -> ordered chunk digests.
     pub manifests: pe_codec.SortedMap<Vec<str>>
-    /// Chunk BLAKE3 digest -> raw chunk text.
-    pub chunks: pe_codec.SortedMap<str>
+    /// Chunk BLAKE3 digest -> raw chunk bytes.
+    pub chunks: pe_codec.SortedMap<Vec<u8>>
     /// Full tree digest -> byte length.
     pub sizes: pe_codec.SortedMap<u64>
 }
@@ -22,7 +64,7 @@ pub struct PieceStore {
 pub fn PieceStore.new() -> PieceStore {
     PieceStore {
         manifests: pe_codec.SortedMap.new<Vec<str>>()
-        chunks: pe_codec.SortedMap.new<str>()
+        chunks: pe_codec.SortedMap.new<Vec<u8>>()
         sizes: pe_codec.SortedMap.new<u64>()
     }
 }
@@ -55,26 +97,17 @@ pub fn PieceStore.put(mut ps: PieceStore, tree_json: str) -> str {
     let full_digest = pe_codec.digest(b)
     if ps.manifests.contains(full_digest) { return full_digest }
 
-    let chunk_ids = Vec.new<str>()
-    let offset: u64 = 0u64
     let n = b.len()
-    if n == 0u64 {
-        let empty_d = pe_codec.digest_str("")
-        let _ = ps.chunks.insert(empty_d.clone(), "")
-        chunk_ids.push(empty_d)
-    } else {
-        while offset < n {
-            // Chunks are stored as strings. A byte cut through a scalar would
-            // insert replacement characters and invalidate the tree digest.
-            let end = std.bytes.utf8_safe_prefix_len(b, offset + PIECE_CHUNK_BYTES)
-            let part = std.text.from_utf8_lossy(b[offset..end])
-            let cid = pe_codec.digest_str(part)
-            if !ps.chunks.contains(cid) {
-                let _ = ps.chunks.insert(cid.clone(), part)
-            }
-            chunk_ids.push(cid)
-            offset = end
+    let ends = piece_ends(b)
+    let chunk_ids = Vec.with_capacity<str>(ends.len())
+    let start = 0u64
+    for end in ends {
+        let cid = if end == n && start == 0u64 { full_digest.clone() } else { pe_codec.digest(b[start..end]) }
+        if !ps.chunks.contains(cid) {
+            let _ = ps.chunks.insert(cid.clone(), b[start..end].to_vec())
         }
+        chunk_ids.push(cid)
+        start = end
     }
     let _ = ps.manifests.insert(full_digest.clone(), move chunk_ids)
     let _ = ps.sizes.insert(full_digest.clone(), n)
@@ -93,10 +126,10 @@ pub fn PieceStore.get(ps: PieceStore, digest: str) -> Result<str, EngineFault> {
         let .Some(part) = ps.chunks.get_view(cid) else {
             return .Err(EngineFault.new("store_corrupt", "missing tree chunk '${cid}'"))
         }
-        out.push_str(part)
+        out.push_bytes(part.view_of())
     }
     let text = out.into_str_lossy()
-    if pe_codec.digest_str(text) != digest {
+    if text.len() != size || pe_codec.digest_str(text) != digest {
         return .Err(EngineFault.new("store_corrupt", "tree digest mismatch for '${digest}'"))
     }
     .Ok(text)
@@ -1671,4 +1704,46 @@ test "revision pieces preserve Unicode across every interior UTF-8 cut" {
             assert store.clone_store().get(digest) is .Ok(again) && again == original
         }
     }
+}
+
+@overflow(wrap)
+fn journal_sample(n: u64) -> Vec<u8> {
+    let x = 7u64
+    let data = Vec.with_capacity<u8>(n)
+    for i in 0u64..n {
+        x = x * 6364136223846793005u64 + 1442695040888963407u64
+        data.push((32u64 + (x >> 33u64) % 90u64).to_u8())
+    }
+    move data
+}
+
+test "revision pieces match native journal cuts and share the unedited tail" {
+    let data = journal_sample(2000000u64)
+    let ends = piece_ends(data.view_of())
+    // Sizes produced by cut(text(2_000_000, 7)) in crates/engine/src/pieces.rs.
+    let expected = [
+        27658u64, 76871u64, 48528u64, 61026u64, 34995u64, 131072u64, 33663u64, 45111u64,
+        77686u64, 46055u64, 128766u64, 8585u64, 21805u64, 9578u64, 20255u64, 26258u64,
+        97814u64, 58039u64, 18588u64, 44661u64, 90340u64, 53840u64, 18656u64, 19039u64,
+        43177u64, 8935u64, 16671u64, 131072u64, 88938u64, 75049u64, 27445u64, 61807u64,
+        16741u64, 27405u64, 16520u64, 73820u64, 127861u64, 13002u64, 59692u64, 12976u64
+    ]
+    assert ends.len() == expected.len()
+    let start = 0u64
+    for i in 0u64..expected.len() {
+        assert ends[i] - start == expected[i]
+        start = ends[i]
+    }
+    let store = PieceStore.new()
+    let original = std.text.from_utf8_lossy(data.view_of())
+    let first = store.put(original)
+    let changed = std.bytes.Bytes.with_capacity(2000040u64)
+    changed.push_bytes(data.view_of()[0u64..900000u64])
+    changed.push_str("something longer than before")
+    changed.push_bytes(data.view_of()[900010u64..])
+    let edited = changed.into_str_lossy()
+    let next = store.put(edited)
+    assert store.unique_chunks() == expected.len() + 1u64
+    assert store.get(first) is .Ok(a) && a == original
+    assert store.get(next) is .Ok(b) && b == edited
 }

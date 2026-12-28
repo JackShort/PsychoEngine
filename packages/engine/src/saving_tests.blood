@@ -57,7 +57,7 @@ fn writes_only_the_change() -> Result<(), EngineFault> needs { std.sys.Fs, pe.ff
         let _ = rename(mut db.store, sess, mut p, "step ${1000u64 + n}")?
         if one {
             let before = rows_written(db)?
-            let script = save_script(db.store, from, false, "")?
+            let script = save_script(db.store, from, false, "", db.handle)?
             db.sync_store()?
             rows.push(rows_written(db)? - before)
             bytes.push(script.len())
@@ -180,6 +180,87 @@ fn saves_the_other_rows() -> Result<(), EngineFault> needs { std.sys.Fs, pe.ffi.
     assert db.store.branch_head(sess.branch)? == made.id
     assert !db.store.get_session("alice", sess.id)?.active
     assert db.store.check_receipt("alice", "scene.patch", "one\ntwo", "hash") == .Ok(.Some("{}"))
+    db.close()
+    .Ok(())
+}
+
+fn journal_sql(db: SqliteProjectStore, query: str) -> Result<str, EngineFault> needs { pe.ffi.sqlite.SqliteRaw } {
+    match pe.ffi.sqlite.run(db.handle, query) {
+        .Ok(rows) => .Ok(rows.trim().clone())
+        .Err(e) => .Err(EngineFault.new("sqlite_error", e.message))
+    }
+}
+
+fn journal_count(db: SqliteProjectStore) -> Result<u64, EngineFault> needs { pe.ffi.sqlite.SqliteRaw } {
+    let n = journal_sql(db, "SELECT count(*) FROM pieces;")?
+    .Ok(std.num.parse_u64(n) catch { _ => 0u64 })
+}
+
+test "journal keeps only new pieces and reads every revision after restart" {
+    provide { std.sys.SystemFs, pe.ffi.sqlite.SqliteRaw } { no_fault(journal_roundtrip()) }
+}
+
+fn journal_roundtrip() -> Result<(), EngineFault> needs { std.sys.Fs, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
+    let root = saving_project("large-pieces")
+    let db = open_saved(root)?
+    let (sess, _) = db.open_session("alice", .Some("main"), "main", all_rights(), all_rights())?
+    let base = db.store.branch_head("main")?
+    let p = db.store.read_revision(base)?
+    assert db.status()?.user_version == 3u32
+    let data = journal_sample(480000u64)
+    let payload = std.text.from_utf8_lossy(data.view_of())
+    assert p.files.set_text("scripts/game.venom", "${DEFAULT_VENOM_SCRIPT}// 🪐${payload}\n") is .Ok(_)
+    let first = p.to_json()
+    let one = db.commit_tree(sess, base, .None, Project.from_json(first)?, "before")?
+    let n = journal_count(db)?
+    assert n > 3u64
+    assert db.status()?.user_version == 4u32
+    assert p.files.set_text("scripts/game.venom", "${DEFAULT_VENOM_SCRIPT}// extra text 🪐${payload}\n") is .Ok(_)
+    let second = p.to_json()
+    let two = db.commit_tree(sess, one.id, .None, Project.from_json(second)?, "after")?
+    assert two.tree != one.tree
+    assert journal_count(db)? == n + 1u64
+    assert convert_history_trees(db.handle)? == 0u64
+    db.close()
+
+    let cold = SqliteProjectStore.look(root, "alice", .Normal)?
+    assert cold.user_version == 4u32
+    assert cold.store.read_revision(one.id)?.to_json() == first
+    assert cold.store.read_revision(two.id)?.to_json() == second
+    assert cold.store.branch_head("main")? == two.id
+    cold.close()
+    .Ok(())
+}
+
+test "journal compact upgrades whole trees once and detects missing or corrupt pieces" {
+    provide { std.sys.SystemFs, pe.ffi.sqlite.SqliteRaw } { no_fault(journal_upgrade()) }
+}
+
+fn journal_upgrade() -> Result<(), EngineFault> needs { std.sys.Fs, pe.ffi.sqlite.SqliteRaw, std.test.Asserts } {
+    let root = saving_project("old-pieces")
+    let db = open_saved(root)?
+    let data = journal_sample(160000u64)
+    let digest = pe_codec.digest(data.view_of())
+    let bytes = pe_codec.hex_encode(data.view_of())
+    let _ = journal_sql(db, "INSERT INTO trees(digest,bytes) VALUES('${digest}',x'${bytes}');")?
+    assert db.status()?.user_version == 3u32
+    assert convert_history_trees(db.handle)? == 1u64
+    assert journal_count(db)? > 1u64
+    assert db.status()?.user_version == 4u32
+    assert convert_history_trees(db.handle)? == 0u64
+    let cold = SqliteProjectStore.look(root, "alice", .Normal)?
+    let got = cold.store.pieces.get(digest)?
+    assert got == std.text.from_utf8_lossy(data.view_of())
+    cold.close()
+    let piece = journal_sql(db, "SELECT hex(bytes) FROM pieces WHERE id=1;")?
+    let _ = journal_sql(db, "UPDATE pieces SET bytes=x'00' WHERE id=1;")?
+    assert SqliteProjectStore.look(root, "alice", .Normal) is .Err(damaged) && damaged.code == "store_corrupt"
+    let _ = journal_sql(db, "UPDATE pieces SET bytes=x'${piece}' WHERE id=1;")?
+    let header = journal_sql(db, "SELECT hex(bytes) FROM trees WHERE digest='${digest}';")?
+    let _ = journal_sql(db, "UPDATE trees SET bytes=x'01FFFFFFFFFFFFFFFF01000000' WHERE digest='${digest}';")?
+    assert SqliteProjectStore.look(root, "alice", .Normal) is .Err(length) && length.code == "store_corrupt"
+    let _ = journal_sql(db, "UPDATE trees SET bytes=x'${header}' WHERE digest='${digest}'; DELETE FROM pieces WHERE id=1;")?
+    assert SqliteProjectStore.look(root, "alice", .Normal) is .Err(missing) && missing.code == "store_corrupt"
     db.close()
     .Ok(())
 }
