@@ -1,4 +1,4 @@
-import {FrameClock} from '../runtime/display-player.mjs'
+import {FrameClock,GpuPolicy} from '../runtime/display-player.mjs'
 // Worker lifecycle contract. The integration recipe in camera_collision.mjs
 // measures geometry using actual game data and WebGPU instead of these stubs.
 import {test} from 'node:test'
@@ -14,7 +14,7 @@ const module=[
   "const self={},messages=[],postMessage=message=>messages.push(message)",
   code,
   "export const calls=[]",
-  "export function setClock(clock){frameClock=clock}",
+  "export function setClock(clock,policy){frameClock=clock;GpuPolicy=policy}",
   "let missed=''",
   "export function miss(cuts,shown){missed=JSON.stringify(cuts);shownTick=shown}",
   "export function setup(lens,planar=false){",
@@ -46,7 +46,7 @@ const module=[
 ].join('\n')
 async function create(name){
   const worker=await import('data:text/javascript;base64,'+Buffer.from('// '+name+'\n'+module).toString('base64'))
-  worker.setClock(new FrameClock())
+  worker.setClock(new FrameClock(),GpuPolicy)
   return worker
 }
 
