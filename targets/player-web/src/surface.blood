@@ -57,7 +57,8 @@ struct SurfaceKey {
     arm: bool = false
     prevent: bool = false
     pause: bool = false
-    code: str = ""
+    // A virtual keyboard can supply text with an empty physical key code.
+    code: Option<str> = .None
     text: str = ""
 }
 
@@ -75,11 +76,11 @@ priv fn SurfaceKey.json(k: SurfaceKey) -> str {
             comma = true
         }
     }
-    if !k.code.is_empty() {
+    if k.code is .Some(code) {
         if comma { jb.push_byte(44u8) }
         jb.push_key("key")
-        jb.push_str(k.code)
-        if k.code != "Escape" { jb.push_raw(",\"gesture\":true") }
+        jb.push_str(code)
+        if code != "Escape" { jb.push_raw(",\"gesture\":true") }
         if !k.text.is_empty() { jb.push_raw(",\"text\":"); jb.push_str(k.text) }
     }
     jb.push_byte(125u8)
@@ -131,7 +132,7 @@ priv fn WebInputRules.surface_key(mut r: WebInputRules, v: std.json.Value) -> st
     if editing && printable { return result.json() }
     result.prevent = code == "Tab" || code == "Space" || code == "Enter" || code == "Backspace" || code.starts_with("Arrow")
     if !repeat && !bound {
-        result.code = code.clone()
+        result.code = .Some(code.clone())
         if printable && character != " " { result.text = character.clone() }
     }
     result.json()
@@ -299,6 +300,14 @@ test "surface key routing keeps the editor and system shortcuts separate" {
     assert r.page("{\"op\":\"surface\",\"kind\":\"key\",\"sinceRelease\":149,\"code\":\"Escape\"}") is .Ok(fresh) && fresh == "{}"
     assert r.page("{\"op\":\"surface\",\"kind\":\"key\",\"locked\":true,\"code\":\"Escape\"}") is .Ok(locked)
         && locked == "{\"prevent\":true,\"pause\":true}"
+}
+
+test "a virtual keyboard without a physical key code still sends the typed character" {
+    let r = WebInputRules.new()
+    let mobile = r.page("{\"op\":\"surface\",\"kind\":\"key\",\"code\":\"\",\"character\":\"名\"}")
+    assert mobile is .Ok(v) && v == "{\"arm\":true,\"key\":\"\",\"gesture\":true,\"text\":\"名\"}"
+    let editor = r.page("{\"op\":\"surface\",\"kind\":\"key\",\"code\":\"\",\"character\":\"名\",\"editing\":true}")
+    assert editor is .Ok(s) && s == "{}"
 }
 
 test "surface camera clip checks and click sequences" {
