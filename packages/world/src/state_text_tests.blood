@@ -132,6 +132,28 @@ test "the text names the sdk once the script uses it, and who was in at the end"
     )
 }
 
+test "snapshot byte views preserve standalone physics and the complete state digest" {
+    let .Ok(run) = Run.start(first_game(), "", StillModule.new(), 7u32) else { assert false; return }
+    let plugins = pe_plugin.PluginStateStore.new()
+    plugins.put_bytes("tide", [0u8, 255u8, 13u8])
+    let state = r#"{"state":{"label":"café Ω \\ \"","counter":1.0},"sdk":{"timers":[3]}}"#
+    for t in [0u32, 1u32] {
+        if t != 0u32 { assert run.step() is .Ok(_) }
+        let body = run.state.play.physics.snapshot_json()
+        let joined = JsonBuf.with_capacity(1u64)
+        joined.push_byte(91u8)
+        run.state.play.physics.append_snapshot_json(mut joined)
+        joined.push_byte(93u8)
+        assert joined.into_str() == "[${body}]"
+        for compiled in [false, true] {
+            let text = run.state.snapshot_json(state, plugins, compiled)
+            assert text.contains("\"physics\":${body},\"poses\":")
+            let bytes: [u8] = text
+            assert run.state.digest(state, plugins, compiled) == pe_codec.digest(bytes)
+        }
+    }
+}
+
 test "the first difference is named by its path" {
     let a = "{\"play\":{\"poses\":{\"crate\":{\"at\":[0.0,3.5,0.0],\"clip\":\"a\\\"},b\"}},\"orders\":0}}"
     assert first_difference(a, a.clone()) == ""
