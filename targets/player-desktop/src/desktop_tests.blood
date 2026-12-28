@@ -1143,7 +1143,8 @@ test "pwe_dispatch_request handles exact passes, pathTrace+passes, series sweep,
         let bk_scene0 = "{\"schema\":1,\"scene\":\"main\",\"entities\":[{\"id\":\"camera\",\"name\":\"Cam\",\"components\":{\"Transform\":{\"translation\":[0,1.5,3]},\"Camera\":{\"target\":[0,1,0],\"fov\":60}}},{\"id\":\"wall\",\"name\":\"Wall\",\"components\":{\"Transform\":{\"translation\":[0,1,-1]},\"Visual\":{\"kind\":\"box\",\"size\":[4,3,0.2],\"color\":\"#d8d4cc\",\"roughness\":0.95}}},{\"id\":\"lamp\",\"name\":\"Lamp\",\"components\":{\"Transform\":{\"translation\":[0,2,1]},\"Light\":{\"color\":\"#ffd9a0\",\"lumens\":900,\"radius\":9}}}]}"
         std.sys.Fs.write("${bk_proj}/game.json", std.bytes.of_str(bk_game)) catch { _ => { assert false; return } }
         std.sys.Fs.write("${bk_proj}/scenes/main.scene.json", std.bytes.of_str(bk_scene0)) catch { _ => { assert false; return } }
-        std.sys.Fs.write("${bk_proj}/scripts/game.venom", std.bytes.of_str("rules")) catch { _ => { assert false; return } }
+        let stationary = std.sys.Fs.read("${proj}/scripts/game.venom")?
+        std.sys.Fs.write("${bk_proj}/scripts/game.venom", stationary) catch { _ => { assert false; return } }
 
         let (live_r, _) = pwe_dispatch_request(mut sess, "{\"op\":\"capture\",\"project\":\"${bk_proj}\",\"resolution\":[96,54],\"tick\":0,\"warmup\":1,\"outputPng\":\"${wdir}/bk_live.png\"}")
         assert live_r.contains("\"ok\":true")
@@ -1153,12 +1154,26 @@ test "pwe_dispatch_request handles exact passes, pathTrace+passes, series sweep,
         let (rd_bk, rt_bk) = pwe_read_project_with_texts(bk_proj)
         let gv_bk = std.json.Value.parse(rt_bk.game) catch { _ => { assert false; return } }
         let sv_bk = std.json.Value.parse(rt_bk.scene) catch { _ => { assert false; return } }
-        let kept = art.KeptLight.new(4u32, [-0.35f32, 0.55f32, 0.75f32, 1.0f32])
+        let kept = art.KeptLight.new(4u32, art.light_bake_sun(rd_bk.project.game.environment))
         kept.around = pe_stage.compute_around_map(rd_bk.project, gv_bk, sv_bk, rt_bk.materials, rt_bk.instances, rt_bk.functions, rt_bk.assets)
+        // Empty kept-light packets cannot affect a pixel. Offer the real
+        // static wall, then fill all four layers of its actual unwrap.
+        let fingerprint = pe_stage.fingerprint_around(kept.around)
+        let parts = art.collect_placed_parts(rd_bk.project)
+        let layout = art.LightLayout {}
+        let ask = art.LightRequest.default()
+        for i in 0u64..parts.len() {
+            layout.offer(i, parts[i], world.MaterialLibrary {}, ask, false, art.Model.none(), art.VisualStream.new(), art.VisualStream.new())
+        }
+        let .Ok((_, blocks)) = art.arrange_atlas(layout.entries.view_of(), layout.meshes.view_of(), parts.len(), ask) else { assert false; return }
+        assert blocks.len() == 1u64 && blocks[0u64].entity == "wall"
+        let block = blocks[0u64]
+        let words = Vec.filled<u32>(kept.words(block.size), art.light_pack_rgb9e5([0.125f32, 1.75f32, 0.75f32]))
+        assert kept.push(block.digest, block.size, words.view_of()) is .Ok(_)
         let kept_bytes = kept.write()
         let kept_dig = pe_codec.digest(kept_bytes.view_of())
         std.sys.Fs.write("${bk_proj}/.engine/blobs/${kept_dig}", kept_bytes.clone()) catch { _ => { assert false; return } }
-        let asset_rec = "{\"digest\":\"${kept_dig}\",\"format\":\"light\",\"source\":\"assets/data/${kept_dig}.light\",\"license\":\"Test\",\"author\":\"Test\",\"distribute\":true,\"bytes\":${kept_bytes.len()},\"settings\":{}}"
+        let asset_rec = "{\"digest\":\"${kept_dig}\",\"format\":\"light\",\"source\":\"assets/data/${kept_dig}.light\",\"license\":\"Test\",\"author\":\"Test\",\"distribute\":true,\"bytes\":${kept_bytes.len()},\"settings\":{\"around\":\"${fingerprint}\"}}"
         std.sys.Fs.write("${bk_proj}/assets/baked-light.asset.json", std.bytes.of_str(asset_rec)) catch { _ => { assert false; return } }
 
         let (baked_r, _) = pwe_dispatch_request(mut sess, "{\"op\":\"capture\",\"project\":\"${bk_proj}\",\"resolution\":[96,54],\"tick\":0,\"warmup\":1,\"outputPng\":\"${wdir}/bk_baked.png\"}")
@@ -1210,7 +1225,10 @@ test "debug_draw_e2e_script_overlays_and_interface_fade_transition_parity" {
 
         std.sys.Fs.write("${proj}/game.json", std.bytes.of_str(game_json)) catch { _ => { assert false; return } }
         std.sys.Fs.write("${proj}/scenes/main.scene.json", std.bytes.of_str(scene_json)) catch { _ => { assert false; return } }
-        std.sys.Fs.write("${proj}/scripts/game.venom", std.bytes.of_str(script_src)) catch { _ => { assert false; return } }
+        // Keep the legacy text parser check below separate from the
+        // running project, which executes the same Venom as debug_draw.py.
+        let active_script = std.sys.Fs.read("tests/fixtures/debug-draw.venom")?
+        std.sys.Fs.write("${proj}/scripts/game.venom", active_script) catch { _ => { assert false; return } }
         std.sys.Fs.write("${proj}/ui/config.json", std.bytes.of_str("{\"version\":1}")) catch { _ => { assert false; return } }
         std.sys.Fs.write("${proj}/ui/game.jsx", std.bytes.of_str(ui_jsx)) catch { _ => { assert false; return } }
         std.sys.Fs.write("${proj}/ui/game.css", std.bytes.of_str(ui_css)) catch { _ => { assert false; return } }
