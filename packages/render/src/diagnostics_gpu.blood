@@ -645,6 +645,31 @@ priv fn diag_wire_commands(
     .Some((expanded, converted))
 }
 
+// Match the submitted world models in order. Surface overlays are a
+// separate batch, even when the picture has no ordinary translucent draws.
+// Hand-held models and shadow-only casters do not belong in this pass.
+priv const DIAG_MODEL_BATCHES: u64 = 3u64
+
+fn InstanceLists.diag_batch(l: InstanceLists, phase: u64) -> view PieceBatch from { l } {
+    if phase == 0u64 { l.solid } else if phase == 1u64 { l.clear_ones } else { l.surface_layers }
+}
+
+fn InstanceLists.diag_has_draws(l: InstanceLists) -> bool {
+    for phase in 0u64..DIAG_MODEL_BATCHES {
+        if !l.diag_batch(phase).draws.is_empty() { return true }
+    }
+    false
+}
+
+fn InstanceLists.diag_index_end(l: InstanceLists) -> u64 {
+    let end = 0u64
+    for phase in 0u64..DIAG_MODEL_BATCHES {
+        let batch: view PieceBatch = l.diag_batch(phase)
+        for d in batch.draws { end = std.num.max(end, d.first.to_u64() + d.count.to_u64()) }
+    }
+    end
+}
+
 priv fn diag_draw_scene_pass(
     t: Painter,
     mut e: pe_gpu_abi.CommandEncoder,
@@ -681,22 +706,19 @@ priv fn diag_draw_scene_pass(
     let .Some(midx) = model_idx_buf_opt else { return }
     if !t.scene.is_empty() {
         let m: view SceneModels = t.scene[0u64]
-        let has_solid = !m.lists.solid.draws.is_empty()
-        let has_clear = !m.lists.clear_ones.draws.is_empty()
+        let has_draws = m.lists.diag_has_draws()
         let has_cuts = !m.cuts.is_empty() && (factor == 1u32 || lines.models is .Some(_))
-        if has_solid || has_clear || has_cuts {
+        if has_draws || has_cuts {
             e.set_render_pipeline(mpipe)
             e.set_bind_group(pe_gpu_abi.PASS_RENDER, 0u32, mbg, [])
-            if has_solid || has_clear {
+            if has_draws {
                 e.set_vertex_buffer(0u32, m.rows.numbers, 0u32, 0u32)
                 e.set_index_buffer(midx, .U32, 0u32, 0u32)
-                for i in 0u64..m.lists.solid.draws.len() {
-                    let d = m.lists.solid.draws[i]
-                    e.draw_indexed(d.count * factor, d.to - d.from, d.first * factor, 0i32, d.from)
-                }
-                for i in 0u64..m.lists.clear_ones.draws.len() {
-                    let d = m.lists.clear_ones.draws[i]
-                    e.draw_indexed(d.count * factor, d.to - d.from, d.first * factor, 0i32, d.from)
+                for phase in 0u64..DIAG_MODEL_BATCHES {
+                    let batch: view PieceBatch = m.lists.diag_batch(phase)
+                    for d in batch.draws {
+                        e.draw_indexed(d.count * factor, d.to - d.from, d.first * factor, 0i32, d.from)
+                    }
                 }
             }
             if has_cuts {
@@ -1017,15 +1039,7 @@ priv fn encode_diagnostic_scope_inner(
         if model_idx_buf is .Some(midx) {
             let max_end: u64 = 0u64
             if !t.scene.is_empty() {
-                let m: view SceneModels = t.scene[0u64]
-                for i in 0u64..m.lists.solid.draws.len() {
-                    let end = m.lists.solid.draws[i].first.to_u64() + m.lists.solid.draws[i].count.to_u64()
-                    if end > max_end { max_end = end }
-                }
-                for i in 0u64..m.lists.clear_ones.draws.len() {
-                    let end = m.lists.clear_ones.draws[i].first.to_u64() + m.lists.clear_ones.draws[i].count.to_u64()
-                    if end > max_end { max_end = end }
-                }
+                max_end = t.scene[0u64].lists.diag_index_end()
             } else {
                 for i in 0u64..t.crowd.draws.len() {
                     let end = t.crowd.draws[i].part[0u64].to_u64() + t.crowd.draws[i].part[1u64].to_u64()
@@ -1382,31 +1396,29 @@ pub fn Painter.encode_diag_geometry_readback(
     .Ok(move made)
 }
 
-priv fn diag_collect_geo_batch(
-    m: SceneModels,
-    batch: PieceBatch,
+fn InstanceLists.diag_collect_geo(
+    l: InstanceLists,
     low: u32,
     high: u32,
     mut out: GpuDiagGeoReadback,
-    start_bytes: u64,
 ) -> u64 {
-    let total = start_bytes
-    for di in 0u64..batch.draws.len() {
-        let d = batch.draws[di]
-        let matched = Vec.new<u32>()
-        for ii in d.from..d.to {
-            if ii.to_u64() < m.lists.instances.len() {
-                let tag = m.lists.instances[ii.to_u64()].refs[0u64] & ROW_TAG_MASK
-                if tag >= low && tag <= high {
-                    matched.push(ii)
+    let total = 0u64
+    for phase in 0u64..DIAG_MODEL_BATCHES {
+        let batch: view PieceBatch = l.diag_batch(phase)
+        for d in batch.draws {
+            let matched = Vec.new<u32>()
+            for ii in d.from..d.to {
+                if ii.to_u64() < l.instances.len() {
+                    let tag = l.instances[ii.to_u64()].refs[0u64] & ROW_TAG_MASK
+                    if tag >= low && tag <= high { matched.push(ii) }
                 }
             }
-        }
-        if !matched.is_empty() && d.count > 0u32 {
-            out.draws.push(GpuDiagMatchedDraw {
-                first_index: d.first, index_count: d.count, idx_byte_offset: total, instance_indices: move matched
-            })
-            total += d.count.to_u64() * 4u64
+            if !matched.is_empty() && d.count > 0u32 {
+                out.draws.push(GpuDiagMatchedDraw {
+                    first_index: d.first, index_count: d.count, idx_byte_offset: total, instance_indices: move matched
+                })
+                total += d.count.to_u64() * 4u64
+            }
         }
     }
     total
@@ -1424,8 +1436,7 @@ priv fn encode_diag_geo_inner(
     }
     if low == 0u32 || t.scene.is_empty() { return move out }
     let m: view SceneModels = t.scene[0u64]
-    let total_idx_bytes = diag_collect_geo_batch(m, m.lists.solid, low, high, mut out, 0u64)
-    total_idx_bytes = diag_collect_geo_batch(m, m.lists.clear_ones, low, high, mut out, total_idx_bytes)
+    let total_idx_bytes = m.lists.diag_collect_geo(low, high, mut out)
 
     if out.draws.is_empty() || total_idx_bytes == 0u64 { return move out }
     let v_bytes = m.geometry.vertices.size
@@ -1581,10 +1592,9 @@ pub fn Painter.extract_diag_pose_and_visuals(
     }
     if !t.scene.is_empty() {
         let m: view SceneModels = t.scene[0u64]
-        for phase in 0u64..2u64 {
-            let draws: [ListDraw] = if phase == 0u64 { m.lists.solid.draws.view_of() } else { m.lists.clear_ones.draws.view_of() }
-            for i in 0u64..draws.len() {
-                let d = draws[i]
+        for phase in 0u64..DIAG_MODEL_BATCHES {
+            let batch: view PieceBatch = m.lists.diag_batch(phase)
+            for d in batch.draws {
                 let ninst = (d.to - d.from).to_u64()
                 let tris = (d.count.to_u64() / 3u64) * ninst
                 push_word(mut dg_buf, d.first)

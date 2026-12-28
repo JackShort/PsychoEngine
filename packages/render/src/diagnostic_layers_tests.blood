@@ -1,0 +1,57 @@
+namespace pe_render
+
+priv fn diag_piece(first: u32, count: u32, start: u32, stop: u32) -> ListDraw {
+    ListDraw {
+        first, count, from: start, to: stop, master: 4u32, program: 0u32
+        masked: false, unlit: false, glass: false, frosted: false
+    }
+}
+
+priv fn diag_empty_geometry() -> GpuDiagGeoReadback {
+    GpuDiagGeoReadback {
+        has_data: false, indices_id: 0u32, indices_bytes: 0u64
+        vertices_id: 0u32, vertices_bytes: 0u64, draws: [], buffers: []
+    }
+}
+
+test "GPU diagnostics replay surface layers without requiring another visible batch" {
+    let lists = InstanceLists.new([], [])
+    lists.hand_solid.draws.push(diag_piece(90u32, 15u32, 0u32, 1u32))
+    lists.shadow.draws.push(diag_piece(120u32, 15u32, 0u32, 1u32))
+    assert !lists.diag_has_draws()
+    assert lists.diag_index_end() == 0u64
+    let row = ObjectRow.none()
+    row.refs[0u64] = (4u32 << 24u32) | 2209u32
+    lists.instances.push(row)
+    lists.surface_layers.draws.push(diag_piece(27u32, 12u32, 0u32, 1u32))
+    assert lists.diag_has_draws()
+    assert lists.diag_index_end() == 39u64
+    let out = diag_empty_geometry()
+    assert lists.diag_collect_geo(2209u32, 2209u32, mut out) == 48u64
+    assert out.draws.len() == 1u64 && out.draws[0u64].first_index == 27u32
+    assert out.draws[0u64].instance_indices[0u64] == 0u32
+}
+
+test "GPU diagnostics preserve submitted model order and filter layer instances by tag" {
+    let lists = InstanceLists.new([], [])
+    for tag in 10u32..14u32 {
+        let row = ObjectRow.none()
+        row.refs[0u64] = tag
+        lists.instances.push(row)
+    }
+    lists.solid.draws.push(diag_piece(15u32, 6u32, 0u32, 1u32))
+    lists.clear_ones.draws.push(diag_piece(3u32, 3u32, 1u32, 2u32))
+    lists.surface_layers.draws.push(diag_piece(21u32, 9u32, 2u32, 4u32))
+    assert lists.diag_index_end() == 30u64
+    let out = diag_empty_geometry()
+    assert lists.diag_collect_geo(10u32, 12u32, mut out) == 72u64
+    assert out.draws.len() == 3u64
+    assert out.draws[0u64].first_index == 15u32 && out.draws[0u64].idx_byte_offset == 0u64
+    assert out.draws[1u64].first_index == 3u32 && out.draws[1u64].idx_byte_offset == 24u64
+    assert out.draws[2u64].first_index == 21u32 && out.draws[2u64].idx_byte_offset == 36u64
+    assert out.draws[2u64].instance_indices.len() == 1u64
+    assert out.draws[2u64].instance_indices[0u64] == 2u32
+    let absent = diag_empty_geometry()
+    assert lists.diag_collect_geo(14u32, 14u32, mut absent) == 0u64
+    assert absent.draws.is_empty()
+}
