@@ -476,8 +476,24 @@ fn ActorPose.change(mut p: ActorPose, c: ActorChange) -> Result<(), str> {
     .Ok(())
 }
 
+// The typed path accepts exactly one complete scalar. A second property,
+// invalid value, or different encoding follows the full diagnostic reader.
+priv fn scalar_edit(raw: str, prefix: str) -> Option<f32> {
+    if !raw.starts_with(prefix) || !raw.ends_with("}") { return .None }
+    let bytes: [u8] = raw
+    let value = std.json.decode_bytes<f64>(bytes[prefix.len()..bytes.len()-1u64]) catch { _ => return .None }
+    let x = value.to_f32()
+    if !std.f32.is_finite(x) { return .None }
+    .Some(x)
+}
+
 priv fn apply_light_edit_json(mut p: ActorPose, json_text: str) -> Result<(), str> {
     let .Some(l0) = p.light else { return .Err("missing Light component") }
+    // Inherited area lights also check their radius and spot constraints.
+    if l0.source is .None && scalar_edit(json_text, r#"{"lumens":"#) is .Some(x) && x >= 0.0f32 {
+        if p.light.take() is .Some(light) { light.lumens = x; p.light = .Some(move light) }
+        return .Ok(())
+    }
     let l = l0.clone_light()
     let v = std.json.Value.parse(json_text) catch { std.json.Bad { .. } => return .Err("invalid light edit JSON") }
     let issues = Vec.new<Issue>()
@@ -507,6 +523,10 @@ priv fn apply_light_edit_json(mut p: ActorPose, json_text: str) -> Result<(), st
 
 priv fn apply_emitter_edit_json(mut p: ActorPose, json_text: str) -> Result<(), str> {
     let .Some(e0) = p.emitter else { return .Err("missing Emitter component") }
+    if scalar_edit(json_text, r#"{"rate":"#) is .Some(x) && x >= 0.0f32 && x <= 100000.0f32 {
+        if p.emitter.take() is .Some(emitter) { emitter.rate = x; p.emitter = .Some(move emitter) }
+        return .Ok(())
+    }
     let e = e0.clone()
     let v = std.json.Value.parse(json_text) catch { std.json.Bad { .. } => return .Err("invalid emitter edit JSON") }
     if !v.is_object() { return .Err("emitter edit must be an object") }
@@ -549,7 +569,8 @@ priv fn apply_actor_materials_json(
             let _ = cur.slots.remove(slot)
             continue
         }
-        let ov = match cur.slots.get_view(slot) { .Some(existing) => existing.clone_override(), .None => MaterialOverride.default() }
+        // cur is a private, canonical copy. Reuse its slot until the edit succeeds.
+        let ov = cur.slots.remove(slot) ?? MaterialOverride.default()
         let mv = values[i]
         if !mv.is_object() { return .Err("material slot ${slot} must be an object or null") }
         if mv.get_view("tint") is .Some(.List { items }) && items.len() == 3u64 {

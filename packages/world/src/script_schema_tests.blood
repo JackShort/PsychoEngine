@@ -78,3 +78,27 @@ test "a word that a schema does not have is an issue" {
     assert issues.len() == 1u64
     assert issues[0].path == "save.minimun"
 }
+
+test "script schema writes sorted nested command objects directly into a shared buffer" {
+    let text = r##"{"z":[null,true,false,{},-0,2.50e+3],"key":{"β":"a\\b","a":"q\"x"},"a":1234567890123456789012345678901234567890}"##
+    let .Ok(v) = json_parse(text) else { assert false; return }
+    let expected = r##"{"a":1234567890123456789012345678901234567890,"key":{"a":"q\"x","β":"a\\b"},"z":[null,true,false,{},-0,2.50e+3]}"##
+    let out = std.bytes.Bytes.new()
+    out.push_str("prefix:")
+    json_write(v, mut out)
+    assert out.into_str_lossy() == "prefix:${expected}"
+    let .Ok(sorted) = json_parse(expected) else { assert false; return }
+    assert json_text(sorted) == expected
+}
+
+test "compact script field objects are fully validated and preserve canonical texts" {
+    for text in [r#"{"rate":0.0}"#, r#"{"lumens":1e-5}"#, r#"{"axis":[0.12,0.0,-2.5]}"#, r#"{"item":null}"#] {
+        assert compact_field_object(text)
+        let .Ok(v) = json_parse(text) else { assert false; return }
+        assert json_text(v) == text
+    }
+    for text in [r#"{"x":01}"#, r#"{"a":1,"z":0}"#, r#"{"a":"x"}"#, r#"{"a":[1,]}"#,
+        r#"{"a":{}}"x"#, r#"{"x": 1}"#, r#"{"x":1}{}"#, r#"{"x":1e+}"#, r#"{"x":1,"x":2}"#] {
+        assert !compact_field_object(text)
+    }
+}

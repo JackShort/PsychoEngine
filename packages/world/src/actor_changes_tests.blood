@@ -574,3 +574,34 @@ test "a light edit can set, preserve and clear flicker" {
     push_actor_pose_json(mut text, p, 0.0f32)
     assert !text.into_str().contains("flicker")
 }
+
+test "compact script light and emitter numbers agree with complete edits" {
+    for token in ["0", "-0.0", "3.5e-30", "2.99999988079071044921875", "12345.12345678", "100000", "-1", "null", "true", "1e300", "01", "3,4"] {
+        let p = ActorPose.new(Presentation.default())
+        p.light = .Some(LightSpec.default())
+        p.emitter = .Some(ActorEmission { color: "#112233", rate: 40.0f32, size: 1.5f32 })
+        let q = p.clone_pose()
+        let edit = ActorChange.none()
+        edit.light_json = .Some("{\"lumens\":${token}}")
+        edit.emitter_json = .Some("{\"rate\":${token}}")
+        let other = ActorChange.none()
+        other.light_json = .Some("{ \"lumens\":${token} }")
+        other.emitter_json = .Some("{ \"rate\":${token} }")
+        assert p.change(edit) == q.change(other)
+        let .Some(l) = p.light else { assert false; return }
+        let .Some(m) = q.light else { assert false; return }
+        assert std.f32.to_bits(l.lumens) == std.f32.to_bits(m.lumens)
+        let .Some(e) = p.emitter else { assert false; return }
+        let .Some(d) = q.emitter else { assert false; return }
+        assert std.f32.to_bits(e.rate) == std.f32.to_bits(d.rate) && e.color == d.color && e.size == d.size
+    }
+}
+
+test "compact script billboard axes agree with complete edits" {
+    for axis in ["[1,-2.5,3]", "[0.000004,-0.0,1e-11]", "[0,0,0]", "[1,2,3,4]", "[4,5]", "[1e38,2,0]", "null", "[null,1,2]"] {
+        let raw = "{\"axis\":${axis}}"
+        let .Ok(v) = json_parse(raw) else { assert false; return }
+        assert Billboard.from_json(raw) == Billboard.from_value(move v)
+    }
+    assert Billboard.from_json(r#"{"axis":[1,2,3],"anchor":0.2}"#) is .Ok(b) && b.anchor == 0.2f32
+}
