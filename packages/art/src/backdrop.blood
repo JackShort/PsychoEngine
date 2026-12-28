@@ -130,6 +130,15 @@ pub fn prepare_tile_into(src: [u8], format_code: u32, edge: u32, mut out: [u8]) 
             .Err(_) => return -3i64
         }
         let limit: Option<u32> = if edge > 0u32 { .Some(edge) } else { .None }
+        if out.is_empty() {
+            let rows = match try parse_material_stream(src) { .Ok(v) => move v, .Err(_) => return -4i64 }
+            if rows.len() != 1u64 { return -4i64 }
+            let side = if edge > 0u32 { min_u32(edge, rows[0u64].edge) } else { rows[0u64].edge }
+            if side < rows[0u64].edge && !edge_is_detail(side) { return -4i64 }
+            let a = min_u32(side, ALBEDO_EDGE).to_u64()
+            let extra = if format.compressed() { 20u64 + 4u64 * a * a } else { 16u64 }
+            return (extra + 2u64 * pyramid_bytes(format, side)).to_i64()
+        }
         let res = match try prepare_material(src, format, limit) {
             .Ok(v) => v
             .Err(_) => return -4i64
@@ -147,6 +156,15 @@ pub fn prepare_virtual_page_into(src: [u8], mask: u32, format_code: u32, mut out
         let format = match try BlockFormat.from_code(format_code) {
             .Ok(f) => f
             .Err(_) => return -3i64
+        }
+        if out.is_empty() {
+            let (page, end) = match try parse_virtual_page_at(src, 0u64) {
+                .Ok(v) => move v
+                .Err(_) => return -4i64
+            }
+            let wanted = mask & vt_mask_all(page.count())
+            if end != src.len() || wanted == 0u32 { return -4i64 }
+            return (VT_PREPARED_HEADER + std.u32.popcount(wanted).to_u64() * 2u64 * vt_tile_bytes(format)).to_i64()
         }
         let res = match try prepare_virtual_page(src, mask, format) {
             .Ok(v) => v

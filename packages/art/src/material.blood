@@ -198,30 +198,45 @@ pub fn decode_material_jpeg_rgb(bytes: [u8], n: u32) -> Vec<u8> fails { ArtError
     img.pixels
 }
 
+/// Decode straight into the two final RGBA planes. The extra stream or
+/// relief texture supplies the alpha channel after JPEG conversion.
+fn decode_material_jpeg_rgba(bytes: [u8], n: u32) -> Vec<u8> fails { ArtError } {
+    let info = jpeg_probe(bytes)?
+    if info.width != n || info.height != n {
+        fail .InvalidDimensions("texture dimensions do not match the material")
+    }
+    let img = jpeg_decode(bytes, .Rgba, false)?
+    if img.width != n || img.height != n || img.pixels.len() != n.to_u64() * n.to_u64() * 4u64 {
+        fail .InvalidData("expected RGBA material map")
+    }
+    img.pixels
+}
+
 /// Decode one `MAT1` tile into RGBA8 color and RGBA8 response maps.
 pub fn decode_material_tile(bytes: [u8], span: EncodedMaterialSpan) -> MaterialTile fails { ArtError } {
     let n = span.edge.to_u64() * span.edge.to_u64()
-    let rgb = decode_material_jpeg_rgb(bytes[span.base_start..span.base_end], span.edge)?
-    let nrm = decode_material_jpeg_rgb(bytes[span.resp_start..span.resp_end], span.edge)?
+    let color = decode_material_jpeg_rgba(bytes[span.base_start..span.base_end], span.edge)?
+    let response = decode_material_jpeg_rgba(bytes[span.resp_start..span.resp_end], span.edge)?
     let extra = try {
         std.compress.deflate.inflate_raw(bytes[span.extra_start..span.extra_end], 2u64 * n)?
     } catch {
         _ => fail .InvalidData("invalid material opacity stream")
     }
     if extra.len() != 2u64 * n { fail .InvalidData("invalid material parameters") }
-    let color = Vec.with_capacity<u8>(4u64 * n)
-    let response = Vec.with_capacity<u8>(4u64 * n)
     for i in 0u64..n {
-        color.push(rgb[3u64 * i])
-        color.push(rgb[3u64 * i + 1u64])
-        color.push(rgb[3u64 * i + 2u64])
-        color.push(extra[2u64 * i])
-        response.push(nrm[3u64 * i])
-        response.push(nrm[3u64 * i + 1u64])
-        response.push(nrm[3u64 * i + 2u64])
-        response.push(extra[2u64 * i + 1u64])
+        color[4u64 * i + 3u64] = extra[2u64 * i]
+        response[4u64 * i + 3u64] = extra[2u64 * i + 1u64]
     }
     MaterialTile { slot: span.slot, edge: span.edge, flags: span.flags, color: move color, response: move response }
+}
+
+/// The mean of squared 8-bit samples is at most 65025. Every integer in
+/// this range fits f32 exactly, and the root just below a perfect square
+/// stays at least 1/510 below the next integer even at the top of the range.
+@inline(always)
+@deterministic
+fn material_sqrt(n: u32) -> u32 {
+    std.f32.sqrt(n.to_f32()).to_u32()
 }
 
 /// Generate the next mip level in place (`n -> n / 2`), matching `crates/art/src/material.rs::downsample`.
@@ -238,7 +253,7 @@ pub fn downsample_rgba(mut data: Vec<u8>, n: u64, linearize: bool) {
                 let d = data[base + n * 4u64 + c].to_u32()
                 let e = data[base + n * 4u64 + 4u64 + c].to_u32()
                 let val: u32 = if linearize && c < 3u64 {
-                    isqrt_u32((a * a + b * b + d * d + e * e + 2u32) / 4u32)
+                    material_sqrt((a * a + b * b + d * d + e * e + 2u32) / 4u32)
                 } else {
                     (a + b + d + e + 2u32) / 4u32
                 }

@@ -241,6 +241,12 @@ test "rust_parity_material_filter_cutouts_and_relief" {
 // 3. Pure-Blood JPEG, PNG, MAT1 -> MLB1/MLV1, MVP1 -> MVR1, DMD1 -> DMP1
 // ---------------------------------------------------------------------------
 
+test "material mip square root matches the integer reference over the complete sample range" {
+    for n in 0u32..65026u32 {
+        assert material_sqrt(n) == isqrt_u32(n)
+    }
+}
+
 test "jpeg_png_material_prepare_virtual_page_and_backdrop_pipeline" {
     // Build a 64x64 color & response RGB pair, encode to baseline JPEG + raw-deflate extra -> MAT1
     let edge: u32 = 64u32
@@ -293,6 +299,16 @@ test "jpeg_png_material_prepare_virtual_page_and_backdrop_pipeline" {
     let out_mlb = Vec.filled<u8>(need_mlb.to_u64(), 0u8)
     assert prepare_tile_into(mat1.view_of(), BlockFormat.code(.Bc7), 0u32, mut out_mlb.items.slice_mut(0u64, need_mlb.to_u64())) == need_mlb
     assert out_mlb == mlb_bc7
+    assert prepare_tile_into(mat1.view_of(), 0u32, 0u32, mut empty) == mlv_raw.len().to_i64()
+    assert prepare_tile_into(mat1.view_of(), 0u32, 32u32, mut empty) == -4i64
+    assert prepare_tile_into(mat1.view_of()[0u64..(mat1.len() - 1u64)], 0u32, 0u32, mut empty) == -4i64
+    // A sizing query reads the envelope only. A corrupt JPEG must still
+    // fail the write, with no partial result exposed to the caller.
+    let bad = clone_u8_vec(mat1.view_of())
+    bad[28u64] = 0u8
+    assert prepare_tile_into(bad.view_of(), 1u32, 0u32, mut empty) == need_mlb
+    assert prepare_tile_into(bad.view_of(), 1u32, 0u32, mut out_mlb.items.slice_mut(0u64, need_mlb.to_u64())) == -4i64
+    assert out_mlb == mlb_bc7
 
     // Also test Phase 1 raw-RGBA fallback path on `prepare_tile_into` and `prepare_background_into`
     let bg_need = prepare_background_into(jpg_col.view_of(), mut empty)
@@ -330,6 +346,20 @@ test "jpeg_png_material_prepare_virtual_page_and_backdrop_pipeline" {
     let mvr1 = prepare_virtual_page(mvp1.view_of(), 0b101u32, .Astc4x4)?
     let mvr_hdr = parse_prepared_virtual_page(mvr1.view_of())?
     assert mvr_hdr.edge == 1024u32 && mvr_hdr.format == .Astc4x4 && mvr_hdr.mask == 0b101u32
+    let fmt = BlockFormat.code(.Astc4x4)
+    assert prepare_virtual_page_into(mvp1.view_of(), 0u32, fmt, mut empty) == -4i64
+    assert prepare_virtual_page_into(mvp1.view_of(), 1u32, 99u32, mut empty) == -3i64
+    assert prepare_virtual_page_into(mvp1.view_of()[0u64..(mvp1.len() - 1u64)], 1u32, fmt, mut empty) == -4i64
+    let size = prepare_virtual_page_into(mvp1.view_of(), 0x80000005u32, fmt, mut empty)
+    assert size == mvr1.len().to_i64()
+    let page_out = Vec.filled<u8>(mvr1.len(), 0u8)
+    assert prepare_virtual_page_into(mvp1.view_of(), 5u32, fmt, mut page_out.items.slice_mut(0u64, mvr1.len())) == size
+    assert page_out == mvr1
+    let (description, _) = parse_virtual_page_at(mvp1.view_of(), 0u64)?
+    mvp1[description.planes[0u64].start] = 0u8
+    assert prepare_virtual_page_into(mvp1.view_of(), 5u32, fmt, mut empty) == size
+    assert prepare_virtual_page_into(mvp1.view_of(), 5u32, fmt, mut page_out.items.slice_mut(0u64, mvr1.len())) == -4i64
+    assert page_out == mvr1
 }
 
 // ---------------------------------------------------------------------------
