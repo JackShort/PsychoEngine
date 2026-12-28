@@ -1,0 +1,53 @@
+namespace pe_stage
+
+/// A stationary actor can have moved in between two pictures. Dirty rows
+/// on the last tick alone do not describe a replay seek or a dropped frame.
+test "skipped poses refresh stopped actors and support a replacement at the same tick" {
+    let scene = world.SceneData.new("main")
+    let e = world.Entity.new("flash", "Flash")
+    let v = world.VisualSpec.default()
+    v.kind = "box"
+    v.size = [7.0f32, 4.0f32, 0.1f32]
+    v.emission = 6.0f32
+    e.driver = .Some(world.Driver {})
+    e.visual = .Some(move v)
+    e.transform.translation = [0.0f32, 2.0f32, -3.0f32]
+    scene.entities.push(move e)
+    let game = world.Game.default("flash", "Flash")
+    game.terrain = .Some(world.Terrain.flat(0.0f32))
+    let project = world.Project.new(move game, move scene)
+    let cooked = art.cook_scene(project, pe_codec.SortedMap.new<Result<Vec<u8>, str>>())?
+    assert cooked.faults.is_empty() && cooked.lacks.is_empty()
+    let manifest = art.PackManifest.of_files(move cooked.files)
+    let reading = world.Reading { project: project.clone_project(), issues: [], library: world.MaterialLibrary {} }
+    let .Ok(a) = world.Arcade.at_rest(project) else { assert false; return }
+    let original = a.clone_arcade()
+    let .Some(who) = a.poses.id_of("flash") else { assert false; return }
+    let k = pe_render.Keeper.new(96u32, 72u32, 1024u64 * 1024u64 * 1024u64)
+    provide { std.sys.MemFs } {
+        let .Ok(pack) = ScenePack.of(move reading, manifest, "", art.BlockFormat.Bc7) else { assert false; return }
+        let options = SceneOptions { drawn: [96u32, 72u32], shown: [96u32, 72u32], traces: false }
+        let .Ok(boxed) = RunningScene.open_boxed(mut k, move pack, a, move options) else { assert false; return }
+        let rs = boxed.view_of_mut()
+        rs[0u64].sync_tick(a, 241u32)
+        assert rs[0u64].draw(mut k, a, 1.0f32) is .Ok(_)
+        assert rs[0u64].painter.scene[0u64].living[0u64].states.rows[0u64].translation.y == 2.0f32
+        for tick in 242u32..=269u32 {
+            a.poses.begin_tick()
+            if tick == 245u32 {
+                assert a.poses.place(who, [0.0f32, -40.0f32, -3.0f32], [0.0f32, 0.0f32, 0.0f32, 1.0f32])
+            }
+            a.poses.finish_tick()
+        }
+        assert a.poses.changed().is_empty()
+        rs[0u64].sync_tick(a, 269u32)
+        assert rs[0u64].draw(mut k, a, 1.0f32) is .Ok(_)
+        assert rs[0u64].painter.scene[0u64].living[0u64].states.rows[0u64].translation.y == -40.0f32
+        rs[0u64].sync_tick(original, 269u32, true)
+        assert rs[0u64].draw(mut k, original, 1.0f32) is .Ok(_)
+        assert rs[0u64].painter.scene[0u64].living[0u64].states.rows[0u64].translation.y == 2.0f32
+        rs[0u64].sync_tick(a, 267u32)
+        assert rs[0u64].draw(mut k, a, 1.0f32) is .Ok(_)
+        assert rs[0u64].painter.scene[0u64].living[0u64].states.rows[0u64].translation.y == -40.0f32
+    }
+}

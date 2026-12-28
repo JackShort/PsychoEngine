@@ -808,6 +808,7 @@ pub struct WebScenePainter {
     pub settled_any: bool
     pub running_fresh: bool
     pub last_tick_seen: u32
+    pub last_scene_epoch: u32 = 0u32
     pub last_shading_json: str
     pub last_cluster_error_scale: f32
     pub last_live_view: WebLiveViewConfig
@@ -1911,13 +1912,13 @@ pub fn WebScenePainter.draw_frame(
         let stages = sp.running.view_of_mut()
         stages[0u64].picture.target_states = move targets
     }
-    // 1. Keep `RunningScene.tick` synchronized with simulation ticks
-    if game.run.state.tick != sp.last_tick_seen {
+    // A restored game can reach the same tick with another set of actors.
+    let replaced = sp.last_scene_epoch != game.scene_epoch
+    if game.run.state.tick != sp.last_tick_seen || replaced {
         let rsl = sp.running.view_of_mut()
-        rsl[0u64].ticks = std.u32.saturating_sub(game.run.state.tick, 1u32)
-        rsl[0u64].tick(game.run.state.play)
-        rsl[0u64].ticks = game.run.state.tick
+        rsl[0u64].sync_tick(game.run.state.play, game.run.state.tick, replaced)
         sp.last_tick_seen = game.run.state.tick
+        sp.last_scene_epoch = game.scene_epoch
     }
 
     let base_lens = interpolate_lens(game.run.state.play.previous_camera, game.run.state.play.camera, alpha)
@@ -2330,7 +2331,7 @@ pub fn WebScenePainter.replace_scene(
     // Inherit matching resident textures from the prior `TextureStore` so unchanged materials stay crisp!
     {
         let next_sl = next_running.view_of_mut()
-        next_sl[0u64].ticks = game.run.state.tick
+        next_sl[0u64].sync_tick(game.run.state.play, game.run.state.tick, true)
         if sp.has_surface {
             let _ = next_sl[0u64].painter.use_swapchain_present(mut sp.keeper, 0u32, if sp.is_srgb_surface { 1.0f32 } else { 0.0f32 })
         }
@@ -2362,6 +2363,7 @@ pub fn WebScenePainter.replace_scene(
     sp.running_fresh = true
     sp.ocean_active = world.PluginServices.has_water(game.run.plugins)
     sp.last_tick_seen = game.run.state.tick
+    sp.last_scene_epoch = game.scene_epoch
     if sp.present is .Some(pb_in) {
         let pb = pb_in
         let _ = try pb.rebind_picture(mut sp.keeper, sp.running.view_of()[0u64].painter.picture_view())
@@ -2394,6 +2396,7 @@ pub fn WebScenePainter.relocate(mut sp: WebScenePainter, game: WebGameSession) {
     sp.running_fresh = true
     sp.ocean_active = world.PluginServices.has_water(game.run.plugins)
     sp.last_tick_seen = game.run.state.tick
+    sp.last_scene_epoch = game.scene_epoch
 }
 
 pub fn WebScenePainter.rearrange_scene(
@@ -2406,12 +2409,13 @@ pub fn WebScenePainter.rearrange_scene(
     }
     {
         let rsl = sp.running.view_of_mut()
-        rsl[0u64].tick(game.run.state.play)
+        rsl[0u64].sync_tick(game.run.state.play, game.run.state.tick, true)
     }
     let scoped_now = scoped_project_for_active_level(game)
     apply_actor_transforms(mut sp, scoped_now, [])
     sp.held_active = false
     sp.last_tick_seen = game.run.state.tick
+    sp.last_scene_epoch = game.scene_epoch
     sp.model_generation += 1u64
     let entities = game.project.scene.entities.len()
     let jw = std.json.Writer.new()
