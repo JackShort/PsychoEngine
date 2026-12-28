@@ -257,6 +257,13 @@ fn replace(im: &mut Imported, levels: &[Level]) -> Result<()> {
                     let base = im.detail.vertices.len() as u32;
                     im.detail.vertices.extend(&low.vertices);
                     im.detail.indices.extend(low.indices.iter().map(|v| v + base));
+                    let piece = &mut im.model.pieces[i];
+                    for v in &low.vertices {
+                        for k in 0..3 {
+                            piece.min[k] = piece.min[k].min(v.pos[k]);
+                            piece.max[k] = piece.max[k].max(v.pos[k]);
+                        }
+                    }
                 }
                 // Blend shapes belong to the vertices of the finest level.
                 Some(low) => {
@@ -264,6 +271,15 @@ fn replace(im: &mut Imported, levels: &[Level]) -> Result<()> {
                     let mut some: Vec<u32> = flat.filter(|t| t[0] != t[1] && t[1] != t[2] && t[2] != t[0]).flatten().collect();
                     if some.is_empty() {
                         some = low.from.iter().copied().cycle().take(3).collect();
+                    }
+                    let piece = &mut im.model.pieces[i];
+                    for &v in &some {
+                        if let Some(vert) = im.detail.vertices.get(v as usize) {
+                            for k in 0..3 {
+                                piece.min[k] = piece.min[k].min(vert.pos[k]);
+                                piece.max[k] = piece.max[k].max(vert.pos[k]);
+                            }
+                        }
                     }
                     im.detail.indices.extend(some);
                 }
@@ -308,4 +324,97 @@ fn replace(im: &mut Imported, levels: &[Level]) -> Result<()> {
     im.detail.validate_for(true).map_err(anyhow::Error::msg)?;
     im.model.validate_detail_for(&im.detail, true).map_err(anyhow::Error::msg)?;
     im.model.validate_for(&im.stream, true).map_err(anyhow::Error::msg)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn vert(pos: [f32; 3]) -> ModelVertex {
+        ModelVertex {
+            pos,
+            normal: [0, 127, 0, 0],
+            color: [255; 4],
+            joints: [0; 4],
+            uv: [0., 0.],
+            weights: [255, 0, 0, 0],
+            tangent: [127, 0, 0, 127],
+        }
+    }
+
+    #[test]
+    fn middle_level_extends_piece_culling_bounds() {
+        let fine_verts = vec![vert([0., 0., 0.]), vert([1., 0., 0.]), vert([0., 1., 0.])];
+        let mut im = Imported {
+            model: Model {
+                pieces: vec![Piece {
+                    first: 0,
+                    count: 3,
+                    min: [0., 0., 0.],
+                    max: [1., 1., 0.],
+                    ..Piece::default()
+                }],
+                ..Model::default()
+            },
+            stream: Stream {
+                vertices: fine_verts,
+                indices: vec![0, 1, 2],
+                ..Stream::default()
+            },
+            ..Imported::default()
+        };
+        let middle_verts = vec![
+            vert([-0.5, -0.25, -0.1]),
+            vert([1.75, 0.25, 0.4]),
+            vert([0.5, 1.5, 1.25]),
+        ];
+        let coarse_verts = vec![vert([0.1, 0.1, 0.]), vert([0.9, 0.1, 0.]), vert([0.5, 0.9, 0.])];
+        let levels = vec![
+            Level {
+                below: 200.,
+                pieces: vec![Some(Low {
+                    vertices: middle_verts.clone(),
+                    indices: vec![0, 1, 2],
+                    from: vec![0, 1, 2],
+                    sheet: None,
+                    finish: None,
+                })],
+                sheets: vec![],
+            },
+            Level {
+                below: 64.,
+                pieces: vec![Some(Low {
+                    vertices: coarse_verts,
+                    indices: vec![0, 1, 2],
+                    from: vec![0, 1, 2],
+                    sheet: None,
+                    finish: None,
+                })],
+                sheets: vec![],
+            },
+        ];
+        replace(&mut im, &levels).unwrap();
+        let piece = &im.model.pieces[0];
+        assert_eq!(piece.min, [-0.5, -0.25, -0.1]);
+        assert_eq!(piece.max, [1.75, 1.5, 1.25]);
+        // Zero culling-bound overshoot across finest (detail 0), middle step (detail 1), and coarsest (base stream).
+        let checks = [
+            (0u8, &im.detail, im.model.range(0, 0)),
+            (1u8, &im.detail, im.model.range(1, 0)),
+            (2u8, &im.stream, [piece.first, piece.count]),
+        ];
+        for (level_idx, stream, [first, count]) in checks {
+            for &idx in &stream.indices[first as usize..(first + count) as usize] {
+                let p = stream.vertices[idx as usize].pos;
+                for k in 0..3 {
+                    assert!(
+                        p[k] >= piece.min[k] && p[k] <= piece.max[k],
+                        "level {level_idx} vertex {idx} axis {k} overshot bounds: {p:?} vs {:?}..{:?}",
+                        piece.min,
+                        piece.max
+                    );
+                }
+            }
+        }
+    }
 }
