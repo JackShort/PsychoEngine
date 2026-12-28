@@ -1320,10 +1320,10 @@ struct DesktopGuestBegin {
     ran: bool
 }
 
-fn begin_desktop_guest(
+fn begin_desktop_guest<S: pe.Program + world.ProgramFork>(
     mut state: world.SimState, mut script: world.VenomScriptModule,
     mut plugins: pe_stock.DesktopPluginSet, commands: [world.Command],
-    mut cb: DesktopCompiledBridge,
+    mut module: world.CompiledProgramModule<S>,
 ) -> Result<DesktopGuestBegin,str> {
     let next = state.tick + 1u32
     // Keep the recording checkpoint out of plugin replies visible to code.
@@ -1338,13 +1338,13 @@ fn begin_desktop_guest(
     let finish: Option<world.MatchEnd> = .None
     let ran = !state.play.runtime.frozen("scripts")
     if ran {
-        cb.module.step_with_plugins<DesktopProgram,pe_stock.DesktopPluginSet>(
+        module.step_with_plugins<S,pe_stock.DesktopPluginSet>(
             mut state.play,mut plugins,next,state.player,state.seed,mut frame.events,mut finish)?
-        match cb.module.saved_world_state() {
-            .Err(why) => { cb.module.rollback_compiled_program(); return .Err(move why) }
+        match module.saved_world_state() {
+            .Err(why) => { module.rollback_compiled_program(); return .Err(move why) }
             .Ok(state) => {
                 if script.restore_state_json(state) is .Err(err) {
-                    cb.module.rollback_compiled_program()
+                    module.rollback_compiled_program()
                     return .Err(err.message())
                 }
             }
@@ -1367,7 +1367,7 @@ fn prepare_desktop_guest_tick(
     world.PluginSet.swap_walk(mut staged,mut walk)
     let finish: Option<world.MatchEnd> = .None
     let ran = false
-    let stepped: Result<world.SimStep,str> = match begin_desktop_guest(mut state, mut script, mut staged, commands, mut cb) {
+    let stepped: Result<world.SimStep,str> = match begin_desktop_guest(mut state, mut script, mut staged, commands, mut cb.module) {
         .Err(why) => .Err(move why)
         .Ok(frame) => {
             ran = frame.ran
@@ -2187,7 +2187,7 @@ fn PlaySession.step_with_worker(
         if !levels && worker is .Some(pipe) && s.fault.is_empty() && run.state.result is .None {
             let wanted = wanted_ticks(std.num.max(0i64, s.carry + elapsed.to_i64()).to_u64(), 0u64, room).to_u64()
             while s.ticks.pending.len() < wanted {
-                if (s.ticks.linked || !s.ticks.guests.is_empty()) && !s.ticks.pending.is_empty() { break }
+                if !s.ticks.guests.is_empty() && !s.ticks.pending.is_empty() { break }
                 let begun = s.ticks.begun(run.state.tick)
                 if begun >= last { break }
                 if s.ticks.active && !run.can_queue_tick(begun + 1u32) {

@@ -81,7 +81,7 @@ priv fn trial_materials(rt: ArcadeRuntime) -> bool {
     (a.emission ?? 0.0f32) == 4.0f32 && (b.emission ?? 0.0f32) == 3.0f32
 }
 
-priv fn recorded_trip() -> Result<(), str> {
+priv fn recorded_project() -> Result<Project, str> {
     let game = r##"{
         "schema":1,"id":"smoke","name":"Linked","scene":"main","seed":42,"tickLimit":300,"rules":"game",
         "environment":{},"terrain":{"form":"flat"},
@@ -102,7 +102,12 @@ priv fn recorded_trip() -> Result<(), str> {
     let _ = texts.scripts.insert("game", source.clone())
     let reading = read_project_playable(texts)
     if reading.issues.len() > 0u64 { return .Err(reading.issues[0].message.clone()) }
-    let p = move reading.project
+    .Ok(move reading.project)
+}
+
+priv fn recorded_trip() -> Result<(), str> {
+    let p = recorded_project()?
+    let source = ""
     let r = Run.start(p, source, VenomScriptModule.for_script(source,"game"), 42u32)?
     r.simulation = p.program_identity()
     let m = recorded_guest(p)?
@@ -155,4 +160,50 @@ priv fn recorded_trip() -> Result<(), str> {
 
 test "recorded typed steps drive flights, kinematics, camera, rays, events, sound, rollback and replay" {
     if recorded_trip() is .Err(why) { std.test.assert_eq("recorded step", why, "") }
+}
+
+// A private worker may already have completed the following input. Rejecting
+// it must leave the committed game immediately playable without replay.
+priv fn worker_trip() -> Result<(), str> {
+    let p = recorded_project()?
+    let run = Run.start(p, "", VenomScriptModule.for_script("", "game"), 42u32)?
+    let owner = recorded_guest(p)?
+    let guest = owner.worker_copy<pe.BuiltIn<RecordedGame>, pe.BuiltIn<RecordedGame>>(
+        { g => g.fork_program() })
+    let pending = Vec.new<WorkerCheckpoint<RecordedGame>>()
+    let term = 0u32
+    for i in 1u32..4u32 {
+        let names = guest.worker_names()
+        if i == 1u32 { term = guest.run.term("dynamic-clip") }
+        run.step_recorded(mut guest)?
+        pending.push(guest.worker_checkpoint<pe.BuiltIn<RecordedGame>, RecordedGame>(
+            names, true, { mut g => g.game.clone() }))
+    }
+    if owner.saved_world_state()? != "{\"n\":0,\"ticks\":0}" { return .Err("early publication") }
+    for i in 1u32..3u32 {
+        let .Ok(row) = try pending.remove(0u64) else { return .Err("missing checkpoint") }
+        owner.accept_worker<pe.BuiltIn<RecordedGame>, RecordedGame>(
+            move row, { mut g, move copy => g.game = move copy })
+        let expected = "{\"n\":${i},\"ticks\":${i}}"
+        if owner.saved_world_state()? != expected { return .Err("out-of-order accepted state") }
+    }
+    if owner.run.term("dynamic-clip") != term || owner.run.view.words.text(term) != "dynamic-clip" {
+        return .Err("worker names did not follow the committed row")
+    }
+    pending.clear()
+    let next = Run.start(p, "", VenomScriptModule.for_script("", "game"), 42u32)?
+    let fresh = recorded_guest(p)?
+    next.step_recorded(mut fresh)?
+    next.step_recorded(mut fresh)?
+    let _ = next.input(Command.input("late", 3u32, 0u8, "{\"moveX\":0.25}"))?
+    next.step_recorded(mut owner)?
+    if owner.saved_world_state()? != "{\"n\":3,\"ticks\":3}" ||
+        next.state.play.camera.eye[0] != 3.0f32 || next.state.play.camera.target[1] != 0.25f32 {
+        return .Err("rejected speculative input contaminated the serial handoff")
+    }
+    .Ok(())
+}
+
+test "recorded worker checkpoints follow accepted rows and survive a late edit" {
+    if worker_trip() is .Err(why) { std.test.assert_eq("recorded worker", why, "") }
 }
