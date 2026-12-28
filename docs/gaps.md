@@ -4,7 +4,7 @@ Open work on the engine: requests from the games, follow-ups from finished work,
 
 - **Taking an item.** Write who has it in its first line. Delete it when the change is on `main`.
 - **Adding an item.** Say what happens, how to see it, where it is in the code, and how to check a fix.
-- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-214. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
+- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-216. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
 - **Paths.** `forest/…` is in the game project (Stillwater and Dreadnaught), not in this repository. Its `work/` folder holds generated evidence that may exist on one machine only, so each item says how to see the problem again.
 - **Size.** Small is about one file, medium is one subsystem with tests, large needs a design first.
 
@@ -18,6 +18,14 @@ Items marked *optional* have a workaround or an accepted limit.
 
 ## Rendering
 
+### ER-215 · Codex (Heralds of Destruction) · Linked browser worker snapshot costs can slow the game clock
+
+Venom 0.2.0 at 02c375dca. The linked Capital game uses a single document owner because targets/player-web/src/web_ticks.blood has no linked worker checkpoint. The render worker waits for an entire simulation batch. A local build using the ER-206 native checkpoint with browser workers matches serial state, including dropped work on changed input. In Chrome the new path can show 32 pictures/s but also only 32 ticks/s. Distinguish this local regression from the upstream wait in ER-189. Inspect packages/world/src/run_ahead.blood and linked plugin, actor and pose storage. In a counted release on 58 detached rows, explicit memory.copy increases from 40.4 MB per serial tick to 148.7 MB per detached tick before the newer SDK roster change. Require identical input, replay, state and visuals with real-time simulation under camera load before publishing.
+
+### ER-214 · Codex (Heralds of Destruction) · Venom rejects the native audio grid loop operation
+
+Venom 0.2.0 b5aba2268. Run the plugin audio grid loop check on a source with end discontinuity. Calling audio.edit through script.run with mode gridLoop fails schema validation before dispatch_grid_loop_ctx in plugins/audio/src/author.blood. packages/engine/src/plugin_contracts.blood and the plugin declaration omit mode. Accept the supported operation, reject unknown modes, and verify real audio with the official exported CLI. Local candidate reduces the worst discontinuity from 18.8853 to 0.5331 dB, matching Rust.
+
 ### ER-213 · Codex (Heralds of Destruction) · Independently simulated gas volumes diverge
 
 Rust 0.2.2 and Venom 0.2.0, independent Studio gas authoring at 48 cubed and 64 frames per clip. Run the same fire and combustion sources, decode each frame in physical coordinates and compare the integrated extinction of the sustained plume. The initial Venom sample was 27.92 vs Rust 27.18 with centre drift up to 0.027 m. These are voxel differences even before the volume renderers consume the data. Trace the authored input, solver, crop and packing paths. No cause established yet. Keep separate bakes and verify both during motion.
@@ -26,27 +34,15 @@ Rust 0.2.2 and Venom 0.2.0, independent Studio gas authoring at 48 cubed and 64 
 
 Venom 0.2.0 compiled audio candidate 505. Run the tests/plugins/audio.py fixture through the stock CLI and the browser device, compare generated clips with the bank inspector and Rust. Bell, air and chimePlain yield different PCM and a linked chime is absent. packages/sound/src/graph_dsp.blood and bank_dsp.blood follow different synthesis paths. Feed the canonical bank and linked node configuration to both endpoints. Validate actual clip digests, arbitrary callbacks, noise, filters and plugin graphs. Local actor and player tests include equal bell and air digests. Full live device builds pending.
 
-### ER-211 · Codex (Heralds of Destruction) · Packed tangents differ on the same tree input
-
-Rust 0.2.2 production481 crates/art/src/visual/tangent.rs generate and Venom 0.2.0 02c375dca packages/art/src/shapes.blood. Import the same axial-bark small-0-winter1 GLB with generated tangents and inspect vertex 10966. Rust computes the component divided by the UV determinant. Venom previously multiplied by a rounded reciprocal. A Y component scaled by 127 lands at −3.5000002384 vs −3.4999957085 and packs as −4 vs −3. Also seen on the prior elm2-0 source at vertex 2215. Use direct division, keep guards for singular coordinates, add the isolated triangle fixture and check all sixty distance meshes through independent importers.
-
 ### ER-210 · Codex (Heralds of Destruction) · Compiled browser sound reports omit verified playback information
 
 Rust 0.2.2 and Venom 0.2.0 ER-178 local integration 505. Run tests/plugins/audio.py and tests/plugins/sound-events.mjs against a live graph and a named cursor that exceeds the physical voice budget. Rust crates/render/src/playback/graphs.rs reports null graph meters. Venom packages/sound/src/playback.blood omits scheduled sample history and voice promotion counts. Align the inspection contract with the existing player and both compiled mixers. Bound history, read actual gains, clipping and sample numbers, and ensure the device callback never serializes diagnostics. Verify through compiled players, projected clients and preview.
-
-### ER-209 · Codex (Heralds of Destruction) · Cropped gas volumes can lose the outer filter margin
-
-Rust 0.2.2 fa93bc1db crates/render/src/gas.rs and Venom 0.2.0 02c375dca packages/render/src/gas_bounds.blood. Bake a moving crop with resolution 8, scale 0.5, Y offset 0.125 and a luminous voxel at Y 6. A 1.28 texel warp plus half-cell linear filter reaches common Y 5.39. Clamping the padded local bound at 8 before mapping clips it to 5. Actors flying beside it can see an edge change. Project the padded bounds, union both frames in the common domain, clamp only to that domain and preserve the ray lattice. Isolated candidate passed four Rust and three Venom focused tests. Check unclipped shader renders, temporal continuity and GPU time on tactical and close flights.
 
 ### ER-207 · Codex (Heralds of Destruction) · Venom native recordings lose short key and pointer transitions
 
 Desktop 337b9dc5f97fd1c41716 and Rust ed86fed4811bcec1d888. Record the same W and Shift flight, key release, freeze, resume and C camera return on the same slow presentation schedule. Rust captures 12 rows with sub-tick events and Venom captures eight. Compare crates/desktop/src/platform.rs around 1629 and 1715 with targets/player-desktop input handlers, ActionQueue.set_subtick and session_input_json_with_voters. Trace event time through the native queue, linked gameplay, controls, recording and replay. Preserve brief down/up pairs, wheel and pointer deltas exactly once across multi-tick batches. Separate correctness checks from FPS comparisons.
 
 Rust main fa93bc1db also uses two clock origins. The redraw uses Host.origin and input uses Runtime.origin created later. A large startup offset stamps presses at zero. Use the same monotonic Instant for both. Verify an actual redraw before accepting an interval test alone.
-
-### ER-206 · Codex (Heralds of Destruction) · Linked Venom desktop loses simulation time when rendering slows
-
-Venom 0.2.0 c12306359 with GPU cloth, desktop 337b9dc5f97fd1c41716. Run the linked Capital battle under rendering load, move with W and Shift, freeze and resume with Space, return with C. Across 84 pictures, Rust desktop ed86fed4811bcec1d888 recorded 92 ticks including 18 during 10 frozen pictures. Venom advanced exactly 84 and 10 respectively. targets/player-desktop/src/tick_worker.blood DesktopTicks.prepare_guest handles only one linked tick per picture. Respect the clock and advance the full bounded batch while preserving single ownership of mutable gameplay and one-shot edges. Local candidate advances 128 ticks over 84 pictures. Old serial executable replays all 396 new ticks and restores from ticks 289, 122 and 23 to the same final digest. Timing review and upstream integration remain open.
 
 ### ER-202 · Codex (Heralds of Destruction) · Recording budgets lose fractional duration and valid sounds
 
