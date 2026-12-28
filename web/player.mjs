@@ -76,7 +76,6 @@ export const OP = Object.freeze({
   READBACK_LATER: 65,
   SCENE_READY: 68,
 })
-const WIDE_OPS = new Set(Object.values(OP).filter((op) => op > OPCODE_COUNT))
 
 export const FORMATS = Object.freeze([
   'bgra8unorm',       // 0: swapchain default
@@ -603,6 +602,9 @@ function applyGpuTimings(report, values) {
 // JavaScript. Recovery and startup decisions use the compiled engine.
 export class GpuPolicy {
   static delay() { return requireWasm().exports.pe_gpu_loss_delay() }
+  static materials(enabled, ready, total, failed, elapsed, timeout) {
+    return requireWasm().exports.pe_gpu_materials_wait(enabled,ready,total,failed,elapsed,timeout)
+  }
   static connection(age, lossAge, opened, report) {
     return requireWasm().exports.pe_gpu_connection(age, lossAge, opened, report)
   }
@@ -976,21 +978,6 @@ export function createGpuDriver(device, options = {}) {
         }))
         return
       }
-      case OP.WIDE_LAYOUT: {
-        const { id, entries } = decodeWideLayout(r)
-        getOrCreateBgl(id, entries, resources, bglKeyById, r.identity())
-        return
-      }
-      case OP.WIDE_RENDER_PIPELINE: {
-        const { id, desc, key } = decodeWideRenderPipeline(r, resources, shaderKeyById, plKeyById)
-        makePipeline(id, desc, 'createRenderPipeline', key, true)
-        return
-      }
-      case OP.WIDE_COMPUTE_PIPELINE: {
-        const { id, desc, key } = decodeWideComputePipeline(r, resources, shaderKeyById, plKeyById)
-        makePipeline(id, desc, 'createComputePipeline', key, true)
-        return
-      }
       case OP.WIDE_RENDER_PASS: {
         const desc = { label: text(), colorAttachments: [] }
         for (let n = u(); n > 0; n--) {
@@ -1231,23 +1218,23 @@ export function createGpuDriver(device, options = {}) {
     return { id, desc, key, asyncFlag }
   }
 
-  function replayStream(header, cmds, f32, payloadU8, buf, payBase) {
+  function replayStream(cmds, f32, payloadU8, buf, payBase, started) {
     batchStart = null
+    // A prewarm visit gets an isolated handle map. Its pipeline cache is
+    // device-local, but no session resource may be replaced or destroyed.
+    const objects = started ? new Map() : resources
+    const modules = started ? new Map() : shaderKeyById
+    const groups = started ? new Map() : bglKeyById
+    const layouts = started ? new Map() : plKeyById
     let encoderObj = null
     let computePass = null
     let renderPass = null
     let ip = 0
     let decoded = 0
-    const cmdWords = header.cmdWords
-
-    while (ip < cmdWords) {
-      const word0 = cmds[ip]
-      const op = word0 & 0xffff
-      const words = word0 >>> 16
-      if (op === 0 || (op > OPCODE_COUNT && !WIDE_OPS.has(op)) || words === 0 || ip + words > cmdWords) {
-        throw new Error(`Malformed GPU command packet at word ${ip} (op=${op}, words=${words})`)
-      }
-      seenOpcodes.add(op)
+    while (ip < cmds.length) {
+      const op = cmds[ip] & 0xffff
+      const words = cmds[ip] >>> 16
+      if (!started) seenOpcodes.add(op)
       decoded++
 
       switch (op) {
@@ -1292,20 +1279,22 @@ export function createGpuDriver(device, options = {}) {
           const id = cmds[ip + 1]
           const code = readStr(buf, payBase, cmds[ip + 2], cmds[ip + 3])
           const label = readStr(buf, payBase, cmds[ip + 4], cmds[ip + 5])
-          getOrCreateShader(id, code, label, resources, shaderKeyById)
+          getOrCreateShader(id, code, label, objects, modules)
           break
         }
-        case OP.CREATE_BIND_GROUP_LAYOUT: {
-          const id = cmds[ip + 1], count = cmds[ip + 2]
-          const entries = decodeClassicBglEntries(cmds, ip, count)
-          getOrCreateBgl(id, entries, resources, bglKeyById, cacheKey(cmds, ip))
+        case OP.CREATE_BIND_GROUP_LAYOUT:
+        case OP.WIDE_LAYOUT: {
+          const { id, entries } = op === OP.WIDE_LAYOUT
+            ? decodeWideLayout(makeWideReaders(op, ip + 1, ip + words, cmds, f32, buf, payBase))
+            : { id: cmds[ip + 1], entries: decodeClassicBglEntries(cmds, ip, cmds[ip + 2]) }
+          getOrCreateBgl(id, entries, objects, groups, cacheKey(cmds, ip))
           break
         }
         case OP.CREATE_PIPELINE_LAYOUT: {
           const id = cmds[ip + 1], count = cmds[ip + 2]
           const bglIds = new Array(count)
           for (let j = 0; j < count; j++) bglIds[j] = cmds[ip + 3 + j]
-          getOrCreatePl(id, bglIds, resources, bglKeyById, plKeyById)
+          getOrCreatePl(id, bglIds, objects, groups, layouts)
           break
         }
         case OP.CREATE_BIND_GROUP: {
@@ -1330,14 +1319,20 @@ export function createGpuDriver(device, options = {}) {
           resources.set(id, device.createBindGroup({ layout, entries }))
           break
         }
-        case OP.CREATE_RENDER_PIPELINE: {
-          const { id, desc, key, asyncFlag } = decodeClassicRenderPipeline(cmds, ip, buf, payBase, resources, shaderKeyById, plKeyById)
-          makePipeline(id, desc, 'createRenderPipeline', key, Boolean(asyncFlag))
-          break
-        }
-        case OP.CREATE_COMPUTE_PIPELINE: {
-          const { id, desc, key, asyncFlag } = decodeClassicComputePipeline(cmds, ip, buf, payBase, resources, shaderKeyById, plKeyById)
-          makePipeline(id, desc, 'createComputePipeline', key, Boolean(asyncFlag))
+        case OP.CREATE_RENDER_PIPELINE:
+        case OP.CREATE_COMPUTE_PIPELINE:
+        case OP.WIDE_RENDER_PIPELINE:
+        case OP.WIDE_COMPUTE_PIPELINE: {
+          const render = op === OP.CREATE_RENDER_PIPELINE || op === OP.WIDE_RENDER_PIPELINE
+          const how = render ? 'createRenderPipeline' : 'createComputePipeline'
+          const complete = op === OP.WIDE_RENDER_PIPELINE || op === OP.WIDE_COMPUTE_PIPELINE
+          const { id, desc, key, asyncFlag = true } = complete
+            ? (render ? decodeWideRenderPipeline : decodeWideComputePipeline)(
+              makeWideReaders(op, ip + 1, ip + words, cmds, f32, buf, payBase), objects, modules, layouts)
+            : (render ? decodeClassicRenderPipeline : decodeClassicComputePipeline)(
+              cmds, ip, buf, payBase, objects, modules, layouts)
+          if (started) prewarmPipeline(desc, how, key, started)
+          else makePipeline(id, desc, how, key, Boolean(asyncFlag))
           break
         }
         case OP.CREATE_QUERY_SET: {
@@ -1346,7 +1341,13 @@ export function createGpuDriver(device, options = {}) {
           break
         }
         case OP.DESTROY_RESOURCE: {
-          releaseResource(cmds[ip + 2])
+          const id = cmds[ip + 2]
+          if (started) {
+            objects.delete(id)
+            modules.delete(id)
+            groups.delete(id)
+            layouts.delete(id)
+          } else releaseResource(id)
           break
         }
         case OP.CONFIGURE_SURFACE: {
@@ -1549,15 +1550,12 @@ export function createGpuDriver(device, options = {}) {
       ip += words
     }
 
-    if (decoded !== header.cmdCount) {
-      throw new Error(`Decoded command count ${decoded} != FrameHeader.cmdCount ${header.cmdCount}`)
-    }
     return { decoded, readbacks: pendingReadbacks.length, errorScopes: pendingErrorScopes.length }
   }
 
-  function replaySessionHeader(handle) {
+  function replaySessionHeader(handle, headerPtr = headerSlot.ptr, started = null) {
     if (closed) throw new Error('GPU driver is closed')
-    const header = decodeHeader(e.memory.buffer, headerSlot.ptr)
+    const header = decodeHeader(e.memory.buffer, headerPtr)
     if (header.abiVersion !== ABI_VERSION) {
       throw new Error(`ABI version mismatch: expected ${ABI_VERSION}, got ${header.abiVersion}`)
     }
@@ -1567,6 +1565,9 @@ export function createGpuDriver(device, options = {}) {
       const got = guardWasmCall(() => e.pe_gpu_read_cmds(handle, cmdScratch.ptr, cmdScratch.cap >>> 2) >>> 0)
       if (got !== header.cmdWords) throw new Error(`Command word read mismatch: ${got} != ${header.cmdWords}`)
     }
+    const words = guardWasmCall(() => e.pe_gpu_prepare_packets(cmdScratch.ptr, header.cmdWords, header.cmdCount, !!started) >>> 0)
+    if (words === 0xffffffff) throw new Error('Malformed or unsupported GPU command stream')
+    if (!words && started) return started
     if (header.payloadBytes > 0) {
       growScratch(e, payScratch, header.payloadBytes)
       const got = guardWasmCall(() => e.pe_gpu_read_payload(handle, payScratch.ptr, payScratch.cap) >>> 0)
@@ -1575,11 +1576,12 @@ export function createGpuDriver(device, options = {}) {
 
     // Re-acquire buffer after any potential memory.grow above.
     const buf = e.memory.buffer
-    const cmds = header.cmdWords > 0 ? new Uint32Array(buf, cmdScratch.ptr, header.cmdWords) : new Uint32Array(0)
-    const f32 = header.cmdWords > 0 ? new Float32Array(buf, cmdScratch.ptr, header.cmdWords) : new Float32Array(0)
+    const cmds = words > 0 ? new Uint32Array(buf, cmdScratch.ptr, words) : new Uint32Array(0)
+    const f32 = words > 0 ? new Float32Array(buf, cmdScratch.ptr, words) : new Float32Array(0)
     const payloadU8 = header.payloadBytes > 0 ? new Uint8Array(buf, payScratch.ptr, header.payloadBytes) : new Uint8Array(0)
 
-    const replay = replayStream(header, cmds, f32, payloadU8, buf, payScratch.ptr)
+    const replay = replayStream(cmds, f32, payloadU8, buf, payScratch.ptr, started)
+    if (started) return started
     return { ok: true, header, replay, seenOpcodes: seenOpcodes.size }
   }
 
@@ -1684,98 +1686,7 @@ export function createGpuDriver(device, options = {}) {
   }
 
   function scanAndPrewarmSessionHeader(handle, customHeaderPtr = headerSlot.ptr) {
-    batchStart = null
-    if (closed) return []
-    const header = decodeHeader(e.memory.buffer, customHeaderPtr)
-    if (header.abiVersion !== ABI_VERSION) return []
-    if (header.cmdWords > 0) {
-      growScratch(e, cmdScratch, header.cmdWords * 4)
-      const got = guardWasmCall(() => e.pe_gpu_read_cmds(handle, cmdScratch.ptr, cmdScratch.cap >>> 2) >>> 0)
-      if (got !== header.cmdWords) return []
-    }
-    if (header.payloadBytes > 0) {
-      growScratch(e, payScratch, header.payloadBytes)
-      const got = guardWasmCall(() => e.pe_gpu_read_payload(handle, payScratch.ptr, payScratch.cap) >>> 0)
-      if (got !== header.payloadBytes) return []
-    }
-    const buf = e.memory.buffer
-    const cmds = header.cmdWords > 0 ? new Uint32Array(buf, cmdScratch.ptr, header.cmdWords) : new Uint32Array(0)
-    const f32 = header.cmdWords > 0 ? new Float32Array(buf, cmdScratch.ptr, header.cmdWords) : new Float32Array(0)
-    const payBase = payScratch.ptr
-    const cmdWords = header.cmdWords
-    const scanRes = new Map()
-    const scanShaderKey = new Map()
-    const scanBglKey = new Map()
-    const scanPlKey = new Map()
-    const started = []
-
-    let ip = 0
-    while (ip < cmdWords) {
-      const word0 = cmds[ip]
-      const op = word0 & 0xffff
-      const words = word0 >>> 16
-      if (op === 0 || words === 0 || ip + words > cmdWords) break
-      switch (op) {
-        case OP.CREATE_SHADER_MODULE: {
-          const id = cmds[ip + 1]
-          const code = readStr(buf, payBase, cmds[ip + 2], cmds[ip + 3])
-          const label = readStr(buf, payBase, cmds[ip + 4], cmds[ip + 5])
-          getOrCreateShader(id, code, label, scanRes, scanShaderKey)
-          break
-        }
-        case OP.CREATE_BIND_GROUP_LAYOUT: {
-          const id = cmds[ip + 1], count = cmds[ip + 2]
-          const entries = decodeClassicBglEntries(cmds, ip, count)
-          getOrCreateBgl(id, entries, scanRes, scanBglKey, cacheKey(cmds, ip))
-          break
-        }
-        case OP.WIDE_LAYOUT: {
-          const r = makeWideReaders(op, ip + 1, ip + words, cmds, f32, buf, payBase)
-          const { id, entries } = decodeWideLayout(r)
-          getOrCreateBgl(id, entries, scanRes, scanBglKey, cacheKey(cmds, ip))
-          break
-        }
-        case OP.CREATE_PIPELINE_LAYOUT: {
-          const id = cmds[ip + 1], count = cmds[ip + 2]
-          const bglIds = new Array(count)
-          for (let j = 0; j < count; j++) bglIds[j] = cmds[ip + 3 + j]
-          getOrCreatePl(id, bglIds, scanRes, scanBglKey, scanPlKey)
-          break
-        }
-        case OP.CREATE_RENDER_PIPELINE: {
-          const { desc, key } = decodeClassicRenderPipeline(cmds, ip, buf, payBase, scanRes, scanShaderKey, scanPlKey)
-          prewarmPipeline(desc, 'createRenderPipeline', key, started)
-          break
-        }
-        case OP.WIDE_RENDER_PIPELINE: {
-          const r = makeWideReaders(op, ip + 1, ip + words, cmds, f32, buf, payBase)
-          const { desc, key } = decodeWideRenderPipeline(r, scanRes, scanShaderKey, scanPlKey)
-          prewarmPipeline(desc, 'createRenderPipeline', key, started)
-          break
-        }
-        case OP.CREATE_COMPUTE_PIPELINE: {
-          const { desc, key } = decodeClassicComputePipeline(cmds, ip, buf, payBase, scanRes, scanShaderKey, scanPlKey)
-          prewarmPipeline(desc, 'createComputePipeline', key, started)
-          break
-        }
-        case OP.WIDE_COMPUTE_PIPELINE: {
-          const r = makeWideReaders(op, ip + 1, ip + words, cmds, f32, buf, payBase)
-          const { desc, key } = decodeWideComputePipeline(r, scanRes, scanShaderKey, scanPlKey)
-          prewarmPipeline(desc, 'createComputePipeline', key, started)
-          break
-        }
-        case OP.DESTROY_RESOURCE: {
-          const id = cmds[ip + 2]
-          scanRes.delete(id)
-          scanShaderKey.delete(id)
-          scanBglKey.delete(id)
-          scanPlKey.delete(id)
-          break
-        }
-      }
-      ip += words
-    }
-    return started
+    return closed ? [] : replaySessionHeader(handle, customHeaderPtr, [])
   }
 
   function close() {

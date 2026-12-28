@@ -2,7 +2,8 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import {readFileSync} from 'node:fs'
 import vm from 'node:vm'
-import {InputRules} from '../runtime/display-player.mjs'
+import {GpuPolicy,InputRules} from '../runtime/display-player.mjs'
+import {playerBindings} from '../../web/input.mjs'
 import {startupTransfer} from '../runtime/profile.mjs'
 
 const entry={path:'index.html',bytes:60,transfer:30}
@@ -18,16 +19,16 @@ const start=[file(entry.path,30,'gzip'),file('app-xyz/manifest.json',56,'gzip')]
 const host=readFileSync(new URL('../../web/platform.mjs',import.meta.url),'utf8')
 function player(config,initial={ready:0,total:2}){
   const ctx={
-    rules:new InputRules(),presentation:{startup:config},game:{},ready:false,playable:false,phase:'menu',hud:{},
+    playerBindings,rules:new InputRules(),presentation:{startup:config},game:{},ready:false,playable:false,phase:'menu',hud:{},
     events:[],feedback:{},loads:{now:null},startup:{hidden:false},document:{body:{dataset:{phase:'loading'}}},
-    commands:[],command:c=>ctx.commands.push(c),now:()=>ctx.time,firstMenuAt:undefined,
+    commands:[],command:c=>ctx.commands.push(c),now:()=>ctx.time,firstMenuAt:undefined,replayUntil:0,
     audio:null,mark(){},cursorSync(){},accessibility(){},settleStereo(){},surface:{focus(){}},
     sample(){},presented:[],timings:[],busyCallbacks:0,stereo:null,resolution:{present(){}},cadence:{refresh:8.33}
   }
   const block=(a,b)=>host.slice(host.indexOf(a),host.indexOf(b,host.indexOf(a)))
   const api=vm.runInNewContext([
     block('function materialGate(','function mark('),block('function route(','function change('),
-    block('function feedbackReceived(','// Counts are callback'),';({receive,route})'
+    block('function intent(','function command('),block('function feedbackReceived(','// Counts are callback'),';({receive,route})'
   ].join('\n'),ctx)
   api.receive({data:{type:'ready',earlyMaterials:initial}})
   const frame=(time,earlyMaterials,commands=[])=>{
@@ -127,4 +128,15 @@ test('an outstanding display opportunity is consumed at most once after a frame'
   ctx.stereo={}
   frame(36)
   assert.equal(steps.length,1)
+})
+
+
+test('GPU startup policy releases failed maps and stops polling at completion',()=>{
+  assert.equal(GpuPolicy.materials(false,0,3,0,0,NaN),-2)
+  assert.equal(GpuPolicy.materials(true,0,3,0,0,NaN),33)
+  assert.equal(GpuPolicy.materials(true,1,3,1,11999,NaN),33)
+  assert.equal(GpuPolicy.materials(true,1,3,1,12000,NaN),-1)
+  assert.equal(GpuPolicy.materials(true,2,3,1,12000,NaN),0)
+  assert.equal(GpuPolicy.materials(true,0,3,0,100,1),-1)
+  assert.equal(GpuPolicy.materials(true,0,3,0,60000,90000),-1)
 })

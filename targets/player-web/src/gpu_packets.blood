@@ -1,0 +1,78 @@
+/// The platform consumes a copy of this session's ABI commands. Before the
+/// first WebGPU call, reject malformed framing and native-only operations.
+/// During prewarming keep only pipeline dependencies and ID retirements.
+namespace pe_player_web
+
+priv fn browser_operation(op: u32) -> bool {
+    (op >= pe_gpu_abi.OP_CREATE_BUFFER && op <= pe_gpu_abi.OP_MAP_ASYNC)
+        || (op >= pe_gpu_abi.OP_WIDE_TEXTURE && op <= pe_gpu_abi.OP_OCCLUSION_QUERY)
+        || (op >= pe_gpu_abi.OP_WIDE_RENDER_PIPELINE && op <= pe_gpu_abi.OP_SUBMIT_HIDDEN)
+        || op == pe_gpu_abi.OP_READ_LATER || op == pe_gpu_abi.OP_SCENE_READY
+}
+
+priv fn needs_pipeline(op: u32) -> bool {
+    op == pe_gpu_abi.OP_CREATE_SHADER_MODULE || op == pe_gpu_abi.OP_CREATE_BIND_GROUP_LAYOUT
+        || op == pe_gpu_abi.OP_WIDE_LAYOUT || op == pe_gpu_abi.OP_CREATE_PIPELINE_LAYOUT
+        || op == pe_gpu_abi.OP_CREATE_RENDER_PIPELINE || op == pe_gpu_abi.OP_CREATE_COMPUTE_PIPELINE
+        || op == pe_gpu_abi.OP_WIDE_RENDER_PIPELINE || op == pe_gpu_abi.OP_WIDE_COMPUTE_PIPELINE
+        || op == pe_gpu_abi.OP_DESTROY_RESOURCE
+}
+
+/// Compact only the scratch copy. The canonical stream and its payload stay
+/// available for a later, complete replay with identical descriptor bytes.
+@export("pe_gpu_prepare_packets")
+pub fn pe_gpu_prepare_packets(mut words: [u32], count: u32, prewarm: bool) -> u32 {
+    let at = 0u64
+    let used = 0u64
+    let seen = 0u64
+    while at < words.len() {
+        let head = words[at]
+        let op = head & 65535u32
+        let next = at + (head >> 16u32).to_u64()
+        if !browser_operation(op) || next == at || next > words.len() { return std.u32.MAX }
+        if prewarm && needs_pipeline(op) {
+            for i in at..next {
+                words[used] = words[i]
+                used += 1u64
+            }
+        }
+        at = next
+        seen += 1u64
+    }
+    if seen != count.to_u64() { return std.u32.MAX }
+    if prewarm { used.to_u32() } else { at.to_u32() }
+}
+
+test "GPU packets reject hidden native operations and incomplete or miscounted streams" {
+    let scene = [(1u32 << 16u32) | pe_gpu_abi.OP_SCENE_READY]
+    assert pe_gpu_prepare_packets(mut scene, 1u32, false) == 1u32
+    assert pe_gpu_prepare_packets(mut scene, 1u32, true) == 0u32
+    let partial = [(2u32 << 16u32) | pe_gpu_abi.OP_SUBMIT]
+    assert pe_gpu_prepare_packets(mut partial, 1u32, false) == std.u32.MAX
+    let cmd = [(1u32 << 16u32) | pe_gpu_abi.OP_SUBMIT]
+    assert pe_gpu_prepare_packets(mut cmd, 2u32, false) == std.u32.MAX
+    assert pe_gpu_prepare_packets(mut cmd, 1u32, true) == 0u32
+    for op in [0u32, 37u32, pe_gpu_abi.OP_BUILD_TREES, pe_gpu_abi.OP_SUBMIT_LISTS, pe_gpu_abi.OP_CREATE_TLAS, 65535u32] {
+        let rejected = [(1u32 << 16u32) | op]
+        assert pe_gpu_prepare_packets(mut rejected, 1u32, true) == std.u32.MAX
+        assert pe_gpu_prepare_packets(mut rejected, 1u32, false) == std.u32.MAX
+    }
+}
+
+test "GPU packets isolate both pipeline encodings in order and preserve retirement and descriptor words" {
+    let words = [
+        (2u32 << 16u32) | pe_gpu_abi.OP_CREATE_BUFFER, 3u32,
+        (3u32 << 16u32) | pe_gpu_abi.OP_CREATE_SHADER_MODULE, 42u32, 45u32,
+        (2u32 << 16u32) | pe_gpu_abi.OP_WIDE_LAYOUT, 13u32,
+        (1u32 << 16u32) | pe_gpu_abi.OP_SUBMIT_HIDDEN,
+        (3u32 << 16u32) | pe_gpu_abi.OP_DESTROY_RESOURCE, 8u32, 5u32,
+        (2u32 << 16u32) | pe_gpu_abi.OP_CREATE_COMPUTE_PIPELINE, 44u32,
+        (2u32 << 16u32) | pe_gpu_abi.OP_WIDE_RENDER_PIPELINE, 93u32
+    ]
+    let initial = words
+    assert pe_gpu_prepare_packets(mut words, 7u32, false) == 15u32
+    assert words == initial
+    assert pe_gpu_prepare_packets(mut words, 7u32, true) == 12u32
+    for i in 0u64..5u64 { assert words[i] == initial[i + 2u64] }
+    for i in 5u64..12u64 { assert words[i] == initial[i + 3u64] }
+}

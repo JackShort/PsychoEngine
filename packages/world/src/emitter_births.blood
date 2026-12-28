@@ -151,8 +151,12 @@ pub fn EmitterTrail.refill_for_record(mut dst: EmitterTrail, src: EmitterTrail, 
     }
     let samples = std.mem.replace(mut dst.samples, Vec.new<TrailSample>())
     samples.clear()
-    samples.reserve(n - first)
-    for at in first..n { samples.push(src.samples[at]) }
+    if first == 0u64 {
+        samples.append_copy(src.samples)
+    } else {
+        samples.reserve(n - first)
+        for at in first..n { samples.push(src.samples[at]) }
+    }
     dst = EmitterTrail {
         samples: move samples, total_births: src.total_births, carry: src.carry, last_tick: src.last_tick
         last_rate: src.last_rate, last_visible: src.last_visible, last_scale: src.last_scale
@@ -347,7 +351,13 @@ pub fn EmitterTrail.record(mut t: EmitterTrail, tick: u32, now: EmitterTick, con
     if tick >= keep {
         let gone = 0u64
         while gone + 1u64 < t.samples.len() && t.samples[gone + 1u64].tick <= tick - keep { gone += 1u64 }
-        if gone > 0u64 { t.samples.drop_front(gone) }
+        if gone > 0u64 {
+            // TrailSample is Copy. Slide the live suffix in one overlapping
+            // move instead of swapping every sample with the expired prefix.
+            let live = t.samples.len() - gone
+            t.samples.copy_within(0u64, gone, live)
+            t.samples.truncate(live)
+        }
     }
     while t.samples.len() > MAX_TRAIL_SAMPLES { t.thin(config.burst > 0u32) }
 
@@ -586,7 +596,9 @@ pub fn RateLog.record(mut l: RateLog, tick: u32, per_second: f32, scale: BirthSc
     let gone = 0u64
     while l.steps.len() - gone > 1u64 && l.steps[gone + 1u64].since <= keep { gone += 1u64 }
     if gone > 0u64 {
-        l.steps.drop_front(gone)
+        let live = l.steps.len() - gone
+        l.steps.copy_within(0u64, gone, live)
+        l.steps.truncate(live)
         // Its burst, if any, is over as well.
         l.steps[0u64].burst = 0u32
         l.base = whole_births(l.steps[0u64].births)

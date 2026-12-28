@@ -573,6 +573,8 @@ fn Poses.begin_with_locks(mut p: Poses, locks: Option<ExperimentLocks>, animatio
     }
     p.old.clear()
     p.clocks.clear()
+    p.old.reserve(p.undo.old.len())
+    p.clocks.reserve(p.now.len())
     p.moved_on = true
     // Preserve the order of old rows and the undo log before lending any
     // actors. Helpers only mutate their disjoint present poses. Experiments
@@ -645,7 +647,20 @@ pub fn Poses.finish_tick(mut p: Poses) {
     p.reordered = p.shifted
     p.shifted = false
     p.moved_on = false
-    p.undo = PoseUndo.none()
+    // The previous poses have served their last frame. Drop their values
+    // now and keep the two working buffers for the next staged tick. A
+    // change of scene or actor layout starts with fresh storage.
+    if p.undo.on && !p.reordered {
+        p.undo.old.clear()
+        p.undo.clocks.clear()
+        let old = std.mem.take(mut p.undo.old)
+        let clocks = std.mem.take(mut p.undo.clocks)
+        p.undo = PoseUndo.none()
+        p.undo.old = move old
+        p.undo.clocks = move clocks
+    } else {
+        p.undo = PoseUndo.none()
+    }
 }
 
 /// The run went somewhere else than to the next tick, so nothing that is known of the last one says
@@ -663,7 +678,7 @@ priv fn Poses.differs(p: Poses, place: u64) -> bool {
 
 /// A tick begins that may fail. Until `finish_tick` or `roll_back` it can be taken back.
 fn Poses.stage(mut p: Poses) {
-    p.undo = PoseUndo.none()
+    if p.undo.on { p.undo = PoseUndo.none() }
     p.undo.on = true
     p.undo.written = p.written.clone()
     p.undo.shifted = p.shifted

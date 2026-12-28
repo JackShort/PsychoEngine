@@ -997,7 +997,8 @@ function streamUnseen(request){
   if(!request.on||suspended||!renderer)return
   stream(true)
   const {ready,total,failed=0}=earlyMaterials()
-  if(ready+failed<total)unseen=setTimeout(()=>self.onmessage({data:request}),33)
+  const delay=GpuPolicy.materials(true,ready,total,failed,0,NaN)
+  if(delay>0)unseen=setTimeout(()=>self.onmessage({data:request}),delay)
 }
 function state(all=false,listener) {
   lastHud = g.tick()
