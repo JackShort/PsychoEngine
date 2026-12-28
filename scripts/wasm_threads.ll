@@ -1,20 +1,57 @@
-; The freestanding Venom runtime has one linear-memory heap. Keep its bin lists
-; shared, serialize their three modifying entry points, and leave all scratch
-; data thread-local. The lock has a fast uncontended path and a parked path.
-@pe_heap_gate = private global i32 0, align 64
-@pe_cpu = private global [192 x i32] zeroinitializer, align 64
+; The freestanding Venom runtime has one linear-memory heap. Keep its slow-path
+; coalescing heap behind @pe_heap_gate, and front all small allocations
+; (<= 8 KiB, align <= 16) with cache-line-aligned per-size-class bins using
+; non-blocking trylocks (atomicrmw xchg acquire / store release).
+;
+; Hot small size classes (k = 0..127, payloads 16 B .. 2048 B) are 4-way sharded
+; by (@pe_lane & 3) in shard-major order (slot = (shard << 7) | k, slots 0..511)
+; so peer shards for the same size class sit 8 KiB apart — zero false sharing on
+; both 64-byte x86 and 128-byte ARM64/Apple Silicon cache lines — while misses
+; steal non-blockingly from peer shards (supporting cross-thread producer/consumer
+; flows such as sim -> render -> discard with zero TLS leaks). Medium classes
+; (k = 128..511, payloads 2064 B .. 8192 B) use slots 512..895 (1 shard each).
+;
+; Total cached physical bytes across all 896 bins are bounded strictly below
+; 16 MiB:
+;   512 hot slots (16..2048 B)    * 16,384 B (16 KiB) = 8.00 MiB (64 KiB / class)
+;   384 medium slots (2064..8192) * 16,416 B (~16 KiB)= 6.01 MiB
+;   Worst-case total                                  = 14.01 MiB < 16 MiB.
+;
+; Header layout at %hdr = %p - 16 (shared with Venom's wasm32 runtime):
+;   [%hdr +  0] = btag (ab_sz | flags) or 4 (shifted) -- owned by @pe_heap_gate
+;   [%hdr +  4] = bin tag (1..512 => usable = tag << 4; 0 if unbinned/shifted)
+;   [%hdr +  8] = checksum (tag ^ 0x5045424E if binned; 0 otherwise)
+;   [%hdr + 12] = live magic (1110589772 when live; 0 when cached in bin or freed)
+%PeBin = type { i32, ptr, i32, [52 x i8] }
+@pe_heap_gate = private global i32 0, align 128
+@pe_bins = private global [896 x %PeBin] zeroinitializer, align 128
+@pe_cpu = private global [192 x i32] zeroinitializer, align 128
 @pe_lane = private thread_local global i32 0, align 4
 @pe_inside = private thread_local global i32 0, align 4
 @pe_owned = private thread_local global ptr null, align 4
 @pe_claimed = private thread_local global ptr null, align 4
 declare i32 @llvm.wasm.memory.atomic.wait32(ptr, i32, i64)
 declare i32 @llvm.wasm.memory.atomic.notify(ptr, i32)
+declare i32 @llvm.wasm.anytrue.v16i8(<16 x i8>) nounwind readnone
 
 define private void @pe_acquire() nounwind {
 entry:
   %fast = cmpxchg ptr @pe_heap_gate, i32 0, i32 1 acquire monotonic
   %got = extractvalue { i32, i1 } %fast, 1
-  br i1 %got, label %done, label %slow
+  br i1 %got, label %done, label %spin
+spin:
+  %tries = phi i32 [ 0, %entry ], [ %ntries, %spin_next ]
+  %cur = load atomic i32, ptr @pe_heap_gate monotonic, align 4
+  %is_free = icmp eq i32 %cur, 0
+  br i1 %is_free, label %retry_fast, label %spin_next
+retry_fast:
+  %r = cmpxchg ptr @pe_heap_gate, i32 0, i32 1 acquire monotonic
+  %rgot = extractvalue { i32, i1 } %r, 1
+  br i1 %rgot, label %done, label %spin_next
+spin_next:
+  %ntries = add nuw i32 %tries, 1
+  %more = icmp ult i32 %ntries, 16
+  br i1 %more, label %spin, label %slow
 slow:
   %held = atomicrmw xchg ptr @pe_heap_gate, i32 2 acquire
   %free = icmp eq i32 %held, 0
@@ -36,6 +73,500 @@ wake:
   br label %done
 done:
   ret void
+}
+
+; Must only be called while holding @pe_heap_gate so [%hdr + 0] cannot race
+; with adjacent-block PREV_USED updates in @__blood_wasm_mark_next.
+define private void @pe_tag_block(ptr %p) nounwind {
+entry:
+  %null = icmp eq ptr %p, null
+  br i1 %null, label %done, label %inspect
+inspect:
+  %hdr = getelementptr i8, ptr %p, i32 -16
+  %htag = load i32, ptr %hdr, align 4
+  %shifted = icmp eq i32 %htag, 4
+  br i1 %shifted, label %unbinned, label %check_sz
+check_sz:
+  %sz = and i32 %htag, -16
+  %usable = sub i32 %sz, 16
+  %ge16 = icmp uge i32 %usable, 16
+  %le8k = icmp ule i32 %usable, 8192
+  %ok = and i1 %ge16, %le8k
+  br i1 %ok, label %binned, label %unbinned
+binned:
+  %tag = lshr i32 %usable, 4
+  %chk = xor i32 %tag, 1346716238
+  %p4 = getelementptr i8, ptr %hdr, i32 4
+  %p8 = getelementptr i8, ptr %hdr, i32 8
+  store i32 %tag, ptr %p4, align 4
+  store i32 %chk, ptr %p8, align 4
+  ret void
+unbinned:
+  %u4 = getelementptr i8, ptr %hdr, i32 4
+  %u8 = getelementptr i8, ptr %hdr, i32 8
+  store i32 0, ptr %u4, align 4
+  store i32 0, ptr %u8, align 4
+  ret void
+done:
+  ret void
+}
+
+; Lock-free validation of a live binned heap pointer. Never reads [%hdr + 0]
+; and never accesses out-of-bounds linear memory for any arbitrary pointer value.
+define private i32 @pe_read_bin_tag(ptr %p) nounwind {
+entry:
+  %ua = ptrtoint ptr %p to i32
+  %mis = and i32 %ua, 15
+  %unaligned = icmp ne i32 %mis, 0
+  %lt32 = icmp ult i32 %ua, 32
+  %bad0 = or i1 %unaligned, %lt32
+  br i1 %bad0, label %none, label %chk_bounds
+chk_bounds:
+  %hdr = sub i32 %ua, 16
+  %hb = ptrtoint ptr @__heap_base to i32
+  %before_heap = icmp ult i32 %hdr, %hb
+  %pages = call i32 @llvm.wasm.memory.size.i32(i32 0)
+  %page = lshr i32 %ua, 16
+  %oob = icmp uge i32 %page, %pages
+  %bad1 = or i1 %before_heap, %oob
+  br i1 %bad1, label %none, label %chk_hdr
+chk_hdr:
+  %hp = inttoptr i32 %hdr to ptr
+  %mp = getelementptr i8, ptr %hp, i32 12
+  %mag = load i32, ptr %mp, align 4
+  %ok_mag = icmp eq i32 %mag, 1110589772
+  br i1 %ok_mag, label %chk_tag, label %none
+chk_tag:
+  %p4 = getelementptr i8, ptr %hp, i32 4
+  %p8 = getelementptr i8, ptr %hp, i32 8
+  %tag = load i32, ptr %p4, align 4
+  %chk = load i32, ptr %p8, align 4
+  %exp = xor i32 %tag, 1346716238
+  %ok_chk = icmp eq i32 %chk, %exp
+  %nz = icmp ne i32 %tag, 0
+  %le512 = icmp ule i32 %tag, 512
+  %ok0 = and i1 %ok_chk, %nz
+  %ok1 = and i1 %ok0, %le512
+  br i1 %ok1, label %good, label %none
+good:
+  ret i32 %tag
+none:
+  ret i32 0
+}
+
+define private ptr @pe_slot_take(i32 %slot, i32 %blk_sz) nounwind alwaysinline {
+entry:
+  %bin = getelementptr inbounds [896 x %PeBin], ptr @pe_bins, i32 0, i32 %slot
+  %was = atomicrmw xchg ptr %bin, i32 1 acquire, align 4
+  %busy = icmp ne i32 %was, 0
+  br i1 %busy, label %miss, label %locked
+locked:
+  %head_p = getelementptr inbounds %PeBin, ptr %bin, i32 0, i32 1
+  %p = load ptr, ptr %head_p, align 4
+  %empty = icmp eq ptr %p, null
+  br i1 %empty, label %unlock_miss, label %pop
+pop:
+  %next = load ptr, ptr %p, align 4
+  store ptr %next, ptr %head_p, align 4
+  %bytes_p = getelementptr inbounds %PeBin, ptr %bin, i32 0, i32 2
+  %cur = load i32, ptr %bytes_p, align 4
+  %rem = sub i32 %cur, %blk_sz
+  store i32 %rem, ptr %bytes_p, align 4
+  store atomic i32 0, ptr %bin release, align 4
+  %mag_p = getelementptr i8, ptr %p, i32 -4
+  store i32 1110589772, ptr %mag_p, align 4
+  ret ptr %p
+unlock_miss:
+  store atomic i32 0, ptr %bin release, align 4
+  br label %miss
+miss:
+  ret ptr null
+}
+
+define private i1 @pe_slot_put(i32 %slot, i32 %blk_sz, i32 %limit, ptr %p) nounwind alwaysinline {
+entry:
+  %bin = getelementptr inbounds [896 x %PeBin], ptr @pe_bins, i32 0, i32 %slot
+  %was = atomicrmw xchg ptr %bin, i32 1 acquire, align 4
+  %busy = icmp ne i32 %was, 0
+  br i1 %busy, label %fallback, label %locked
+locked:
+  %bytes_p = getelementptr inbounds %PeBin, ptr %bin, i32 0, i32 2
+  %cur = load i32, ptr %bytes_p, align 4
+  %next_bytes = add nuw i32 %cur, %blk_sz
+  %over = icmp ugt i32 %next_bytes, %limit
+  br i1 %over, label %unlock_fallback, label %push
+push:
+  %mag_p = getelementptr i8, ptr %p, i32 -4
+  store i32 0, ptr %mag_p, align 4
+  %head_p = getelementptr inbounds %PeBin, ptr %bin, i32 0, i32 1
+  %old = load ptr, ptr %head_p, align 4
+  store ptr %old, ptr %p, align 4
+  store ptr %p, ptr %head_p, align 4
+  store i32 %next_bytes, ptr %bytes_p, align 4
+  store atomic i32 0, ptr %bin release, align 4
+  ret i1 true
+unlock_fallback:
+  store atomic i32 0, ptr %bin release, align 4
+  br label %fallback
+fallback:
+  ret i1 false
+}
+
+define private ptr @pe_alloc_slow(i32 %size, i32 %align) nounwind cold noinline {
+entry:
+  call void @pe_acquire()
+  %res = call ptr @pe_unlocked___blood_wasm_alloc(i32 %size, i32 %align)
+  call void @pe_tag_block(ptr %res)
+  call void @pe_unlock()
+  ret ptr %res
+}
+
+define private void @pe_free_slow(ptr %p) nounwind cold noinline {
+entry:
+  call void @pe_acquire()
+  call void @pe_unlocked___blood_wasm_free(ptr %p)
+  call void @pe_unlock()
+  ret void
+}
+
+define private ptr @pe_realloc_slow(ptr %p, i32 %bytes) nounwind cold noinline {
+entry:
+  call void @pe_acquire()
+  %res = call ptr @pe_unlocked_realloc(ptr %p, i32 %bytes)
+  call void @pe_tag_block(ptr %res)
+  call void @pe_unlock()
+  ret ptr %res
+}
+
+define private ptr @pe_bin_steal(i32 %k, i32 %s0, i32 %blk_sz) nounwind cold noinline {
+entry:
+  br label %steal_loop
+steal_loop:
+  %step = phi i32 [ 1, %entry ], [ %nstep, %steal_next ]
+  %sum = add nuw i32 %s0, %step
+  %si = and i32 %sum, 3
+  %si_off = shl nuw i32 %si, 7
+  %sloti = or i32 %si_off, %k
+  %pi = call ptr @pe_slot_take(i32 %sloti, i32 %blk_sz)
+  %hiti = icmp ne ptr %pi, null
+  br i1 %hiti, label %ret_pi, label %steal_next
+ret_pi:
+  ret ptr %pi
+steal_next:
+  %nstep = add nuw i32 %step, 1
+  %more = icmp ult i32 %nstep, 4
+  br i1 %more, label %steal_loop, label %miss
+miss:
+  ret ptr null
+}
+
+define private i1 @pe_bin_spill(i32 %k, i32 %s0, i32 %blk_sz, ptr %p) nounwind cold noinline {
+entry:
+  %s1p = add nuw i32 %s0, 1
+  %s1 = and i32 %s1p, 3
+  %s1_off = shl nuw i32 %s1, 7
+  %slot1 = or i32 %s1_off, %k
+  %ok1 = call i1 @pe_slot_put(i32 %slot1, i32 %blk_sz, i32 16384, ptr %p)
+  ret i1 %ok1
+}
+
+define private ptr @pe_bin_take(i32 %k) nounwind {
+entry:
+  %k16 = shl nuw i32 %k, 4
+  %blk_sz = add nuw i32 %k16, 32
+  %hot = icmp ult i32 %k, 128
+  br i1 %hot, label %hot_home, label %med
+hot_home:
+  %lane = load i32, ptr @pe_lane, align 4
+  %s0 = and i32 %lane, 3
+  %s0_off = shl nuw i32 %s0, 7
+  %slot0 = or i32 %s0_off, %k
+  %p0 = call ptr @pe_slot_take(i32 %slot0, i32 %blk_sz)
+  %hit0 = icmp ne ptr %p0, null
+  br i1 %hit0, label %ret_p0, label %steal
+ret_p0:
+  ret ptr %p0
+steal:
+  %ps = tail call ptr @pe_bin_steal(i32 %k, i32 %s0, i32 %blk_sz)
+  ret ptr %ps
+med:
+  %mslot = add nuw i32 %k, 384
+  %pm = call ptr @pe_slot_take(i32 %mslot, i32 %blk_sz)
+  ret ptr %pm
+}
+
+define private i1 @pe_bin_put(i32 %k, ptr %p) nounwind {
+entry:
+  %k16 = shl nuw i32 %k, 4
+  %blk_sz = add nuw i32 %k16, 32
+  %hot = icmp ult i32 %k, 128
+  br i1 %hot, label %hot_home, label %med
+hot_home:
+  %lane = load i32, ptr @pe_lane, align 4
+  %s0 = and i32 %lane, 3
+  %s0_off = shl nuw i32 %s0, 7
+  %slot0 = or i32 %s0_off, %k
+  %ok0 = call i1 @pe_slot_put(i32 %slot0, i32 %blk_sz, i32 16384, ptr %p)
+  br i1 %ok0, label %yes, label %hot_spill
+hot_spill:
+  %ok1 = tail call i1 @pe_bin_spill(i32 %k, i32 %s0, i32 %blk_sz, ptr %p)
+  ret i1 %ok1
+med:
+  %mslot = add nuw i32 %k, 384
+  %okm = call i1 @pe_slot_put(i32 %mslot, i32 %blk_sz, i32 16416, ptr %p)
+  ret i1 %okm
+yes:
+  ret i1 true
+}
+
+define private ptr @pe_alloc(i32 %size, i32 %align) nounwind {
+entry:
+  %al_nz = icmp ne i32 %align, 0
+  %al_m1 = sub i32 %align, 1
+  %al_and = and i32 %align, %al_m1
+  %al_p2 = icmp eq i32 %al_and, 0
+  %al_le16 = icmp ule i32 %align, 16
+  %sz_le8k = icmp ule i32 %size, 8192
+  %ok0 = and i1 %al_nz, %al_p2
+  %ok1 = and i1 %al_le16, %sz_le8k
+  %fast = and i1 %ok0, %ok1
+  br i1 %fast, label %try_bin, label %slow
+try_bin:
+  %req = call i32 @llvm.umax.i32(i32 %size, i32 1)
+  %km1 = sub nuw i32 %req, 1
+  %k = lshr i32 %km1, 4
+  %hit = call ptr @pe_bin_take(i32 %k)
+  %got = icmp ne ptr %hit, null
+  br i1 %got, label %done, label %slow
+done:
+  ret ptr %hit
+slow:
+  %res = tail call ptr @pe_alloc_slow(i32 %size, i32 %align)
+  ret ptr %res
+}
+
+define private void @pe_free(ptr %p) nounwind {
+entry:
+  %null = icmp eq ptr %p, null
+  br i1 %null, label %done, label %try_bin
+try_bin:
+  %tag = call i32 @pe_read_bin_tag(ptr %p)
+  %binned = icmp ne i32 %tag, 0
+  br i1 %binned, label %put, label %slow
+put:
+  %k = sub nuw i32 %tag, 1
+  %kept = call i1 @pe_bin_put(i32 %k, ptr %p)
+  br i1 %kept, label %done, label %slow
+slow:
+  tail call void @pe_free_slow(ptr %p)
+  ret void
+done:
+  ret void
+}
+
+define private ptr @pe_realloc(ptr %p, i32 %bytes) nounwind {
+entry:
+  %hi = icmp ugt i32 %bytes, 2147483647
+  br i1 %hi, label %oom, label %chk_null
+chk_null:
+  %null = icmp eq ptr %p, null
+  br i1 %null, label %fresh, label %chk_fast
+fresh:
+  %fp = tail call ptr @pe_alloc(i32 %bytes, i32 16)
+  ret ptr %fp
+chk_fast:
+  %le8k = icmp ule i32 %bytes, 8192
+  br i1 %le8k, label %chk_tag, label %slow
+chk_tag:
+  %tag = call i32 @pe_read_bin_tag(ptr %p)
+  %binned = icmp ne i32 %tag, 0
+  br i1 %binned, label %fast_realloc, label %slow
+fast_realloc:
+  %old_use = shl nuw i32 %tag, 4
+  %bz = icmp eq i32 %bytes, 0
+  br i1 %bz, label %move_blk, label %chk_fit
+chk_fit:
+  %le = icmp ule i32 %bytes, %old_use
+  br i1 %le, label %chk_shrink, label %move_blk
+chk_shrink:
+  %sp15 = add nuw i32 %bytes, 15
+  %spay = and i32 %sp15, -16
+  %srem = sub i32 %old_use, %spay
+  %keep = icmp ult i32 %srem, 32
+  br i1 %keep, label %in_place, label %shrink_move
+in_place:
+  ret ptr %p
+shrink_move:
+  %sp = call ptr @pe_alloc(i32 %bytes, i32 16)
+  %snull = icmp eq ptr %sp, null
+  br i1 %snull, label %in_place, label %do_shrink_cp
+do_shrink_cp:
+  call void @llvm.memcpy.p0.p0.i32(ptr nonnull align 16 %sp, ptr nonnull align 16 %p, i32 %bytes, i1 false)
+  %sk = sub nuw i32 %tag, 1
+  %skept = call i1 @pe_bin_put(i32 %sk, ptr %p)
+  br i1 %skept, label %ret_sp, label %shrink_free_slow
+shrink_free_slow:
+  call void @pe_free_slow(ptr %p)
+  br label %ret_sp
+ret_sp:
+  ret ptr %sp
+move_blk:
+  %np = call ptr @pe_alloc(i32 %bytes, i32 16)
+  %nnull = icmp eq ptr %np, null
+  br i1 %nnull, label %oom, label %do_cp_chk
+do_cp_chk:
+  %clen = call i32 @llvm.umin.i32(i32 %old_use, i32 %bytes)
+  %has_c = icmp ne i32 %clen, 0
+  br i1 %has_c, label %do_cp, label %rel_old
+do_cp:
+  call void @llvm.memcpy.p0.p0.i32(ptr nonnull align 16 %np, ptr nonnull align 16 %p, i32 %clen, i1 false)
+  br label %rel_old
+rel_old:
+  %ok = sub nuw i32 %tag, 1
+  %kept = call i1 @pe_bin_put(i32 %ok, ptr %p)
+  br i1 %kept, label %ret_np, label %move_free_slow
+move_free_slow:
+  call void @pe_free_slow(ptr %p)
+  br label %ret_np
+ret_np:
+  ret ptr %np
+slow:
+  %res = tail call ptr @pe_realloc_slow(ptr %p, i32 %bytes)
+  ret ptr %res
+oom:
+  ret ptr null
+}
+
+; Vectorized 16-byte SIMD128 + 8-byte word-wide memcmp (with 4-byte overlapping
+; pair for 4..7 bytes and byte loop for 0..3 bytes). WebAssembly is
+; little-endian, so cttz(wa ^ wb) & ~7 gives the exact bit offset of the first
+; differing unsigned byte in registers without reloading from memory.
+define private i32 @pe_memcmp(ptr nocapture readonly %a, ptr nocapture readonly %b, i32 %n) nounwind readonly "no-builtins" {
+entry:
+  %ge16 = icmp uge i32 %n, 16
+  br i1 %ge16, label %vec_init, label %chk8
+vec_init:
+  %last16 = sub nuw i32 %n, 16
+  br label %vec_loop
+vec_loop:
+  %vi = phi i32 [ 0, %vec_init ], [ %vinext, %vec_step ]
+  %vpa = getelementptr inbounds i8, ptr %a, i32 %vi
+  %vpb = getelementptr inbounds i8, ptr %b, i32 %vi
+  %va = load <16 x i8>, ptr %vpa, align 1
+  %vb = load <16 x i8>, ptr %vpb, align 1
+  %vdiff = xor <16 x i8> %va, %vb
+  %vany = call i32 @llvm.wasm.anytrue.v16i8(<16 x i8> %vdiff)
+  %vneq = icmp ne i32 %vany, 0
+  br i1 %vneq, label %vec_diff, label %vec_eq
+vec_eq:
+  %vdone = icmp eq i32 %vi, %last16
+  br i1 %vdone, label %ret_eq, label %vec_step
+vec_step:
+  %vadv = add nuw i32 %vi, 16
+  %vinext = call i32 @llvm.umin.i32(i32 %vadv, i32 %last16)
+  br label %vec_loop
+vec_diff:
+  %vd64 = bitcast <16 x i8> %vdiff to <2 x i64>
+  %va64 = bitcast <16 x i8> %va to <2 x i64>
+  %vb64 = bitcast <16 x i8> %vb to <2 x i64>
+  %vx0 = extractelement <2 x i64> %vd64, i32 0
+  %vx1 = extractelement <2 x i64> %vd64, i32 1
+  %vlo = icmp ne i64 %vx0, 0
+  %va0 = extractelement <2 x i64> %va64, i32 0
+  %va1 = extractelement <2 x i64> %va64, i32 1
+  %vb0 = extractelement <2 x i64> %vb64, i32 0
+  %vb1 = extractelement <2 x i64> %vb64, i32 1
+  %vsa = select i1 %vlo, i64 %va0, i64 %va1
+  %vsb = select i1 %vlo, i64 %vb0, i64 %vb1
+  %vsx = select i1 %vlo, i64 %vx0, i64 %vx1
+  br label %extract_diff
+chk8:
+  %ge8 = icmp uge i32 %n, 8
+  br i1 %ge8, label %word_head, label %chk4
+word_head:
+  %wa0 = load i64, ptr %a, align 1
+  %wb0 = load i64, ptr %b, align 1
+  %wx0 = xor i64 %wa0, %wb0
+  %wn0 = icmp ne i64 %wx0, 0
+  br i1 %wn0, label %extract_diff, label %word_chk_tail
+word_chk_tail:
+  %eq8 = icmp eq i32 %n, 8
+  br i1 %eq8, label %ret_eq, label %word_tail
+word_tail:
+  %t8 = sub nuw i32 %n, 8
+  %ta8 = getelementptr inbounds i8, ptr %a, i32 %t8
+  %tb8 = getelementptr inbounds i8, ptr %b, i32 %t8
+  %wa1 = load i64, ptr %ta8, align 1
+  %wb1 = load i64, ptr %tb8, align 1
+  %wx1 = xor i64 %wa1, %wb1
+  %wn1 = icmp ne i64 %wx1, 0
+  br i1 %wn1, label %extract_diff, label %ret_eq
+chk4:
+  %ge4 = icmp uge i32 %n, 4
+  br i1 %ge4, label %dword_head, label %small_loop
+dword_head:
+  %da0 = load i32, ptr %a, align 1
+  %db0 = load i32, ptr %b, align 1
+  %dx0 = xor i32 %da0, %db0
+  %dn0 = icmp ne i32 %dx0, 0
+  br i1 %dn0, label %dword_diff0, label %dword_chk_tail
+dword_diff0:
+  %dxa0 = zext i32 %da0 to i64
+  %dxb0 = zext i32 %db0 to i64
+  %dxx0 = zext i32 %dx0 to i64
+  br label %extract_diff
+dword_chk_tail:
+  %eq4 = icmp eq i32 %n, 4
+  br i1 %eq4, label %ret_eq, label %dword_tail
+dword_tail:
+  %t4 = sub nuw i32 %n, 4
+  %ta = getelementptr inbounds i8, ptr %a, i32 %t4
+  %tb = getelementptr inbounds i8, ptr %b, i32 %t4
+  %da1 = load i32, ptr %ta, align 1
+  %db1 = load i32, ptr %tb, align 1
+  %dx1 = xor i32 %da1, %db1
+  %dn1 = icmp ne i32 %dx1, 0
+  br i1 %dn1, label %dword_diff1, label %ret_eq
+dword_diff1:
+  %dxa1 = zext i32 %da1 to i64
+  %dxb1 = zext i32 %db1 to i64
+  %dxx1 = zext i32 %dx1 to i64
+  br label %extract_diff
+extract_diff:
+  %ea = phi i64 [ %vsa, %vec_diff ], [ %wa0, %word_head ], [ %wa1, %word_tail ], [ %dxa0, %dword_diff0 ], [ %dxa1, %dword_diff1 ]
+  %eb = phi i64 [ %vsb, %vec_diff ], [ %wb0, %word_head ], [ %wb1, %word_tail ], [ %dxb0, %dword_diff0 ], [ %dxb1, %dword_diff1 ]
+  %ex = phi i64 [ %vsx, %vec_diff ], [ %wx0, %word_head ], [ %wx1, %word_tail ], [ %dxx0, %dword_diff0 ], [ %dxx1, %dword_diff1 ]
+  %tz = call i64 @llvm.cttz.i64(i64 %ex, i1 true)
+  %sh = and i64 %tz, -8
+  %sa = lshr i64 %ea, %sh
+  %sb = lshr i64 %eb, %sh
+  %ba = and i64 %sa, 255
+  %bb = and i64 %sb, 255
+  %ia = trunc i64 %ba to i32
+  %ib = trunc i64 %bb to i32
+  %res = sub nsw i32 %ia, %ib
+  ret i32 %res
+small_loop:
+  %si = phi i32 [ 0, %chk4 ], [ %snext, %small_same ]
+  %sdone = icmp eq i32 %si, %n
+  br i1 %sdone, label %ret_eq, label %small_cmp
+small_cmp:
+  %spa = getelementptr inbounds i8, ptr %a, i32 %si
+  %spb = getelementptr inbounds i8, ptr %b, i32 %si
+  %sva = load i8, ptr %spa, align 1
+  %svb = load i8, ptr %spb, align 1
+  %seq = icmp eq i8 %sva, %svb
+  br i1 %seq, label %small_same, label %small_diff
+small_same:
+  %snext = add nuw i32 %si, 1
+  br label %small_loop
+small_diff:
+  %sza = zext i8 %sva to i32
+  %szb = zext i8 %svb to i32
+  %sd = sub nsw i32 %sza, %szb
+  ret i32 %sd
+ret_eq:
+  ret i32 0
 }
 
 define ptr @pe_thread_control() "wasm-export-name"="pe_thread_control" {

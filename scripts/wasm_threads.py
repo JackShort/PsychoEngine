@@ -25,21 +25,19 @@ def checked_once(text, old, new):
 
 def lock_runtime(ir):
     names = ("__blood_wasm_alloc", "__blood_wasm_free", "realloc")
-    signatures = (
-        ("private noalias ptr", "i32 %size, i32 %align", "ptr"),
-        ("private void", "ptr %p", "void"),
-        ("hidden ptr", "ptr %p, i32 %bytes", "ptr"),
+    wrappers = (
+        ("private noalias ptr", "i32 %size, i32 %align", "ptr", "pe_alloc"),
+        ("private void", "ptr %p", "void", "pe_free"),
+        ("hidden ptr", "ptr %p, i32 %bytes", "ptr", "pe_realloc"),
     )
-    for name, (result, args, kind) in zip(names, signatures):
+    for name, (result, args, kind, target) in zip(names, wrappers):
         old = f"define {result} @{name}({args}) #0 {{"
         ir = checked_once(ir, old, f"define private {kind} @pe_unlocked_{name}({args}) #0 {{")
         assign = "%result = " if kind == "ptr" else ""
         value = "ptr %result" if kind == "ptr" else "void"
         ir += f"""
 {old}
-  call void @pe_acquire()
-  {assign}call {kind} @pe_unlocked_{name}({args})
-  call void @pe_unlock()
+  {assign}tail call {kind} @{target}({args})
   ret {value}
 }}
 """
@@ -50,7 +48,26 @@ def lock_runtime(ir):
         body = body.replace(f"@{name}(", f"@pe_unlocked_{name}(")
     if any(f"@{fn}(" in body for fn in ("malloc", "calloc", "realloc", "free")):
         raise ValueError("realloc calls the shared heap recursively")
-    return ir[:start] + body + ir[end:] + "\n" + (ROOT / "threads.ll").read_text()
+    ir = ir[:start] + body + ir[end:]
+
+    memcmp_hdr = "define hidden i32 @memcmp(ptr nocapture readonly %a, ptr nocapture readonly %b, i32 %n) readonly #0 {"
+    if ir.count(memcmp_hdr) != 1:
+        raise ValueError(f"unexpected Venom WebAssembly ABI for {memcmp_hdr}")
+    mstart = ir.index(memcmp_hdr)
+    mend = ir.index("\n}", mstart) + 2
+    ir = (
+        ir[:mstart]
+        + f"""{memcmp_hdr}
+  %result = tail call i32 @pe_memcmp(ptr %a, ptr %b, i32 %n)
+  ret i32 %result
+}}"""
+        + ir[mend:]
+    )
+
+    threads_ll = ROOT / "threads.ll"
+    if not threads_ll.is_file():
+        threads_ll = ROOT / "wasm_threads.ll"
+    return ir + "\n" + threads_ll.read_text()
 
 
 def scoped_batches(ir):

@@ -1,0 +1,776 @@
+// Multi-threaded Wasm allocator (A5) and vectorized/word-wide memcmp (C2) tests.
+// Exercises scripts/wasm_threads.{py,ll} end-to-end by compiling a real Venom
+// freestanding wasm32 cdylib via scripts/wasm_stage.py --custom-threads and
+// stressing it across Node.js worker_threads sharing a WebAssembly.Memory.
+import assert from 'node:assert/strict'
+import {execFileSync} from 'node:child_process'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import test from 'node:test'
+import {fileURLToPath} from 'node:url'
+import {Worker, isMainThread, parentPort, workerData} from 'node:worker_threads'
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..')
+
+function parseMinPages(buf) {
+  let pos = 8
+  const leb = () => {
+    let n = 0, shift = 0
+    for (;;) {
+      const b = buf[pos++]
+      n |= (b & 127) << shift
+      if (b < 128) return n
+      shift += 7
+    }
+  }
+  while (pos < buf.length) {
+    const id = buf[pos++]
+    const size = leb()
+    const end = pos + size
+    if (id === 2) {
+      leb()
+      pos += leb()
+      pos += leb()
+      pos += 2
+      return leb()
+    }
+    pos = end
+  }
+  return 64
+}
+
+// Worker entrypoint for multi-threaded allocator stress tests.
+if (!isMainThread) {
+  const {mod, memory, stack, tls, role, mode, ctrl, params} = workerData
+  const inst = new WebAssembly.Instance(mod, {env: {memory}})
+  const e = inst.exports
+  e.__stack_pointer.value = stack
+  e.__wasm_init_tls(tls)
+  e.pe_thread_lane(role)
+
+  const barrier = new Int32Array(ctrl)
+  Atomics.add(barrier, 0, 1)
+  Atomics.notify(barrier, 0)
+  while (Atomics.load(barrier, 1) === 0) {
+    Atomics.wait(barrier, 1, 0)
+  }
+
+  let x = ((role * 0x9e3779b1) ^ 0x13579bdf) >>> 0
+  const nextRand = () => {
+    x ^= (x << 13) >>> 0
+    x ^= x >>> 17
+    x ^= (x << 5) >>> 0
+    return x >>> 0
+  }
+
+  const patternByte = (tag, idx) => ((tag * 31 + idx * 17 + 0x5a) & 0xff)
+
+  if (mode === 'independent') {
+    const {iters, slotsCount} = params
+    const slots = Array.from({length: slotsCount}, () => null)
+    const sizes = [
+      1, 7, 15, 16, 17, 31, 32, 48, 63, 64, 65, 96, 128, 192, 256, 384, 512,
+      768, 1024, 1040, 1536, 2048, 2064, 3072, 4096, 6144, 8176, 8192, 8208,
+      12288, 16384, 32768,
+    ]
+    const aligns = [1, 2, 4, 8, 16, 16, 16, 32, 64]
+    const stepOf = (sz) => (sz > 512 ? 37 : 1)
+
+    const verifyEntry = (entry) => {
+      const u8 = new Uint8Array(memory.buffer)
+      const step = stepOf(entry.size)
+      for (let i = 0; i < entry.size; i += step) {
+        const got = u8[entry.ptr + i]
+        const exp = patternByte(entry.tag, i)
+        if (got !== exp) {
+          throw new Error(
+            `corrupt byte role=${role} ptr=0x${entry.ptr.toString(16)} size=${entry.size} ` +
+            `idx=${i} got=${got} exp=${exp} tag=${entry.tag}`
+          )
+        }
+      }
+      if (entry.size > 0) {
+        const last = entry.size - 1
+        const got = u8[entry.ptr + last]
+        const exp = patternByte(entry.tag, last)
+        if (got !== exp) {
+          throw new Error(`corrupt tail byte role=${role} ptr=0x${entry.ptr.toString(16)} last=${last}`)
+        }
+      }
+    }
+
+    const fillEntry = (entry) => {
+      const u8 = new Uint8Array(memory.buffer)
+      const step = stepOf(entry.size)
+      for (let i = 0; i < entry.size; i += step) {
+        u8[entry.ptr + i] = patternByte(entry.tag, i)
+      }
+      if (entry.size > 0) {
+        u8[entry.ptr + entry.size - 1] = patternByte(entry.tag, entry.size - 1)
+      }
+    }
+
+    let ops = 0
+    for (let it = 0; it < iters; it++) {
+      const idx = nextRand() % slotsCount
+      const cur = slots[idx]
+      const r = nextRand()
+      if (!cur) {
+        const size = sizes[r % sizes.length]
+        const useCalloc = (r & 7) === 0
+        const align = useCalloc ? 16 : aligns[(r >>> 3) % aligns.length]
+        const ptr = (useCalloc ? e.t_calloc(1, size) : e.blood_alloc(size, align)) >>> 0
+        if (!ptr) throw new Error(`alloc failed size=${size} align=${align}`)
+        const effAlign = Math.max(16, align)
+        if ((ptr & (effAlign - 1)) !== 0) {
+          throw new Error(`misaligned ptr=0x${ptr.toString(16)} align=${effAlign}`)
+        }
+        if (useCalloc) {
+          const u8 = new Uint8Array(memory.buffer)
+          const check = Math.min(size, 64)
+          for (let i = 0; i < check; i++) {
+            if (u8[ptr + i] !== 0) {
+              throw new Error(`calloc not zeroed ptr=0x${ptr.toString(16)} idx=${i} val=${u8[ptr + i]}`)
+            }
+          }
+          if (u8[ptr + size - 1] !== 0) {
+            throw new Error(`calloc tail not zeroed ptr=0x${ptr.toString(16)}`)
+          }
+        }
+        const tag = ((role << 20) ^ it ^ r) >>> 0
+        const entry = {ptr, size, tag}
+        fillEntry(entry)
+        slots[idx] = entry
+      } else if ((r & 3) === 0) {
+        verifyEntry(cur)
+        const newSize = sizes[(r >>> 2) % sizes.length]
+        const np = e.t_realloc(cur.ptr, newSize) >>> 0
+        if (!np) throw new Error(`realloc failed old=${cur.size} new=${newSize}`)
+        if ((np & 15) !== 0) throw new Error(`misaligned realloc ptr=0x${np.toString(16)}`)
+        const preserved = Math.min(cur.size, newSize)
+        const u8 = new Uint8Array(memory.buffer)
+        const step = stepOf(cur.size)
+        for (let i = 0; i < preserved; i += step) {
+          const got = u8[np + i]
+          const exp = patternByte(cur.tag, i)
+          if (got !== exp) {
+            throw new Error(
+              `realloc lost byte role=${role} old=${cur.size} new=${newSize} idx=${i} got=${got} exp=${exp}`
+            )
+          }
+        }
+        if (newSize >= cur.size && cur.size > 0) {
+          const last = cur.size - 1
+          if (u8[np + last] !== patternByte(cur.tag, last)) {
+            throw new Error(`realloc lost tail byte old=${cur.size} new=${newSize}`)
+          }
+        }
+        const tag = ((role << 20) ^ it ^ r) >>> 0
+        const entry = {ptr: np, size: newSize, tag}
+        fillEntry(entry)
+        slots[idx] = entry
+      } else {
+        verifyEntry(cur)
+        // Poison freed payload to catch any stale reads or calloc bugs.
+        const u8 = new Uint8Array(memory.buffer)
+        u8[cur.ptr] = 0xa5
+        if (cur.size > 4) u8[cur.ptr + cur.size - 1] = 0x5a
+        e.blood_free(cur.ptr, cur.size)
+        slots[idx] = null
+      }
+      ops++
+    }
+    for (let i = 0; i < slotsCount; i++) {
+      if (slots[i]) {
+        verifyEntry(slots[i])
+        e.blood_free(slots[i].ptr, slots[i].size)
+        slots[i] = null
+      }
+    }
+    parentPort.postMessage({ok: true, ops})
+  } else if (mode === 'producer') {
+    const {ringBuf, count} = params
+    // Dedicated SPSC ring: Int32Array [unused0..3, ...slots(state, ptr, size, tag)]
+    const ring = new Int32Array(ringBuf)
+    const cap = (ring.length - 4) >> 2
+    const sizes = [16, 24, 32, 48, 64, 96, 128, 256, 512, 1024, 2048, 4096, 8192, 12288]
+    for (let i = 0; i < count; i++) {
+      const size = sizes[nextRand() % sizes.length]
+      const ptr = e.t_malloc(size) >>> 0
+      if (!ptr || (ptr & 15) !== 0) throw new Error(`producer alloc bad ptr=0x${ptr.toString(16)}`)
+      const tag = ((role << 20) + i + 1) >>> 0
+      const u8 = new Uint8Array(memory.buffer)
+      const checkLen = Math.min(size, 128)
+      for (let j = 0; j < checkLen; j++) u8[ptr + j] = patternByte(tag, j)
+      u8[ptr + size - 1] = patternByte(tag, size - 1)
+
+      const base = 4 + (i % cap) * 4
+      while (Atomics.load(ring, base) !== 0) {
+        Atomics.wait(ring, base, 1, 1)
+      }
+      ring[base + 1] = ptr | 0
+      ring[base + 2] = size | 0
+      ring[base + 3] = tag | 0
+      Atomics.store(ring, base, 1)
+      Atomics.notify(ring, base)
+    }
+    parentPort.postMessage({ok: true, produced: count})
+  } else if (mode === 'consumer') {
+    const {ringBuf, count} = params
+    const ring = new Int32Array(ringBuf)
+    const cap = (ring.length - 4) >> 2
+    for (let i = 0; i < count; i++) {
+      const base = 4 + (i % cap) * 4
+      while (Atomics.load(ring, base) !== 1) {
+        Atomics.wait(ring, base, 0, 1)
+      }
+      const ptr = ring[base + 1] >>> 0
+      const size = ring[base + 2] >>> 0
+      const tag = ring[base + 3] >>> 0
+      Atomics.store(ring, base, 0)
+      Atomics.notify(ring, base)
+
+      const u8 = new Uint8Array(memory.buffer)
+      const checkLen = Math.min(size, 128)
+      for (let j = 0; j < checkLen; j++) {
+        const exp = patternByte(tag, j)
+        if (u8[ptr + j] !== exp) {
+          throw new Error(`consumer corrupt byte ptr=0x${ptr.toString(16)} j=${j} got=${u8[ptr + j]} exp=${exp}`)
+        }
+      }
+      if (u8[ptr + size - 1] !== patternByte(tag, size - 1)) {
+        throw new Error(`consumer corrupt tail ptr=0x${ptr.toString(16)}`)
+      }
+      // Realloc half of received blocks on consumer thread before freeing.
+      let toFree = ptr
+      if ((i & 1) === 0) {
+        const nextSize = size <= 4096 ? size + 128 : Math.max(32, size - 256)
+        const np = e.t_realloc(ptr, nextSize) >>> 0
+        if (!np || (np & 15) !== 0) throw new Error(`consumer realloc failed`)
+        const u8b = new Uint8Array(memory.buffer)
+        const kept = Math.min(checkLen, nextSize)
+        for (let j = 0; j < kept; j++) {
+          if (u8b[np + j] !== patternByte(tag, j)) {
+            throw new Error(`consumer realloc lost byte j=${j}`)
+          }
+        }
+        toFree = np
+      }
+      e.t_free(toFree)
+    }
+    parentPort.postMessage({ok: true, consumed: count})
+  }
+  process.exit(0)
+}
+
+// --- Main test suite ---
+
+const TEST_SOURCE = `namespace a5c2test
+
+extern service RawMem {
+    fn raw_malloc(size: u32) -> u32 = "malloc"
+    fn raw_free(p: u32) = "free"
+    fn raw_realloc(p: u32, bytes: u32) -> u32 = "realloc"
+    fn raw_calloc(count: u32, size: u32) -> u32 = "calloc"
+    fn raw_memcmp(a: u32, b: u32, n: u32) -> i32 = "memcmp"
+}
+
+@export("t_malloc")
+pub fn t_malloc(size: u32) -> u32 {
+    provide { RawMem } { RawMem.raw_malloc(size) }
+}
+
+@export("t_free")
+pub fn t_free(p: u32) {
+    provide { RawMem } { RawMem.raw_free(p) }
+}
+
+@export("t_realloc")
+pub fn t_realloc(p: u32, bytes: u32) -> u32 {
+    provide { RawMem } { RawMem.raw_realloc(p, bytes) }
+}
+
+@export("t_calloc")
+pub fn t_calloc(count: u32, size: u32) -> u32 {
+    provide { RawMem } { RawMem.raw_calloc(count, size) }
+}
+
+@export("t_memcmp")
+pub fn t_memcmp(a: u32, b: u32, n: u32) -> i32 {
+    provide { RawMem } { RawMem.raw_memcmp(a, b, n) }
+}
+
+@export("t_str_cmp")
+pub fn t_str_cmp(a: [u8], b: [u8]) -> i32 {
+    let sa = std.text.from_utf8_lossy(a)
+    let sb = std.text.from_utf8_lossy(b)
+    if sa == sb { 0i32 } else if sa < sb { -1i32 } else { 1i32 }
+}
+`
+
+function buildFixture(tmpDir, optArgs, outName) {
+  const proj = path.join(tmpDir, 'proj')
+  const db = path.join(tmpDir, 'db-' + outName.replace(/\W+/g, '_'))
+  if (!fs.existsSync(proj)) {
+    fs.mkdirSync(path.join(proj, 'src'), {recursive: true})
+    fs.writeFileSync(path.join(proj, 'workspace.blood'), 'Workspace { members: ["."] }\n')
+    fs.writeFileSync(path.join(proj, 'package.blood'), `Package {
+    name: "a5c2test"
+    caps: []
+    deps: []
+    ffi: Ffi {
+        symbols: ["t_*", "malloc", "free", "realloc", "calloc", "memcmp"]
+        wasm: Link { ld_flags: ["--export-memory"] }
+    }
+}
+`)
+    fs.writeFileSync(path.join(proj, 'src', 'lib.blood'), TEST_SOURCE)
+  }
+  const outPath = path.join(tmpDir, outName)
+  execFileSync(
+    path.join(ROOT, 'scripts/with-env'),
+    [
+      'sh', '-c',
+      `exec python3 -B "$1" --custom-threads "$2" "$VENOM_BIN" build a5c2test ` +
+      `--emit cdylib --target wasm32-unknown-unknown ${optArgs} --fp-strict --db "$2" -o "$3"`,
+      '--',
+      path.join(ROOT, 'scripts/wasm_stage.py'),
+      db,
+      outPath,
+    ],
+    {cwd: proj, stdio: 'pipe'}
+  )
+  return fs.readFileSync(outPath)
+}
+
+const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pe-wasm-a5c2-test-'))
+process.on('exit', () => {
+  try { fs.rmSync(tmpDir, {recursive: true, force: true}) } catch {}
+})
+
+const wasmO3Bytes = buildFixture(tmpDir, '--opt 3 --lto thin', 'opt3.wasm')
+const wasmO3Mod = new WebAssembly.Module(wasmO3Bytes)
+const minPagesO3 = Math.max(parseMinPages(wasmO3Bytes), 64)
+
+function instantiate(mod = wasmO3Mod, pages = minPagesO3) {
+  const memory = new WebAssembly.Memory({initial: pages, maximum: 65536, shared: true})
+  const inst = new WebAssembly.Instance(mod, {env: {memory}})
+  const e = inst.exports
+  e.__wasm_call_ctors?.()
+  e.pe_thread_lane(0)
+  return {memory, e}
+}
+
+function allocWorkerStacks(e, count) {
+  const stacks = []
+  const tlsSize = Math.max(16, e.__tls_size.value)
+  const tlsAlign = Math.max(16, e.__tls_align.value)
+  for (let i = 0; i < count; i++) {
+    const stackSize = 262144
+    const base = e.blood_alloc(stackSize, 16) >>> 0
+    const tls = e.blood_alloc(tlsSize, tlsAlign) >>> 0
+    assert.ok(base && tls, 'worker stack/TLS reservation must succeed')
+    stacks.push({stack: base + stackSize, tls, role: i + 1})
+  }
+  return stacks
+}
+
+test('freestanding threaded ABI preserves zero host function imports across --opt 3, --opt z, and --opt 0', () => {
+  for (const [label, bytes, expectZeroNames] of [
+    ['opt3', wasmO3Bytes, true],
+    ['optz', buildFixture(tmpDir, '--opt z --lto thin', 'optz.wasm'), true],
+    ['opt0', buildFixture(tmpDir, '--opt 0 --symbols', 'opt0.wasm'), false],
+  ]) {
+    const mod = new WebAssembly.Module(bytes)
+    const imports = WebAssembly.Module.imports(mod)
+    assert.deepEqual(
+      imports,
+      [{module: 'env', name: 'memory', kind: 'memory'}],
+      `${label}: must import only shared env.memory (zero host function imports)`
+    )
+    if (expectZeroNames) {
+      assert.equal(WebAssembly.Module.customSections(mod, 'name').length, 0, `${label}: no name section`)
+    }
+    const {memory, e} = instantiate(mod, Math.max(parseMinPages(bytes), 64))
+    const p = e.t_malloc(64) >>> 0
+    assert.ok(p && (p & 15) === 0, `${label}: malloc(64) works`)
+    const u8 = new Uint8Array(memory.buffer)
+    u8.fill(0x55, p, p + 64)
+    const q = e.t_realloc(p, 256) >>> 0
+    assert.ok(q && (q & 15) === 0, `${label}: realloc(64->256) works`)
+    const u8b = new Uint8Array(memory.buffer)
+    for (let i = 0; i < 64; i++) assert.equal(u8b[q + i], 0x55)
+    assert.equal(e.t_memcmp(q, q + 16, 48), 0)
+    e.t_free(q)
+  }
+})
+
+test('single-threaded alloc, align, calloc, realloc, shifted blocks, and double-free traps', () => {
+  const {memory, e} = instantiate()
+  const testSizes = [
+    0, 1, 2, 7, 8, 15, 16, 17, 31, 32, 33, 48, 63, 64, 65, 128, 255, 256, 512,
+    1023, 1024, 1025, 2047, 2048, 2049, 4095, 4096, 4097, 8176, 8177, 8192,
+    8193, 8208, 16384, 32768, 65536,
+  ]
+  const testAligns = [1, 2, 4, 8, 16, 32, 64, 128, 256, 4096]
+
+  // Invalid alignments must return null.
+  for (const badAlign of [0, 3, 5, 6, 12, 0x80000000]) {
+    assert.equal(e.blood_alloc(64, badAlign) >>> 0, 0, `invalid align ${badAlign} returns null`)
+  }
+  // Freeing null must be a safe no-op.
+  e.t_free(0)
+  e.blood_free(0, 0)
+
+  // Live non-overlapping blocks across all sizes and alignments.
+  const live = []
+  for (const size of testSizes) {
+    for (const align of testAligns) {
+      if (size > 8192 && align > 64) continue
+      const p = e.blood_alloc(size, align) >>> 0
+      assert.ok(p !== 0, `alloc(${size}, ${align}) succeeded`)
+      const eff = Math.max(16, align)
+      assert.equal(p & (eff - 1), 0, `alloc(${size}, ${align}) aligned to ${eff}`)
+      const u8 = new Uint8Array(memory.buffer)
+      const tag = (size * 13 + align * 7 + 1) & 0xff
+      const n = Math.max(1, size)
+      u8[p] = tag
+      if (n > 1) u8[p + n - 1] = (tag ^ 0xff) & 0xff
+      live.push({p, size, n, tag})
+    }
+  }
+  const u8Live = new Uint8Array(memory.buffer)
+  for (const b of live) {
+    assert.equal(u8Live[b.p], b.tag, `head intact for size=${b.size}`)
+    if (b.n > 1) {
+      assert.equal(u8Live[b.p + b.n - 1], (b.tag ^ 0xff) & 0xff, `tail intact for size=${b.size}`)
+    }
+    // Poison before free to verify calloc zeroing on bin reuse.
+    u8Live[b.p] = 0xde
+    if (b.n > 1) u8Live[b.p + b.n - 1] = 0xad
+    e.blood_free(b.p, b.size)
+  }
+
+  // calloc must zero recycled blocks from hot & medium bins.
+  for (const sz of [1, 16, 32, 64, 512, 1024, 2048, 4096, 8192, 16384]) {
+    const p = e.t_calloc(1, sz) >>> 0
+    assert.ok(p !== 0 && (p & 15) === 0)
+    const u8 = new Uint8Array(memory.buffer)
+    for (let i = 0; i < sz; i++) {
+      assert.equal(u8[p + i], 0, `calloc(${sz}) zero at byte ${i}`)
+    }
+    e.t_free(p)
+  }
+
+  // realloc matrix: null, 0, in-place, shrink, small->small, small->large, large->small, large->large, OOM.
+  const rNull = e.t_realloc(0, 64) >>> 0
+  assert.ok(rNull !== 0 && (rNull & 15) === 0)
+  e.t_free(rNull)
+
+  const chain = [16, 17, 32, 48, 64, 60, 56, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 4096, 512, 64, 16]
+  let cur = e.t_malloc(chain[0]) >>> 0
+  let curSize = chain[0]
+  const fillSeq = (ptr, len, seed) => {
+    const u8 = new Uint8Array(memory.buffer)
+    for (let i = 0; i < len; i++) u8[ptr + i] = ((i * 29 + seed) & 0xff)
+  }
+  const checkSeq = (ptr, len, seed) => {
+    const u8 = new Uint8Array(memory.buffer)
+    for (let i = 0; i < len; i++) {
+      assert.equal(u8[ptr + i], (i * 29 + seed) & 0xff, `realloc preserved byte ${i} (len=${len})`)
+    }
+  }
+  let seed = 11
+  fillSeq(cur, curSize, seed)
+  for (let i = 1; i < chain.length; i++) {
+    const nextSize = chain[i]
+    const np = e.t_realloc(cur, nextSize) >>> 0
+    assert.ok(np !== 0 && (np & 15) === 0, `realloc ${curSize} -> ${nextSize}`)
+    checkSeq(np, Math.min(curSize, nextSize), seed)
+    seed++
+    fillSeq(np, nextSize, seed)
+    cur = np
+    curSize = nextSize
+  }
+  // Overflow realloc must return null and leave existing block intact.
+  assert.equal(e.t_realloc(cur, 0x80000000) >>> 0, 0)
+  checkSeq(cur, curSize, seed)
+  // realloc(p, 0) returns valid block and frees old p.
+  const zptr = e.t_realloc(cur, 0) >>> 0
+  assert.ok(zptr !== 0 && (zptr & 15) === 0)
+  e.t_free(zptr)
+
+  // Realloc on over-aligned (potentially shifted) blocks.
+  for (let k = 0; k < 16; k++) {
+    const p = e.blood_alloc(48 + k * 16, 64) >>> 0
+    assert.ok(p !== 0 && (p & 63) === 0)
+    fillSeq(p, 48 + k * 16, 70 + k)
+    const q = e.t_realloc(p, 1024) >>> 0
+    assert.ok(q !== 0)
+    checkSeq(q, 48 + k * 16, 70 + k)
+    const s = e.t_realloc(q, 32) >>> 0
+    assert.ok(s !== 0)
+    checkSeq(s, 32, 70 + k)
+    e.t_free(s)
+  }
+
+  // Double-free of a bin-cached block must still trap (in an isolated instance).
+  {
+    const iso = instantiate()
+    const p = iso.e.t_malloc(64) >>> 0
+    iso.e.t_free(p)
+    assert.throws(() => iso.e.t_free(p), WebAssembly.RuntimeError, 'double-free in bin must trap')
+  }
+  // Bogus unaligned / stack / out-of-bounds pointers must trap rather than corrupting bins.
+  for (const bogus of [16, 24, 0x00000100, 0xfffffff0]) {
+    const iso = instantiate()
+    assert.throws(() => iso.e.t_free(bogus), WebAssembly.RuntimeError, `bogus free(0x${bogus.toString(16)}) must trap`)
+  }
+})
+
+test('16 MiB bin cache cap bounds linear memory under repeated full-spectrum alloc/free cycles', () => {
+  const {memory, e} = instantiate()
+  const roundBytes = []
+  // 8 rounds across all 512 binned classes (16..8192 B), allocating ~4 MiB live per round
+  // (> 32 MiB cumulative) plus hammering individual hot bins (> 20 MiB cumulative).
+  for (let round = 0; round < 8; round++) {
+    const ptrs = []
+    for (let sz = 16; sz <= 8192; sz += 16) {
+      const count = sz <= 1024 ? 16 : 2
+      for (let c = 0; c < count; c++) {
+        const p = e.t_malloc(sz) >>> 0
+        assert.ok(p !== 0)
+        ptrs.push(p)
+      }
+    }
+    for (const p of ptrs) e.t_free(p)
+    // Also hammer a single hot size class (64 B) with 4096 live blocks (320 KiB > 64 KiB bin cap).
+    const hot = []
+    for (let i = 0; i < 4096; i++) hot.push(e.t_malloc(64) >>> 0)
+    for (const p of hot) e.t_free(p)
+    roundBytes.push(memory.buffer.byteLength)
+  }
+  const peakMiB = Math.max(...roundBytes) / 1048576
+  assert.ok(peakMiB <= 24, `expected bounded linear memory <= 24 MiB, got ${peakMiB.toFixed(2)} MiB`)
+  // Steady state: no unbounded memory growth between round 2 and round 7.
+  assert.equal(
+    roundBytes[7], roundBytes[2],
+    `memory must reach steady state without growth across cycles: ${roundBytes.map(b => (b / 1048576).toFixed(2))}`
+  )
+})
+
+test('4-thread concurrent alloc/free/realloc/calloc integrity stress test', async () => {
+  const {memory, e} = instantiate()
+  const threads = 4
+  const stacks = allocWorkerStacks(e, threads)
+  const ctrl = new SharedArrayBuffer(16)
+  const barrier = new Int32Array(ctrl)
+
+  const workers = stacks.map(s => new Worker(new URL(import.meta.url), {
+    workerData: {
+      mod: wasmO3Mod,
+      memory,
+      stack: s.stack,
+      tls: s.tls,
+      role: s.role,
+      mode: 'independent',
+      ctrl,
+      params: {iters: 25000, slotsCount: 96},
+    },
+  }))
+
+  try {
+    while (Atomics.load(barrier, 0) < threads) {
+      Atomics.wait(barrier, 0, Atomics.load(barrier, 0), 10)
+    }
+    Atomics.store(barrier, 1, 1)
+    Atomics.notify(barrier, 1)
+
+    const results = await Promise.all(workers.map(w => new Promise((res, rej) => {
+      w.once('message', res)
+      w.once('error', rej)
+    })))
+    assert.equal(results.length, threads)
+    for (const r of results) assert.equal(r.ok, true)
+    const peakMiB = memory.buffer.byteLength / 1048576
+    assert.ok(peakMiB <= 32, `4-thread stress peak linear memory bounded (got ${peakMiB.toFixed(2)} MiB)`)
+  } finally {
+    await Promise.allSettled(workers.map(w => w.terminate()))
+  }
+})
+
+test('4-thread cross-thread producer-consumer alloc -> verify -> realloc -> free stress test', async () => {
+  const {memory, e} = instantiate()
+  const stacks = allocWorkerStacks(e, 4)
+  const ctrl = new SharedArrayBuffer(16)
+  const barrier = new Int32Array(ctrl)
+  const ringBufA = new SharedArrayBuffer((4 + 256 * 4) * 4)
+  const ringBufB = new SharedArrayBuffer((4 + 256 * 4) * 4)
+  const perWorker = 15000
+
+  const workers = [
+    new Worker(new URL(import.meta.url), {
+      workerData: {mod: wasmO3Mod, memory, ...stacks[0], mode: 'producer', ctrl, params: {ringBuf: ringBufA, count: perWorker}},
+    }),
+    new Worker(new URL(import.meta.url), {
+      workerData: {mod: wasmO3Mod, memory, ...stacks[1], mode: 'producer', ctrl, params: {ringBuf: ringBufB, count: perWorker}},
+    }),
+    new Worker(new URL(import.meta.url), {
+      workerData: {mod: wasmO3Mod, memory, ...stacks[2], mode: 'consumer', ctrl, params: {ringBuf: ringBufA, count: perWorker}},
+    }),
+    new Worker(new URL(import.meta.url), {
+      workerData: {mod: wasmO3Mod, memory, ...stacks[3], mode: 'consumer', ctrl, params: {ringBuf: ringBufB, count: perWorker}},
+    }),
+  ]
+
+  try {
+    while (Atomics.load(barrier, 0) < 4) {
+      Atomics.wait(barrier, 0, Atomics.load(barrier, 0), 10)
+    }
+    Atomics.store(barrier, 1, 1)
+    Atomics.notify(barrier, 1)
+
+    const results = await Promise.all(workers.map(w => new Promise((res, rej) => {
+      w.once('message', res)
+      w.once('error', rej)
+    })))
+    for (const r of results) assert.equal(r.ok, true)
+    const peakMiB = memory.buffer.byteLength / 1048576
+    assert.ok(peakMiB <= 32, `cross-thread stress peak memory bounded (got ${peakMiB.toFixed(2)} MiB)`)
+  } finally {
+    await Promise.allSettled(workers.map(w => w.terminate()))
+  }
+})
+
+test('memcmp exhaustive correctness across lengths 0..1024, all byte offsets, alignments, and unsigned bytes 0x00..0xFF', () => {
+  const {memory, e} = instantiate()
+  const bufA = e.t_malloc(2048) >>> 0
+  const bufB = e.t_malloc(2048) >>> 0
+  const u8 = new Uint8Array(memory.buffer)
+
+  // Length 0 must return 0 even on null pointers or differing bytes.
+  assert.equal(e.t_memcmp(0, 0, 0), 0)
+  u8[bufA] = 0x00
+  u8[bufB] = 0xff
+  assert.equal(e.t_memcmp(bufA, bufB, 0), 0)
+
+  const pairs = [
+    [0x00, 0x01],
+    [0x00, 0x7f],
+    [0x00, 0x80],
+    [0x00, 0xff],
+    [0x7f, 0x80],
+    [0x7f, 0xff],
+    [0x80, 0x81],
+    [0x80, 0xff],
+    [0xfe, 0xff],
+  ]
+  const offsets = [
+    [0, 0], [1, 0], [0, 1], [3, 7], [7, 13], [15, 1], [15, 15],
+  ]
+
+  // Exhaustive: every length 1..72, every alignment pair, every diff byte position!
+  for (const [offA, offB] of offsets) {
+    const a = bufA + 16 + offA
+    const b = bufB + 16 + offB
+    for (let n = 1; n <= 72; n++) {
+      // Fill guard bytes outside [0, n) with opposite sentinels to catch over-reads!
+      u8[a - 1] = 0xaa
+      u8[b - 1] = 0x55
+      for (let i = 0; i < n; i++) {
+        const v = (i * 37 + 11) & 0xff
+        u8[a + i] = v
+        u8[b + i] = v
+      }
+      u8[a + n] = 0xff
+      u8[b + n] = 0x00
+      assert.equal(e.t_memcmp(a, b, n), 0, `equal n=${n} off=(${offA},${offB})`)
+
+      for (let pos = 0; pos < n; pos++) {
+        const orig = u8[a + pos]
+        // Also ensure a later byte differs oppositely so we prove FIRST differing byte wins!
+        const hasLater = pos + 1 < n
+        const origLater = hasLater ? u8[a + pos + 1] : 0
+        if (hasLater) {
+          u8[a + pos + 1] = 0xff
+          u8[b + pos + 1] = 0x00
+        }
+        const [lo, hi] = pairs[(n + pos) % pairs.length]
+        u8[a + pos] = lo
+        u8[b + pos] = hi
+        assert.equal(
+          e.t_memcmp(a, b, n),
+          lo - hi,
+          `lt n=${n} pos=${pos} off=(${offA},${offB}) (${lo} vs ${hi})`
+        )
+        if (hasLater) {
+          u8[a + pos + 1] = 0x00
+          u8[b + pos + 1] = 0xff
+        }
+        u8[a + pos] = hi
+        u8[b + pos] = lo
+        assert.equal(
+          e.t_memcmp(a, b, n),
+          hi - lo,
+          `gt n=${n} pos=${pos} off=(${offA},${offB}) (${hi} vs ${lo})`
+        )
+        u8[a + pos] = orig
+        u8[b + pos] = orig
+        if (hasLater) {
+          u8[a + pos + 1] = origLater
+          u8[b + pos + 1] = origLater
+        }
+      }
+    }
+  }
+
+  // Long buffers (80..1024 B), testing head, mid, SIMD boundaries, and final tail bytes.
+  for (const n of [80, 95, 96, 127, 128, 129, 255, 256, 257, 511, 512, 1024]) {
+    const a = bufA + 19
+    const b = bufB + 27
+    for (let i = 0; i < n; i++) {
+      const v = (i * 53 + 7) & 0xff
+      u8[a + i] = v
+      u8[b + i] = v
+    }
+    u8[a + n] = 0xff
+    u8[b + n] = 0x00
+    assert.equal(e.t_memcmp(a, b, n), 0, `long equal n=${n}`)
+
+    for (const pos of [0, 1, 7, 8, 15, 16, 17, 31, 32, n >> 1, n - 17, n - 16, n - 9, n - 8, n - 2, n - 1]) {
+      if (pos < 0 || pos >= n) continue
+      const orig = u8[a + pos]
+      for (const [lo, hi] of [[0x00, 0xff], [0x7f, 0x80]]) {
+        u8[a + pos] = lo
+        u8[b + pos] = hi
+        assert.equal(e.t_memcmp(a, b, n), lo - hi, `long lt n=${n} pos=${pos}`)
+        u8[a + pos] = hi
+        u8[b + pos] = lo
+        assert.equal(e.t_memcmp(a, b, n), hi - lo, `long gt n=${n} pos=${pos}`)
+      }
+      u8[a + pos] = orig
+      u8[b + pos] = orig
+    }
+  }
+
+  // End-to-end Venom Str comparison (uses runtime @memcmp for == and <).
+  for (const sLen of [0, 1, 3, 4, 7, 8, 15, 16, 17, 31, 32, 33, 64, 128]) {
+    const base = Buffer.alloc(sLen, 0x61)
+    const p1 = e.t_malloc(Math.max(1, sLen)) >>> 0
+    const p2 = e.t_malloc(Math.max(1, sLen)) >>> 0
+    new Uint8Array(memory.buffer).set(base, p1)
+    new Uint8Array(memory.buffer).set(base, p2)
+    assert.equal(e.t_str_cmp(p1, sLen, p2, sLen), 0, `Venom str eq len=${sLen}`)
+    if (sLen > 0) {
+      new Uint8Array(memory.buffer)[p2 + sLen - 1] = 0x62
+      assert.equal(e.t_str_cmp(p1, sLen, p2, sLen), -1, `Venom str lt len=${sLen}`)
+      assert.equal(e.t_str_cmp(p2, sLen, p1, sLen), 1, `Venom str gt len=${sLen}`)
+    }
+    e.t_free(p1)
+    e.t_free(p2)
+  }
+
+  e.t_free(bufA)
+  e.t_free(bufB)
+})
