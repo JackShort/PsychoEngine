@@ -845,6 +845,24 @@ priv fn TestAuthorHost.answer_fluid_gpu(mut h: TestAuthorHost, env_json: str) ->
                     })
                 }
             }
+            if env.film is .Some(plan) {
+                let .Ok(draw) = FilmDraw.begin(env.order, plan) else { return .Nothing }
+                let step = if env.order.doc.burns() { 3u64 } else { 1u64 }
+                let empty: [u8; 0] = []
+                for j in 0u64..plan.frames.len() {
+                    let i = j * step
+                    let .Some(light) = work.pictures_f16[i] else { return .Nothing }
+                    if step == 3u64 {
+                        let .Some(glow) = work.pictures_f16[i + 1u64] else { return .Nothing }
+                        let .Some(ground) = work.pictures_f16[i + 2u64] else { return .Nothing }
+                        if draw.add(light.view_of(), glow.view_of(), ground.view_of()).is_err() { return .Nothing }
+                    } else if draw.add(light.view_of(), empty, empty).is_err() { return .Nothing }
+                }
+                return match draw.finish(plan) {
+                    .Ok(bytes) => pe_plugin.Answer.Bytes { bytes: move bytes }
+                    .Err(message) => pe_plugin.Answer.Refused { code: "nothing_to_see", message, details: "{}" }
+                }
+            }
             let shot_n = work.tops.len()
             let shots = Vec.with_capacity<Option<FluidGpuShotOutput>>(shot_n)
             for i in 0u64..shot_n {
@@ -1708,5 +1726,42 @@ test "fluid bake saves chosen credits through film and volume jobs and preserves
         let .Some(source) = settings.get_view("provenance") else { assert false; return }
         assert source.get_view("license") is .Some(.Str { value:"LicenseRef-Studio-Only" })
         assert source.get_view("seller") is .Some(.Str { value:"B" })
+    }
+}
+
+test "equally bright edges borrow the last lit texel when closing film borders" {
+    let sheet = FilmSheet {
+        edge: 2u32
+        rgba: [1u8, 2u8, 3u8, 255u8, 0u8, 0u8, 0u8, 0u8,
+               7u8, 8u8, 9u8, 255u8, 0u8, 0u8, 0u8, 0u8]
+        heat: [0u8, 0u8, 0u8, 0u8]
+        bright: [5u8, 0u8, 5u8, 0u8]
+    }
+    sheet.close_transparent_borders()
+    for at in [4u64, 12u64] {
+        assert sheet.rgba[at] == 7u8 && sheet.rgba[at + 1u64] == 8u8
+        assert sheet.rgba[at + 2u64] == 9u8 && sheet.rgba[at + 3u64] == 1u8
+    }
+}
+
+test "a change in glow scales fire without changing the palette" {
+    // Rust Fire::fit_glow on these same samples. The colors sent by the
+    // renderer include glow. Normalize before comparing the visible colors.
+    let gains = [1.0f32, 0.125f32, 0.5f32, 3.0f32, 0.0f32, -2.0f32]
+    let powers = [12.87f32, 1.61f32, 6.44f32, 38.62f32, 0.0f32, 0.0f32]
+    for i in 0u64..6u64 {
+        let gain = gains[i]
+        let samples = Vec.with_capacity<[f32; 6]>(256u64)
+        for j in 0u32..256u32 {
+            let x = j.to_f32() / 256.0f32
+            samples.push([0.3f32 * x, 0.2f32 * x, x, 6.0f32 * x * x * gain,
+                          2.0f32 * x * x * x * gain, 0.5f32 * x * x * x * x * gain])
+        }
+        let planes: [Plane; 1] = [Plane { width: 16u32, height: 16u32, texels: move samples }]
+        let fire = Fire.fit_glow(planes, gain)
+        assert fire.strength == powers[i]
+        if gain > 0.0f32 { assert fire.color == [255u8, 102u8, 30u8] }
+        else { assert fire == Fire.none() }
+        if gain == 1.0f32 { assert fire == Fire.fit(planes) }
     }
 }

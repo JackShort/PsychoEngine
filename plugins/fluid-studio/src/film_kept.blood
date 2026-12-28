@@ -1,0 +1,114 @@
+/// Intermediate images use the same full-resolution half-float format for
+/// the initial encode and every subsequent size, name or rights change.
+namespace pe_fluid_studio
+
+pub struct FilmDraw {
+    width: u32
+    height: u32
+    burns: bool
+    wide: Vec<Plane>
+    ground: GroundMeasure
+}
+
+pub struct KeptFilm {
+    pub film: Film
+    pub ground: GroundMeasure
+    pub planes: Vec<Plane>
+}
+
+pub fn FilmDraw.begin(order: Order, plan: Plan) -> Result<FilmDraw, str> {
+    let count = plan.frames.len()
+    let burns = order.doc.burns()
+    let stride = if burns { 3u64 } else { 1u64 }
+    if count == 0u64 || count > 256u64 || order.shots.len() != count * stride || !order.passing {
+        return .Err("invalid film order")
+    }
+    let cam = order.shots[0].camera
+    let width = cam.width
+    let height = cam.height
+    let scale = plan.lens.radius
+    let ground = GroundMeasure {
+        rings: [
+            GROUND_RINGS[0] * scale, GROUND_RINGS[1] * scale,
+            GROUND_RINGS[2] * scale, GROUND_RINGS[3] * scale,
+        ]
+        floor: order.doc.ground ?? plan.lens.at[1]
+        moments: Vec.with_capacity<Vec<[f32; 4]>>(count)
+    }
+    .Ok(FilmDraw { width, height, burns, wide: Vec.with_capacity<Plane>(count), ground: move ground })
+}
+
+pub fn FilmDraw.add(mut draw: FilmDraw, light: [u8], glow: [u8], ground: [u8]) -> Result<(), str> {
+    let size = draw.width.to_u64() * draw.height.to_u64() * 8u64
+    if light.len() != size || (draw.burns && (glow.len() != size || ground.len() != 40u64)) {
+        return .Err("a film frame has the wrong size")
+    }
+    let plane = Plane.from_rgba16f(draw.width, draw.height, light, if draw.burns { .Some(glow) } else { .None })
+    if !plane.sound() { return .Err("a drawn picture holds something that is not a number") }
+    draw.wide.push(move plane)
+    draw.ground.moments.push(decode_f16_quads(ground))
+    .Ok(())
+}
+
+/// Fit the common lens first. Crop each frame from the original, larger
+/// render, then store all six channels at half precision.
+pub fn FilmDraw.finish(draw: FilmDraw, plan: Plan) -> Result<Vec<u8>, str> {
+    let count = plan.frames.len()
+    if draw.wide.len() != count { return .Err("a drawn picture is missing") }
+    let reaches = Vec.with_capacity<Option<[f32; 3]>>(count)
+    for i in 0u64..count {
+        let sz = plan.lens.size(i, count)
+        reaches.push(match draw.wide[i].reach(plan.lens.foot) {
+            .Some(rc) => .Some([rc[0] * sz[0], rc[1] * sz[1], rc[2] * sz[1]])
+            .None => .None
+        })
+    }
+    let .Some(film) = lens_film(plan, reaches.view_of()) else {
+        return .Err("Nothing in this simulation is thick enough to be seen.")
+    }
+    let width = BAKE_EDGES[0] / film.columns
+    let height = BAKE_EDGES[0] / film.rows
+    let head = "[${std.json.encode(film)},${std.json.encode(draw.ground)}]\n"
+    let out = Vec.with_capacity<u8>(head.len() + count * width.to_u64() * height.to_u64() * 12u64)
+    for b in std.bytes.of_str(head) { out.push(b) }
+    for i in 0u64..count {
+        let from = plan.lens.size(i, count)
+        let to = film.lens.size(i, count)
+        let half = to[0] / from[0] * 0.5f32
+        let top = 1.0f32 - plan.lens.foot - (1.0f32 - film.lens.foot) * to[1] / from[1]
+        let plane = draw.wide[i].cut([0.5f32 - half, top, 0.5f32 + half, top + to[1] / from[1]], width, height)
+        plane.fade(film.lens.foot < 0.01f32)
+        for b in plane.to_bytes() { out.push(b) }
+    }
+    .Ok(move out)
+}
+
+
+pub fn KeptFilm.read(bytes: [u8]) -> Result<KeptFilm, str> {
+    let bad = "a kept film cannot be read"
+    let head = 0u64
+    while head < bytes.len() && head < 262144u64 && bytes[head] != 10u8 { head += 1u64 }
+    if head >= bytes.len() || bytes[head] != 10u8 { return .Err(bad) }
+    let text = std.text.from_utf8_lossy(bytes[0u64..head])
+    let .Ok(.List { items }) = (try std.json.Value.parse(text)) else { return .Err(bad) }
+    if items.len() != 2u64 { return .Err(bad) }
+    let film = std.json.decode<Film>(items[0].encode()) catch { _ => return .Err(bad) }
+    let ground = std.json.decode<GroundMeasure>(items[1].encode()) catch { _ => return .Err(bad) }
+    let n = film.frames.len()
+    if film.columns == 0u32 || film.rows == 0u32 || n == 0u64 || n > 256u64 || n != ground.moments.len() ||
+        film.columns.to_u64() * film.rows.to_u64() < n ||
+        BAKE_EDGES[2] % film.columns != 0u32 || BAKE_EDGES[2] % film.rows != 0u32 { return .Err(bad) }
+    let width = BAKE_EDGES[0] / film.columns
+    let height = BAKE_EDGES[0] / film.rows
+    let stride = width.to_u64() * height.to_u64() * 12u64
+    if bytes.len() != head + 1u64 + stride * n { return .Err(bad) }
+    let planes = Vec.with_capacity<Plane>(n)
+    for i in 0u64..n {
+        if ground.moments[i].len() != 0u64 && ground.moments[i].len() != 5u64 { return .Err(bad) }
+        let base = head + 1u64 + stride * i
+        let plane = Plane.from_bytes(width, height, bytes[base..base + stride])
+        if !plane.sound() { return .Err(bad) }
+        planes.push(move plane)
+    }
+    .Ok(KeptFilm { film: move film, ground: move ground, planes: move planes })
+}

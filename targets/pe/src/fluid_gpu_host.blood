@@ -154,8 +154,9 @@ pub fn host_run_fluid_gpu_order(
     order_json: str,
     model_blobs: [pe_fluid_studio.FluidGpuModelBlob],
     timing: Option<pe_fluid_studio.GasTiming>,
+    film: Option<pe_fluid_studio.Plan>,
     watch: |str| -> bool,
-) -> Result<str, (str, str)>
+) -> Result<pe_plugin.Answer, (str, str)>
 needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let .Some(player_bin) = discover_fluid_authoring_player(repo_root, project_root) else {
         return .Err((
@@ -197,6 +198,27 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
         std.sys.IoError { kind, .. } => return .Err(("io_error", "cannot create fluid run dir `${run_dir}`: ${kind.message()}"))
     }
 
+    // The displayed lighting is absent from the simulation key. A kept film
+    // additionally depends on the camera, frame selection, lighting, detail
+    // and authoring player that produced the raw images.
+    let film_path = ""
+    if film is .Some(plan) {
+        if order.shots.is_empty() { return .Err(("bad_order", "no film shots")) }
+        let c = order.shots[0].camera
+        let wish = pe_fluid_studio.BakeCacheWish {
+            azimuth: c.azimuth, elevation: c.elevation, hide: c.hide, right: c.right
+        }
+        if has_proj && file_sha256(player_bin) is .Ok(player) {
+            let look = pe_fluid_studio.film_cache_key(order.doc, plan, wish)
+            let hash = pe_codec.digest_str("${player}${look}")
+            film_path = "${run_dir}/${hash[0u64..16u64]}.film"
+            if read_fluid_film(film_path) is .Some(bytes) {
+                if !watch("{\"say\":\"packing\"}") { return .Err(fluid_cancelled()) }
+                return .Ok(pe_plugin.Answer.Bytes { bytes: move bytes })
+            }
+        }
+    }
+
     // Materialize posed `PEMODEL1` meshes inside `<run_dir>/<hash>.mesh`
     for i in 0u64..model_blobs.len() {
         let mb = model_blobs[i]
@@ -235,6 +257,12 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
         return .Err(fluid_cancelled())
     }
 
+    if film is .Some(plan) {
+        let bytes = host_trim_fluid_film(temp_root, order, plan, watch)?
+        if !film_path.is_empty() { write_fluid_film(film_path, stamp, bytes) }
+        return .Ok(pe_plugin.Answer.Bytes { bytes: move bytes })
+    }
+
     let shot_n = order.shots.len()
     let shots_out = Vec.with_capacity<Option<pe_fluid_studio.FluidGpuShotOutput>>(shot_n)
     for i in 0u64..shot_n {
@@ -271,7 +299,7 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
         shots: move shots_out
         tops: move tops
     })
-    .Ok(move reply_json)
+    .Ok(pe_plugin.Answer.Text { text: move reply_json })
 }
 
 /// Exact 1-line `AuthorCtx.script("fluid_gpu", ...)` handler for `targets/pe/src/errands.blood::execute_plugin_author_loop`:
@@ -293,10 +321,12 @@ pub fn host_answer_fluid_gpu_ask(
     }
     let key = if !sim_key.is_empty() { sim_key } else { env.sim_key }
     let order_json = pe_fluid_studio.encode_order_json(env.order)
-    match host_run_fluid_gpu_order("", project_root, key, order_json, env.models.view_of(), env.timing, watch) {
-        .Ok(reply_json) => pe_plugin.Answer.Text { text: move reply_json }
-        .Err((code, message)) => pe_plugin.Answer.Text {
-            text: pe_fluid_studio.encode_fluid_gpu_error_reply(code, message)
+    match host_run_fluid_gpu_order("", project_root, key, order_json, env.models.view_of(), env.timing, env.film, watch) {
+        .Ok(answer) => answer
+        .Err((code, message)) => if env.film is .Some(_) {
+            pe_plugin.Answer.Refused { code, message, details: "{}" }
+        } else {
+            pe_plugin.Answer.Text { text: pe_fluid_studio.encode_fluid_gpu_error_reply(code, message) }
         }
     }
 }
@@ -338,4 +368,71 @@ test "fluid worker progress accepts both native tool revisions and leaves driver
     assert engine.j_opt_u64(msg, "frame", 0u64) is .Ok(7u64)
     let .Some(drawing) = fluid_progress(pe_fluid_studio.encode_worker_word_drawing(3u64, 4u64)) else { assert false; return }
     assert drawing.contains("\"say\":\"drawing\"") && drawing.contains("\"of\":4")
+}
+
+/// Consume worker outputs a moment at a time. This avoids copying hundreds
+/// of megabytes of Light and Glow planes through the JSON command protocol.
+priv fn host_trim_fluid_film(
+    root: str,
+    order: pe_fluid_studio.Order,
+    plan: pe_fluid_studio.Plan,
+    watch: |str| -> bool,
+) -> Result<Vec<u8>, (str, str)> needs { std.sys.Fs } {
+    let draw = match pe_fluid_studio.FilmDraw.begin(order, plan) {
+        .Ok(d) => d
+        .Err(why) => return .Err(("bad_order", why))
+    }
+    let step = if order.doc.burns() { 3u64 } else { 1u64 }
+    let count = plan.frames.len()
+    for i in 0u64..count {
+        let light = read_fluid_shot(root, i * step)?
+        let glow = if step == 3u64 { read_fluid_shot(root, i * step + 1u64)? } else { Vec.new<u8>() }
+        let ground = if step == 3u64 { read_fluid_shot(root, i * step + 2u64)? } else { Vec.new<u8>() }
+        if draw.add(light.view_of(), glow.view_of(), ground.view_of()) is .Err(why) {
+            return .Err(("bake_failed", why))
+        }
+        if !watch("{\"say\":\"packing\",\"done\":${i + 1u64},\"total\":${count}}") {
+            return .Err(fluid_cancelled())
+        }
+    }
+    match draw.finish(plan) {
+        .Ok(bytes) => .Ok(move bytes)
+        .Err(why) => {
+            let code = if why.starts_with("Nothing") { "nothing_to_see" } else { "bake_failed" }
+            .Err((code, why))
+        }
+    }
+}
+
+priv fn read_fluid_shot(root: str, index: u64) -> Result<Vec<u8>, (str,str)> needs { std.sys.Fs } {
+    let name = pe_fluid_studio.Order.picture_name(index)
+    let bytes = std.sys.Fs.read("${root}/${name}") catch {
+        _ => return .Err(("bake_failed", "the tool left out a picture"))
+    }
+    .Ok(move bytes)
+}
+
+priv fn read_fluid_film(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let data = std.sys.Fs.lstat(path) catch { _ => return .None }
+    let mark = std.sys.Fs.lstat("${path}.digest") catch { _ => return .None }
+    if !(data.kind is .File) || !(mark.kind is .File) || mark.len != 64u64 ||
+        data.len > 2048u64 * 2048u64 * 12u64 + 262144u64 { return .None }
+    let digest = std.sys.Fs.read_text("${path}.digest") catch { _ => return .None }
+    let bytes = std.sys.Fs.read(path) catch { _ => return .None }
+    if pe_codec.digest(bytes.view_of()) != digest { return .None }
+    .Some(move bytes)
+}
+
+/// A cache write is optional. Publish a complete file and treat an incomplete
+/// pair, a concurrent update or damaged bytes as a miss on the next read.
+priv fn write_fluid_film(path: str, stamp: u64, bytes: Vec<u8>) needs { std.sys.Fs } {
+    let temp = "${path}-${stamp}"
+    defer {
+        let _ = try std.sys.Fs.remove(temp)
+        let _ = try std.sys.Fs.remove("${temp}.digest")
+    }
+    std.sys.Fs.write(temp, bytes) catch { _ => return }
+    std.sys.Fs.write("${temp}.digest", std.bytes.of_str(pe_codec.digest(bytes.view_of()))) catch { _ => return }
+    std.sys.Fs.rename(temp, path) catch { _ => return }
+    let _ = try std.sys.Fs.rename("${temp}.digest", "${path}.digest")
 }

@@ -216,6 +216,22 @@ def main():
         print("eased", once["sheet"], once["emitter"]["simulation"]["lifetime"], once["notices"])
         assert once["emitter"]["simulation"]["sheet"]["ease"] == 2 and once["sheet"]["seconds"] > 1 and spread(once["previews"][0]) > 60, once
 
+        # A small export still keeps the full 2048-pixel, six-channel HDR
+        # source. A new name, placement or light never redraws these frames.
+        def kept():
+            stamps = {}
+            for path in (folder / ".engine/fluid").glob("*/*.film"):
+                with path.open("rb") as f:
+                    film, ground = json.loads(f.readline())
+                    size = path.stat().st_size - f.tell()
+                count = len(film["frames"])
+                assert count == len(ground["moments"])
+                assert size == count * (2048 // film["columns"]) * (2048 // film["rows"]) * 12
+                stamps[path] = path.stat().st_mtime_ns
+            return stamps
+
+        one = kept()
+        assert len(one) == 1
         # A fire that loops becomes an effect for a game.
         loop = whole(c("fluid.build", base=head(), id="round", source=ROUND, requestKey="round"))
         assert loop["seam"]["difference"] < loop["seam"]["betweenFrames"], loop["seam"]
@@ -230,6 +246,9 @@ def main():
         assert camp["Emitter"]["simulation"]["sheet"]["surface"] == "round-film", camp
 
         # Whoever has put a lamp there gets no second one.
+        saved = kept()
+        assert len(saved) == len(one) + 1
+
         def entities():
             return {e["id"] for e in c("scene.query", component="Light", limit=100)["rows"]}
 
@@ -243,6 +262,8 @@ def main():
             assert entities() == {"camp-light", "hand"} and "entity" not in hearth["light"], hearth["light"]
             assert (hearth["light"].get("stands") == "hand") == light == any("`hand`" in n for n in hearth["notices"]), hearth
         print("a lamp by hand", next(n for n in whole(c("fluid.bake", base=head(), entity="hearth", requestKey="hearth-3", **more))["notices"] if "`hand`" in n))
+
+        assert kept() == saved, "changing the name or placement redrew the fire"
 
         def exported(asset, name):
             files = c("fluid.export", asset=asset, path=f"dist/{name}.png", requestKey=f"export-{name}")["files"]
@@ -266,6 +287,8 @@ def main():
         print("three times the glow", more)
         assert all(abs(m - 3) < 0.1 for m in more), more
         assert runs == {p.name for p in (folder / ".engine/fluid").iterdir()}, "another look needs no new simulation"
+
+        assert len(kept()) == len(saved) + 1, "a new look needs a new film"
 
         # One that burns once has a lamp that follows it.
         whole(c("fluid.build", base=head(), id="pop", source=POP, channels=[], views=[], requestKey="pop"))

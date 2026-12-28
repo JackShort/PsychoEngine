@@ -582,6 +582,7 @@ pub fn FilmLightController.on_tick(mut c: FilmLightController, tick: i64, emitte
 // ============================================================================
 
 /// Per-moment measured fire irradiance on concentric ground rings around the fire (`f2c7c1923`, `author/bake.rs::Ground`).
+@derive(std.Json)
 pub struct GroundMeasure {
     pub rings: [f32; 4]
     pub floor: f32
@@ -860,7 +861,7 @@ pub fn bake_film_from_planes(
             fail Fault.new("bad_plane", "A drawn picture holds a non-finite number.")
         }
     }
-    let fire = Fire.fit(planes)
+    let fire = Fire.fit_glow(planes, doc.look.glow)
     let count = planes.len()
     let sizes = Vec.with_capacity<[f32; 2]>(count)
     let shares = Vec.with_capacity<f32>(count)
@@ -2359,7 +2360,9 @@ priv fn exec_fluid_bake(mut ctx: pe_plugin.AuthorCtx, args: std.json.Value) -> s
 
     // Step 2: Render film channels (`Light`, plus `Glow` and `Ground` when burning) via `Painter`
     let count = plan.frames.len()
-    let render_edge = wish_edge.to_f32() / std.f32.sqrt(count.to_f32())
+    // Draw once for the largest output. The film is reusable for all sheet
+    // sizes, and needs two samples along each axis even at full resolution.
+    let render_edge = BAKE_EDGES[0].to_f32() * 2.0f32 / std.f32.sqrt(count.to_f32())
     let round8 = |x: f32| -> u32 {
         let u = pe_math.f32_max(x, 8.0f32).to_u32()
         let rem = u % 8u32
@@ -2373,7 +2376,7 @@ priv fn exec_fluid_bake(mut ctx: pe_plugin.AuthorCtx, args: std.json.Value) -> s
     for i in 0u64..count {
         let f = plan.frames[i]
         let sz = plan.lens.size(i, count)
-        let mid = pe_math.Vec3.from_array(plan.lens.at).add(up_v.scale((0.5f32 - plan.lens.foot) * sz[1u64]))
+        let mid = pe_math.Vec3.from_array(plan.lens.at).add(up_v.scale(0.5f32 - plan.lens.foot).scale(sz[1u64]))
         let cam = Camera {
             azimuth: az, elevation: el, zoom: 1.0f32, at: .Some([mid.x, mid.y, mid.z]),
             span: .Some(sz), hide, right: right_sun, width: w, height: h,
@@ -2390,83 +2393,30 @@ priv fn exec_fluid_bake(mut ctx: pe_plugin.AuthorCtx, args: std.json.Value) -> s
         }
     }
     let film_order = Order { doc: doc.clone_doc(), run_dir: "", keep: Vec.new<u32>(), shots: move film_shots, passing: true }
-    let film_res = match execute_order_via_gpu_host(mut ctx, move film_order, sim_key)? {
-        .Ok(r) => r
+    let envelope = encode_fluid_gpu_envelope(FluidGpuOrderEnvelope {
+        sim_key: sim_key.clone()
+        models: collect_doc_model_blobs(doc)
+        order: move film_order
+        film: .Some(move plan)
+    })
+    let bytes = ctx.script_bytes(FLUID_GPU_HOST_LIBRARY, envelope, sim_key)?
+    let kept = match KeptFilm.read(bytes.view_of()) {
+        .Ok(k) => k
         .Err(reason) => fail pe_plugin.refused("bake_failed", reason, "{}")
     }
+    let KeptFilm { film, ground, planes } = move kept
+    if count != planes.len() { fail pe_plugin.refused("bake_failed", "a kept film has the wrong frame count", "{}") }
 
-    // Reconstruct `Plane`s and `GroundMeasure`
-    let stride: u64 = if burns { 3u64 } else { 1u64 }
-    let wide_planes = Vec.with_capacity<Plane>(count)
-    let gm_moments = Vec.with_capacity<Vec<[f32; 4]>>(count)
-    for i in 0u64..count {
-        let base = i * stride
-        let light_b = match film_res.pictures_f16[base] { .Some(b) => b.view_of(), .None => fail pe_plugin.refused("bake_failed", "Missing Light film frame.", "{}") }
-        let plane = if burns {
-            let glow_b: Option<[u8]> = match film_res.pictures_f16[base + 1u64] { .Some(b) => .Some(b.view_of()), .None => .None }
-            let ground_rows = match film_res.pictures_f16[base + 2u64] { .Some(b) => decode_f16_quads(b.view_of()), .None => Vec.new<[f32; 4]>() }
-            gm_moments.push(move ground_rows)
-            Plane.from_rgba16f(w, h, light_b, glow_b)
-        } else {
-            gm_moments.push(Vec.new<[f32; 4]>())
-            Plane.from_rgba16f(w, h, light_b, .None)
-        }
-        if !plane.sound() { fail pe_plugin.refused("bake_failed", "A drawn picture holds something that is not a number.", "{}") }
-        wide_planes.push(move plane)
-    }
-    let ground = GroundMeasure {
-        rings: [
-            GROUND_RINGS[0u64] * plan.lens.radius, GROUND_RINGS[1u64] * plan.lens.radius,
-            GROUND_RINGS[2u64] * plan.lens.radius, GROUND_RINGS[3u64] * plan.lens.radius,
-        ]
-        floor: match doc.ground { .Some(g) => g, .None => plan.lens.at[1u64] }
-        moments: move gm_moments
-    }
-
-    // Step 3: Trim film to tight visible bounds (`author/bake.rs::trim`)
-    let reaches = Vec.with_capacity<Option<[f32; 3]>>(count)
-    for i in 0u64..count {
-        let sz = plan.lens.size(i, count)
-        reaches.push(match wide_planes[i].reach(plan.lens.foot) {
-            .Some(rc) => .Some([rc[0u64] * sz[0u64], rc[1u64] * sz[1u64], rc[2u64] * sz[1u64]])
-            .None => .None
-        })
-    }
-    let .Some(film) = lens_film(plan, reaches.view_of()) else {
-        fail pe_plugin.refused("nothing_to_see", "Nothing in this simulation is thick enough to be seen.", "{\"fix\":\"Give the source more smoke, or look({ density: ... }) a higher value.\"}")
-    }
-    let trim_edge = BAKE_EDGES[0u64]
-    let full_planes = Vec.with_capacity<Plane>(count)
-    for i in 0u64..count {
-        let sz_old = plan.lens.size(i, count)
-        let sz_new = film.lens.size(i, count)
-        let half = sz_new[0u64] / sz_old[0u64] * 0.5f32
-        let top = 1.0f32 - plan.lens.foot - (1.0f32 - film.lens.foot) * sz_new[1u64] / sz_old[1u64]
-        let cut_p = wide_planes[i].cut([0.5f32 - half, top, 0.5f32 + half, top + sz_new[1u64] / sz_old[1u64]], trim_edge / film.columns, trim_edge / film.rows)
-        cut_p.fade(film.lens.foot < 0.01f32)
-        full_planes.push(move cut_p)
-    }
-
-    // Step 4: Fit fire & shine at `BAKE_EDGES[0]` (matching `author/bake.rs::trim` + `Baked::new`),
-    // then halve down to `wish_edge` via `Plane.half()` for motion, blending, and BC7 packing.
-    let fire = Fire.fit(full_planes.view_of())
+    // Fire, lighting and motion all use the original 2048 sheet.
+    let fire = Fire.fit_glow(planes.view_of(), doc.look.glow)
     let sizes_f = Vec.with_capacity<[f32; 2]>(count)
     let shares_f = Vec.with_capacity<f32>(count)
     for i in 0u64..count {
         sizes_f.push(film.lens.size(i, count))
         shares_f.push(film.lens.share(i, count))
     }
-    let (shine_lights, shine_high) = film_shine(full_planes.view_of(), film.lens.foot, sizes_f.view_of())
+    let (shine_lights, shine_high) = film_shine(planes.view_of(), film.lens.foot, sizes_f.view_of())
     let lamp_up = lamp_height_above(doc, film.lens.at, ground.height(film.lens.at[1u64], shine_high))
-
-    let planes = move full_planes
-    let down_edge = trim_edge
-    while down_edge > wish_edge {
-        let next_planes = Vec.with_capacity<Plane>(count)
-        for i in 0u64..count { next_planes.push(planes[i].half()) }
-        planes = move next_planes
-        down_edge /= 2u32
-    }
 
     let halves = Vec.with_capacity<Plane>(count)
     for i in 0u64..count { halves.push(planes[i].half()) }
@@ -2486,6 +2436,9 @@ priv fn exec_fluid_bake(mut ctx: pe_plugin.AuthorCtx, args: std.json.Value) -> s
     } else {
         Vec.new<MotionField>()
     }
+    for field in fields {
+        if !field.sound() { fail pe_plugin.refused("bake_failed", "the motion of a picture holds something that is not a number", "{}") }
+    }
     let motion_reach: Option<f32> = if !fields.is_empty() { .Some(motion_farthest(fields.view_of())) } else { .None }
 
     // Find largest edge `<= wish_edge` fitting `max_bytes`
@@ -2496,7 +2449,13 @@ priv fn exec_fluid_bake(mut ctx: pe_plugin.AuthorCtx, args: std.json.Value) -> s
     let chosen_edge: u32 = 0u32
     let chosen_packet = Vec.new<u8>()
     let chosen_gfx: u64 = 0u64
-    let cur_edge = wish_edge
+    let cur_edge = BAKE_EDGES[0]
+    while cur_edge > wish_edge {
+        let smaller = Vec.with_capacity<Plane>(count)
+        for i in 0u64..count { smaller.push(cur_planes[i].half()) }
+        cur_planes = move smaller
+        cur_edge /= 2u32
+    }
     loop {
         let sh = FilmSheet.new(cur_planes.view_of(), film.columns, fire)
         let m_rgba: Option<Vec<u8>> = match motion_reach {
@@ -2601,7 +2560,7 @@ priv fn exec_fluid_bake(mut ctx: pe_plugin.AuthorCtx, args: std.json.Value) -> s
     let sheet_json = sheet_rep.finish()
 
     let lamp_opt = build_bake_lamp_json(film, shine_lights.view_of(), ground, lamp_up)
-    let told = build_bake_notices(doc, film_res.run, film, az, el, hide, right_sun, chosen_edge, wish_edge, max_bytes)
+    let told = build_bake_notices(doc, sim_res.run, film, az, el, hide, right_sun, chosen_edge, wish_edge, max_bytes)
 
     // Store real `MLB1` BC7 surface bytes via `ctx.keep` and write `assets/${asset_id}.asset.json`
     let levels_arr = std.buf.new<std.json.Value>()
@@ -2618,7 +2577,7 @@ priv fn exec_fluid_bake(mut ctx: pe_plugin.AuthorCtx, args: std.json.Value) -> s
 
     let about_o = std.json.object()
     about_o.push("fluid", .Str { value: id.clone() })
-    about_o.push("digest", .Str { value: film_res.run.digest.clone() })
+    about_o.push("digest", .Str { value: sim_res.run.digest.clone() })
     about_o.push("recipe", .Str { value: pe_codec.digest(std.bytes.of_str(doc_txt)) })
     about_o.push("sheet", sheet_json.clone())
     about_o.push("place", json_f32_arr3(stand_pt))

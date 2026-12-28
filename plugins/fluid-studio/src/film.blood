@@ -322,12 +322,21 @@ priv fn sort_lum_samples(mut arr: Vec<LumSample>) {
 /// Fits the closest `(strength, color)` fire palette to a sequence of rendered planes.
 @deterministic
 pub fn Fire.fit(planes: [Plane]) -> Fire {
+    Fire.fit_glow(planes, 1.0f32)
+}
+
+/// The GPU already multiplied the flame by look.glow. Compare colors at
+/// unit glow so the visibility cutoff and screen curve do not change the
+/// fitted palette when the artist changes only the light output.
+@deterministic
+pub fn Fire.fit_glow(planes: [Plane], glow: f32) -> Fire {
+    if glow <= 0.0f32 || !std.f32.is_finite(glow) { return Fire.none() }
     let lights = Vec.new<LumSample>()
     for pi in 0u64..planes.len() {
         let p = planes[pi]
         for ti in 0u64..p.texels.len() {
             let t = p.texels[ti]
-            let c = [t[3u64] * FILM_BODY, t[4u64] * FILM_BODY, t[5u64] * FILM_BODY]
+            let c = [t[3u64] / glow * FILM_BODY, t[4u64] / glow * FILM_BODY, t[5u64] / glow * FILM_BODY]
             let l = rgb_lum(c)
             if l > 2.0e-3f32 {
                 lights.push(LumSample { lum: l, rgb: c })
@@ -382,7 +391,7 @@ pub fn Fire.fit(planes: [Plane]) -> Fire {
         }
         g += 8u32
     }
-    Fire { strength: std.f32.round(best_fire.strength * 100.0f32) / 100.0f32, color: best_fire.color }
+    Fire { strength: std.f32.round(best_fire.strength * glow * 100.0f32) / 100.0f32, color: best_fire.color }
 }
 
 @deterministic
@@ -739,7 +748,9 @@ priv fn FilmSheet.close_transparent_borders(mut s: FilmSheet) {
         for j in y0..=y1 {
             for i in x0..=x1 {
                 let n = j * e + i
-                if s.bright[n] > best_b {
+                // max_by_key keeps the final equally bright neighbour.
+                // The tie is visible on transparent edges after compression.
+                if s.bright[n] >= best_b {
                     best_b = s.bright[n]
                     best_n = n
                 }
