@@ -4,7 +4,7 @@ Open work on the engine: requests from the games, follow-ups from finished work,
 
 - **Taking an item.** Write who has it in its first line. Delete it when the change is on `main`.
 - **Adding an item.** Say what happens, how to see it, where it is in the code, and how to check a fix.
-- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-231. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
+- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-233. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
 - **Paths.** `forest/…` is in the game project (Stillwater and Dreadnaught), not in this repository. Its `work/` folder holds generated evidence that may exist on one machine only, so each item says how to see the problem again.
 - **Size.** Small is about one file, medium is one subsystem with tests, large needs a design first.
 
@@ -18,6 +18,14 @@ Items marked *optional* have a workaround or an accepted limit.
 
 ## Rendering
 
+### ER-232 · Codex (Heralds of Destruction) · Extra Venom world digest allocation
+
+Venom 0.2.0, packages/world/src/sim.blood. Run a fixed-seed Capital replay and inspect allocations for SimState.digest while retaining all state checks. Hashing the serialized string creates copies of the full state and intermediate physics data. Rust can feed bytes directly. Reuse the serialization buffer. On a local linked build, 42 full digests agreed across 1,200 worker publications and median transient live storage per digest fell from 132.1 to 68.2 MiB. Verify extended playback, shared snapshot text and unchanged behavior.
+
+### ER-231 · Codex (Heralds of Destruction) · Tint rejects valid material side effects as unsupported locals
+
+Venom 0.2.0 on Apple Silicon through c7b90dc87, Rust 0.2.2 accepts the same shader. Call material.validate for a translucent unlit surface with `oe_bend_scene(vec2f(1.0)); return oe_surface(p);`. Rust reports 17 operations. Venom reports material.shader with unsupported locals, also blocking project.validate on The Capital. ffi/wgpu/dawn/wgsl.mm reflects the void result of the call as a local "other" type. Exclude only expressions typed Void from the type list, retaining the function call, arguments and real type restrictions. Five local native tests passed. Check the full CLI and project before closing.
+
 ### ER-230 · Codex (Heralds of Destruction) · Deferred cursor lock outlives a mouse button chord
 
 Rust 0.2.2 and Venom 0.2.0 through 4c007b1bd and 020fd8015. In a playing Chrome build with hold-to-look, press Shift and W, press right then left and release right before the game acknowledges the press. Release left. Both builds can lock after right mouseup and stay locked with no buttons down. Chrome delivers the intermediate button transition as a pointermove with buttons=1 plus mouseup. web/platform.mjs and PlayCursor in web/input.mjs miss the release. Cover delayed and active locks and preserve actual movement input. Move policy to the compiled input path under ER-178. Verified the failure on both stock exports.
@@ -30,21 +38,9 @@ Venom 0.2.0, confirmed through 020fd8015. Repeat pe_game_begin_open, pe_game_fin
 
 Rust 0.2.2 at 789410474 and Venom 0.2.0 through 020fd8015. Retain an older target/client and deploy newer web modules, then check the installed client for pe_worker_plan, the sound mixer and display functions. A 54,158,330-byte Rust client shares the current script mark but lacks required player functions. It fails 24 tests including audio and timing. Older Venom modules can also lack the required exports. Check pack::frontend and web_client_sources in the actual exporter. Rebuilding the matching client resolves the tests. Test refusal and remediation for incompatible pairs without rejecting supported feature subsets.
 
-### ER-227 · Codex (Heralds of Destruction) · Rust browser packaging reads a different Cargo target directory
-
-Rust 0.2.2 at 4c007b1bd. Set CARGO_TARGET_DIR to a separate absolute directory and run scripts/wasm.sh web without PE_WEB_THREADS. Cargo writes the new binary there, but wasm-bindgen unconditionally reads target/wasm32-unknown-unknown/web/player.wasm. Packaging fails on a clean tree and risks bundling stale code in a warm one. The threaded branch already uses the override. Venom scripts/wasm.sh has a separate PE_WASM_DB and explicit output path. A local Rust fix uses the same target root for compilation and packaging. The reproducer then packages 32,908,970 bytes and all 238 browser unit checks pass.
-
-### ER-226 · Codex (Heralds of Destruction) · Replacing an input on replay can publish the old camera and simulation
-
-Rust 0.2.2 at 4c007b1bd and Venom 0.2.0 at 020fd8015. Move left on tick one, advance twice, seek back to zero, prepare tick one on a worker and reverse direction before publication. Both crates/world/src/run/ahead.rs and packages/world/src/run_ahead.blood compare only command counts. One replacement still counts as one. The Rust native test accepts the stale result. Venom's worker stamp is unchanged and a linked browser module accepts the old command with a different camera and digest from serial play. Until corrected, discard speculative work on a replay fork. Track destructive input edits on the tape in constant time and reject previous work before committing it. Verify both branches, including the threaded battle and desktop queues.
-
 ### ER-225 · Codex (Heralds of Destruction) · Pinned scale changes can miss the render target
 
 Rust 0.2.2 at 789410474 and Venom 0.2.0 integrating over 4aa11d3e2. At 7680×4320 hold the display extent fixed and change the requested scale from 0.800 to 0.801. web/runtime.mjs configureTarget checks for a change greater than .002, so an internal grid change of 8×4 pixels can be skipped. In Venom targets/player-web/src/scene_render.blood also check creation and resize against the even-grid, mobile and device constraints in Rust crates/render/src/render.rs. Source finding, GPU reproduction in progress. Compare the actual derived extents in the compiled renderer and skip only identical targets.
-
-### ER-224 · Codex (Heralds of Destruction) · Resizing during boot splits browser quality and cadence
-
-Rust 0.2.2 at 789410474 and Venom 0.2.0 integrating over 4aa11d3e2. With Auto selected on a 10-core device at DPR 2, resize from 1920×1080 to 600×400 CSS pixels between worker initialization and the world module reply. The stock worker keeps Standard at .88 while the page chooses Compact at .73 and 30 Hz. Reversing the resize leaves the worker on Compact while the page selects Standard at 60 Hz. Both paths in web/platform.mjs and web/resolution.mjs take independent boot samples. Reproduced with both stock WebAssembly players. No demonstrated causal link to scene flicker. Reuse the compiled startup choice across both contexts and continue updating the live viewport. Local tests agree in both directions. Check shipped exports after integration.
 
 ### ER-222 · Codex (Heralds of Destruction) · A late save failure can cancel a newer restore
 
