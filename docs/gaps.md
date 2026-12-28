@@ -4,7 +4,7 @@ Open work on the engine: requests from the games, follow-ups from finished work,
 
 - **Taking an item.** Write who has it in its first line. Delete it when the change is on `main`.
 - **Adding an item.** Say what happens, how to see it, where it is in the code, and how to check a fix.
-- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-159. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
+- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-160. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
 - **Paths.** `forest/…` is in the game project (Stillwater and Dreadnaught), not in this repository. Its `work/` folder holds generated evidence that may exist on one machine only, so each item says how to see the problem again.
 - **Size.** Small is about one file, medium is one subsystem with tests, large needs a design first.
 
@@ -17,6 +17,12 @@ Items marked *optional* have a workaround or an accepted limit.
 3. [Shadow specks and trails](#shadow-specks-and-trails-behind-moving-things) once somebody can compare them in Dreadnaught or Meridian. The drawn scenes show little more.
 
 ## Rendering
+
+### ER-159 · Codex (Heralds of Destruction) · Entering a plume made in Fluid Studio
+
+PsychoEngine 0.2.2, d849a1a6d. Build a smoke or explosion recipe, run `fluid.bake`, bind its film to an emitter and fly the camera through it, or past a wall that cuts the plume. The Studio simulation keeps spatial density and heat in .volume bricks, but the runtime asset is a single moving picture. The view inside and the density along a wall do not survive this bake. See plugins/fluid-studio/src/volume.rs, docs/fluid-studio.md, crates/render/src/medium.rs and shaders/air.wgsl. Confirmed from the asset format and renderer. Scope is independent of the remaining frame cost in ER-158.
+
+The Capital currently layers lit films and particles. Add an opt-in way to bake and play animated spatial extinction and emission on native and WebGPU. Compare Epic’s Niagara volume-domain particles and animated heterogeneous volumes. Verify empty cells, animated fire, oblique and overhead views, entering and leaving the plume, depth occlusion by a wall, local light and performance in the live 1,000-unit battle. Keep existing films working.
 
 ### ER-158 · Codex (Heralds of Destruction) · GPU cost of packed vertex reads on large articulated scenes
 
