@@ -1,4 +1,4 @@
-import '../runtime/display-player.mjs'
+import {GpuPolicy,InputRules} from '../runtime/display-player.mjs'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {readFileSync} from 'node:fs'
@@ -20,7 +20,7 @@ function graphics(store){
     sample:(items,msg)=>items.push(msg),errors:[]}
   const api=vm.runInNewContext([
     block('function preference(','const preferred='),block('const resolution=new Resolution','const shadowKey='),
-    block('function size()','// Drop device state'),block('function command(','function pollDevices('),
+    block('function size()','// Drop device state'),block('function intent(','function pollDevices('),
     `let view=size()
     renderFeatures={spatial:true,antiAliasing:true}
     ;({get view(){return view},read:graphicsDisplay,set:(name,data)=>command({kind:'platform',name,data}),
@@ -88,7 +88,7 @@ test('the worker applies choices on connect, changes only requested targets, and
   const runtime=readFileSync(new URL('../../web/runtime.mjs',import.meta.url),'utf8')
   const block=(a,b)=>runtime.slice(runtime.indexOf(a),runtime.indexOf(b,runtime.indexOf(a)))
   const calls=[],ctx={
-    output:{},g:{},scenery:{},base:null,manifest:{renderer:'spatial'},
+    GpuPolicy,output:{},g:{},scenery:{},base:null,manifest:{renderer:'spatial'},
     reduced:()=>false,fixedProducts:true,connectOptions(){},pipelineBatch(){},loadGeneration:1,nextGeneration:()=>1,
     held:new Set(),failed:new Set(),interfacePack:null,skyMap:null,coarseMaterials:null,
     queueMaterials(){},discardArm(){},width:1920,height:1200,scale:.5,resolveWidth:1440,resolveHeight:900,
@@ -99,7 +99,7 @@ test('the worker applies choices on connect, changes only requested targets, and
         setAntiAliasing(mode){calls.push(['aa',mode]);return true}}
     }}
   }
-  const api=vm.runInNewContext([block('// The device of the newest connection','function queueMaterials('),
+  const api=vm.runInNewContext([block('let graphics=null','function queueMaterials('),
     block('function configureTarget(','async function render('),';({connect,configureTarget})'].join('\n'),ctx)
   await api.connect()
   const frame={width:1920,height:1200,scale:.5,resolveWidth:1440,resolveHeight:900,antiAliasing:'fxaa'}
@@ -120,12 +120,12 @@ function player(){
   const noop=()=>{},target={addEventListener:bind},activation={isActive:true}
   const ctx={ready:true,phase:'menu',startupGate:null,events:[],focused:true,document:doc,
     navigator:{userActivation:activation},surface:target,entry:target,addEventListener:bind,
-    composing:false,axes:[],bindingState:{},cursor:{arm:noop,press:noop},feedback:{},rules:null,
+    composing:false,axes:[],bindingState:{},cursor:{arm:noop,press:noop},feedback:{},rules:new InputRules(),now:()=>320,releasedAt:0,lastEditor:null,lastTickTimeMs:0,
     input:null,inGame:()=>false,keyFlags,pointerFlags,systemKey,
     sound:noop,cursorSync:noop,consumeXrGesture:noop,device:noop,accessibility:noop,
     resetPresentation:noop,size:()=>({}),watchViewport:noop,view:{},cut:false}
   const {read,feedback}=vm.runInNewContext([
-    block('const windowGestures=','function change('),block('function command(','function pollDevices('),
+    block('const windowGestures=','function change('),block('function intent(','function pollDevices('),
     block('function actions()','function receive('),
     'actions();({read:windowDisplay,feedback:feedbackReceived})'
   ].join('\n'),ctx)
@@ -217,7 +217,7 @@ test('sound turned on by a game waits for a gesture and a visible page',()=>{
   const calls=[],ctx={prefs:{sound:true},document:{hidden:false},
     audio:{settings:()=>calls.push('settings'),unlock:()=>calls.push('unlock')}}
   const {audio,gesture}=vm.runInNewContext([block('let quietOutput,','let composing='),
-    block('function command(','function pollDevices('),
+    block('function intent(','function pollDevices('),
     ";({gesture:()=>sound(),audio:data=>command({kind:'platform',name:'audio',data})})"].join('\n'),ctx)
   const set=data=>{calls.length=0;audio(data);return calls.join()}
   assert.equal(set({sound:true}),'settings')
@@ -240,13 +240,13 @@ test('platform host accepts all five quality tiers, lifted speed, Reverse-Z clip
       phone:()=>false,innerWidth:3840,innerHeight:2160,devicePixelRatio:1,navigator:{hardwareConcurrency:8},
       sceneSize,outputPreference,ANTI_ALIASING_MODES,Resolution,currentFrame:()=>0,stereo:null,
       settings:{scale:1},resetPresentation(){},getComputedStyle:()=>({}),byId(){},
-      sample:(items,msg)=>items.push(msg),errors:[],speed:1,camera:null,baseCamera:null,cameras:{},cut:false
+      rules:new InputRules(),sample:(items,msg)=>items.push(msg),errors:[],speed:1,camera:null,baseCamera:null,cameras:{},cut:false
     }
     const api=vm.runInNewContext([
       block('function preference(','const resolution='),
       block('const resolution=new Resolution','const shadowKey='),
       block('function size()','// Drop device state'),
-      block('function command(','function pollDevices('),
+      block('function intent(','function pollDevices('),
       block('function headsetShape(','function settleStereo('),
       `let view=size()
       renderFeatures={spatial:true,antiAliasing:true}
@@ -269,14 +269,18 @@ test('platform host accepts all five quality tiers, lifted speed, Reverse-Z clip
     assert.equal(api.speed,16)
     api.set('speed',{rate:32})
     assert.equal(api.speed,16)
-    // Reverse-Z clip planes: near >= 0.001, far <= 1e7, far >= near * 1.0001 (no 10000 or 100000*near cap).
-    api.set('camera',{lens:{eye:[0,0,0],target:[0,0,-1],fov:60,nearMeters:0.001,farMeters:1e7}})
-    assert.equal(api.camera.nearMeters,0.001)
+    // Use the shared live camera bounds, including the 1e9 far/near ratio.
+    api.set('camera',{lens:{eye:[0,0,0],target:[0,0,-1],fov:60,nearMeters:0.01,farMeters:1e7}})
+    assert.equal(api.camera.nearMeters,0.01)
     assert.equal(api.camera.farMeters,1e7)
     assert.equal(ctx.errors.length,0)
+    const accepted=api.camera
+    api.set('camera',{lens:{eye:[0,0,0],target:[0,0,-1],fov:60,nearMeters:0.001,farMeters:1e7}})
     api.set('camera',{lens:{eye:[0,0,0],target:[0,0,-1],fov:60,nearMeters:0.0005,farMeters:100}})
     api.set('camera',{lens:{eye:[0,0,0],target:[0,0,-1],fov:60,nearMeters:0.01,farMeters:1.1e7}})
     api.set('camera',{lens:{eye:[0,0,0],target:[0,0,-1],fov:60,nearMeters:1,farMeters:1}})
-    assert.equal(ctx.errors.length,3)
+    assert.equal(ctx.errors.length,4)
+    assert.ok(ctx.errors.every(reason=>reason==='Invalid camera lens'))
+    assert.equal(api.camera,accepted,'invalid requests must preserve the active camera')
   }
 })

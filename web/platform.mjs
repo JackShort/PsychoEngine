@@ -61,8 +61,7 @@ function openDevices(){
 }
 // A finger that lands on an interactive part of the game's interface does not
 // turn the view.
-const onControl=(x,y)=>semantics.some(({interactive,disabled,bounds:b})=>interactive&&!disabled&&b&&
-  x>=b.x&&y>=b.y&&x<b.x+b.width&&y<b.y+b.height)
+const onControl=(x,y)=>intent('actions',{mode:'hit',x,y,nodes:semantics})
 let bindingState={mode:'default'},focused=true
 // A WebXR session, while one is open. Its frames replace the page's.
 let stereo=null,stereoWait=null,xr={supported:false,active:false}
@@ -72,34 +71,19 @@ let xrHandActors=[]
 let xrComfort={snapTurn:false,snapAngleDeg:30,snapDeadzone:0.65,snapCooldownMs:250}
 let xrPendingGesture=null,xrClearPending=false
 const xrTriggerNodes=new Set()
-const xrButtonAt=(x,y)=>semantics.find(({id,interactive,disabled,xr:xrAttr,bounds:b})=>interactive&&!disabled&&b&&
-  (xrAttr==='enter'||xrTriggerNodes.has(id))&&x>=b.x&&y>=b.y&&x<b.x+b.width&&y<b.y+b.height)
 function diegeticActive(){
-  if(!stereo)return false
-  if(xrDiegeticConfig.mode==='off')return false
-  if(xrDiegeticConfig.mode==='always')return true
-  return phase!=='playing'||!!feedback.modal||!!feedback.editing
+  return !!stereo&&deviceState({eyes:true}).panel
 }
 function consumeXrGesture(e){
-  if(!e?.isTrusted||!ready)return
-  if(xrPendingGesture){
-    const pending=xrPendingGesture
-    xrPendingGesture=null
-    xr={...xr,pendingGesture:false}
-    if(now()-pending.armedAt<5000){
-      enterXR(pending.options).catch(()=>{})
-      return
-    }
-  }
-  if(stereo||xr.starting||!xr.supported)return
-  if(e.type==='pointerup'&&xrButtonAt(e.clientX,e.clientY)){
-    enterXR().catch(()=>{})
-  }else if(e.type==='keydown'&&(e.code==='Enter'||e.code==='Space')){
-    const focusedNode=semantics.find(n=>n.id===feedback.focus&&n.interactive&&!n.disabled)
-    if(focusedNode&&(focusedNode.xr==='enter'||xrTriggerNodes.has(focusedNode.id))){
-      enterXR().catch(()=>{})
-    }
-  }
+  if(!rules)return
+  const pending=xrPendingGesture
+  const decision=intent('actions',{mode:'gesture',trusted:e?.isTrusted,ready,
+    age:pending?now()-pending.armedAt:undefined,stereo:!!stereo,starting:!!xr.starting,supported:!!xr.supported,
+    type:e?.type,code:e?.code,x:e?.clientX,y:e?.clientY,focus:feedback.focus,
+    nodes:xr.supported?semantics:undefined,triggers:[...xrTriggerNodes]})
+  if(decision.clear){xrPendingGesture=null;xr={...xr,pendingGesture:false}}
+  if(decision.pending)enterXR(pending.options).catch(()=>{})
+  else if(decision.enter)enterXR().catch(()=>{})
 }
 const actionTrace=[],deviceTrace=[]
 let sentControls='',cursorDefault='visible',cursorPreference
@@ -107,11 +91,18 @@ let releasedAt=-Infinity
 const cursor=new PlayCursor(surface,{
   lost(){
     releasedAt=performance.now()
-    if(phase==='playing'){events.length=0;change('paused')}
+    if(deviceState({loss:'pointer'}).pause){events.length=0;change('paused')}
   },
   report:state=>device({source:'mouse',kind:'cursor',owner:'platform',...state})
 })
-function inGame(){return ready&&phase==='playing'&&focused&&!document.hidden&&!loads.now&&!feedback.modal&&!feedback.editing&&!bindingState.listening}
+// The worker's player decides who owns input. Polling, DOM focus and
+// transient activation stay synchronous on the device's event loop.
+function deviceState(fields){
+  return intent('actions',{mode:'session',phase,ready,focused,hidden:document.hidden,opening:!!loads.now,
+    modal:!!feedback.modal,editing:!!feedback.editing,listening:!!bindingState.listening,
+    locked:cursor.locked,panel:xrDiegeticConfig.mode,...fields})
+}
+function inGame(){return !!rules&&deviceState().game}
 function cursorSync(){cursor.sync(inGame())}
 const now=()=>performance.now()
 const send=(op,fields={},buffers)=>worker.postMessage({op,...fields},buffers||[])
@@ -579,18 +570,13 @@ function command(c,list){
       }
       break
     case 'cursor':{
-      const mode=d.mode==='default'?cursorDefault:d.mode
-      if(d.untilRelease!==undefined){
-        if(mode!=='captured'||d.persist||!Number.isInteger(d.untilRelease)||d.untilRelease<0||d.untilRelease>4){
-          sample(errors,'Expected temporary mouse capture with button 0 through 4',24)
-        }else if(inGame())cursor.drag(d.untilRelease)
-        break
-      }
-      const leavingLock=cursor.locked&&mode!=='captured'
-      if(!cursor.set(mode)){sample(errors,'Expected visible, hidden, captured or default cursor',24);break}
-      if(leavingLock)resetInput()
-      if(d.persist===true){
-        cursorPreference=d.mode==='default'?null:mode
+      const action=intent('actions',{mode:'cursor',request:d,normal:cursorDefault,locked:cursor.locked})
+      if(action.error){sample(errors,action.error,24);break}
+      if(action.drag!==undefined){if(inGame())cursor.drag(action.drag);break}
+      cursor.set(action.cursor)
+      if(action.reset)resetInput()
+      if(action.store){
+        cursorPreference=action.preference
         try{if(cursorPreference)localStorage.setItem(storageKey('cursor-v1'),cursorPreference)
           else localStorage.removeItem(storageKey('cursor-v1'))}catch{}
       }
@@ -633,17 +619,18 @@ function command(c,list){
       cut=result.cut
       break
     }
-    case 'xr':
-       if(d.exit){xrPendingGesture=null;stereo?.stop().catch(e=>{xr={...xr,error:e.message}})}
-       else if(d.recenter){recenterXR()}
-       else if(d.snapTurn){stereo?.snapTurn(d.snapTurn,(Number(d.angleDeg??xrComfort.snapAngleDeg)||30)*Math.PI/180)}
+    case 'xr':{
+       const action=intent('actions',{mode:'xr',request:d,angle:xrComfort.snapAngleDeg,
+         stereo:!!stereo,starting:!!xr.starting,focus:feedback.focus})
+       if(action.action==='exit'){xrPendingGesture=null;stereo?.stop().catch(e=>{xr={...xr,error:e.message}})}
+       else if(action.action==='recenter')recenterXR()
+       else if(action.action==='turn')stereo?.snapTurn(action.direction,action.radians)
        else{
-         if(d.diegetic&&typeof d.diegetic==='object'){Object.assign(xrDiegeticConfig,d.diegetic);xrDiegeticAnchor=null}
-         if(d.comfort&&typeof d.comfort==='object')Object.assign(xrComfort,d.comfort)
-         if(Array.isArray(d.hands))xrHandActors=d.hands
-         if(d.diegetic||d.comfort||Array.isArray(d.hands)){if(!d.enter&&stereo)break}
-         if(feedback.focus)xrTriggerNodes.add(feedback.focus)
-         if(!stereo&&!xr.starting){
+         if(action.panel){Object.assign(xrDiegeticConfig,d.diegetic);xrDiegeticAnchor=null}
+         if(action.comfort)Object.assign(xrComfort,d.comfort)
+         if(action.hands)xrHandActors=d.hands
+         if(action.remember)xrTriggerNodes.add(feedback.focus)
+         if(action.enter){
            enterXR(d).catch(err=>{
              const msg=String(err?.message||err||'')
              if(err?.name==='SecurityError'||err?.name==='NotAllowedError'||/user gesture|activation/i.test(msg)){
@@ -654,25 +641,25 @@ function command(c,list){
          }
        }
        break
+    }
     default:sample(errors,'Unknown platform command '+c.name,24)
   }
 }
-function pollDevices(xrMeta,time,diegeticOn){
+function pollDevices(xrMeta,time,state){
    // Every connected controller is polled. An unfocused page sees none,
    // which releases whatever they held.
    let list=[]
    if(focused)try{list=[...(navigator.getGamepads?.()||[])]}catch{}
-   const menu=phase!=='playing'||loads.now||feedback.modal||feedback.editing
-   pads.read(list,!!menu,route)
-   const uiActive=!!xrMeta&&(diegeticOn||(xrMeta.inputs?.count||0)>0)
+   const {menu,xrInput:uiActive}=state
+   pads.read(list,menu,route)
    const xrSample=xrInput.poll(xrMeta,controls,{
-     menu:!!menu,uiActive,time,comfort:xrComfort,
+     menu,uiActive,time,comfort:xrComfort,
      onSnapTurn:(dir,angle)=>stereo?.snapTurn(dir,angle),
    },input,route)
    for(const k in xrSample.analog)rules.raise(k,xrSample.analog[k])
-   const sampled=rules.sample(phase==='playing'&&!loads.now,!!menu,focused,cursor.locked,cursor.locked&&inGame())
+   const sampled=rules.sample(state.live,menu,focused,cursor.locked,cursor.locked&&state.game)
    let {values={},pulse}=sampled?JSON.parse(sampled):{}
-   if(phase==='playing'&&!loads.now){
+   if(state.live){
      if(xrSample.xr){values.xr=xrSample.xr;xrClearPending=false}
      else if(xrClearPending){values.xr=null}
      if(xrSample.pulse)pulse={...pulse,...xrSample.pulse}
@@ -784,11 +771,11 @@ function actions(){
   for(const name of ['pointerdown','pointermove','pointerup','pointercancel'])surface.addEventListener(name,point)
   addEventListener('blur',()=>{
     composing=false;justCommitted=null
-    if(phase==='playing'&&(cursor.locked||cursor.pending))change('paused')
+    if(rules&&deviceState({loss:'blur',capturing:!!(cursor.locked||cursor.pending)}).pause)change('paused')
     cursor.release();haptics?.stop();focused=false;bindingState.listening=null;device({kind:'blur',owner:'platform'});resetInput();route({type:'cancel'})})
   addEventListener('focus',()=>{focused=true})
   // The next poll would notice too. Release a pulled controller's input now.
-  addEventListener('gamepaddisconnected',e=>{device({kind:'disconnect',source:'pad',owner:'platform',index:e.gamepad?.index});if(pads?.drop(e.gamepad?.index)&&phase==='playing')change('paused')})
+  addEventListener('gamepaddisconnected',e=>{device({kind:'disconnect',source:'pad',owner:'platform',index:e.gamepad?.index});if(pads?.drop(e.gamepad?.index)&&deviceState({loss:'pad'}).pause)change('paused')})
   addEventListener('gamepadconnected',e=>device({kind:'connect',source:'pad',owner:'platform',index:e.gamepad?.index}))
   watchViewport(()=>{resetPresentation();view=size()})
   document.addEventListener('fullscreenchange',()=>{
@@ -798,7 +785,7 @@ function actions(){
   document.addEventListener('visibilitychange',()=>{
      previous=0
      loadUnseen()
-     if(document.hidden){progress?.flush();cursor.release();haptics?.stop();bindingState.listening=null;resetInput();if(phase==='playing'||phase==='replay')change('paused');audio?.suspend()}
+     if(document.hidden){progress?.flush();cursor.release();haptics?.stop();bindingState.listening=null;resetInput();if(rules&&deviceState({loss:'hidden'}).pause)change('paused');audio?.suspend()}
   })
 }
 // A hidden tab draws no loading screen, but goes on loading behind it.
@@ -817,14 +804,12 @@ function feedbackReceived(packet,list){
         consumed:!!packet.input?.[i],owner:packet.input?.[i]?'interface':'unclaimed'})
    }
    accessibility(packet)
-   if(phase==='playing'&&!feedback.modal){
-     for(const [i,event] of list.entries()){
-       if(event.type!=='pointerdown'&&event.type!=='pointerup')continue
-       if(event.device?.startsWith('xr-'))continue
-       const down=event.type==='pointerdown'
-       if(down&&(!inGame()||packet.input?.[i]))continue
-       input.button(event.button,event.device==='mouse'?undefined:String(event.id),down,event.modifiers??0)
-     }
+   for(const [i,event] of list.entries()){
+     if(event.type!=='pointerdown'&&event.type!=='pointerup')continue
+     const down=event.type==='pointerdown'
+     if(!intent('actions',{mode:'click',phase,modal:!!feedback.modal,game:down&&inGame(),type:event.type,
+       device:event.device,consumed:!!packet.input?.[i]}))continue
+     input.button(event.button,event.device==='mouse'?undefined:String(event.id),down,event.modifiers??0)
    }
    if(phase!=='loading')for(const c of packet.commands||[])command(c,list)
    cursorSync()
@@ -909,7 +894,7 @@ function receive({data:d}){
       if(d.all)audio?.jump(d.events||[],hud.tick,d.acoustics)
       audio?.update(hud.tick,d.listener?{...hud.play,camera:d.listener}:hud.play||{})
       if(!d.all)audio?.events(d.events||[],hud.tick,d.acoustics)
-      haptics.events(d.events,hud.tick,{live:phase==='playing'&&focused&&!document.hidden&&!feedback.modal,all:!!d.all});break
+      haptics.events(d.events,hud.tick,{live:deviceState().haptic,all:!!d.all});break
    case 'statistics':{
       if(phase==='playing'||phase==='replay'){
          const pace=cadence.feedback(d)
@@ -986,7 +971,10 @@ function receive({data:d}){
       if(frame.phase===phase&&!loads.now&&(phase==='playing'||phase==='replay'))resolution.present(d.frame,frame.ms,cadence.refresh)
       if(frame.phase===phase)feedbackReceived(d.interface,frame.events)
       if(hud?.outcome&&(phase==='playing'||phase==='replay'))change('result')
-      if(phase==='replay'&&tick>=replayUntil)change('paused')
+      const paint=intent('actions',{mode:'paint',phase:frame.phase,current:phase,time:frame.time,alpha:d.alpha,tick,
+        until:replayUntil,pending:!!d.interface?.autofocusPending,waited:arrival-(firstMenuAt??arrival),
+        busy:!!busyCallbacks,stereo:!!stereo})
+      if(paint.pause)change('paused')
       if(frame.phase==='loading'){
         // Replace the HTML boot indicator with the game's portable loading UI.
         // Publish menu readiness only after a subsequent menu frame has drawn.
@@ -997,15 +985,14 @@ function receive({data:d}){
         firstMenuAt??=arrival
         // Keep the initial loading indicator until animated autofocus can
         // receive the first key. An invisible button cannot strand a player.
-        if(!d.interface?.autofocusPending||frame.phase!=='menu'||arrival-firstMenuAt>=1500){
+        if(paint.playable){
           playable=startup.hidden=true;surface.focus({preventScroll:true})
           mark('first-playable',{tick,frame:d.frame,waitingForFocus:!!d.interface?.autofocusPending})
           audio?.preload().catch(e=>sample(errors,e.message))
         }
       }
       if(playable)document.body.dataset.phase=frame.phase
-      if(frame.phase==='playing')lastTickTimeMs=frame.time-d.alpha*(1000/60)
-      else lastTickTimeMs=null
+      lastTickTimeMs=paint.lastTick
       sample(presented,{frame:d.frame,sequence:d.sequence,tick,alpha:d.alpha,worker:d.worker,elapsed:d.encode,...(d.views&&{views:d.views})},120)
       timings.push([d.frame,frame.time,tick,frame.ms,d.simulation,d.encode,d.stream,...d.breakdown,
         d.worker,arrival-frame.submitted,now()-arrival,d.memory,frame.scale,frame.speed,d.alpha,d.sequence,frame.hz,frame.displayMs,frame.busyCallbacks,frame.heldCallbacks,frame.submitted-frame.time])
@@ -1013,7 +1000,7 @@ function receive({data:d}){
       // Coalesce all missed callbacks into at most one opportunity. Sample
       // fresh input and the actual submission time. The cadence gate still
       // applies, even when a worker completes just before the next refresh.
-      if(busyCallbacks && !stereo && frame.phase===phase && phase==='playing') step(now(),null,true)
+      if(paint.again)step(now(),null,true)
       break
    }
  }
@@ -1037,12 +1024,11 @@ function step(time,eyes,after=false){
  if(!ready||!eyes&&document.hidden){busyCallbacks=heldCallbacks=0;return 0}
  if(busy){busyCallbacks++;return 0}
  // The game stands still while a save opens.
- const active=!loads.now&&(phase==='playing'||phase==='replay')
+ const state=deviceState({time,previous,speed,hz:cadence.selected,eyes:!!eyes,count:eyes?.meta?.inputs?.count})
+ const {active,ms,panel:diegeticOn,loading,openingCamera:menu}=state
  if(!eyes&&!cadence.due(time,active,events.length>0)){heldCallbacks++;return 0}
- const ms=previous?time-previous:0
  if(previous&&active)sample(intervals,ms,180)
  previous=time
- const diegeticOn=!!eyes&&diegeticActive()
  if(diegeticOn){
    if(!xrDiegeticAnchor||xrDiegeticConfig.follow==='head'){
      xrDiegeticAnchor=anchorDiegetic(eyes.meta?.head,xrDiegeticConfig,view.viewport.size)
@@ -1050,12 +1036,12 @@ function step(time,eyes,after=false){
  }else{
    xrDiegeticAnchor=null
  }
- const {values,pulse}=pollDevices(eyes?.meta,time,diegeticOn),ui=events
+ const {values,pulse}=pollDevices(eyes?.meta,time,state),ui=events
  events=[];busy=true;lastInput=values
- frame={sequence:++sequence,tick,phase,events:ui,pulse,values,time,ms,submitted:now(),scale:view.scale,speed:active?speed:0,
-   hz:active?cadence.selected:30,displayMs:cadence.refresh,busyCallbacks,heldCallbacks}
+ frame={sequence:++sequence,tick,phase,events:ui,pulse,values,time,ms,submitted:now(),scale:view.scale,speed:state.speed,
+   hz:state.hz,displayMs:cadence.refresh,busyCallbacks,heldCallbacks}
  busyCallbacks=heldCallbacks=0
- const activeInput=active&&phase==='playing'?values:undefined
+ const activeInput=state.live?values:undefined
  const xrDisplay={
    supported:xr.supported,active:xr.active,
    ...(stereo&&{space:stereo.spaceType,diegetic:diegeticOn,hands:{left:!!stereo.inputs?.left,right:!!stereo.inputs?.right}}),
@@ -1063,18 +1049,17 @@ function step(time,eyes,after=false){
  }
  const compiled=graphicsSettings.compile(resolution.shading)
  const shading=compiled.shading
- const loading=phase==='loading',menu=loading||phase==='menu'
- const model={phase,input:phase==='playing'?undefined:{...controls,...bindingState},title:game.name,description:game.description,cameras,view:camera,
+ const model={phase,input:state.showBindings?{...controls,...bindingState}:undefined,title:game.name,description:game.description,cameras,view:camera,
     ...(loading&&{loading:{ready:startupGate.status.ready,total:startupGate.status.total}}),
     cursor:cursor.read(),controller:pads?.controller??null,display:{...windowDisplay(),...graphicsDisplay(),profile,resolution:resolution.mode,scale:view.scale,relief:resolution.relief.active?{tier:resolution.relief.tier,label:resolution.relief.label,disabled:resolution.relief.disabled.slice()}:null,frameLimit:cadence.mode,targetHz:cadence.selected,output:{requested:outputChoice,mode:telemetry.output?.mode??'sdr'},xr:xrDisplay},settings:prefs,caption:now()<captionUntil?caption:'',hasSave:slotAvailable||!!older(),lastSaved:slotAvailable?lastSaved:older()?.tick??lastSaved,otherSaves,persistence,opening:loads.model(),progress:progress?.progress.status??{mode:'none'},touch:navigator.maxTouchPoints>0,
     // A page cannot close its own tab, so a menu hides the entry.
     quit:{supported:false,requested:false}}
  const shape=eyes?headsetShape(eyes.size):view
  const uiPacket={model,viewport:view.viewport,timeMs:time,events:ui,...(diegeticOn&&xrDiegeticAnchor&&{diegetic:xrDiegeticAnchor})}
- const lookPreview=active&&phase==='playing'&&cursor.locked&&controls?.lookPreview?controls.lookPreview:undefined
+ const lookPreview=state.look?controls?.lookPreview:undefined
  const xrHands=buildXrHandsPreview(eyes?.meta?.inputs,xrHandActors)
- const args={width:shape.width,height:shape.height,resolveWidth:shape.resolveWidth,resolveHeight:shape.resolveHeight,scale:view.scale,elapsed:active?Math.min(ms*.001,.2):0,
-    speed:active?speed:0,cut,rebuild:cut,time:time*.001,sequence,menu,deferDetail:!playable&&!loading,earlyOnly:loading,
+ const args={width:shape.width,height:shape.height,resolveWidth:shape.resolveWidth,resolveHeight:shape.resolveHeight,scale:view.scale,elapsed:state.elapsed,
+    speed:state.speed,cut,rebuild:cut,time:time*.001,sequence,menu,deferDetail:!playable&&!loading,earlyOnly:loading,
     interface:uiPacket,...(loads.now&&{opening:true}),
     shadowCacheMiB:shadowLimit,antiAliasing:eyes?'tsr':antiAliasing,reportDisplay,
     ...(shading&&{shading}),

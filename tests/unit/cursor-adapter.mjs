@@ -1,3 +1,4 @@
+import '../runtime/display-player.mjs'
 // Test stale grant, rapid mode changes and ownership without browser privileges.
 import assert from 'node:assert/strict'
 import {PlayCursor} from '../../web/input.mjs'
@@ -114,3 +115,35 @@ for(const reason of ['cancel','denied','lost','paused']){
 }
 d.release()
 console.log('Held viewport drag, unbounded motion and restoration passed')
+
+// Exercise decisions that run during a queued click, without borrowing
+// activation from another gesture or advancing the simulation.
+const {pageRules}=await import('../../web/input.mjs')
+const ask=(mode,fields)=>pageRules('actions',mode,fields)
+const controls={phase:'playing',ready:true,focused:true,previous:30,time:380,speed:1,hz:60,eyes:true}
+assert.equal(ask('session',controls).game,true)
+const blocked=ask('session',{...controls,modal:true})
+assert.equal(blocked.game,false)
+assert.equal(blocked.panel,true)
+assert.equal(blocked.elapsed,.2)
+assert.equal(ask('session',{...controls,opening:true}).elapsed,0)
+assert.equal(ask('session',{...controls,loss:'blur',capturing:true}).pause,true)
+assert.equal(ask('session',{phase:'replay',loss:'hidden'}).pause,true)
+assert.equal(ask('click',{phase:'playing',game:true,type:'pointerdown',consumed:true}),false)
+assert.equal(ask('click',{phase:'playing',game:false,type:'pointerup',consumed:true}),true)
+assert.equal(ask('click',{phase:'playing',type:'pointerup',device:'xr-left'}),false)
+const button={ready:true,trusted:true,supported:true,type:'pointerup',x:3,y:1,
+  nodes:[{interactive:true,id:'headset',bounds:{x:0,y:0,width:4,height:4}}],triggers:['headset']}
+assert.equal(ask('gesture',button).enter,true)
+assert.equal(ask('gesture',{...button,x:4}).enter,false)
+assert.equal(ask('gesture',{...button,x:4,age:4999}).pending,true)
+assert.equal(ask('gesture',{...button,x:4,age:5000}).enter,false)
+assert.deepEqual(ask('gesture',{...button,trusted:false,age:1}),{})
+assert.equal(ask('motor',{reached:1,hand:'left'}),false)
+assert.equal(ask('motor',{reached:0,hand:'left'}),true)
+assert.equal(ask('motor',{reached:2,hand:'both'}),true)
+assert.deepEqual(ask('cursor',{request:{mode:'captured',untilRelease:0}}),{drag:0})
+assert.match(ask('cursor',{request:{mode:'captured',untilRelease:0,persist:true}}).error,/temporary/)
+assert.equal(ask('paint',{pending:true,phase:'menu',waited:1499}).playable,false)
+assert.equal(ask('paint',{pending:true,phase:'menu',waited:1500}).playable,true)
+console.log('Modal input, temporary capture, XR intent, haptic routing and presentation passed')

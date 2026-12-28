@@ -191,7 +191,8 @@ export class Haptics {
     let reached
     for(const cue of JSON.parse(this.rules.acceptHaptics(JSON.stringify(list),tick,live&&this.enabled,all))){
       const xr=this.xr?this.xr.rumble(cue):0
-      reached=xr+(!cue.hand||cue.hand==='both'||!xr?this.hub.rumble(cue):0)
+      const motor=pageRules('actions','motor',{hand:cue.hand,reached:xr},this.rules)
+      reached=xr+(motor?this.hub.rumble(cue):0)
     }
     if(reached!==undefined)this.rules.hapticsReached(reached)
   }
@@ -246,7 +247,7 @@ export class PlayCursor {
     }
   }
   drag(button){
-    if(!this.active||this.held?.button!==button||this.mode==='captured')return
+    if(!pageRules('actions','drag',{active:this.active,held:this.held?.button,button,cursor:this.mode}))return
     this.restore=this.mode
     this.set('captured',true)
     if(!this.pending&&!this.locked)this.restoreMode()
@@ -271,7 +272,7 @@ export class PlayCursor {
     return up
   }
   set(mode,temporary=false){
-    if(!cursorModes.includes(mode))return false
+    if(!pageRules('actions','valid',{cursor:mode}))return false
     if(!temporary)this.restore=null
     if(mode!==this.mode){
       if(this.mode==='captured')this.unlock()
@@ -284,14 +285,10 @@ export class PlayCursor {
   // A UI press is resolved asynchronously in the worker. Allow the start or
   // resume command from that press to use the same transient user activation.
   arm(event){
-    if(!event.isTrusted||event.repeat||event.isComposing)return
-    if(event.type==='keydown'){
-      if(event.code==='Escape'||event.altKey||event.metaKey||event.ctrlKey)return
-    }else if(event.pointerType&&event.pointerType!=='mouse'){
-      this.armed=false
-      return
-    }
-    this.armed=true
+    if(!player)return // The page can get a press before the first world message.
+    const arm=pageRules('actions','arm',{trusted:event.isTrusted,repeat:event.repeat,composing:event.isComposing,
+      type:event.type,code:event.code,device:event.pointerType,...keyFlags(event)})
+    if(arm!=null)this.armed=arm
   }
   sync(active){
     if(!active){

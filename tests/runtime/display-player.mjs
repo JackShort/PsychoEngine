@@ -11,3 +11,4 @@ connectDisplay(bindings)
 export const FrameClock = worker.FrameClock.bind(null,bindings)
 export const StreamPolicy = worker.StreamPolicy.bind(null,bindings)
 export const GpuPolicy = bindings.GpuPolicy
+export const InputRules = bindings.InputRules
