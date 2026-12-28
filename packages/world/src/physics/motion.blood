@@ -3,67 +3,128 @@
 /// mass property or the body table actually changes.
 namespace world
 
+/// The common part is a fixed-size record. Vehicles, guided bodies,
+/// controllers and supported characters also have data lasting across
+/// steps. Store those fields separately in entry order, without a heap
+/// allocation or an empty payload on every body.
 struct BodyTickState {
-    pose: Pose
+    translation: [f32; 3]
+    rotation: [f32; 4]
+    velocity: [f32; 3]
+    angular_velocity: [f32; 3]
+    enabled: bool
+    sleeping: bool
+    grounded: bool
+    quiet: u16
     force: [f32; 3]
     torque: [f32; 3]
-    quiet: u16
+    prev_pose: Option<([f32; 3], [f32; 4])>
+}
+
+struct BodyTickDetail {
+    index: u64
+    support: Option<str>
+    frame: Option<str>
+    movement: Option<Movement>
+    contacts: Vec<WheelContact>
     target: Option<([f32; 3], [f32; 4])>
     controller: Option<CharacterMove>
     wheels: Vec<Wheel>
     frame_motion: Option<([f32; 3], [f32; 3])>
     lift: Option<f32>
-    prev_pose: Option<([f32; 3], [f32; 4])>
 }
 
-fn Physics.capture_motion(w: Physics) -> Vec<BodyTickState> {
+priv fn BodyEntry.has_details(e: BodyEntry) -> bool {
+    e.pose.support is .Some(_) || e.pose.frame is .Some(_) || e.pose.movement is .Some(_) ||
+        !e.pose.wheels.is_empty() || e.target is .Some(_) || e.controller is .Some(_) ||
+        !e.wheels.is_empty() || e.frame_motion is .Some(_) || e.lift is .Some(_)
+}
+
+fn Physics.capture_motion(w: Physics, mut details: Vec<BodyTickDetail>) -> Vec<BodyTickState> {
     let rows = Vec.with_capacity<BodyTickState>(w.entries.len())
-    for e in w.entries {
-        let wheels = Vec.with_capacity<Wheel>(e.wheels.len())
-        for wheel in e.wheels { wheels.push(wheel) }
+    for i in 0u64..w.entries.len() {
+        let e = w.entries[i]
         rows.push(BodyTickState {
-            pose: e.pose.clone_pose()
+            translation: e.pose.translation
+            rotation: e.pose.rotation
+            velocity: e.pose.velocity
+            angular_velocity: e.pose.angular_velocity
+            enabled: e.pose.enabled
+            sleeping: e.pose.sleeping
+            grounded: e.pose.grounded
             force: e.force
             torque: e.torque
             quiet: e.quiet
-            target: e.target
-            controller: e.controller
-            wheels: move wheels
-            frame_motion: e.frame_motion
-            lift: e.lift
             prev_pose: e.prev_pose
         })
+        if e.has_details() {
+            details.push(BodyTickDetail {
+                index: i
+                support: e.pose.support.clone()
+                frame: e.pose.frame.clone()
+                movement: e.pose.movement.clone()
+                contacts: e.pose.wheels.clone()
+                target: e.target
+                controller: e.controller
+                wheels: e.wheels.clone()
+                frame_motion: e.frame_motion
+                lift: e.lift
+            })
+        }
     }
     move rows
 }
 
+priv fn BodyEntry.reset_details(mut e: BodyEntry) {
+    e.pose.support = .None
+    e.pose.frame = .None
+    e.pose.movement = .None
+    e.pose.wheels.clear()
+    e.wheels.clear()
+    e.target = .None
+    e.controller = .None
+    e.frame_motion = .None
+    e.lift = .None
+}
+
+priv fn BodyEntry.restore_details(mut e: BodyEntry, mut fields: BodyTickDetail) {
+    std.mem.swap(mut e.pose.support, mut fields.support)
+    std.mem.swap(mut e.pose.frame, mut fields.frame)
+    std.mem.swap(mut e.pose.movement, mut fields.movement)
+    std.mem.swap(mut e.pose.wheels, mut fields.contacts)
+    std.mem.swap(mut e.wheels, mut fields.wheels)
+    e.target = fields.target
+    e.controller = fields.controller
+    e.frame_motion = fields.frame_motion
+    e.lift = fields.lift
+}
+
 fn Physics.restore_motion(mut w: Physics) {
-    // Read scalar fields in place. Returning each large row through a
-    // fallible Vec.pop builds several full-size temporaries on wasm32.
+    let detail = 0u64
     for i in 0u64..w.motion_rows.len() {
         let row = w.motion_rows[i]
-        w.entries[i].pose.translation = row.pose.translation
-        w.entries[i].pose.rotation = row.pose.rotation
-        w.entries[i].pose.velocity = row.pose.velocity
-        w.entries[i].pose.angular_velocity = row.pose.angular_velocity
-        w.entries[i].pose.enabled = row.pose.enabled
-        w.entries[i].pose.sleeping = row.pose.sleeping
-        w.entries[i].pose.grounded = row.pose.grounded
+        w.entries[i].pose.translation = row.translation
+        w.entries[i].pose.rotation = row.rotation
+        w.entries[i].pose.velocity = row.velocity
+        w.entries[i].pose.angular_velocity = row.angular_velocity
+        w.entries[i].pose.enabled = row.enabled
+        w.entries[i].pose.sleeping = row.sleeping
+        w.entries[i].pose.grounded = row.grounded
         w.entries[i].force = row.force
         w.entries[i].torque = row.torque
         w.entries[i].quiet = row.quiet
-        w.entries[i].target = row.target
-        w.entries[i].controller = row.controller
-        w.entries[i].frame_motion = row.frame_motion
-        w.entries[i].lift = row.lift
         w.entries[i].prev_pose = row.prev_pose
-        std.mem.swap(mut w.entries[i].pose.support, mut w.motion_rows[i].pose.support)
-        std.mem.swap(mut w.entries[i].pose.frame, mut w.motion_rows[i].pose.frame)
-        std.mem.swap(mut w.entries[i].pose.movement, mut w.motion_rows[i].pose.movement)
-        std.mem.swap(mut w.entries[i].pose.wheels, mut w.motion_rows[i].pose.wheels)
-        std.mem.swap(mut w.entries[i].wheels, mut w.motion_rows[i].wheels)
+        if detail < w.motion_details.len() && w.motion_details[detail].index == i {
+            w.entries[i].restore_details(mut w.motion_details[detail])
+            detail += 1u64
+        } else if w.entries[i].has_details() {
+            // A feature (for example a kinematic target) may have expired
+            // in this tick. Do not inherit it from the previous frame.
+            w.entries[i].reset_details()
+        }
     }
     w.motion_rows = []
+    w.motion_details = []
 }
 
 /// Save the original table once, before the first definition edit. The

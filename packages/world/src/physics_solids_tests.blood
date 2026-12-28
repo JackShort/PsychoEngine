@@ -295,3 +295,46 @@ test "compact body rollback in a linked guest preserves targets and previous pos
     a.reject_tick(mut fallback)
     assert a.physics.snapshot_json() == before
 }
+
+test "compact body motion restores sparse attachments and clears expired details on publication" {
+    let w = world_to_change()
+    let (_, lift) = w.find_body("lift")
+    let (_, crate) = w.find_body("crate")
+    let plain = w.copy_physics(true, true)
+    let (_, rider) = w.find_body("rider")
+    assert plain.motion_details.len() == 1u64 && plain.motion_details[0u64].index == rider
+    assert plain.motion_details[0u64].frame == .Some("lift")
+    w.entries[crate].pose.frame = .Some("lift")
+    w.entries[crate].pose.support = .Some("wall")
+    w.entries[crate].frame_motion = .Some(([1.0f32; 3], [2.0f32; 3]))
+    w.entries[crate].wheels.push(Wheel.default())
+    w.entries[crate].pose.wheels.push(WheelContact {
+        hit: .None, center: [1.0f32; 3], compression: 0.45f32,
+        forward_speed: 0.8f32, lateral_speed: 0.1f32, force: [4.0f32; 3]
+    })
+    w.entries[lift].controller = .Some(CharacterMove.default())
+    w.entries[lift].lift = .Some(-0.0f32)
+    w.entries[lift].pose.movement = .Some(Movement {
+        translation: [1.0f32; 3], rotation: .None, displacement: [2.0f32; 3],
+        grounded: true, support: .Some("wall"), normal: [0.0f32, 1.0f32, 0.0f32],
+        stepped: true, blocked: false, hits: []
+    })
+    let saved = w.copy_physics(true, true)
+    assert saved.motion_details.len() == 3u64
+    let expected = w.snapshot_json()
+    std.mem.swap(mut w.entries, mut plain.entries)
+    plain.restore_motion()
+    assert plain.entries[rider].pose.frame == .Some("lift")
+    assert plain.entries[crate].pose.frame is .None
+    assert plain.entries[crate].pose.support is .None
+    assert plain.entries[crate].wheels.is_empty() && plain.entries[crate].pose.wheels.is_empty()
+    assert plain.entries[lift].controller is .None && plain.entries[lift].pose.movement is .None
+    assert plain.entries[lift].lift is .None
+    std.mem.swap(mut plain.entries, mut saved.entries)
+    saved.restore_motion()
+    assert saved.snapshot_json() == expected
+    assert saved.entries[crate].wheels.len() == 1u64 && saved.entries[crate].pose.wheels.len() == 1u64
+    assert saved.entries[lift].controller is .Some(_)
+    assert saved.entries[lift].lift is .Some(v) && v.to_bits() == (-0.0f32).to_bits()
+    assert saved.entries[lift].pose.movement is .Some(m) && m.stepped
+}
