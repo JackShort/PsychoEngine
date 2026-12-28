@@ -18,16 +18,6 @@ Items marked *optional* have a workaround or an accepted limit.
 
 ## Rendering
 
-### ER-217 · Codex (Heralds of Destruction) · Desktop relative drag drops modifier keys
-
-Venom e006d90be. Hold Shift or Control during a right mouse press, then move with the pointer captured. In `targets/player-desktop/src/mouse_hold.blood`, `play_project.blood` and the scripted replay path, movement loses the initiating modifiers. The Rust player retains them during the drag and uses current modifiers on release. This is a separate issue from simulation time on a fast redraw (ER-207). It does not establish a cause for browser flicker.
-
-Local patch records the press once and handles release separately. The desktop replay case failed before the change, then passed with six neighboring mouse, touch and capture tests. Recheck the device, replay and canceled drag paths on the integrated player. No game workaround.
-
-### ER-216 · Codex (Heralds of Destruction) · Repeated compression bypasses verified web player transfer records
-
-PsychoEngine 0.2.0-venom e006d90be and 0.2.2 main fdc10c13d. Run the audio plugin CLI and browser fixture twice with the same player. packages/engine/src/pack.blood ignores the prepared player transfer cache and spends about 50 seconds recompressing the module on unrelated exports. Rust crates/engine/src/project.rs correctly refuses the fixture's symlinked transfer, so the debug launch recompresses for about 315 seconds. A private test with a regular-file fixture finishes in about 31 seconds. Preserve digest validation, stale input handling and file restrictions. Test repeated official exports, corrupt records, source changes and actual browser launch.
-
 ### ER-215 · Codex (Heralds of Destruction) · Linked browser worker snapshot costs can slow the game clock
 
 Venom 0.2.0 at 02c375dca. The linked Capital game uses a single document owner because targets/player-web/src/web_ticks.blood has no linked worker checkpoint. The render worker waits for an entire simulation batch. A local build using the ER-206 native checkpoint with browser workers matches serial state, including dropped work on changed input. In Chrome the new path can show 32 pictures/s but also only 32 ticks/s. Distinguish this local regression from the upstream wait in ER-189. Inspect packages/world/src/run_ahead.blood and linked plugin, actor and pose storage. In a counted release on 58 detached rows, explicit memory.copy increases from 40.4 MB per serial tick to 148.7 MB per detached tick before the newer SDK roster change. Require identical input, replay, state and visuals with real-time simulation under camera load before publishing.
