@@ -490,13 +490,16 @@ impl Run<'_> {
             }
             14 => {
                 let (id, to, bytes) = (r.u()?, r.u()?, r.bytes()?);
+                // Older streams have four operands. The extra word marks
+                // uploads consumed by the passes that close a picture.
+                let late = r.words.get(r.at) == Some(&1);
                 let table = slots();
                 let to_buffer = buffer(&table, id);
                 let done = to_buffer.and_then(|b| {
                     let off = u64::from(to);
                     let len = bytes.len() as u64;
                     if b.usage().contains(w::BufferUsages::COPY_DST) && off % 4 == 0 && len % 4 == 0 && off.saturating_add(len) <= b.size() {
-                        c.queue.write_buffer(b, off, bytes);
+                        c.upload(b, off, bytes, late);
                         Some(())
                     } else {
                         c.checked(|| c.queue.write_buffer(b, off, bytes))
@@ -626,6 +629,9 @@ impl Run<'_> {
                 )
             })
         });
+        if done.is_some() {
+            c.texture_queued();
+        }
         self.upload(id, to.is_some(), done, |r| &mut r.texture_writes);
     }
 
@@ -830,18 +836,14 @@ impl Run<'_> {
 
     fn submit(&mut self, show: bool) {
         let (list, cap) = self.list.finish(self.c);
-        if let Some(list) = list {
-            self.send(vec![list], cap);
-        } else if let (Some(timing), Some(cap)) = (&self.c.timing, cap) {
-            timing.cancel(cap);
-        }
+        self.send(list.into_iter().collect(), cap);
         if show && self.c.present() {
             self.report.surfaces_presented += 1;
         }
         self.answer();
     }
     fn send(&mut self, lists: Vec<w::CommandBuffer>, cap: Option<crate::timing::FrameCapture>) {
-        if lists.is_empty() || self.c.is_lost() {
+        if (lists.is_empty() && !self.c.has_uploads()) || self.c.is_lost() {
             if let (Some(timing), Some(cap)) = (&self.c.timing, cap) {
                 timing.cancel(cap);
             }

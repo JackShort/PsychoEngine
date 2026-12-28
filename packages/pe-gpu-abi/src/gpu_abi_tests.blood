@@ -221,3 +221,27 @@ test "complete_descriptors_keep_every_field_on_the_stream" {
     assert c.len() == 5u64 && d.stream.payload[c[0u64].to_u64()] == 99u8
     assert validate_command_words(d.stream.cmds.view_of()) is .Some(n) && n == d.stream.cmd_count
 }
+
+test "late writes keep ordinary buffer operands, alignment and packet boundaries" {
+    let d = GpuDevice.new(64u32,64u32,1u64)
+    let target = d.create_buffer("ui",gpu.BufferDesc { size:32u64, usage:gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_DST) })?
+    let q = d.queue()
+    let bytes = [7u8,9u8,11u8,13u8]
+    let first = d.stream.cmds.len()
+    q.write_buffer(mut d,target,0u32,bytes)?
+    let next = d.stream.cmds.len()
+    q.write_late(mut d,target,8u32,bytes)?
+    let last = d.stream.cmds.len()
+    assert next == first+5u64 && last == next+6u64
+    assert validate_command_words(d.stream.cmds.view_of()) == .Some(3u32)
+    let cmds = d.stream.cmds.view_of()
+    assert cmds[first] == ((5u32<<16u32) | OP_WRITE_BUFFER)
+    assert cmds[next] == ((6u32<<16u32) | OP_WRITE_BUFFER)
+    assert cmds[next+1u64] == target.id && cmds[next+2u64] == 8u32
+    assert cmds[next+4u64] == 4u32 && cmds[next+5u64] == 1u32
+    let start = cmds[next+3u64].to_u64()
+    assert d.stream.payload[start]==7u8 && d.stream.payload[start+3u64]==13u8
+    assert (try q.write_late(mut d,target,3u32,bytes)).is_err()
+    assert (try q.write_late(mut d,target,32u32,bytes)).is_err()
+    assert d.stream.cmds.len() == last
+}

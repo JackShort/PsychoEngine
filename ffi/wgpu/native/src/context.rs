@@ -131,11 +131,59 @@ impl Readbacks {
     }
 }
 
+/// Reuse mapped chunks for per-frame buffer updates. A stream may stop
+/// between uploads and submit, so the pending copies belong to the card.
+struct Uploads {
+    belt: w::util::StagingBelt,
+    early: Option<w::CommandEncoder>,
+    late: Option<w::CommandEncoder>,
+    bytes: u64,
+    textures: bool,
+}
+
+impl Uploads {
+    const CHUNK: u64 = 4 << 20;
+
+    fn new(device: &w::Device) -> Self {
+        Self { belt: w::util::StagingBelt::new(device.clone(), Self::CHUNK), early: None, late: None, bytes: 0, textures: false }
+    }
+
+    fn write(&mut self, device: &w::Device, buf: &w::Buffer, at: u64, src: &[u8], late: bool) {
+        let Some(size) = w::BufferSize::new(src.len() as u64) else { return };
+        // Unlike independent render threads, an incoming stream may address
+        // the same range more than once. Once closing copies begin, keep all
+        // following writes with them to retain the order of the packets.
+        let (slot, label) = if late || self.late.is_some() {
+            (&mut self.late, "closing picture uploads")
+        } else {
+            (&mut self.early, "picture uploads")
+        };
+        let encoder = slot.get_or_insert_with(|| device.create_command_encoder(&w::CommandEncoderDescriptor { label: Some(label) }));
+        self.belt.write_buffer(encoder, buf, at, size).copy_from_slice(src);
+        self.bytes += size.get();
+    }
+
+    fn finish(&mut self, device: &w::Device) -> [Option<w::CommandBuffer>; 2] {
+        if let Some(last) = self.late.as_ref().or(self.early.as_ref()) {
+            self.belt.finish_and_recall_on_submit(last);
+        }
+        // A one-off level upload must not reserve the size of that level in
+        // the dynamic frame pool for the rest of the session.
+        if self.bytes > 4 * Self::CHUNK {
+            self.belt = w::util::StagingBelt::new(device.clone(), Self::CHUNK);
+        }
+        self.bytes = 0;
+        self.textures = false;
+        [self.early.take(), self.late.take()].map(|enc| enc.map(w::CommandEncoder::finish))
+    }
+}
+
 pub struct Context {
     pub info: w::AdapterInfo,
     pub features: u32,
     pub device: w::Device,
     pub queue: w::Queue,
+    uploads: Mutex<Uploads>,
     pub window: Mutex<Window>,
     pub slots: RwLock<Vec<Slot>>,
     pub errors: Arc<Mutex<Errors>>,
@@ -339,6 +387,7 @@ impl Context {
         Ok(Self {
             info: adapter.get_info(),
             features: granted,
+            uploads: Mutex::new(Uploads::new(&device)),
             device,
             queue,
             window: Mutex::new(window),
@@ -565,7 +614,7 @@ impl Context {
             },
             w::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
         );
-        let idx = self.queue.submit(Some(enc.finish()));
+        let idx = self.submit_now([enc.finish()]);
         let mapped = Arc::new(Mutex::new(None::<Result<(), ()>>));
         let slot = mapped.clone();
         staging.map_async(w::MapMode::Read, .., move |r| {
@@ -600,10 +649,30 @@ impl Context {
         Ok(out)
     }
 
+    pub fn upload(&self, buf: &w::Buffer, at: u64, src: &[u8], late: bool) {
+        self.uploads.lock().unwrap().write(&self.device, buf, at, src, late);
+    }
+
+    pub fn texture_queued(&self) {
+        self.uploads.lock().unwrap().textures = true;
+    }
+
+    pub fn has_uploads(&self) -> bool {
+        let pending = self.uploads.lock().unwrap();
+        pending.bytes != 0 || pending.textures
+    }
+
+    /// All submission paths, including window and offline readbacks, consume
+    /// the same pending copies before commands that may observe their targets.
+    pub fn submit_now(&self, lists: impl IntoIterator<Item = w::CommandBuffer>) -> Option<w::SubmissionIndex> {
+        let copies = self.uploads.lock().unwrap().finish(&self.device);
+        self.queue.submit(copies.into_iter().flatten().chain(lists))
+    }
+
     pub fn submit(&self, lists: Vec<w::CommandBuffer>) -> u64 {
         // Held until the end, so that the numbers have the order of the work.
         let mut submissions = self.submissions.lock().unwrap();
-        let index = self.queue.submit(lists);
+        let index = self.submit_now(lists);
         let id = self.sent.load(Relaxed) + 1;
         self.sent.store(id, Release);
         let done = self.done.clone();

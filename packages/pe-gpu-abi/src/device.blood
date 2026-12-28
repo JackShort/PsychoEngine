@@ -793,6 +793,16 @@ priv fn GpuDevice.flush_reclaimed(mut d: GpuDevice) {
 
 /// Queue operation: writes `bytes` into `buf` at `dst_off` (enforcing `WEBGPU_COPY_ALIGN`).
 pub fn GpuDevice.queue_write_buffer(mut d: GpuDevice, buf: Buffer, dst_off: u32, bytes: [u8]) fails { AbiError } {
+    d.write_upload(buf,dst_off,bytes,false)?
+}
+
+/// Writes used by the passes closing a picture are staged separately on
+/// native cards. WebGPU consumes the same payload at its ordinary queue.
+pub fn GpuDevice.queue_write_late(mut d: GpuDevice, buf: Buffer, dst_off: u32, bytes: [u8]) fails { AbiError } {
+    d.write_upload(buf,dst_off,bytes,true)?
+}
+
+priv fn GpuDevice.write_upload(mut d: GpuDevice, buf: Buffer, dst_off: u32, bytes: [u8], late: bool) fails { AbiError } {
     if (dst_off.to_u64() % gpu.WEBGPU_COPY_ALIGN) != 0u64 || (bytes.len() % gpu.WEBGPU_COPY_ALIGN) != 0u64 {
         fail AbiError.Gpu { inner: .Unaligned }
     }
@@ -800,11 +810,13 @@ pub fn GpuDevice.queue_write_buffer(mut d: GpuDevice, buf: Buffer, dst_off: u32,
         fail AbiError.Gpu { inner: .OutOfBounds }
     }
     let (pay_off, pay_len) = d.stream.push_payload_bytes(bytes)
-    d.stream.push_hdr(OP_WRITE_BUFFER, 4u32)
+    // Preserve the four original operands and the payload relocation index.
+    d.stream.push_hdr(OP_WRITE_BUFFER, if late { 5u32 } else { 4u32 })
     d.stream.push_word(buf.id)
     d.stream.push_word(dst_off)
     d.stream.push_word(pay_off)
     d.stream.push_word(pay_len)
+    if late { d.stream.push_word(1u32) }
 }
 
 /// Queue operation: uploads tight RGBA/texel bytes into `tex` using `pkg/gpu`'s `RowLayout`
@@ -935,6 +947,11 @@ pub fn GpuDevice.queue(d: GpuDevice) -> Queue {
 @inline
 pub fn Queue.write_buffer(_q: Queue, mut d: GpuDevice, buf: Buffer, dst_off: u32, bytes: [u8]) fails { AbiError } {
     d.queue_write_buffer(buf, dst_off, bytes)?
+}
+
+@inline
+pub fn Queue.write_late(_q: Queue, mut d: GpuDevice, buf: Buffer, dst_off: u32, bytes: [u8]) fails { AbiError } {
+    d.queue_write_late(buf,dst_off,bytes)?
 }
 
 @inline

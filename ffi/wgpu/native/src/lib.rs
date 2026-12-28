@@ -602,7 +602,7 @@ pub unsafe extern "C" fn pe_wgpu_read_headless_pixels(id: u64, out: *mut u8, cap
                 w::TexelCopyBufferInfo { buffer: &buffer, layout: w::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(plan.bytes_per_row), rows_per_image: Some(n) } },
                 w::Extent3d { width: image.width(), height: n, depth_or_array_layers: 1 },
             );
-            c.queue.submit([encoder.finish()])
+            c.submit_now([encoder.finish()])
         });
         if sent.is_none() {
             return -5;
