@@ -217,3 +217,66 @@ test "cutscene_vote: local rosters enter the recording only when a vote needs th
     assert run.seek(9u32) == .Ok(digest)
     assert run.recording_text() == rec
 }
+
+priv const TALK: str = r#"{"talk":{"version":1,"fps":[60,1],"shots":[{"id":"a","range":[0,40],"camera":"high"}],
+    "subtitles":[{"range":[10,20],"text":"Who's there?"},
+    {"range":[20,30],"text":{"en":"Me.","de":"Ich.","pt-BR":"Eu."}},
+    {"range":[34,40],"text":{"fr":"Moi."}}]}}"#
+
+test "subtitles arrive on the same ticks as Rust and go with a skip" {
+    let .Ok(rt) = CutsceneRuntime.load(TALK) else { assert false; return }
+    let poses = Poses.new()
+    let c = ControlsState.default()
+    for tick in 1u32..81u32 {
+        let _ = rt.advance(tick, c, poses)
+        if tick == 3u32 || tick == 60u32 {
+            assert rt.command(r#"{"play":"talk","skip":true,"speed":2}"#,tick) is .Ok(_)
+        }
+        if tick == 70u32 { assert rt.command(r#"{"skip":true}"#,tick) is .Ok(_) }
+        let first = if tick < 60u32 { 4u32 } else { 61u32 }
+        let frame = if tick >= first && tick <= 70u32 { 2u32 * (tick - first) } else { 0u32 }
+        let expected = if frame >= 10u32 && frame < 20u32 { "Who's there?" }
+            else if frame >= 20u32 && frame < 30u32 { "Ich." }
+            else if frame >= 34u32 && frame < 40u32 { "Moi." } else { "" }
+        if rt.subtitle() is .Some(line) {
+            assert !expected.is_empty() && pe_codec.caption_in(line, "de-AT") == expected
+            let en = if expected == "Ich." { "Me." } else { expected }
+            assert pe_codec.caption_in(line, "en-GB") == en && pe_codec.caption_in(line, "ja") == en
+        } else { assert expected.is_empty() }
+    }
+}
+
+test "subtitles and immutable shots survive a rejected tick and a durable copy" {
+    let .Ok(play) = echo_build_arcade() else { assert false; return }
+    let .Ok(rt) = CutsceneRuntime.load(TALK) else { assert false; return }
+    play.runtime.sequences = move rt
+    assert play.runtime.sequences.command(r#"{"play":"talk","speed":0.37}"#,0u32) is .Ok(_)
+    let _ = play.runtime.sequences.advance(29u32, play.controls, play.poses)
+    let _ = play.runtime.sequences.advance(58u32, play.controls, play.poses)
+    assert play.runtime.sequences.subtitle() is .Some(_)
+    let kept = play.clone_arcade()
+    let next = play.stage_tick(true)
+    assert play.runtime.sequences.sequences.is_empty()
+    assert next.runtime.sequences.subtitle() is .Some(_)
+    let _ = next.runtime.sequences.advance(200u32, next.controls, next.poses)
+    assert next.runtime.sequences.subtitle() is .None
+    play.reject_tick(mut next)
+    assert play.runtime.sequences.subtitle() is .Some(_)
+    assert kept.runtime.sequences.subtitle() is .Some(_)
+    assert play.runtime.sequences.command(r#"{"play":"talk","speed":0.04}"#,58u32) is .Err(_)
+    let wrong = TALK.replace("[34,40]","[34,41]")
+    assert CutsceneRuntime.load(wrong) is .Err(_)
+}
+
+test "project opening rejects overlapping subtitles and reports the sequence by name" {
+    let raw = split_vote_scene().replace("\"shots\": [", r#""subtitles":[{"range":[0,8],"text":"Talk"},{"range":[7,15],"text":"Still"}],"shots": ["#)
+    let bad = read_world(raw)
+    assert !bad.issues.is_empty()
+    let named = false
+    for issue in bad.issues {
+        if issue.path.contains("sequences.post") && issue.message.contains("subtitle at frame 7") { named = true }
+    }
+    assert named
+    let good = read_world(raw.replace("[7,15]", "[8,15]"))
+    assert good.issues.is_empty()
+}

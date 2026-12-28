@@ -858,7 +858,7 @@ pub fn DebugDrawBuffer.clear(mut buf: DebugDrawBuffer) {
     buf.raw_json = .None
 }
 
-pub const CAPTION_MAX_BYTES: u64 = 640u64
+pub const CAPTION_MAX_BYTES: u64 = pe_codec.CAPTION_BYTES
 pub const PROGRESS_FORMAT: u64 = 1u64
 pub const PROGRESS_MAX_BYTES: u64 = 1_048_576u64
 
@@ -873,10 +873,28 @@ pub struct Caption {
 }
 
 pub fn Caption.read(c: Caption, locale: str) -> str {
+    if c.localized.is_empty() { return c.fallback.clone() }
+    let base = pe_codec.language(locale)
+    let first = 0u64
+    let rank = 4u32
     for i in 0u64..c.localized.len() {
-        if c.localized[i].locale == locale { return c.localized[i].text.clone() }
+        let tag = c.localized[i].locale
+        let r = if tag == locale { 0u32 } else if tag == base { 1u32 } else if tag == "en" { 2u32 } else { 3u32 }
+        if r < rank || (r == rank && pe_codec.cmp_str_bytes(tag, c.localized[first].locale) is .Less) {
+            first = i
+            rank = r
+        }
     }
-    c.fallback.clone()
+    c.localized[first].text.clone()
+}
+
+pub fn Caption.validate(c: Caption) -> Result<(), str> {
+    if c.localized.is_empty() && c.fallback.len() > CAPTION_MAX_BYTES { return .Err(pe_codec.CAPTION_ERROR) }
+    if c.localized.len() > pe_codec.CAPTION_LOCALES { return .Err(pe_codec.CAPTION_ERROR) }
+    for line in c.localized {
+        if !pe_codec.caption_tag(line.locale) || line.text.len() > CAPTION_MAX_BYTES { return .Err(pe_codec.CAPTION_ERROR) }
+    }
+    .Ok(())
 }
 
 /// Reusable deterministic refill buffer avoiding heap churn across ticks (`shared/refill.rs`).

@@ -837,7 +837,7 @@ pub struct PendingCutscenePlay {
     pub active_skippable: bool
     pub active_skip_control: Option<str>
     pub skip_by: str
-    pub rate: f32
+    pub rate: f64
 }
 
 priv fn clone_pending_play(o: Option<PendingCutscenePlay>) -> Option<PendingCutscenePlay> {
@@ -883,6 +883,19 @@ pub struct SequenceSpec {
     pub skip_control: str
     pub shots: Vec<SequenceShotSpec>
     pub events: Vec<(u32, str)>
+    pub subtitles: Vec<pe_codec.Subtitle> = []
+}
+
+fn SequenceSpec.frame(spec: SequenceSpec, elapsed: u32, speed: f64) -> f64 {
+    elapsed.to_f64() * spec.fps_num * speed / (spec.fps_den * 60.0f64)
+}
+
+/// Only the currently playing sequence can override a sound caption.
+pub fn CutsceneRuntime.subtitle(rt: CutsceneRuntime) -> Option<view std.json.Value> {
+    let .Some(id) = rt.playing_id else { return .None }
+    let .Some(spec) = rt.sequences.get_view(id) else { return .None }
+    if spec.subtitles.is_empty() { return .None }
+    pe_codec.subtitle_at(spec.subtitles.view_of(), spec.frame(rt.elapsed_ticks, rt.rate))
 }
 
 pub struct CutsceneRuntime {
@@ -891,7 +904,7 @@ pub struct CutsceneRuntime {
     pub began_tick: u32
     pub elapsed_ticks: u32
     pub paused: bool
-    pub rate: f32
+    pub rate: f64
     pub last_shot_idx: Option<u64>
     pub steady_prev_fwd: Option<[f64; 3]>
     pub steady_right: Option<[f64; 3]>
@@ -916,7 +929,7 @@ pub fn CutsceneRuntime.new() -> CutsceneRuntime {
         began_tick: 0u32
         elapsed_ticks: 0u32
         paused: false
-        rate: 1.0f32
+        rate: 1.0f64
         last_shot_idx: .None
         steady_prev_fwd: .None
         steady_right: .None
@@ -959,9 +972,10 @@ priv fn clone_shot_spec(s: SequenceShotSpec) -> SequenceShotSpec {
     }
 }
 
-pub fn CutsceneRuntime.clone_cutscene(c: CutsceneRuntime) -> CutsceneRuntime {
+pub fn CutsceneRuntime.clone_cutscene(c: CutsceneRuntime, lend: bool = false) -> CutsceneRuntime {
     let seqs = pe_codec.SortedMap.new<SequenceSpec>()
-    for i in 0u64..c.sequences.len() {
+    let count = if lend { 0u64 } else { c.sequences.len() }
+    for i in 0u64..count {
         if c.sequences.key_at(i) is .Some(k) && c.sequences.val_at_view(i) is .Some(sp) {
             let shots = Vec.with_capacity<SequenceShotSpec>(sp.shots.len())
             for si in 0u64..sp.shots.len() { shots.push(clone_shot_spec(sp.shots[si])) }
@@ -971,7 +985,7 @@ pub fn CutsceneRuntime.clone_cutscene(c: CutsceneRuntime) -> CutsceneRuntime {
                 id: sp.id.clone(), fps_num: sp.fps_num, fps_den: sp.fps_den
                 duration_ticks: sp.duration_ticks, end_frame: sp.end_frame
                 skippable: sp.skippable, skip_control: sp.skip_control.clone()
-                shots: move shots, events: move evs
+                shots: move shots, events: move evs, subtitles: sp.subtitles.clone()
             })
         }
     }
@@ -1110,9 +1124,13 @@ priv fn seq_track_f32(sh: std.json.Value, key: str, def: f32) -> f32 {
 /// Parses `game.play.sequences` JSON into compiled `CutsceneRuntime` definitions (supporting both
 /// legacy `durationTicks`/`fromTick`/`toTick` and v1 `fps`/`shots[].range`/`shots[].tracks`).
 pub fn CutsceneRuntime.from_sequences_json(json_text: str) -> CutsceneRuntime {
+    match CutsceneRuntime.load(json_text) { .Ok(rt) => move rt, .Err(_) => CutsceneRuntime.new() }
+}
+
+fn CutsceneRuntime.load(json_text: str) -> Result<CutsceneRuntime, str> {
     let rt = CutsceneRuntime.new()
-    let .Ok(v) = json_parse(json_text) else { return rt }
-    let .Object { keys, values } = v else { return rt }
+    let .Ok(v) = json_parse(json_text) else { return .Err("sequences: invalid JSON") }
+    let .Object { keys, values } = v else { return .Err("sequences: needs an object") }
     for i in 0u64..keys.len() {
         let sv = values[i]
         if !sv.is_object() { continue }
@@ -1230,13 +1248,20 @@ pub fn CutsceneRuntime.from_sequences_json(json_text: str) -> CutsceneRuntime {
                 evs.push((at, move kind))
             }
         }
+        let subtitles = match pe_codec.read_subtitles(sv) {
+            .Ok(lines) => move lines
+            .Err(why) => { return .Err("sequences.${keys[i]}: ${why}") }
+        }
+        if pe_codec.check_subtitles(subtitles.view_of(), end_frame.to_u32(), true) is .Err(why) {
+            return .Err("sequences.${keys[i]}: ${why}")
+        }
         let _ = rt.sequences.insert(keys[i].clone(), SequenceSpec {
             id: keys[i].clone(), fps_num, fps_den, duration_ticks: dur, end_frame
             skippable, skip_control: move skip_control
-            shots: move shots, events: move evs
+            shots: move shots, events: move evs, subtitles: move subtitles
         })
     }
-    rt
+    .Ok(move rt)
 }
 
 priv fn sequence_order_action(order: std.json.Value) -> str {
@@ -1269,6 +1294,10 @@ pub fn CutsceneRuntime.validate_order(rt: CutsceneRuntime, order: std.json.Value
             else { "" }
         if id.is_empty() { return "sequence: play requires sequence id" }
         if !rt.sequences.is_empty() && !rt.sequences.contains(id) { return "sequence: unknown sequence ${id}" }
+        if order.get_view("speed") is .Some(sv) {
+            let rate = sv.as_f64() ?? 0.0f64
+            if !(rate >= 0.05f64 && rate <= 8.0f64) { return "sequence speed must be 0.05 to 8" }
+        }
         if order.get_view("skipBy") is .Some(sbv) {
             let sb = sbv.as_str() ?? ""
             if sb != "one" && sb != "majority" && sb != "all" {
@@ -1313,8 +1342,8 @@ pub fn CutsceneRuntime.command(mut rt: CutsceneRuntime, order_json: str, tick: u
         }
         let skip_by = match v.get_view("skipBy") { .Some(.Str { value }) => value.clone(), _ => "one" }
         let rate = match v.get_view("speed") {
-            .Some(sv) => (sv.as_f64() ?? 1.0).to_f32()
-            .None => 1.0f32
+            .Some(sv) => sv.as_f64() ?? 1.0f64
+            .None => 1.0f64
         }
         let prepare = match v.get_view("prepare") {
             .Some(pv) => (pv.as_f64() ?? 0.0).to_u32()
@@ -1345,8 +1374,8 @@ pub fn CutsceneRuntime.command(mut rt: CutsceneRuntime, order_json: str, tick: u
         let to = if v.get_view("tick") is .Some(x) { (x.as_f64() ?? 0.0).to_u32() } else { 0u32 }
         rt.elapsed_ticks = to
     } else if action == "rate" {
-        let r = if v.get_view("rate") is .Some(x) { (x.as_f64() ?? 1.0).to_f32() } else { 1.0f32 }
-        if !(r >= 0.0f32 && r <= 8.0f32) { return .Err("sequence rate must be 0..8") }
+        let r = if v.get_view("rate") is .Some(x) { x.as_f64() ?? 1.0f64 } else { 1.0f64 }
+        if !(r >= 0.0f64 && r <= 8.0f64) { return .Err("sequence rate must be 0..8") }
         rt.rate = r
     }
     .Ok(())
@@ -1480,7 +1509,7 @@ pub fn CutsceneRuntime.advance_with_catalog(
     }
     let dt_ticks = if tick >= rt.began_tick { tick - rt.began_tick } else { 0u32 }
     rt.elapsed_ticks = dt_ticks
-    let frame = dt_ticks.to_f64() * rt.rate.to_f64() * (spec_v.fps_num / spec_v.fps_den) / 60.0f64
+    let frame = spec_v.frame(dt_ticks, rt.rate)
     if frame >= spec_v.end_frame && spec_v.end_frame > 0.0f64 {
         rt.clear_playing()
         rt.tick_events.push("ended")
@@ -1593,7 +1622,7 @@ pub fn CutsceneRuntime.state_json(rt: CutsceneRuntime) -> str {
     jb.push_raw(",\"paused\":")
     jb.push_bool(rt.paused)
     jb.push_raw(",\"rate\":")
-    jb.push_f32(rt.rate)
+    jb.push_f64(rt.rate)
     jb.push_raw(",\"lights\":")
     jb.push_u64(rt.active_shot_lights.len())
     jb.push_raw(",\"canSkip\":")
@@ -1818,7 +1847,7 @@ priv fn clone_anim_graph(g: AnimGraphMachine) -> AnimGraphMachine {
     }
 }
 
-pub fn ArcadeRuntime.clone_runtime(rt: ArcadeRuntime) -> ArcadeRuntime {
+pub fn ArcadeRuntime.clone_runtime(rt: ArcadeRuntime, lend_motion: bool = false) -> ArcadeRuntime {
     let decals = Vec.with_capacity<RuntimeDecal>(rt.decals.len())
     for i in 0u64..rt.decals.len() {
         decals.push(rt.decals[i].clone_decal())
@@ -1844,7 +1873,7 @@ pub fn ArcadeRuntime.clone_runtime(rt: ArcadeRuntime) -> ArcadeRuntime {
     }
     ArcadeRuntime {
         levels: match rt.levels { .Some(lv) => .Some(lv.clone_level()), .None => .None }
-        sequences: rt.sequences.clone_cutscene()
+        sequences: rt.sequences.clone_cutscene(lend_motion)
         sound_rt: rt.sound_rt.clone_runtime()
         locks: match rt.locks { .Some(l) => .Some(l.duplicate()), .None => .None }
         weather_set: rt.weather_set

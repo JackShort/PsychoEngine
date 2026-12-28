@@ -2930,3 +2930,29 @@ test "browser camera time stays explicit and GI reports follow the live targets"
     assert sp.running.view_of()[0u64].picture.lens.seconds == 0.0f32
     assert sp.report_json(ui, false).contains("\"screenSpaceGi\":{\"enabled\":true,\"separatedSpecularSsr\":true,\"halfResolution\":[64,36],\"bytes\":110592}")
 }
+
+test "web subtitles override sound and authored UI only on the corresponding frames" {
+    let .Ok(g) = WebGameSession.open(FIRST_GAME_WORLD_JSON, []) else { assert false; return }
+    g.run.state.play.runtime.sequences = world.CutsceneRuntime.from_sequences_json(r#"{"talk":{
+        "fps":[30,1],"shots":[{"id":"a","range":[0,6],"camera":"game"}],
+        "subtitles":[{"range":[1,3],"text":{"en":"Yes","de":"Ja"}}]}}"#)
+    assert g.run.state.play.runtime.sequences.command(r#"{"play":"talk"}"#,0u32) is .Ok(_)
+    assert g.advance(2u32) == .Ok(2u32)
+    assert !g.frame_hud_json().contains("\"subtitle\"")
+    assert g.advance(1u32) == .Ok(3u32)
+    g.run.state.play.ui_json = "{\"subtitle\":\"old\"}"
+    let frame = g.frame_hud_json()
+    let .Ok(doc) = try std.json.Value.parse(frame) else { assert false; return }
+    assert interface.j_get_str(interface.j_get(doc,"ui"),"subtitle") == .Some("old")
+    let play = interface.j_get(doc,"play")
+    assert !play.encode().contains("\"old\"")
+    assert interface.j_get_str(interface.j_get(play,"subtitle"),"de") == .Some("Ja")
+    assert g.hud_json().contains("\"de\":\"Ja\"")
+    let handle = std.hot.box_new<std.Box<WebGameSession>>(std.Box.new(move g))
+    defer { let _ = pe_game_close(handle) }
+    let model = interface.j_set(interface.j_empty_obj(),"caption",interface.j_str("audio"))
+    let translated = committed_ui_model(handle,model.clone())
+    assert pe_codec.caption_in(interface.j_get(translated,"caption"),"de-DE") == "Ja"
+    assert pe_game_advance(handle,4u32) == 7i64
+    assert interface.j_get_str(committed_ui_model(handle,move model),"caption") == .Some("audio")
+}
