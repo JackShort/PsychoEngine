@@ -521,6 +521,15 @@ fn Painter.draw_deformed(
     let poses_ns = world.profile_clock_ns()
     let _ = t.step_hair_tying(t.extras.hair.tying_budget)
     let haze_view = HazeView.new(p.lens.target, p.sky.sun.truncate(), p.lens.eye.distance(p.lens.target), t.air.haze.side)
+    // Only the first view consumes the resize requested by the previous
+    // frame. Rebind before planning tiles, upload and draw so all views
+    // use one atlas, including feeds sharing the display's lighting.
+    let e = pe_gpu_abi.CommandEncoder.new()
+    let follower = (t.seats.active ?? 0u64) > 0u64 || !t.common_light.is_empty()
+    let shadow_primary = !follower && !secondary
+    if shadow_primary && t.light.lamps.shadows.resize(mut k, mut e)? {
+        t.rebind_lamp_resources(mut k)?
+    }
     let (lamp_rows, lamp_feats) = t.prepare_frame_lamps(p, aside)
     if (lamp_feats & FWD_ABSENT_LOCAL_DEPTH) != 0u32 && t.light.lamps.shadows.plan.faces == 0u64 {
         t.light.lamps.shadows.first_maps(mut k)?
@@ -534,7 +543,6 @@ fn Painter.draw_deformed(
         let active = !how.unseen && q.has(SHADE_VIS_BUFFER) && p.debug != 4u32 && p.debug != 12u32 && !p.inspect_geometry
         t.scene[0u64].begin_visibility(active, q.has(SHADE_DECALS), p.air, t.extras.decals)
     }
-    let shadow_primary = !secondary && (t.seats.active ?? 0u64) == 0u64 && t.common_light.is_empty()
     let shadow_request = shadow_primary && (p.shadow_attribution || p.freeze_shadow_attribution)
     let shadow_collect = shadow_request && (!p.freeze_shadow_attribution || t.shadow_samples.is_empty())
     if moves { t.scene[0u64].lists.frame.attribute_sun = shadow_collect }
@@ -563,18 +571,21 @@ fn Painter.draw_deformed(
             t.light.lamps.shadows.plan, lamp_rows.view_of(), gather_lamps, t.count, fresh)?
     }
     let instances_ns = world.profile_clock_ns()
-    let e = pe_gpu_abi.CommandEncoder.new()
     t.restore_view(mut k, mut e, turn, fresh)?
     if !secondary {
         t.air.enter(mut k, mut e, mut f, p, q, mut t.scene, t.light.lamps.cells, t.wear.links.view_of(), t.samplers.smooth, cloud_turn, fresh)?
         t.apply_extra_decals(mut k, mut f, p, q)?
-        if moves && gather_lamps {
+        if follower {
+            // These eyes use the primary's tiles. A new plan here would
+            // change the book without recording any of its shadow draws.
+            t.light.lamps.enter(mut f)
+        } else if moves && gather_lamps {
             let still = t.scene[0u64].lists.keys.clone()
             let movers = t.scene[0u64].lists.movers.clone()
-            t.commit_frame_lamps(mut k, mut e, mut f, p, q, ask.skip, lamp_rows.view_of(), still.view_of(), movers.view_of())?
+            t.commit_frame_lamps(mut k, mut f, p, q, ask.skip, lamp_rows.view_of(), still.view_of(), movers.view_of())?
         } else {
             // Static scenery and parked maps need no per-model caster lists.
-            t.commit_frame_lamps(mut k, mut e, mut f, p, q, ask.skip, lamp_rows.view_of(), [], [])?
+            t.commit_frame_lamps(mut k, mut f, p, q, ask.skip, lamp_rows.view_of(), [], [])?
         }
     }
     t.light.bounced.grids.hurry = how.unseen && !t.preparing_targets
@@ -591,7 +602,6 @@ fn Painter.draw_deformed(
     }
     let relit = t.lit == 0u32 || p.bounce != t.last.read_word(OFF_FRAME_SETTINGS + 12u64) || light_jumped(f, t.last)
     let traces_on = q.has(SHADE_MESH_TRACING)
-    let follower = (t.seats.active ?? 0u64) > 0u64 || !t.common_light.is_empty()
     if !t.common_light.is_empty() {
         f.share_illumination(t.common_light[0u64])
     } else if follower {

@@ -1289,3 +1289,77 @@ test "live local shadows park atlas estimates and stop gathering casters until o
         }
     }
 }
+
+priv fn check_lamp_edge(t: Painter, edge: u32) needs { std.test.Asserts } {
+    let plan = t.light.lamps.shadows.plan
+    assert plan.edge == edge
+    assert t.last.row_at(OFF_FRAME_SHADOW_PITCH).w == 1.0f32 / edge.to_f32()
+    assert t.air.inputs.atlas.id == t.light.lamps.shadows.atlas.id
+    for draw in plan.updates {
+        assert draw.tile.x + draw.tile.size <= edge && draw.tile.y + draw.tile.size <= edge
+    }
+    for draw in plan.compositions {
+        assert draw.tile.x + draw.tile.size <= edge && draw.tile.y + draw.tile.size <= edge
+    }
+    for copy in plan.exports {
+        assert copy.tile.x + copy.tile.size <= edge && copy.tile.y + copy.tile.size <= edge
+    }
+}
+
+test "lamp atlas resizes before the first view and keeps its pitch and tile bounds until the next frame" {
+    let p = parity_picture(1280u32, 800u32, Models.none())
+    p.live = true
+    p.tier = .Standard
+    p.lens.eye = pe_math.vec3(0.0f32, 1.0f32, 12.0f32)
+    p.shading.local_shadow_maps = .Some(true)
+    let lights: Vec<LampEntity> = []
+    for i in 0u32..12u32 {
+        let x = (i % 4u32).to_f32() * 3.0f32 - 4.5f32
+        let z = 4.0f32 - (i / 4u32).to_f32() * 3.0f32
+        let light = world.LightSpec { color: "#ffffff", lumens: 2400.0f32, radius: 6.0f32,
+            source: .None, shadow: .Some(.Map), spot: .None, scattering: .None }
+        let rest = pe_math.Mat4.from_translation(pe_math.vec3(x, 1.0f32, z))
+        let spec = LampSpec { light: move light, flicker: .None, profile: .None }
+        lights.push(LampEntity { id: "lamp${i}", root: "lamp${i}", rest, spec: move spec })
+    }
+    let k = Keeper.new(p.lens.width, p.lens.height, 1u64 << 31u64)
+    let t = Painter.new(mut k, p, PainterOptions {})?
+    t.attach_lamps(mut k, SceneLamps.new(move lights, ProfileSet.none(), true), [], .Standard, true)?
+    let small = t.light.lamps.shadows.plan.edge
+    let original = t.light.lamps.shadows.atlas.id
+    let _ = t.draw(mut k, p, Onset { cut: true })?
+    check_lamp_edge(t, small)
+    let .Some(big) = t.light.lamps.shadows.plan.resize else { assert false; return }
+    assert big > small
+    // A feed renders first. The display shares that work and must still
+    // reference the small map even though the plan has requested growth.
+    t.common_light.push(FrameBlock { bytes: t.last.bytes.clone() })
+    let planned = t.light.lamps.shadows.plan.generation
+    let eye = p.lens.eye
+    p.lens.eye = pe_math.vec3(0.0f32, 1.0f32, 180.0f32)
+    let _ = t.draw(mut k, p, Onset {})?
+    p.lens.eye = eye
+    check_lamp_edge(t, small)
+    assert t.light.lamps.shadows.plan.generation == planned
+    assert t.light.lamps.shadows.plan.resize == .Some(big)
+    assert t.last.read_word(OFF_FRAME_SHADOW_BOOK + 8u64) > 0u32
+    assert t.last.read_word(OFF_FRAME_SHADOW_BOOK + 8u64) == t.common_light[0u64].read_word(OFF_FRAME_SHADOW_BOOK + 8u64)
+    assert t.light.lamps.shadows.atlas.id == original
+    t.common_light.clear()
+    let _ = t.draw(mut k, p, Onset {})?
+    check_lamp_edge(t, big)
+    assert t.light.lamps.shadows.atlas.id != original
+    // Force the shrink request normally produced after sustained low
+    // demand. Filling the large map first leaves cached tiles to relocate.
+    for i in 0u64..5u64 {
+        let _ = t.draw(mut k, p, Onset {})?
+        check_lamp_edge(t, big)
+        k.sent(i + 1u64)
+        k.finished(i + 1u64)
+    }
+    t.light.lamps.shadows.plan.resize = .Some(small)
+    let _ = t.draw(mut k, p, Onset {})?
+    check_lamp_edge(t, small)
+    let _ = t.draw(mut k, p, Onset {})?
+    check_lamp_edge(t, big)
+}
