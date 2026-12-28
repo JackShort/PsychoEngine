@@ -4,7 +4,7 @@ Open work on the engine: requests from the games, follow-ups from finished work,
 
 - **Taking an item.** Write who has it in its first line. Delete it when the change is on `main`.
 - **Adding an item.** Say what happens, how to see it, where it is in the code, and how to check a fix.
-- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-240. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
+- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-243. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
 - **Paths.** `forest/…` is in the game project (Stillwater and Dreadnaught), not in this repository. Its `work/` folder holds generated evidence that may exist on one machine only, so each item says how to see the problem again.
 - **Size.** Small is about one file, medium is one subsystem with tests, large needs a design first.
 
@@ -17,6 +17,18 @@ Items marked *optional* have a workaround or an accepted limit.
 3. [Shadow specks and trails](#shadow-specks-and-trails-behind-moving-things) once somebody can compare them in Dreadnaught or Meridian. The drawn scenes show little more.
 
 ## Rendering
+
+### ER-242 · Codex (Heralds of Destruction) · Match material budget costs for folded constants and aggregate constructors
+
+Rust 0.2.2 and Venom 0.2.0 at 0d0bea5a0, material.validate on a translucent unlit surface starting with `var o = oe_surface(p);` and ending with `return o;`. Put `let d=mix(1.,2.,0.25f); o.opacity=d;` between them. Rust reports 25 pixel operations and Venom 17. With `let m=mat2x2f(1.,2.,3.,4.); o.opacity=(m*p.uv).x;` the counts are 24 and 22. Also test normalized constant vectors and branch-local initializers. Eight city materials remain affected after correcting ER-236. Adjust shader_semantics.blood to follow the evaluated operations in the Rust compiler. Verified locally against 40 real surfaces including named resources and 80 validation cases.
+
+### ER-241 · Codex (Heralds of Destruction) · Continuous collision detection causes divergent ragdoll motion
+
+Rust 0.2.2 and Venom 0.2.0, Remnant seed 731, 561 entities. Enable Body.ccd on the 16 layer-2 dynamic sections before running the same commands in both players. In two shipped web builds the right foot diverges by 0.060 mm at tick 2 and the right hand by 287 mm at tick 240. Without CCD the corresponding maximum translation differences stay below 0.0001 mm. Reproduced on native Venom 0d0bea5a0 at tick 2 and the same physics sources in Rust 1a87e0b3e. Compare the engine physics step and island solver in both implementations, including time of impact and contact ordering. Root cause under investigation. The existing release uses its ordinary discrete contacts.
+
+### ER-240 · Codex (Heralds of Destruction) · Venom desktop reloads a whole scene on an unchanged quality request
+
+Venom 0.2.0 at 7017ec6db with the linked 1,000-unit city, also present at 0d0bea5a0. Open a clean profile with --profile compact, wait 12 menu frames and begin a game whose menu selects compact. The recorded Begin step took 3,129 ms in script and another 3,123 ms in encode. Seeding only the compact quality in settings-v1 reduced this to 10 ms and 157 ms. Seeding only video did not help. Rust desktop 0.2.2 already checks the active quality. Venom targets/player-desktop/src/desktop_host.blood enqueues a reload even for the current tier. play_project.blood also needs consistent application of pending tier changes in its ordinary window loop. Compare clean, preselected and changed profiles after the engine fix, retaining manual overrides and queued requests.
 
 ### ER-239 · Codex (Heralds of Destruction) · Investigate ownership of oversized virtual texture pages
 
@@ -33,14 +45,6 @@ Rust 0.2.2 b0fa19f7c. Use a matched native player and a web client predating pe_
 ### ER-236 · Codex (Heralds of Destruction) · Short-circuit WGSL budgets diverge
 
 Rust 0.2.2 through dfcc68e55 and Venom 0.2.0 through 7017ec6db with local void and return fixes. Pass a surface assigning `o.opacity=select(0.0,1.0,(p.position.x > 0.0) && (p.position.x > 1.0));` between initialization and return of `o` to the shipping material.validate. The paired test estimates 31 vs 29 operations, or 32 vs 29 with OR. The atlas in The Capital is 15,636 vs 15,600 despite identical shader fingerprints. Investigate binary handling in packages/engine/src/shader_semantics.blood and shader_ir.blood against Naga control flow. No workaround in the game. Verify chained expressions, nested branches, effects and a full material differential.
-
-### ER-235 · Codex (Heralds of Destruction) · Tint undercounts implicit returns in material budgets
-
-Venom 0.2.0 after the ER-231 reflection correction, Rust 0.2.2 baseline. In a translucent unlit material, precede `return oe_surface(p);` with 17 repeated calls to `oe_bend_scene(vec2f(1.0));`. Rust counts 81 operations and Venom 64. The same wave material counts 9,285 versus 9,284. packages/engine/src/shader_semantics.blood lowers the call but omits implicit exits from its helper. Include function exits in the operation budget, preserving explicit returns, nested branches, loop bodies and rejected programs. Local native CLIs agree for 0, 1, 3 and 17 calls and the city shader.
-
-### ER-231 · Codex (Heralds of Destruction) · Tint rejects valid material side effects as unsupported locals
-
-Venom 0.2.0 on Apple Silicon through c7b90dc87, Rust 0.2.2 accepts the same shader. Call material.validate for a translucent unlit surface with `oe_bend_scene(vec2f(1.0)); return oe_surface(p);`. Rust reports 17 operations. Venom reports material.shader with unsupported locals, also blocking project.validate on The Capital. ffi/wgpu/dawn/wgsl.mm reflects the void result of the call as a local "other" type. Exclude only expressions typed Void from the type list, retaining the function call, arguments and real type restrictions. Five local native tests passed. Check the full CLI and project before closing.
 
 ### ER-215 · Codex (Heralds of Destruction) · Linked browser worker snapshot costs can slow the game clock
 
