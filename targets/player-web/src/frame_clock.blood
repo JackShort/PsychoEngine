@@ -398,11 +398,12 @@ pub fn pe_frame_overlap(clock: u64, game: u64) -> u32 {
     c[0].reserve_batch()
 }
 
-/// Unlike speculative prediction, all of these ticks are already due. Bound
-/// the time covered by one input sample to a tenth of a second. Slower
-/// presentations can catch up without sending future ticks to the worker.
+/// Overlap at most a tenth of a second. For a longer stall, advance the
+/// full plan on the owner before presenting, just like the serial player.
+/// Splitting a due batch would give a later input sample the previous
+/// sample's ticks and display the pre-stall picture for an extra frame.
 priv fn WebFrameClock.reserve_batch(mut c: WebFrameClock) -> u32 {
-    c.plan.steps = std.num.min<u32>(6u32, c.plan.steps)
+    if c.plan.steps > 6u32 { return 0u32 }
     c.overlap = true
     c.plan.steps
 }
@@ -447,10 +448,18 @@ test "Sampling and committing a live worker batch preserve interpolation and owe
     let absent = std.f64.sqrt(-1.0)
     c.carry = 0.25
     c.begin(r)
+    assert c.available && c.reserve_batch() == 0u32
+    assert !c.overlap && c.plan.steps == 7u32
+    c.commit(12u32, false, 0u32, false)
+    assert c.carry == 0.5 && c.input_tick(12u32, 0u32) == 6u32
+    c = WebFrameClock.new()
+    c.carry = 0.25
+    r.elapsed = 6.25 / 60.0
+    c.begin(r)
     assert c.available && c.reserve_batch() == 6u32
     c.commit(5u32, false, 0u32, false)
     assert c.present(false, 0.0, absent, absent, 1.0, false) == 4.25 / 60.0
-    assert c.alpha == 0.25 && c.carry == 7.5
+    assert c.alpha == 0.25 && c.carry == 6.5
     assert c.input_tick(5u32, 6u32) == 0u32
     assert c.input_tick(9u32, 0u32) == 6u32
     assert c.input_tick(9u32, 5u32) == 6u32
@@ -459,16 +468,16 @@ test "Sampling and committing a live worker batch preserve interpolation and owe
     // The surface was unavailable. No simulation owner changed hands.
     r.elapsed = 0.0
     c.begin(r)
-    assert c.carry == 7.5 && c.reserve_batch() == 6u32
+    assert c.carry == 6.5 && c.reserve_batch() == 6u32
     c.commit(5u32, false, 0u32, false)
     c.sent = true
     // Only four of the submitted steps reached the authoritative session.
     r.tick = 9u32
     c.begin(r)
-    assert c.before == 9u32 && c.carry == 3.5 && c.reserve_batch() == 3u32
+    assert c.before == 9u32 && c.carry == 2.5 && c.reserve_batch() == 2u32
     c.commit(9u32, false, 0u32, false)
     c.sent = true
-    r.tick = 12u32
+    r.tick = 11u32
     c.begin(r)
     assert c.carry == 0.5 && c.fraction == 0.5 && c.plan.steps == 0u32
     r.pulse = true

@@ -3,11 +3,12 @@
 import {openGPU,serve} from '../runtime/harness.mjs'
 import assert from 'node:assert/strict'
 import path from 'node:path'
-import {writeFile} from 'node:fs/promises'
+import {readFile,writeFile} from 'node:fs/promises'
 
 const roster=Number(process.argv[4]||0)
 const profile=process.argv[5]==='profile'
 const base=path.resolve(process.argv[2]), app=path.basename(base)
+const threaded=(await readFile(path.join(base,'player.js'),'utf8')).includes('export class PendingTick')
 const server=await serve(path.dirname(base),{fixture:true})
 let browser
 try {
@@ -24,7 +25,7 @@ try {
     const surface=canvas.transferControlToOffscreen()
     const {afterRules,ActionQueue}=await import('./'+app+'/input.mjs')
     const worker=new Worker('./'+app+'/runtime.mjs',{type:'module'})
-    let route,abort,sequence=0,latest,queue,held=false,previousTick=0
+    let route,abort,sequence=0,latest,queue,held=false
     const notices=[],states=[],statistics=[]
     const exchange=(type,data,transfer=[])=>new Promise((resolve,reject)=>{
       const timer=setTimeout(()=>reject(Error('timeout '+data.op)),45000)
@@ -71,10 +72,12 @@ try {
         const start=performance.now()
         const frame=await exchange('frame',packet)
         const roundtrip=performance.now()-start
-        if(frame.tick>previousTick)queue.commit()
-        previousTick=frame.tick
+        // Match the platform. A threaded picture can precede the receipt,
+        // even though a subsequent save must see the completed batch.
+        if(frame.inputTick)queue.commit()
+        const picture=latest
         const checkpoint=await exchange('snapshot',{op:'save',id:'checkpoint-'+sequence})
-        rows.push({sequence,interval,turn,hud:checkpoint.hud,tick:frame.tick,alpha:frame.alpha,frame:frame.frame,
+        rows.push({sequence,interval,turn,hud:checkpoint.hud,tick:checkpoint.hud.tick,picture,shown:frame.tick,alpha:frame.alpha,frame:frame.frame,
                    timings:{simulation:frame.simulation,encode:frame.encode,stream:frame.stream,worker:frame.worker,
                      roundtrip,breakdown:Array.from(frame.breakdown)},input:frame.inputTick,matrix:Array.from(frame.matrix),detail:frame.detailComplete})
       }
@@ -110,7 +113,11 @@ try {
   await writeFile(process.argv[3],JSON.stringify(result,null,2))
   assert.deepEqual(errors,[])
   const ticks = [0,1,5,5,6,8,9,11,25,26,27,41]
-  const alpha = [0,0,0,.5,0,0,0,0,.4,.4,.4,.8]
+  // At normal speed the worker overlaps the previous state with ticks
+  // already due. A long stall must publish the whole catch-up immediately.
+  const shown = threaded?[0,0,1,5,5,6,8,9,25,25,26,41]:ticks
+  const alpha = [0,0,0,.5,threaded ? .5 : 0,0,0,0,.4,.4,.4,.8]
+  const receipts = [0,1,2,0,6,7,9,10,12,26,27,28]
   const held = [0,1,5,5,6,6,6,8,22,22,22,22]
   const record = JSON.parse(result.end.record)
   assert.equal(result.device.backend,'BrowserWebGpu')
@@ -124,7 +131,11 @@ try {
   for(const [i,row] of result.rows.entries()){
     assert.equal(row.detail,true)
     assert.equal(row.frame,i+1)
-    assert.equal(row.hud.tick,ticks[i])
+    assert.equal(row.input??0,receipts[i])
+    assert.equal(row.shown,shown[i])
+    assert.equal(row.picture.tick,shown[i])
+    const presented=result.rows[ticks.indexOf(shown[i])].hud
+    assert.deepEqual(row.picture.play,presented.play)
     assert.ok(Math.abs(row.alpha-alpha[i])<1e-9)
     const play=row.hud.play, yaw=held[i]/32
     if(!ticks[i])continue
