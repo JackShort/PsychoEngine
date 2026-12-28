@@ -173,7 +173,7 @@ pub fn job(db: &Db, s: &Session, a: &Value, watch: tool::Watch) -> Result<Value>
     let (w, h) = (EDGES[0] / film.columns, EDGES[0] / film.rows);
     let planes: Vec<Plane> = kept[head + 1..].chunks_exact((w * h * 12) as usize).map(|b| Plane::read(w, h, b)).collect();
     ensure!(planes.len() == film.frames.len(), "a kept film cannot be read");
-    let mut baked = Baked::new(&film, &planes, &wish, doc.look.smoke)?;
+    let mut baked = Baked::new(&film, &planes, &wish, doc.look.smoke, doc.look.glow)?;
     baked.up = above(&doc, film.lens.at, ground.height(film.lens.at[1], baked.shine.1));
     let mut told = notices(&doc, &run, &film, &wish);
     if baked.edge < wish.edge {
@@ -358,8 +358,8 @@ struct Baked {
 const SHOWS: f32 = 0.5;
 const FLAGS: u32 = material::ALPHA | material::MODEL;
 impl Baked {
-    fn new(film: &Film, planes: &[Plane], wish: &Wish, smoke: film::Rgb) -> Result<Self> {
-        let fire = Fire::fit(planes);
+    fn new(film: &Film, planes: &[Plane], wish: &Wish, smoke: film::Rgb, glow: f32) -> Result<Self> {
+        let fire = Fire::fit_glow(planes, glow);
         let lens = &film.lens;
         let shine = film::shine(planes, lens.foot, |i| lens.size(i, planes.len()));
         let count = planes.len();

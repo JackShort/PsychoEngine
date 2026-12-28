@@ -98,10 +98,16 @@ impl Fire {
             (if light - scale[below] < scale[above] - light { below } else { above }) as u8
         }).collect()
     }
-    /// The brightness and color with which a texel comes nearest to the drawn
-    /// fire.
+    #[cfg(test)]
     pub fn fit(planes: &[Plane]) -> Self {
-        let mut lights: Vec<(f32, Rgb)> = planes.iter().flat_map(|p| &p.texels).map(|t| [t[3], t[4], t[5]].map(|x| x * BODY)).map(|c| (lum(c), c)).filter(|c| c.0 > 2e-3).collect();
+        Self::fit_glow(planes, 1.)
+    }
+    /// The film already includes the recipe's gain. Fit the palette at unit
+    /// gain so the visibility threshold and nonlinear screen curve cannot
+    /// change the chosen hue or brightness ratio when only glow changes.
+    pub fn fit_glow(planes: &[Plane], glow: f32) -> Self {
+        if glow <= 0. { return Self::NONE }
+        let mut lights: Vec<(f32, Rgb)> = planes.iter().flat_map(|p| &p.texels).map(|t| [t[3], t[4], t[5]].map(|x| x / glow * BODY)).map(|c| (lum(c), c)).filter(|c| c.0 > 2e-3).collect();
         lights.sort_by(|a, b| a.0.total_cmp(&b.0));
         let Some(top) = lights.get((lights.len() as f32 * 0.998) as usize).map(|c| c.0).filter(|t| *t > 0.02) else { return Self::NONE };
         let some: Vec<Rgb> = lights.iter().step_by((lights.len() / 1000).max(1)).map(|c| c.1).collect();
@@ -123,8 +129,8 @@ impl Fire {
                 best = (error, fire);
             }
         }
-        // Three digits in the project are enough.
-        Self { strength: (best.1.strength * 100.).round() / 100., ..best.1 }
+        // Apply the gain before rounding the stored strength to two decimals.
+        Self { strength: (best.1.strength * glow * 100.).round() / 100., ..best.1 }
     }
 }
 /// The colors that a fire can have, to find the one of a drawn light.
@@ -399,6 +405,23 @@ mod tests {
             [0.3 * x, 0.2 * x, x, 6. * x * x, 2.2 * x * x * x, 0.4 * x.powi(5)]
         });
         Plane { width: 16, height: 16, texels: texels.collect() }
+    }
+    #[test]
+    fn glow_scales_strength_without_reselecting_the_palette() {
+        let reference = Fire::fit(&[flames()]);
+        assert!(reference.strength > 0.);
+        for gain in [0.125, 0.5, 1., 3.] {
+            let mut scaled = flames();
+            for texel in &mut scaled.texels {
+                for x in &mut texel[3..6] { *x *= gain }
+            }
+            let fire = Fire::fit_glow(&[scaled], gain);
+            assert_eq!(fire.color, reference.color);
+            // Both strengths are rounded independently to a hundredth.
+            assert!((fire.strength - reference.strength * gain).abs() <= 0.0051 * (1. + gain));
+        }
+        assert_eq!(Fire::fit_glow(&[flames()], 0.), Fire::NONE);
+        assert_eq!(Fire::fit_glow(&[flames()], -1.), Fire::NONE);
     }
     #[test]
     fn the_particle_shader_still_shows_heat_the_way_that_the_fit_assumes() {
