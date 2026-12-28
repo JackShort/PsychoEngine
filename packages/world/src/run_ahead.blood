@@ -35,6 +35,8 @@ pub struct Ahead<M, P> {
     /// The last tick queued in this batch.
     pub until: u32
     revision: u32
+    /// Number of commands consumed by the shadow, including earlier rows.
+    through: u64
     /// Input stamps for each queued tick, indexed from `head`.
     read: Vec<u64>
     /// Completed speculative ticks, aligned with `read`.
@@ -141,6 +143,7 @@ pub fn Run.detached_ahead<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>) -> 
     let ahead = Ahead {
         until: r.state.tick
         revision: r.inputs.revision
+        through: r.inputs.after(r.state.tick)
         read: Vec.new<u64>()
         done: Vec.new<AheadDone<M, P>>()
         head: 0u64
@@ -184,6 +187,7 @@ priv fn Run.send_ahead<M: GameplayModule, P: PluginSet>(
     while ahead.until < stop_at {
         let tick = ahead.until + 1u32
         let row = r.inputs.at_tick(tick)
+        ahead.through += row.len()
         ahead.read.push(r.inputs.row_stamp(row.len()))
         ahead.until = tick
         if !ahead.stopped {
@@ -204,6 +208,14 @@ priv fn Ahead.prepare_one<M: GameplayModule, P: PluginSet>(
     ahead.finished(move row, move result, tracked)
 }
 
+/// A late command for an earlier row invalidates the entire suffix. An
+/// existing worker must also refuse a new row recorded after the change.
+/// The tape only grows by insertion, and cutting it changes its revision.
+priv fn Ahead.follows<M, P>(a: Ahead<M, P>, row: AheadRow<M, P>) -> bool {
+    !a.stopped && a.until + 1u32 == row.tick &&
+        Tape.same_prefix(row.stamp, a.revision, a.through, row.through)
+}
+
 /// A dynamically linked script stays on its owning thread. It can prepare
 /// the next detached world there before physical simulation, progress, and
 /// event recording move to a worker. Only the detached state is changed.
@@ -211,7 +223,7 @@ pub fn Ahead.stage<M: GameplayModule, P: PluginSet>(
     mut a: Ahead<M, P>, mut row: AheadRow<M, P>,
     prepare: |mut SimState, mut M, mut P, mut WalkGround, move Vec<Command>| -> Vec<Command> from {},
 ) {
-    if a.stopped || a.until + 1u32 != row.tick { return }
+    if !a.follows(row) { return }
     a.material_base = false
     row.staged = true
     row.commands = prepare(mut a.shadow_state, mut a.shadow_module, mut a.shadow_plugins, mut a.shadow_walk,
@@ -229,8 +241,9 @@ pub fn Ahead.calculate_with<M: GameplayModule, P: PluginSet>(
     // Only linked, uninterrupted ticks may rely on the material edit log.
     tracked_materials: bool = false,
 ) {
-    if a.stopped || a.until + 1u32 != row.tick { return }
+    if !a.follows(row) { return }
     a.until = row.tick
+    a.through = row.through
     let (commands, result) = step(mut a.shadow_state, mut a.shadow_module, mut a.shadow_plugins,
         mut a.shadow_walk, std.mem.take(mut row.commands))
     if result is .Ok(_) && PluginSet.has_own_water(a.shadow_plugins) {
@@ -298,9 +311,16 @@ priv fn Ahead.finished<M: GameplayModule, P: PluginSet>(
 pub struct AheadRow<M, P> {
     tick: u32
     stamp: u64
+    through: u64
     commands: Vec<Command>
     staged: bool = false
     outcome: AheadDone<M, P>
+}
+
+/// A linked host needs the matching guest checkpoint before transferring
+/// any part of a successful row to the live world.
+pub fn AheadRow.prepared<M, P>(row: AheadRow<M, P>) -> bool {
+    row.outcome is .Ready { commit: _ }
 }
 
 /// Whether another tick can be queued without a new worker snapshot.
@@ -310,13 +330,14 @@ pub fn Run.can_queue_tick<M: GameplayModule, P: PluginSet>(r: Run<M, P>, tick: u
 
 pub fn Run.ahead_row<M: GameplayModule, P: PluginSet>(r: Run<M, P>, tick: u32) -> Option<AheadRow<M, P>> {
     if !r.can_queue_tick(tick) { return .None }
-    let commands = r.inputs.at_tick(tick)
-    .Some(AheadRow { tick, stamp: r.inputs.row_stamp(commands.len()), commands: move commands, outcome: .Empty })
+    let (commands, through) = r.inputs.read_row(tick)
+    .Some(AheadRow { tick, stamp: r.inputs.row_stamp(commands.len()), through, commands: move commands, outcome: .Empty })
 }
 
 pub fn Ahead.calculate<M: GameplayModule, P: PluginSet>(mut a: Ahead<M, P>, mut row: AheadRow<M, P>) {
-    if a.stopped || a.until + 1u32 != row.tick { return }
+    if !a.follows(row) { return }
     a.until = row.tick
+    a.through = row.through
     row.outcome = a.prepare_one(std.mem.take(mut row.commands), !row.staged)
 }
 
@@ -329,7 +350,7 @@ pub fn Run.valid_ahead_row<M: GameplayModule, P: PluginSet>(r: Run<M, P>, tick: 
 /// arriving after submission invalidates that result and all its successors.
 pub fn Run.publish_row<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>, move row: AheadRow<M, P>) -> Result<bool, str> {
     let tick = row.tick
-    if !r.valid_ahead_row(tick, row.stamp) { return .Ok(false) }
+    if !r.valid_ahead_row(tick, row.stamp) || r.inputs.after(tick) != row.through { return .Ok(false) }
     match move row.outcome {
         .Empty => .Ok(false)
         .Failed { error } => .Err(r.stop_before_commit(error))
