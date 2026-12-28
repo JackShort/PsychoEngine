@@ -91,7 +91,15 @@ const {health, falling} = stone.condition({target: "office"})
 | `land` | A lump hit something at 3 m/s or more. |
 | `collapse` | The rest began to come down. |
 
-[breakable.game.psy](examples/breakable.game.psy) reads them for dust.
+[breakable.game.venom](examples/breakable.game.venom) reads them for dust.
+
+### Inspect a collapse while the camera still moves
+
+Call `holdWrecks` with `{on: true}` before any blows in a tick. Repeating the same setting has no effect. The last completed pose and debris age stay visible while scripts, the camera, assemblies and the shared physics solver continue.
+
+`holdWrecks` stops live building simulation, scheduled fields, cleanup, cache recording **and playback**. Queries still work. Other breakable commands return `BUSY` (10). Save any planned impacts in your game until you send `{on: false}`. The next Wreck tick runs immediately, with deadlines, notice timestamps and command `effective` ticks excluding the held time. Saves and replays preserve this clock.
+
+If loose chunks already have bodies in shared physics, `holdWrecks` returns `BUSY` and leaves the simulation running. Set `game.pluginConfigs.destruction.looseBodies` to `0` for unrestricted inspection with this command. Venom's `pauseWrecks` option also holds active shared bodies and lets existing cache playback continue independently. Resume each hold with the command that started it.
 
 The damage of a blow comes off the building's health in full. It is spread over the pieces in reach and spills over to the next ones when these are worn out. A building also loses the health of what falls off it.
 

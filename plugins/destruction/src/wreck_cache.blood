@@ -608,7 +608,7 @@ pub fn Wrecks.tick_caches<P: WreckStands, G: WreckLand>(mut w: Wrecks, models: W
         }
         for i in 0u64..replay.len() {
             w.log.add(replay[i].duplicate())
-            if w.clock.used() { w.log.playback.push((w.log.sequence, tick.saturating_add(w.clock.skipped))) }
+            if w.clock.used() && !w.clock.standard { w.log.playback.push((w.log.sequence, tick.saturating_add(w.clock.skipped))) }
         }
     }
 }
@@ -1157,7 +1157,10 @@ pub fn Wrecks.load_bytes(mut w: Wrecks, models: WreckModels, bytes: [u8]) fails 
                 ("playbacks","object"), ("nextField","u32")], true)?
             if doc.get_view("clock") is .Some(saved) {
                 saved_fields(saved, [("skipped","u32")], false)?
-                saved_fields(saved, [("pausedAt","optionU32")], true)?
+                saved_fields(saved, [("pausedAt","optionU32"), ("since","optionU32")], true)?
+                clock.standard = saved.get_view("pausedAt") is .None
+                if !clock.standard && saved.get_view("since") is .Some(_) { fail destr_err("breakable models: ambiguous hold clock") }
+                clock.since = jget_u32(saved, "since")
                 clock.skipped = jget_u32(saved, "skipped") ?? 0u32
                 clock.paused_at = jget_u32(saved, "pausedAt")
                 if clock.paused_at is .Some(n) && n < clock.skipped { fail destr_err("breakable models: invalid paused clock") }
@@ -1599,12 +1602,47 @@ pub fn wreck_command<B: WreckBodies, P: WreckStands, G: WreckLand>(
         .Some(t) => models.defs.contains(t)
         .None => false
     }
+    if method == "holdWrecks" {
+        let .Some(on) = jget_bool(args, "on") else { return .Ok(.Some(Reply.fail(MALFORMED).to_json())) }
+        if w.clock.paused_at is .Some(_) { return .Ok(.Some(Reply.fail(BUSY).to_json())) }
+        let changed = on != w.clock.held()
+        if changed && on {
+            // Remote physics bodies belong to the shared solver. A standard
+            // hold cannot leave them moving while their Wreck is stationary.
+            for i in 0u64..w.live.rows.len() {
+                let groups = w.live.rows[i].wreck.groups
+                for j in 0u64..groups.len() {
+                    if groups[j].solid { return .Ok(.Some(Reply.fail(BUSY).to_json())) }
+                }
+            }
+            w.clock.since = .Some(now)
+            w.clock.standard = true
+        } else if !on && w.clock.since is .Some(first) {
+            let duration = now.saturating_sub(first)
+            w.clock.skipped = w.clock.skipped.saturating_add(duration)
+            // In games that also use the independent playback option, move
+            // those cues' world stamps forward by this standard hold too.
+            for i in 0u64..w.log.playback.len() {
+                let pair = w.log.playback[i]
+                w.log.playback[i] = (pair.0, pair.1.saturating_add(duration))
+            }
+            w.clock.since = .None
+        }
+        return .Ok(.Some(Reply.ok(if changed { 1u32 } else { 0u32 }, w.clock.effective(now)).to_json()))
+    }
+    if w.clock.held() { return .Ok(.Some(Reply.fail(BUSY).to_json())) }
     if method == "pauseWrecks" {
         let .Some(paused) = jget_bool(args, "paused") else { return .Ok(.Some(Reply.fail(MALFORMED).to_json())) }
-        if paused && !w.clock.used() && !w.playbacks.is_empty() {
-            w.log.playback.clear()
+        if paused && (w.clock.standard || !w.clock.used()) && !w.playbacks.is_empty() {
+            let previous = std.mem.replace(mut w.log.playback, Vec.new<(u32, u32)>())
+            let cursor = 0u64
             for row in w.log.rows {
-                if w.playbacks.contains(row.target) { w.log.playback.push((row.sequence, row.tick)) }
+                while cursor < previous.len() && previous[cursor].0 < row.sequence { cursor += 1u64 }
+                if cursor < previous.len() && previous[cursor].0 == row.sequence {
+                    w.log.playback.push(previous[cursor])
+                } else if w.playbacks.contains(row.target) {
+                    w.log.playback.push((row.sequence, row.tick.saturating_add(w.clock.skipped)))
+                }
             }
         }
         let changed = w.clock.set(now, paused)

@@ -1016,22 +1016,29 @@ pub fn WreckModels.authored_unions(m: WreckModels) -> pe_codec.SortedMap<Vec<str
 /// What became of the models. All of it goes into a saved state.
 @derive(Copy)
 pub struct WreckClock {
+    /// Standard holdWrecks stores the first held tick, including zero.
+    pub since: Option<u32> = .None
+    /// An optional solver pause stores the last completed tick instead.
     pub paused_at: Option<u32> = .None
+    pub standard: bool = false
     pub skipped: u32 = 0u32
 }
 
-pub fn WreckClock.paused(c: WreckClock) -> bool { c.paused_at is .Some(_) }
+pub fn WreckClock.held(c: WreckClock) -> bool { c.since is .Some(_) }
+pub fn WreckClock.paused(c: WreckClock) -> bool { c.held() || c.paused_at is .Some(_) }
 fn WreckClock.used(c: WreckClock) -> bool { c.paused() || c.skipped != 0u32 }
 
 /// The last completed frame is the one being inspected. The global clock
 /// keeps running for camera, UI and all unrelated bodies while live time stops.
 pub fn WreckClock.effective(c: WreckClock, now: u32) -> u32 {
     let end = c.paused_at ?? now
+    if c.since is .Some(first) { end = first.saturating_sub(1u32); if end > now { end = now } }
     if end > c.skipped { end - c.skipped } else { 0u32 }
 }
 
 fn WreckClock.set(mut c: WreckClock, now: u32, paused: bool) -> bool {
     if paused == c.paused() { return false }
+    c.standard = false
     let last = if now > 0u32 { now - 1u32 } else { 0u32 }
     if c.paused_at is .Some(start) {
         if last > start { c.skipped += last - start }
@@ -1334,7 +1341,7 @@ pub fn Wrecks.pieces_into(w: Wrecks, models: WreckModels, entity: str, alpha: f3
     if !w.playbacks.is_empty() {
         if w.playbacks.get_view(entity) is .Some(pb) && w.caches.get_view(pb.name) is .Some(tr) {
             let .Some(def) = models.defs.get_view(entity) else { return false }
-            return pb.show(tr, def.table, alpha, mut out)
+            return pb.show(tr, def.table, if w.clock.held() { 1.0f32 } else { alpha }, mut out)
         }
     }
     let .Some(wk) = w.live.shown(entity) else { return false }
@@ -1346,7 +1353,7 @@ pub fn Wrecks.pieces_into(w: Wrecks, models: WreckModels, entity: str, alpha: f3
 /// The number that `pieces_into` leaves, without the pieces. The same one means that they lie where they lay.
 pub fn Wrecks.pieces_version(w: Wrecks, models: WreckModels, entity: str, alpha: f32) -> Option<u64> {
     if !w.playbacks.is_empty() {
-        if w.playback_version(models, entity, alpha) is .Some(played) { return played }
+        if w.playback_version(models, entity, if w.clock.held() { 1.0f32 } else { alpha }) is .Some(played) { return played }
     }
     let .Some(wk) = w.live.shown(entity) else { return .None }
     if models.defs.contains(entity) { .Some(wk.picture(wk.moves(), if w.clock.paused() { 1.0f32 } else { alpha })) } else { .None }
@@ -2929,6 +2936,7 @@ priv fn settle_unions<P: WreckStands, G: WreckLand>(mut w: Wrecks, models: Wreck
 pub fn Wrecks.before<B: WreckBodies, P: WreckStands, G: WreckLand>(
     mut w: Wrecks, models: WreckModels, mut bodies: B, stands: P, land: G, now: u32, most: u64,
 ) -> Result<(), str> {
+    if w.clock.held() { return .Ok(()) }
     if w.clock.paused() {
         for i in 0u64..w.live.rows.len() {
             let row = w.live.rows[i]
@@ -3177,6 +3185,7 @@ pub fn Wrecks.after_with_config<B: WreckBodies, P: WreckStands, G: WreckLand>(
     water: |pe_math.Vec3| -> Option<f32>,
 ) -> Result<(), str> {
     let tick = w.clock.effective(now)
+    if w.clock.held() { return .Ok(()) }
     if w.clock.paused() {
         w.tick_caches(models, stands, land, tick)
         return .Ok(())

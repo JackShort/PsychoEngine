@@ -13,7 +13,26 @@ struct DestructionUniform {
 @group(1) @binding(0) var<uniform> dest: DestructionUniform;
 @group(1) @binding(1) var<storage, read> emitters: array<vec4f>;
 @group(1) @binding(2) var<storage, read_write> pieces: array<vec4f>;
-@group(1) @binding(3) var<storage, read_write> summary: array<vec4u>;
+// What the two draws read: their arguments, then the chips there is something of
+// to see. A burst owns 32 chips, but most have faded or are too small from afar,
+// and drawing those too would run the vertices of every one of them.
+struct Alive {
+    chips: array<atomic<u32>, 5>,
+    shades: array<atomic<u32>, 5>,
+    spare: array<u32, 6>,
+    list: array<u32>,
+}
+@group(1) @binding(3) var<storage, read_write> alive: Alive;
+
+// Whether any of a sphere can be on the screen.
+fn chip_in_view(centre: vec3f, reach: f32) -> bool {
+    let at = f.clip * vec4f(centre, 1.0);
+    let x = vec3f(f.clip[0].x, f.clip[1].x, f.clip[2].x);
+    let y = vec3f(f.clip[0].y, f.clip[1].y, f.clip[2].y);
+    let w = vec3f(f.clip[0].w, f.clip[1].w, f.clip[2].w);
+    return abs(at.x) <= at.w + reach * (length(x) + length(w))
+        && abs(at.y) <= at.w + reach * (length(y) + length(w));
+}
 
 fn chip_random(x: u32) -> f32 {
     var bits = x + 0x9e3779b9u;
@@ -87,8 +106,6 @@ fn chip_orientation(flight: Flight, axis: vec3f, phase: f32, yaw: f32) -> vec4f 
     return normalize(mix(air, target_q, flight.repose));
 }
 
-var<workgroup> tally: array<vec4u, 32>;
-
 @compute @workgroup_size(32, 1, 1)
 fn cs_main(
     @builtin(workgroup_id) group: vec3u,
@@ -105,12 +122,13 @@ fn cs_main(
     let cleanup = emitters[k + 4u];
     let quota = emitters[k + 5u];
     let effect = emitters[k + 6u];
-    let source = u32(quota.y) | (u32(effect.w) << 24u);
-    let seed = source + lane * 1447u;
+    let seed = (u32(quota.y) | (u32(effect.w) << 24u)) + lane * 1447u;
 
-    // Wreck packets set bit 16 while the camera moves through a held frame.
-    let alpha = select(dest.clock.w, 1.0, u32(origin.w) >= 65536u);
-    let age = (f32((dest.ids.x - u32(origin.w)) & 65535u) + alpha - 1.0) / 60.0;
+    // Held wrecks carry a fixed age above the normal 16-bit birth stamp.
+    let held = origin.w >= 65536.0;
+    let elapsed = f32((dest.ids.x - u32(origin.w)) & 65535u) + dest.clock.w - 1.0;
+    let age = select(elapsed, origin.w - 65536.0, held) / 60.0;
+    let previous_age = select(max(0.0, age - 1.0 / 60.0), age, held);
     let lifetime = cleanup.z * (0.77 + 0.23 * chip_random(seed + 26u));
     let distance_m = distance(origin.xyz, f.eye.xyz);
     let pixels = 0.5 * f.screen.y * physics.x
@@ -123,7 +141,6 @@ fn cs_main(
     let o = 5u * (32u * group.x + lane);
     let enabled = lane < cap && quota.z > 0.0 && age >= 0.0 && age < lifetime;
 
-    var counts = vec4u(0u);
     if (enabled) {
         let jitter = vec3f(
             chip_random(seed + 11u),
@@ -138,13 +155,13 @@ fn cs_main(
         let wind = select(effect.yz, vec2f(f.weather.x * effect.y, 0.0), effect.z < -8000.0);
         let rate = physics.y * (0.6 + chip_random(seed + 23u));
         let a = chip_flight(age, origin.xyz, velocity, rate, physics, cleanup, floor_y, wind);
-        let b = chip_flight(max(0.0, age - 1.0 / 60.0), origin.xyz, velocity, rate, physics, cleanup, floor_y, wind);
+        let b = chip_flight(previous_age, origin.xyz, velocity, rate, physics, cleanup, floor_y, wind);
         let reentry = effect.x < 0.0 && a.landed > 0.0;
         let fade = smoothstep(0.74 * lifetime, lifetime, age);
         let sink = select(0.0, fade * amplitude * 2.2, cleanup.w > 1.5);
         let radius = select(amplitude, amplitude * (1.0 - fade), abs(cleanup.w - 1.0) < 0.5);
         let coverage = select(1.0, 1.0 - fade, cleanup.w < 0.5);
-        let previous_fade = smoothstep(0.74 * lifetime, lifetime, max(0.0, age - 1.0 / 60.0));
+        let previous_fade = smoothstep(0.74 * lifetime, lifetime, previous_age);
         let previous_radius = select(amplitude, amplitude * (1.0 - previous_fade), abs(cleanup.w - 1.0) < 0.5);
         let previous_sink = select(0.0, previous_fade * amplitude * 2.2, cleanup.w > 1.5);
         let foot = shard_dimensions(palette.w).y * 0.56;
@@ -158,34 +175,20 @@ fn cs_main(
         pieces[o + 3u] = chip_orientation(b, axis, phase, yaw);
         pieces[o + 4u] = vec4f(0.66 + 0.52 * chip_random(seed + 13u), coverage, palette.w, a.stopped);
 
-        let cue = lane < u32(max(0.0, effect.x)) && a.landed > 0.0;
-        counts = vec4u(1u, u32(a.landed), u32(a.stopped), select(0u, 1u, cue));
         if (reentry) {
             pieces[o] = vec4f(0.0);
             pieces[o + 1u] = vec4f(0.0);
             pieces[o + 4u] = vec4f(0.0);
-            counts = vec4u(0u);
+            return;
         }
-    } else {
-        pieces[o] = vec4f(0.0);
-        pieces[o + 1u] = vec4f(0.0);
-        pieces[o + 2u] = vec4f(0.0);
-        pieces[o + 3u] = vec4f(0.0);
-        pieces[o + 4u] = vec4f(0.0);
-    }
-
-    tally[lane] = counts;
-    workgroupBarrier();
-    for (var reduction = 0u; reduction < 5u; reduction++) {
-        let stride = 16u >> reduction;
-        if (lane < stride) {
-            tally[lane] += tally[lane + stride];
+        // A chip near the ground casts a shade, which lies further off the lower
+        // the sun is (see fragmentShade.wgsl).
+        let height = pieces[o].y - quota.x;
+        let away = select(0.0, 6.0 * max(height, 0.0), height <= 3.5);
+        if (radius > 0.0 && coverage > 0.0 && chip_in_view(pieces[o].xyz, 2.4 * radius + away)) {
+            let place = atomicAdd(&alive.chips[1], 1u);
+            atomicAdd(&alive.shades[1], 1u);
+            alive.list[place] = 32u * group.x + lane;
         }
-        workgroupBarrier();
-    }
-    if (lane == 0u) {
-        summary[group.x * 2u] = tally[0];
-        let req = u32(quota.z);
-        summary[group.x * 2u + 1u] = vec4u(req, cap, req - min(req, cap), source);
     }
 }
