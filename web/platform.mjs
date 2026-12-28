@@ -94,7 +94,9 @@ let releasedAt=-Infinity
 const cursor=new PlayCursor(surface,{
   lost(){
     releasedAt=performance.now()
-    if(deviceState({loss:'pointer'}).pause){events.length=0;change('paused')}
+    const plan=deviceState({loss:'pointer'})
+    if(plan.pause){events.length=0;change('paused')}
+    else if(plan.cancelDrag){cursor.release();resetInput();route({type:'cancel'});cursorSync()}
   },
   report:state=>device({source:'mouse',kind:'cursor',owner:'platform',...state})
 })
@@ -103,7 +105,7 @@ const cursor=new PlayCursor(surface,{
 function deviceState(fields){
   return intent('actions',{mode:'session',phase,ready,focused,hidden:document.hidden,opening:!!loads.now,
     modal:!!feedback.modal,editing:!!feedback.editing,listening:!!bindingState.listening,
-    locked:cursor.locked,panel:xrDiegeticConfig.mode,...fields})
+    locked:cursor.locked,cancelOnLoss:cursor.restore?.cancelOnLoss,panel:xrDiegeticConfig.mode,...fields})
 }
 function inGame(){return !!rules&&deviceState().game}
 function cursorSync(){cursor.sync(inGame())}
@@ -588,7 +590,7 @@ function command(c,list){
     case 'cursor':{
       const action=intent('actions',{mode:'cursor',request:d,normal:cursorDefault,locked:cursor.locked})
       if(action.error){sample(errors,action.error,24);break}
-      if(action.drag!==undefined){if(inGame())cursor.drag(action.drag);break}
+      if(action.drag!==undefined){if(inGame())cursor.drag(action.drag,action.cancelOnLoss);break}
       cursor.set(action.cursor)
       if(action.reset)resetInput()
       if(action.store){

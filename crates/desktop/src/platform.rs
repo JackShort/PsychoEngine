@@ -86,6 +86,30 @@ struct Drag {
     mods: Mods,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DragLoss {
+    Pause,
+    Cancel,
+}
+
+fn temporary_capture(mode: &str, data: &Value) -> Result<Option<(i64, DragLoss)>, &'static str> {
+    let button = data["untilRelease"].as_i64().filter(|b| (0..=4).contains(b));
+    let valid = mode == "captured" && data["persist"] != true;
+    if let Some(loss) = data.get("onLoss") {
+        if let Some(b) = button.filter(|_| valid && loss == "cancelDrag") {
+            return Ok(Some((b, DragLoss::Cancel)));
+        }
+        return Err("Expected onLoss cancelDrag with temporary mouse capture");
+    }
+    if data.get("untilRelease").is_none() {
+        return Ok(None);
+    }
+    match button {
+        Some(b) if valid => Ok(Some((b, DragLoss::Pause))),
+        _ => Err("Expected temporary mouse capture with button 0 through 4"),
+    }
+}
+
 /// What the page asks of pointer lock, on a window.
 pub struct Cursor {
     // Scripted input owns a virtual pointer. A real grab on macOS can
@@ -97,7 +121,7 @@ pub struct Cursor {
     error: Option<String>,
     attempts: u32,
     held: Option<Drag>,
-    restore: Option<String>,
+    restore: Option<(String, DragLoss)>,
 }
 impl Cursor {
     fn new(window: Option<Arc<Window>>) -> Self {
@@ -132,17 +156,22 @@ impl Cursor {
     }
     // A viewport can request an unbounded drag from UI feedback. A tap
     // released before that feedback arrives cannot start a grab.
-    fn drag(&mut self, button: i64) {
+    fn drag(&mut self, button: i64, loss: DragLoss) {
         if !self.active || self.mode == "captured" || !self.held.is_some_and(|held| held.button == button) {
             return;
         }
         let mode = self.mode.clone();
         self.set("captured");
         if self.locked {
-            self.restore = Some(mode);
+            self.restore = Some((mode, loss));
         } else {
             self.set(&mode);
         }
+    }
+    // Focus loss cancels all contacts and releases held input. Only an
+    // opted-in temporary lock can leave the simulation running.
+    fn pause_on_blur(&self) -> bool {
+        self.locked && !matches!(self.restore, Some((_, DragLoss::Cancel)))
     }
     fn drag_by(&mut self, dx: f64, dy: f64) -> Option<Drag> {
         self.restore.as_ref()?;
@@ -153,7 +182,7 @@ impl Cursor {
     }
     fn end_drag(&mut self, button: i64) -> Option<Drag> {
         let held = self.held.filter(|held| held.button == button)?;
-        let mode = self.restore.take()?;
+        let (mode, _) = self.restore.take()?;
         self.held = None;
         self.set(&mode);
         Some(held)
@@ -175,7 +204,7 @@ impl Cursor {
     }
     pub fn release(&mut self) {
         self.held = None;
-        if let Some(mode) = self.restore.take() {
+        if let Some((mode, _)) = self.restore.take() {
             self.mode = mode;
         }
         self.unlock();
@@ -214,6 +243,55 @@ impl Cursor {
 }
 
 #[test]
+fn drag_loss_option_requires_a_temporary_capture() {
+    assert_eq!(temporary_capture("captured", &json!({})), Ok(None));
+    for button in 0..=4 {
+        let mut data = json!({"untilRelease":button});
+        assert_eq!(temporary_capture("captured", &data), Ok(Some((button, DragLoss::Pause))));
+        data["onLoss"] = json!("cancelDrag");
+        assert_eq!(temporary_capture("captured", &data), Ok(Some((button, DragLoss::Cancel))));
+        assert!(temporary_capture("visible", &data).is_err());
+    }
+    for data in [
+        json!({"onLoss":"cancelDrag"}),
+        json!({"untilRelease":2,"onLoss":"cancelDrag","persist":true}),
+        json!({"untilRelease":5,"onLoss":"cancelDrag"}),
+        json!({"untilRelease":2.5,"onLoss":"cancelDrag"}),
+        json!({"untilRelease":2,"onLoss":null}),
+        json!({"untilRelease":2,"onLoss":"ignore"}),
+    ] {
+        assert!(temporary_capture("captured", &data).is_err());
+    }
+}
+
+#[test]
+fn drag_loss_is_scoped_to_the_current_button_capture() {
+    let mut c = Cursor::new(None);
+    c.set("hidden");
+    c.sync(true);
+    let press = |c: &mut Cursor| c.observe("pointerdown", 2, 7, [34., 18.], Mods::default());
+    press(&mut c);
+    c.drag(2, DragLoss::Cancel);
+    assert!(c.locked && !c.pause_on_blur());
+    c.release();
+    assert!(c.held.is_none() && !c.locked && !c.active);
+    assert!(c.end_drag(2).is_none());
+    c.sync(true);
+    assert_eq!(c.read()["actual"], "hidden");
+    press(&mut c);
+    c.drag(2, DragLoss::Pause);
+    assert!(c.pause_on_blur());
+    assert!(c.end_drag(2).is_some());
+    press(&mut c);
+    c.drag(2, DragLoss::Cancel);
+    assert!(c.end_drag(2).is_some());
+    c.set("captured");
+    assert!(c.pause_on_blur());
+    c.drag(2, DragLoss::Cancel);
+    assert!(c.pause_on_blur());
+}
+
+#[test]
 fn scripted_capture_tracks_focus_without_grabbing_the_desktop() {
     let mut cursor = Cursor::new(None);
     assert!(cursor.set("captured"));
@@ -241,14 +319,14 @@ fn viewport_drag_tracks_virtual_position_until_its_own_release() {
     let press = |c: &mut Cursor| c.observe("pointerdown", 2, 7, [34., 18.], Mods::default());
     press(&mut c);
     c.observe("pointerup", 2, 7, [34., 18.], Mods::default());
-    c.drag(2);
+    c.drag(2, DragLoss::Pause);
     assert!(!c.locked);
     c.set("hidden");
     press(&mut c);
     c.observe("pointermove", -1, 7, [40., 29.], Mods::default());
-    c.drag(1);
+    c.drag(1, DragLoss::Pause);
     assert!(!c.locked);
-    c.drag(2);
+    c.drag(2, DragLoss::Pause);
     assert!(c.locked);
     assert_eq!(c.drag_by(-700., 35.).unwrap().at, [-660., 64.]);
     assert!(c.end_drag(1).is_none());
@@ -257,7 +335,7 @@ fn viewport_drag_tracks_virtual_position_until_its_own_release() {
     assert_eq!(end.id, 7);
     assert_eq!(c.read()["actual"], "hidden");
     press(&mut c);
-    c.drag(2);
+    c.drag(2, DragLoss::Pause);
     c.sync(false);
     c.sync(true);
     assert!(!c.locked);
@@ -1099,16 +1177,18 @@ impl Platform {
             "cursor" => {
                 let wanted = d["mode"].as_str().unwrap_or_default();
                 let mode = if wanted == "default" { self.cursor_default.clone() } else { wanted.to_string() };
-                if let Some(hold) = d.get("untilRelease") {
-                    match hold.as_i64() {
-                        Some(button @ 0..=4) if mode == "captured" && d["persist"] != true => {
-                            if self.in_game() {
-                                self.cursor.drag(button);
-                            }
+                match temporary_capture(&mode, d) {
+                    Ok(Some((button, loss))) => {
+                        if self.in_game() {
+                            self.cursor.drag(button, loss);
                         }
-                        _ => self.note("Expected temporary mouse capture with button 0 through 4"),
+                        return;
                     }
-                    return;
+                    Err(why) => {
+                        self.note(why);
+                        return;
+                    }
+                    Ok(None) => {}
                 }
                 let leaving = self.cursor.locked && mode != "captured";
                 if !self.cursor.set(&mode) {
@@ -1680,7 +1760,7 @@ impl Platform {
             return;
         }
         self.composing = false;
-        if self.phase == "playing" && self.cursor.locked {
+        if self.phase == "playing" && self.cursor.pause_on_blur() {
             self.change("paused");
         }
         self.cursor.release();

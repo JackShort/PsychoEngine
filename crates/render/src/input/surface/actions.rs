@@ -11,9 +11,21 @@ fn cursor(q: &Value) -> Value {
     } else {
         text(&d["mode"])
     };
+    let cancel = d.get("onLoss").is_some();
+    if cancel
+        && (d["onLoss"] != "cancelDrag"
+            || mode != "captured"
+            || d["persist"] == true
+            || !d["untilRelease"].as_u64().is_some_and(|n| n <= 4))
+    {
+        return json!({"error":"Expected onLoss cancelDrag with temporary mouse capture"});
+    }
     if let Some(button) = d.get("untilRelease") {
         if mode != "captured" || d["persist"] == true || !button.as_u64().is_some_and(|n| n <= 4) {
             return json!({"error":"Expected temporary mouse capture with button 0 through 4"});
+        }
+        if cancel {
+            return json!({"drag":button,"cancelOnLoss":true});
         }
         return json!({"drag":button});
     }
@@ -119,10 +131,14 @@ fn session(q: &Value) -> Value {
             "off" => false,
             _ => !playing || q["modal"] == true || q["editing"] == true,
         };
+    let cancel_drag = playing
+        && q["cancelOnLoss"] == true
+        && matches!(text(&q["loss"]), "pointer" | "blur");
     let pause = match text(&q["loss"]) {
         "hidden" => playing || replay,
-        "blur" => playing && q["capturing"] == true,
-        "pad" | "pointer" => playing,
+        "blur" => playing && q["capturing"] == true && !cancel_drag,
+        "pointer" => playing && !cancel_drag,
+        "pad" => playing,
         _ => false,
     };
     let dt = if number(&q["previous"]) == 0. {
@@ -130,7 +146,7 @@ fn session(q: &Value) -> Value {
     } else {
         number(&q["time"]) - number(&q["previous"])
     };
-    json!({"game":game,"live":live,"active":active,"menu":menu,"panel":panel,"pause":pause,
+    json!({"game":game,"live":live,"active":active,"menu":menu,"panel":panel,"pause":pause,"cancelDrag":cancel_drag,
         "showBindings":!playing,"loading":phase=="loading","openingCamera":matches!(phase,"menu"|"loading"),
         "haptic":playing&&visible&&q["modal"]!=true,
         "xrInput":q["eyes"]==true&&(panel||number(&q["count"])>0.),
@@ -193,6 +209,31 @@ mod tests {
             arm(&json!({"trusted":true,"type":"pointerdown","device":"touch"})),
             json!(false)
         );
+    }
+    #[test]
+    fn interrupted_temporary_capture_is_opt_in_and_never_hides_a_real_pause() {
+        let cmd = cursor(
+            &json!({"request":{"mode":"captured","untilRelease":2,"onLoss":"cancelDrag"}}),
+        );
+        assert_eq!(cmd, json!({"drag":2,"cancelOnLoss":true}));
+        for invalid in [
+            json!({"mode":"captured","onLoss":"cancelDrag"}),
+            json!({"mode":"captured","onLoss":"release","untilRelease":2}),
+            json!({"mode":"visible","onLoss":"cancelDrag","untilRelease":2}),
+            json!({"mode":"captured","onLoss":"cancelDrag","untilRelease":2,"persist":true}),
+        ] {
+            assert!(cursor(&json!({"request":invalid}))["error"].is_string());
+        }
+        for loss in ["pointer", "blur", "hidden", "pad"] {
+            for opt in [false, true] {
+                let state = session(&json!({
+                    "phase":"playing","capturing":true,"cancelOnLoss":opt,"loss":loss
+                }));
+                let cancel = opt && matches!(loss, "pointer" | "blur");
+                assert_eq!(state["pause"], !cancel);
+                assert_eq!(state["cancelDrag"], cancel);
+            }
+        }
     }
     #[test]
     fn modal_routes_ui_while_simulation_continues() {
