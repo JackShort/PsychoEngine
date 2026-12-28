@@ -114,7 +114,7 @@ dist/native/
   dxcompiler.dll                on Windows, the Direct3D 12 shader compiler
   content/
     manifest.json               kind local-native, build ID, sizes and SHA-256 of every file
-    world.json  orders.psbc     the simulation
+    world.json  orders.venom    the simulation
     interface.pui               the engine interface, when the game has one
     scenery/  audio/  ...       the cooked files of the web build, byte for byte
     desktop/icon.png            the game's icon, when the export was given one

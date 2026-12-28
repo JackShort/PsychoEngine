@@ -2,7 +2,7 @@
 
 Register a script once in `game.play.sdk.libraries`. Each key is a library ID and its value is a project script ID. A script body returns a record of functions. Both `step(f)` and a behavior hook can call `useLibrary(id)`. Each call creates fresh local variables. Keep durable data under the calling behavior or game’s typed state. A function uses its caller's VM step and memory allowances. No extra world permissions are granted. The player ships the compiled bytecode, with no source text.
 
-A kit may supply `sdk.libraries` and matching `sdk.scripts`. Both names must begin with the kit namespace. Installation, version checking, migration and rollback follow [the kit protocol](kits.md). Use `dependencies.walk` to trace `library:ID` back to its script and forward to `orders.psbc`. A library can call another registered library. The dependency graph knows which libraries the program includes. It does not infer runtime function dispatch.
+A kit may supply `sdk.libraries` and matching `sdk.scripts`. Both names must begin with the kit namespace. Installation, version checking, migration and rollback follow [the kit protocol](kits.md). Use `dependencies.walk` to trace `library:ID` back to its script and forward to `orders.venom`. A library can call another registered library. The dependency graph knows which libraries the program includes. It does not infer runtime function dispatch.
 
 ## Size limits
 

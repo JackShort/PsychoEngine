@@ -33,7 +33,7 @@ For a paused project, [gameplay instrumentation](instrumentation.md#inspect-a-pa
 
 This is the record of a measurement from 16 December 2026. Its reference game, native reference and timed workload left the engine with the old battle mode, so the commands below no longer run.
 
-Run from the engine directory. Use a matching ordinary player, host and verification build. `APP` points to the directory containing the sealed reference game's `world.json` and `orders.psbc`. Set a new `QUALIFICATION_DIR` under `target` to retain earlier results.
+Run from the engine directory. Use a matching ordinary player, host and verification build. `APP` points to the directory containing the sealed reference game's `world.json` and `orders.venom`. Set a new `QUALIFICATION_DIR` under `target` to retain earlier results.
 
 ```sh
 export QUALIFICATION_DIR=target/qualification-g23

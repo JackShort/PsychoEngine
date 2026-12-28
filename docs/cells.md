@@ -146,7 +146,7 @@ The deterministic `cell.warm` field is a **hint**. Actual residency and timing a
 
 `level.inspect` exposes the grid, scheduling policy and track definitions. Each scene row includes `origin`, `neighbors`, `tracks` and `dependencies`. Source digests help identify whether a change affects visuals, terrain, collision, navigation, audio or gameplay. The agent test repaints one gate and checks that only its scene's visual digest changes. `level.members` pages through exact membership, addresses, owner IDs and track assignments.
 
-The sealed `levels.json` contains `cells.shared` and `cells.packages`. Shared dependencies include `world.json` for authoritative definitions, `orders.psbc` for gameplay and any declared audio files. Each cell lists its foundation files, byte cost, optional detail pages and track IDs. `build.verify` reconstructs the index and verifies that referenced packages and shared files exist.
+The sealed `levels.json` contains `cells.shared` and `cells.packages`. Shared dependencies include `world.json` for authoritative definitions, `orders.venom` for gameplay and any declared audio files. Each cell lists its foundation files, byte cost, optional detail pages and track IDs. `build.verify` reconstructs the index and verifies that referenced packages and shared files exist.
 
 Cell worlds retain the [level limit](levels.md) of 32 named scenes and one active collision and navigation space. The optional terrain window validates sampled seams. Matching exits and cross-boundary controls are authored. Only explicitly declared clocks advance while away. Decorative page streaming inside an active scene remains independent of the mission schedule.
 
