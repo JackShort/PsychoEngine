@@ -1,10 +1,19 @@
 #include "device.hpp"
+#include <dawn/native/DawnNative.h>
 #import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
 #include <thread>
 using namespace pe;
 
 namespace {
+struct PlayerPlatform final : dawn::platform::Platform {
+    explicit PlayerPlatform(U count) : workers(count) {}
+    std::unique_ptr<dawn::platform::WorkerTaskPool> CreateWorkerTaskPool() override {
+        return dawn::platform::WorkerTaskPool::CreateDawnDefault(workers);
+    }
+    const U workers;
+};
+
 std::unordered_map<Q, std::shared_ptr<Context>> devices;
 std::atomic<Q> nextId{1};
 std::mutex registry;
@@ -144,7 +153,7 @@ void pe_wgpu_dxil_thread_stats(DxilStats *out) {
 U pe_wgpu_dxil_is_available() {
     return 0;
 }
-Q pe_wgpu_context_create(U backends, U, U, const uint8_t *, size_t, U kind, Q layer, Q, U software,
+Q pe_wgpu_context_create(U backends, U flags, U, const uint8_t *, size_t, U kind, Q layer, Q, U software,
                          U wanted, U) {
     @autoreleasepool {
         if (!(backends & 2) && backends)
@@ -152,7 +161,15 @@ Q pe_wgpu_context_create(U backends, U, U, const uint8_t *, size_t, U kind, Q la
         if (software)
             return refuse("No software Metal adapter");
         auto c = std::make_shared<Context>();
-        c->instance = CreateInstance();
+        // The compiled desktop player supplies the worker count in bits 16..23.
+        InstanceDescriptor instance{};
+        dawn::native::DawnInstanceDescriptor native;
+        if (const U workers = (flags >> 16) & 255u) {
+            c->platform = std::make_unique<PlayerPlatform>(workers);
+            native.platform = c->platform.get();
+            instance.nextInChain = &native;
+        }
+        c->instance = CreateInstance(&instance);
         if (!c->instance)
             return refuse("WebGPU instance creation failed");
         if (kind) {

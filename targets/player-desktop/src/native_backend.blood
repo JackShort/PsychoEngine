@@ -131,6 +131,15 @@ pub struct DecodedGpuFrame {
     pub parts_row: GpuPartsRow
 }
 
+/// Only a live Apple window submits a large opening batch through Dawn. Keep
+/// half the configured CPU budget for game, streaming, audio and the OS.
+/// Bits 0..15 retain the validation, debug and ray options on every backend.
+priv fn metal_worker_bits(surface: u32, threads: u64) -> u32 {
+    if surface != pe.ffi.sdl3.SURFACE_METAL { return 0u32 }
+    let cap = if threads < 4u64 { 1u32 } else if threads >= 16u64 { 8u32 } else { (threads / 2u64).to_u32() }
+    cap << 16u32
+}
+
 priv fn ray_switch_flag_bits(s: pe_render.RaySwitch) -> u32 {
     let code: u32 = match s {
         .Auto => 1u32
@@ -142,6 +151,19 @@ priv fn ray_switch_flag_bits(s: pe_render.RaySwitch) -> u32 {
         .FailBuild => 7u32
     }
     code << 8u32
+}
+
+test "Metal worker budget reserves host capacity and preserves other adapter flags" {
+    let metal = pe.ffi.sdl3.SURFACE_METAL
+    assert metal_worker_bits(0u32, 32u64) == 0u32
+    assert metal_worker_bits(2u32, 32u64) == 0u32
+    assert metal_worker_bits(metal, 1u64) == (1u32 << 16u32)
+    assert metal_worker_bits(metal, 4u64) == (2u32 << 16u32)
+    assert metal_worker_bits(metal, 11u64) == (5u32 << 16u32)
+    assert metal_worker_bits(metal, 16u64) == (8u32 << 16u32)
+    let flags = metal_worker_bits(metal, 256u64) | ray_switch_flag_bits(.FailBuild) | pe.ffi.wgpu.FLAG_VALIDATION
+    assert flags >> 16u32 == 8u32
+    assert (flags & 65535u32) == 1793u32
 }
 
 priv fn read_ray_device_error(ctx: u64) -> str needs { pe.ffi.wgpu.WgpuRaw } {
@@ -315,7 +337,7 @@ fn NativeGpuBackend.open_on(
     let dxc_bytes = std.bytes.of_str(dxc)
     let wgpu_ctx = pe.ffi.wgpu.WgpuRaw.context_create(
         attempt.bit,
-        ray_switch_flag_bits(asked),
+        ray_switch_flag_bits(asked) | metal_worker_bits(surf.kind, std.sync.SimPool.configured_threads()),
         pe.ffi.wgpu.DX12_DXC,
         dxc_bytes,
         surf.kind,

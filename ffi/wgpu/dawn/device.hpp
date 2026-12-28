@@ -1,5 +1,6 @@
 #pragma once
 #include <webgpu/webgpu_cpp.h>
+#include <dawn/platform/DawnPlatform.h>
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -108,6 +109,8 @@ struct Context {
     bool pending = false;
     std::recursive_mutex lock;
     std::shared_ptr<Signals> signals = std::make_shared<Signals>();
+    // The Dawn descriptor borrows the platform. Keep it through Instance and Device teardown.
+    std::unique_ptr<dawn::platform::Platform> platform;
     Instance instance;
     Adapter adapter;
     Device device;

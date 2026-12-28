@@ -25,6 +25,26 @@ SOURCE = ROOT / "ffi/wgpu/dawn"
 OUTPUT = ROOT / "ffi/wgpu/lib/libpe_wgpu.a"
 
 
+# Upstream macOS SDK archives can omit the two public Platform declarations.
+# The fallback headers are unmodified from https://github.com/google/dawn/tree/
+# 2dbf4a96a139011949c7c57d096c4302482131f5/include/dawn/platform
+# and retain their upstream BSD notices. Keep them in step with the library.
+PLATFORM_HEADERS = {
+    "DawnPlatform.h": "e40a208fde1c27520d15515655ad48a0fc7f84e6cd344644b9debf0cb32277e7",
+    "dawn_platform_export.h": "8a4572e603a646777c230d25ba4141bc2112ed80ab37cf5f00c5b48b370a8f53",
+}
+
+
+def platform_headers(includes):
+    for name, expected in PLATFORM_HEADERS.items():
+        relative = Path("dawn/platform") / name
+        header = includes / relative
+        if not header.is_file():
+            header = SOURCE / "include" / relative
+        if not header.is_file() or digest(header) != expected:
+            raise ValueError(f"{header} does not match the Dawn platform API for {REVISION}")
+
+
 def kit():
     explicit = os.environ.get("PSYCHOENGINE_DAWN_ARCHIVE")
     if explicit:
@@ -50,15 +70,16 @@ def build():
         run("tar", "-xzf", path, "-C", work, f"{NAME}/include", f"{NAME}/lib")
         sdk = work / NAME
         includes = sdk / "include"
+        platform_headers(includes)
         lib = sdk / "lib"
         objects = []
         for src in sorted(SOURCE.glob("*.mm")):
             obj = work / f"{src.stem}.o"
-            run("xcrun", "clang++", "-std=c++20", "-arch", "arm64", "-mmacosx-version-min=26.0",
+            run("xcrun", "clang++", "-std=c++20", "-fno-rtti", "-arch", "arm64", "-mmacosx-version-min=26.0",
                 "-fobjc-arc", "-fvisibility=hidden", "-O2", "-DNDEBUG", "-Wall", "-Wextra",
                 f"-ffile-prefix-map={ROOT}=/psychoengine", f"-ffile-prefix-map={sdk}=/dawn",
                 "-DDAWN_HAVE_UTILS_BUILD_CONFIG=1", "-I", SOURCE,
-                "-I", includes, "-I", includes / "src/tint", "-c", src, "-o", obj)
+                "-I", includes, "-I", includes / "src/tint", "-I", SOURCE / "include", "-c", src, "-o", obj)
             objects.append(obj)
         result = work / OUTPUT.name
         run("xcrun", "libtool", "-static", "-no_warning_for_no_symbols",
