@@ -61,6 +61,7 @@ priv fn read_project_mode(texts: ProjectTexts, legacy_advisories: bool) -> Readi
         // Nothing else means anything without it
         return Reading { project: Project.new(Game.default("", ""), SceneData.new("")), issues: move issues, library: MaterialLibrary {} }
     }
+    let declares_rules = f.has("rules")
     let g = read_game_mode(move f, legacy_advisories, mut issues)
     let scene = match texts.scenes.get_cloned(g.scene) {
         .Some(text) => {
@@ -77,8 +78,8 @@ priv fn read_project_mode(texts: ProjectTexts, legacy_advisories: bool) -> Readi
     if g.scene != scene.scene {
         issues.push(Issue { path: "game.scene", message: "names '${g.scene}', but that file holds the scene '${scene.scene}'" })
     }
-    if !texts.scripts.contains(g.rules) {
-        issues.push(Issue { path: "game.rules", message: "there is no script '${g.rules}'" })
+    if declares_rules && rules_issue(g.rules, g.play is .Some(_), texts.scripts) is .Some(problem) {
+        issues.push(move problem)
     }
     let project = Project.new(move g, move scene)
     project.scripts = clone_str_map(texts.scripts)
@@ -322,12 +323,27 @@ fn MaterialLibrary.has_look(l: MaterialLibrary, assets: pe_codec.SortedMap<Asset
     match assets.get_view(id) { .Some(a) => a.format == "surface", .None => false }
 }
 
+/// A static editor scene needs no entry point. A playable world or any
+/// explicit entry must resolve the named script in this project's sources.
+/// Presence is separate from confinement and the choice of guest or link.
+pub fn rules_issue(rules: str, plays: bool, scripts: pe_codec.SortedMap<str>) -> Option<Issue> {
+    if rules.is_empty() {
+        if !plays { return .None }
+        return .Some(Issue { path: "game.rules", message: "needs the name of a gameplay script when game.play is present" })
+    }
+    if !scripts.contains(rules) {
+        return .Some(Issue { path: "game.rules", message: "there is no script '${rules}'" })
+    }
+    .None
+}
+
 priv fn read_game(move f: Fields, mut issues: Vec<Issue>) -> Game {
     read_game_mode(move f, true, mut issues)
 }
 
 priv fn read_game_mode(move f: Fields, legacy_advisories: bool, mut issues: Vec<Issue>) -> Game {
-    f.needs(["schema", "id", "name", "scene", "seed", "tickLimit", "rules", "environment"])
+    f.needs(["schema", "id", "name", "scene", "seed", "tickLimit", "environment"])
+    if f.member_is_object("play") { f.needs(["rules"]) }
     let g = Game.default(f.text("id", ""), f.text("name", ""))
     g.schema = f.count("schema", ENGINE_API)
     if g.schema != ENGINE_API { f.issue("schema", "needs to be ${ENGINE_API}") }

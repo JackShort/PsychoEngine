@@ -6,7 +6,9 @@ fn build_plan_disk(
     root: str, p: Project, revision: str, usage: bool, reader: Option<pe_plugin.ModelReader>,
 ) -> Result<str, EngineFault> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     let home = discover_engine_home(.None)
-    let files = web_client_sources(home, web_client_dir(home)?, web_threads_enabled())?
+    let budgets = pe_project.game_project_playable(p.files).project.budgets()
+    let profile: Option<WebClientProfile> = if budgets.target == .Native { .None } else { .Some(web_client_profile(p)?) }
+    let files = web_client_sources(home, web_client_dir(home)?, web_threads_enabled(), profile)?
     for name in ["arcade.html", "platform.html"] {
         let bytes = std.sys.Fs.read("${home}/web/${name}") catch {
             _ => return .Err(EngineFault.new("missing_frontend", "missing HTML template '${home}/web/${name}'"))
@@ -19,20 +21,21 @@ fn build_plan_disk(
     p.validate()?
     let scripts = cook_project_scripts_disk(p, "")?
     let textures: Option<TextureUsage> = if usage { .Some(plan_texture_usage(root, p, reader)?) } else { .None }
-    .Ok(build_plan_report(p, revision, scripts.module_digest, files, textures))
+    .Ok(build_plan_report(p, revision, scripts.module_digest, files, textures, budgets))
 }
 
 fn build_plan_memory(p: Project, revision: str, usage: bool) -> Result<str, EngineFault> {
     p.validate()?
     let scripts = cook_project_scripts(p)?
     let textures: Option<TextureUsage> = if usage { .Some(plan_memory_textures(p)?) } else { .None }
-    .Ok(build_plan_report(p, revision, scripts.module_digest, pe_codec.SortedMap.new<Vec<u8>>(), textures))
+    let budgets = pe_project.game_project_playable(p.files).project.budgets()
+    .Ok(build_plan_report(p, revision, scripts.module_digest, pe_codec.SortedMap.new<Vec<u8>>(), textures, budgets))
 }
 
 priv fn build_plan_report(
     p: Project, revision: str, module_id: str, client: pe_codec.SortedMap<Vec<u8>>, textures: Option<TextureUsage>,
+    b: world.ResolvedBudgets,
 ) -> str {
-    let b = pe_project.game_project_playable(p.files).project.budgets()
     let settings = JsonOut.with_capacity(3200u64)
     // Canonical map order, including client paths and source IDs.
     settings.push_raw("{\"api\":${world.ENGINE_API},\"client\":{")

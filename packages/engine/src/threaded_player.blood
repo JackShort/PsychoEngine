@@ -137,36 +137,82 @@ pub fn threaded_player_pages(data: [u8]) -> Option<u32> {
     if m.venom { .Some(m.pages) } else { .None }
 }
 
-/// Read just the section headers and the exports. A name in a data segment,
-/// a custom section or a global does not provide a callable binding.
-fn client_functions(data: [u8]) -> Option<std.Set<str>> {
-    if !std.bytes.starts_with(data,b"\x00asm\x01\x00\x00\x00") { return .None }
-    let r = ThreadReader { at:8u64 }
-    let found = false
-    let functions = std.Set.new<str>()
-    while r.at < data.len() {
-        let section = r.byte(data)
-        let size = r.number(data)
-        if r.failed || size > data.len() - r.at { return .None }
-        if section == 7u8 {
-            if found { return .None }
-            found = true
-            let rows = data[r.at..r.at + size]
-            let cursor = ThreadReader {}
-            let count = cursor.number(rows)
-            if count > size { return .None }
+/// Validate the local function indices and arities before interpreting exported
+/// names. Threaded players import exactly one shared memory and no functions.
+/// The single-worker profile has no imports. Neither needs a host to run Wasm.
+fn client_functions(data: [u8], threaded: bool = false) -> Option<pe_codec.SortedMap<u64>> {
+    if !std.bytes.starts_with(data, b"\x00asm\x01\x00\x00\x00") { return .None }
+    if threaded && threaded_player_pages(data) is .None { return .None }
+    let h = ThreadReader { at: 8u64 }
+    let seen = [false; 11]
+    let types = Vec.new<u64>()
+    let functions = Vec.new<u64>()
+    let table = pe_codec.SortedMap.new<u64>()
+    let memory = false
+    while h.at < data.len() {
+        let kind = h.byte(data)
+        let size = h.number(data)
+        if h.failed || size > data.len() - h.at { return .None }
+        let section = data[h.at..h.at + size]
+        h.at += size
+        if kind != 1u8 && kind != 2u8 && kind != 3u8 && kind != 5u8 && kind != 7u8 && kind != 10u8 { continue }
+        if seen[kind.to_u64()] { return .None }
+        seen[kind.to_u64()] = true
+        let r = ThreadReader {}
+        let count = r.number(section)
+        if r.failed || count > section.len() - r.at { return .None }
+        if kind == 1u8 {
+            for _ in 0u64..count {
+                if r.byte(section) != 96u8 { return .None }
+                let n = r.number(section)
+                if r.failed || n > section.len() - r.at { return .None }
+                r.at += n
+                types.push(n)
+                let outputs = r.number(section)
+                if r.failed || outputs > section.len() - r.at { return .None }
+                r.at += outputs
+            }
+        } else if kind == 2u8 {
+            if threaded { continue }
+            if count != 0u64 { return .None }
+        } else if kind == 3u8 {
+            if count == 0u64 { return .None }
+            for _ in 0u64..count {
+                let slot = r.number(section)
+                if r.failed || slot >= types.len() { return .None }
+                functions.push(types[slot])
+            }
+        } else if kind == 5u8 {
+            if threaded || count != 1u64 { return .None }
+            let flags = r.number(section)
+            let low = r.number(section)
+            let high = if flags == 1u64 { r.number(section) } else { 65536u64 }
+            if flags > 1u64 || low > high || high > 65536u64 { return .None }
+        } else if kind == 7u8 {
             let names = std.Set.new<str>()
             for _ in 0u64..count {
-                let name = cursor.name(rows)
-                let kind = cursor.byte(rows)
-                let _ = cursor.number(rows)
-                if cursor.failed || kind > 4u8 || !names.insert(name.clone()) { return .None }
-                if kind == 0u8 { let _ = functions.insert(move name) }
+                let name = r.name(section)
+                let which = r.byte(section)
+                let index = r.number(section)
+                if r.failed || which > 4u8 || !names.insert(name.clone()) { return .None }
+                if which == 0u8 {
+                    if index >= functions.len() { return .None }
+                    let _ = table.insert(move name, functions[index])
+                } else if which == 2u8 {
+                    if index != 0u64 { return .None }
+                    if name == "memory" { memory = true }
+                }
             }
-            if cursor.failed || cursor.at != size { return .None }
+        } else {
+            if !seen[7u64] || count != functions.len() { return .None }
+            for _ in 0u64..count {
+                let body = r.number(section)
+                if r.failed || body == 0u64 || body > section.len() - r.at { return .None }
+                r.at += body
+            }
         }
-        r.at += size
+        if r.failed || r.at != section.len() { return .None }
     }
-    if !found { return .None }
-    .Some(move functions)
+    if !memory || !seen[10u64] || (!threaded && !seen[5u64]) { return .None }
+    .Some(move table)
 }

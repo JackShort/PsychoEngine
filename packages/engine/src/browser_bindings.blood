@@ -2,83 +2,182 @@
 /// build plan or sealing an export. A custom build can omit unrelated plugins.
 namespace engine
 
-priv fn requests(files: pe_codec.SortedMap<Vec<u8>>, path: str, usage: str) -> bool {
-    let .Some(source) = files.get_view(path) else { return false }
-    std.bytes.find(source.view_of(),0u64,source.len(),usage) < source.len()
+/// Probe generated code only at a token boundary, never in a comment,
+/// string, template or longer identifier. A full build also verifies that
+/// the staged adapter is the one generated from the installed source.
+priv fn binding_word(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '$'
 }
 
-priv fn required_calls(functions: std.Set<str>, glue: [u8], binding: str, required: [str]) -> Result<(),str> {
+priv fn binding_code(code: [u8], usage: str) -> bool {
+    let needle: [u8] = usage
+    if needle.len() == 0u64 { return false }
+    let i = 0u64
+    while i + needle.len() <= code.len() {
+        let end = i + needle.len()
+        if code[i] == needle[0u64] && std.bytes.starts_with(code[i..end], needle)
+            && (i == 0u64 || !binding_word(needle[0u64]) || !binding_word(code[i - 1u64]))
+            && (end == code.len() || !binding_word(needle[needle.len() - 1u64]) || !binding_word(code[end])) {
+            return true
+        }
+        let next = after_quiet(code, i)
+        i = if next > i { next } else { i + 1u64 }
+    }
+    false
+}
+
+priv fn requests(files: pe_codec.SortedMap<Vec<u8>>, path: str, usage: str) -> bool {
+    let .Some(source) = files.get_view(path) else { return false }
+    binding_code(source.view_of(), usage)
+}
+
+priv fn required_calls(functions: pe_codec.SortedMap<u64>, glue: [u8], binding: str, required: [(str, u64)]) -> Result<(),str> {
     let declaration = "export class ${binding} "
-    if std.bytes.find(glue,0u64,glue.len(),declaration) >= glue.len() {
+    if !binding_code(glue, declaration) {
         return .Err("player.js lacks ${binding}")
     }
-    for key in required {
-        if !functions.contains(key) { return .Err("player_bg.wasm lacks ${key} for ${binding}") }
+    for (key, count) in required {
+        let .Some(found) = functions.get_cloned(key) else { return .Err("player_bg.wasm lacks ${key} for ${binding}") }
+        if found != count { return .Err("player_bg.wasm ${key} for ${binding} needs ${count} arguments, found ${found}") }
     }
     .Ok(())
 }
 
-priv fn check_client_calls(files: pe_codec.SortedMap<Vec<u8>>) -> Result<(),str> {
+struct WebClientProfile {
+    portable: bool
+    planar: bool
+}
+
+fn web_client_profile(p: Project) -> Result<WebClientProfile, EngineFault> {
+    let portable = !(p.ui_json == "null" || p.ui_json.trim().is_empty())
+    let planar = portable && parse_json_obj(p.ui_json)?.get_view("plane") is .Some(.Object { .. })
+    .Ok(WebClientProfile { portable, planar })
+}
+
+/// Used by both the custom builder and the exporter. A comment or an unrelated
+/// identifier resembling a required function cannot satisfy adapter identity.
+pub fn threaded_web_adapter(base: str, pages: u32, threads: str) -> str {
+    "${base}\n// pe-web-threads: 1 (packaged separately via PE_WEB_THREADS=1)\nexport const PE_WEB_THREADS = true\nconst PE_SHARED_MIN = ${pages}\n${threads}"
+}
+
+priv fn check_web_adapter(files: pe_codec.SortedMap<Vec<u8>>, js: [u8], wasm: [u8], threaded: bool) -> Result<(), str> {
+    let .Some(base) = files.get_view("player.mjs") else { return .Err("missing web/player.mjs") }
+    if !threaded {
+        if js.len() != base.len() || !std.bytes.starts_with(js, base.view_of()) {
+            return .Err("player.js differs from this engine's web adapter")
+        }
+        return .Ok(())
+    }
+    let .Some(pages) = threaded_player_pages(wasm) else { return .Err("player_bg.wasm lacks worker imports") }
+    let .Some(threads) = files.get_view("thread-player.mjs") else { return .Err("missing web/thread-player.mjs") }
+    let a = std.text.from_utf8(base.view_of().to_vec()) catch { _ => return .Err("invalid web/player.mjs") }
+    let b = std.text.from_utf8(threads.view_of().to_vec()) catch { _ => return .Err("invalid web/thread-player.mjs") }
+    let expected = threaded_web_adapter(a, pages, b)
+    if js.len() != expected.len() || !std.bytes.starts_with(js, expected) {
+        return .Err("player.js differs from this engine's threaded web adapter")
+    }
+    .Ok(())
+}
+
+priv fn check_active_bindings(
+    api: pe_codec.SortedMap<u64>, glue: [u8], mode: WebClientProfile, resize_targets: bool,
+) -> Result<(), str> {
+    required_calls(api, glue, "Game", [
+        ("blood_alloc", 2u64), ("blood_free", 2u64), ("pe_game_open", 4u64), ("pe_game_close", 1u64),
+        ("pe_game_tick", 1u64), ("pe_game_advance", 2u64),
+        ("pe_game_controls", 3u64), ("pe_level_tick", 9u64),
+    ])?
+    required_calls(api, glue, "InputRules", [("pe_input_rules_open", 0u64), ("pe_input_rules_close", 1u64)])?
+    if mode.portable {
+        required_calls(api, glue, "DisplayPolicy", [("pe_scale_size", 3u64)])?
+        required_calls(api, glue, "Renderer", [("pe_gpu_ui_load", 3u64), ("pe_gpu_ui_frame", 5u64)])?
+    } else {
+        required_calls(api, glue, "InputRules", [("pe_input_rules_page", 5u64)])?
+    }
+    if mode.planar {
+        required_calls(api, glue, "PlanarRenderer", [("pe_gpu_open_plane", 3u64), ("pe_gpu_draw_plane", 5u64)])?
+    } else {
+        if resize_targets { required_calls(api, glue, "DisplayPolicy", [("pe_display_targets", 7u64)])? }
+        required_calls(api, glue, "Renderer", [
+            ("pe_gpu_open_scene", 21u64), ("pe_gpu_draw_scene", 7u64), ("pe_gpu_frame_game", 6u64),
+        ])?
+    }
+    .Ok(())
+}
+
+priv fn check_client_calls(
+    files: pe_codec.SortedMap<Vec<u8>>, threaded: bool = false, profile: Option<WebClientProfile> = .None,
+) -> Result<(),str> {
     let .Some(wasm) = files.get_view("player_bg.wasm") else { return .Err("missing player_bg.wasm") }
     let .Some(js) = files.get_view("player.js") else { return .Err("missing player.js") }
-    let .Some(exports) = client_functions(wasm.view_of()) else { return .Err("invalid player_bg.wasm function exports") }
+    let .Some(exports) = client_functions(wasm.view_of(), threaded) else { return .Err("invalid player_bg.wasm function exports or PE_WEB_THREADS memory mode") }
     let glue = js.view_of()
+    let portable = match profile { .Some(mode) => mode.portable, .None => true }
+    if profile is .Some(mode) {
+        check_web_adapter(files, glue, wasm.view_of(), threaded)?
+        check_active_bindings(exports, glue, mode, requests(files, "player.js", "gpuLayout(e, 'pe_display_targets'"))?
+    }
     if requests(files,"runtime.mjs",".pe_worker_plan(") {
-        required_calls(exports,glue,"StreamPolicy",["pe_worker_plan"])?
+        required_calls(exports,glue,"StreamPolicy",[("pe_worker_plan", 1u64)])?
     }
     if requests(files,"runtime.mjs",".pe_stream_capacity(") {
         required_calls(exports,glue,"StreamPolicy",[
-            "pe_stream_capacity","pe_stream_background","pe_stream_decoders","pe_stream_tile","pe_stream_timeout",
-            "pe_stream_pages","pe_stream_opening","pe_stream_ready","pe_stream_goals","pe_stream_catalogue",
-            "pe_stream_material","pe_stream_decode","pe_stream_read","pe_stream_upload_ms","pe_stream_evict"
+            ("pe_stream_capacity", 2u64),("pe_stream_background", 2u64),("pe_stream_decoders", 2u64),("pe_stream_tile", 7u64),("pe_stream_timeout", 1u64),
+            ("pe_stream_pages", 3u64),("pe_stream_opening", 4u64),("pe_stream_ready", 4u64),("pe_stream_goals", 3u64),("pe_stream_catalogue", 3u64),
+            ("pe_stream_material", 5u64),("pe_stream_decode", 2u64),("pe_stream_read", 7u64),("pe_stream_upload_ms", 2u64),("pe_stream_evict", 4u64)
         ])?
     }
     if requests(files,"runtime.mjs",".FrameClock(") {
         required_calls(exports,glue,"FrameClock",[
-            "pe_frame_open","pe_frame_close","pe_frame_camera","pe_frame_views","pe_frame_begin","pe_frame_commit",
-            "pe_frame_input_tick","pe_frame_present","pe_frame_overlap","pe_frame_release","pe_frame_reset"
+            ("pe_frame_open", 0u64),("pe_frame_close", 1u64),("pe_frame_camera", 16u64),("pe_frame_views", 4u64),("pe_frame_begin", 21u64),("pe_frame_commit", 7u64),
+            ("pe_frame_input_tick", 3u64),("pe_frame_present", 12u64),("pe_frame_overlap", 2u64),("pe_frame_release", 4u64),("pe_frame_reset", 2u64)
         ])?
     }
-    if requests(files,"resolution.mjs",".DisplayPolicy") {
-        required_calls(exports,glue,"DisplayPolicy",["pe_display_settings","pe_display_grid"])?
+    if portable && requests(files,"resolution.mjs",".DisplayPolicy") {
+        required_calls(exports,glue,"DisplayPolicy",[("pe_display_settings", 4u64),("pe_display_grid", 12u64)])?
     }
-    if requests(files,"resolution.mjs","Policy.catalog(") {
-        if !requests(files,"player.js","static catalog(") || !requests(files,"player.js","'pe_display_catalog'") {
+    if (portable && requests(files,"resolution.mjs","Policy.catalog(")) || requests(files,"player.js","DisplayPolicy.catalog(") {
+        if !requests(files,"player.js","static catalog(") || !requests(files,"player.js","('pe_display_catalog'") {
             return .Err("player.js lacks DisplayPolicy.catalog")
         }
-        required_calls(exports,glue,"DisplayPolicy",["pe_display_catalog"])?
+        required_calls(exports,glue,"DisplayPolicy",[("pe_display_catalog", 2u64)])?
     }
-    if requests(files,"platform.mjs",".GpuPolicy") {
+    if (portable && requests(files,"platform.mjs",".GpuPolicy")) || requests(files,"runtime.mjs",".GpuPolicy") {
         required_calls(exports,glue,"GpuPolicy",[
-            "pe_gpu_connection","pe_gpu_loss_delay","pe_gpu_materials","pe_gpu_recover","pe_gpu_second","pe_gpu_later","pe_gpu_hold"
+            ("pe_gpu_connection", 4u64),("pe_gpu_loss_delay", 0u64),("pe_gpu_materials", 5u64),("pe_gpu_recover", 7u64),("pe_gpu_second", 2u64),("pe_gpu_later", 1u64),("pe_gpu_hold", 4u64)
         ])?
     }
     if requests(files,"audio.mjs",".SoundPlayer") {
         required_calls(exports,glue,"SoundPlayer",[
-            "pe_speaker_open","pe_speaker_render","pe_speaker_read","pe_speaker_close","pe_speaker_error",
-            "pe_speaker_call","pe_speaker_bind","pe_speaker_record_game","pe_speaker_packet_size","pe_speaker_words"
+            ("pe_speaker_open", 4u64),("pe_speaker_render", 4u64),("pe_speaker_read", 3u64),("pe_speaker_close", 1u64),("pe_speaker_error", 3u64),
+            ("pe_speaker_call", 6u64),("pe_speaker_bind", 5u64),("pe_speaker_record_game", 6u64),("pe_speaker_packet_size", 3u64),("pe_speaker_words", 6u64)
         ])?
     }
     .Ok(())
 }
 
-fn verify_client_calls(files: pe_codec.SortedMap<Vec<u8>>, dir: str, threaded: bool) -> Result<(),EngineFault> {
-    if check_client_calls(files) is .Err(why) {
+fn verify_client_calls(
+    files: pe_codec.SortedMap<Vec<u8>>, dir: str, threaded: bool, profile: Option<WebClientProfile> = .None,
+) -> Result<(),EngineFault> {
+    if check_client_calls(files, threaded, profile) is .Err(why) {
         let command = if threaded { "PE_WEB_THREADS=1 scripts/wasm.sh web" } else { "scripts/wasm.sh web" }
-        return .Err(EngineFault.new("invalid_player","incompatible browser player in ${dir}: ${why}. Rebuild player.js and player_bg.wasm together with ${command}"))
+        return .Err(EngineFault.new("invalid_player","incompatible browser player in ${dir}: ${why}. Rebuild player.js and player_bg.wasm together with ${command} or regenerate the custom player with this engine and the same PE_WEB_THREADS setting"))
     }
     .Ok(())
 }
 
+priv fn mini_client_wasm() -> [u8] { b"\x00asm\x01\x00\x00\x00\x01\x05\x01`\x01\x7f\x00\x03\x02\x01\x00\x05\x03\x01\x00\x01\x07\x1b\x02\x06memory\x02\x00\x0epe_worker_plan\x00\x00\x0a\x04\x01\x02\x00\x0b" }
+
 test "browser bindings reject stale adapters and accept a trimmed set of features" {
     let files = pe_codec.SortedMap.new<Vec<u8>>()
-    let wasm = b"\x00asm\x01\x00\x00\x00\x07\x12\x01\x0epe_worker_plan\x00\x00"
+    let wasm = mini_client_wasm()
     let _ = files.insert("player_bg.wasm",wasm.to_vec())
     let _ = files.insert("player.js",std.bytes.of_str("export class StreamPolicy {}"))
     let _ = files.insert("runtime.mjs",std.bytes.of_str("stream.e.pe_worker_plan(4)"))
     assert verify_client_calls(files,"local",false) is .Ok(_)
     let _ = files.insert("resolution.mjs",std.bytes.of_str("Policy = bindings.DisplayPolicy"))
-    assert verify_client_calls(files,"here",true) is .Err(e) && e.message.contains("player.js") && e.message.contains("PE_WEB_THREADS=1")
+    assert verify_client_calls(files,"here",true) is .Err(e) && e.message.contains("player_bg.wasm") && e.message.contains("PE_WEB_THREADS=1")
+    assert verify_client_calls(files,"here",false) is .Err(e) && e.message.contains("player.js")
     let _ = files.insert("player.js",std.bytes.of_str("export class StreamPolicy {}\nexport class DisplayPolicy {}"))
     assert verify_client_calls(files,"here",false) is .Err(e) && e.message.contains("pe_display_settings")
     let _ = files.insert("resolution.mjs",std.bytes.of_str("Policy.catalog()"))
@@ -87,17 +186,79 @@ test "browser bindings reject stale adapters and accept a trimmed set of feature
     assert check_client_calls(files) is .Err(why) && why.contains("pe_display_catalog")
     let _ = files.remove("resolution.mjs")
     let global = wasm.to_vec()
-    global[26u64] = 3u8
+    global[51u64] = 3u8
     let _ = files.insert("player_bg.wasm",move global)
     assert check_client_calls(files) is .Err(why) && why.contains("pe_worker_plan")
 }
 
 test "browser bindings reject custom sections and broken exports" {
-    let wasm = b"\x00asm\x01\x00\x00\x00\x07\x12\x01\x0epe_worker_plan\x00\x00"
+    let wasm = mini_client_wasm()
     assert client_functions(wasm) is .Some(f) && f.contains("pe_worker_plan")
     for i in 0u64..wasm.len() { assert client_functions(wasm[0u64..i]) is .None }
     let custom = wasm.to_vec()
-    custom[8u64] = 0u8
+    custom[24u64] = 0u8
     assert client_functions(custom.view_of()) is .None
     assert client_functions(b"\x00asm\x01\x00\x00\x00\x07\xff\xff\xff\xff\x10") is .None
+}
+
+test "browser bindings ignore commented requests, quoted declarations and unrelated names" {
+    let files = pe_codec.SortedMap.new<Vec<u8>>()
+    let _ = files.insert("player_bg.wasm",mini_client_wasm().to_vec())
+    let _ = files.insert("runtime.mjs",std.bytes.of_str("/* a.FrameClock() */\n// a.pe_stream_capacity()\na.pe_worker_plan(4)"))
+    let _ = files.insert("resolution.mjs",std.bytes.of_str("b.DisplayPolicyBackup; const s = 'Policy.catalog()'"))
+    for text in ["/* export class StreamPolicy {} */", "// export class StreamPolicy {}", "'export class StreamPolicy {}'", "unexport class StreamPolicy {}"] {
+        let _ = files.insert("player.js",std.bytes.of_str(text))
+        assert check_client_calls(files) is .Err(why) && why.contains("player.js lacks StreamPolicy")
+    }
+    let _ = files.insert("player.js",std.bytes.of_str("export class StreamPolicy {}"))
+    assert check_client_calls(files) is .Ok(_)
+}
+
+test "browser bindings enforce exact active calls without optional plugins" {
+    let api = pe_codec.SortedMap.new<u64>()
+    let js = b"export class Game {} export class InputRules {} export class Renderer {} export class PlanarRenderer {} export class DisplayPolicy {}"
+    for (name, count) in [
+        ("blood_alloc", 2u64), ("blood_free", 2u64), ("pe_game_open", 4u64), ("pe_game_close", 1u64),
+        ("pe_game_tick", 1u64), ("pe_game_advance", 2u64), ("pe_game_controls", 3u64),
+        ("pe_level_tick", 9u64), ("pe_input_rules_open", 0u64), ("pe_input_rules_close", 1u64), ("pe_input_rules_page", 5u64),
+        ("pe_gpu_open_scene", 21u64), ("pe_gpu_draw_scene", 7u64), ("pe_gpu_frame_game", 6u64),
+    ] { let _ = api.insert(name.clone(), count) }
+    let arcade = WebClientProfile { portable: false, planar: false }
+    assert check_active_bindings(api, js, arcade, false).is_ok()
+    assert check_active_bindings(api, js, arcade, true).is_err()
+    let _ = api.insert("pe_display_targets", 7u64)
+    assert check_active_bindings(api, js, arcade, true).is_ok()
+    let _ = api.remove("pe_input_rules_page")
+    let _ = api.remove("pe_gpu_draw_scene")
+    let _ = api.remove("pe_display_targets")
+    for (name, count) in [
+        ("pe_scale_size", 3u64), ("pe_gpu_ui_load", 3u64), ("pe_gpu_ui_frame", 5u64),
+        ("pe_gpu_open_plane", 3u64), ("pe_gpu_draw_plane", 5u64),
+    ] { let _ = api.insert(name.clone(), count) }
+    let planar = WebClientProfile { portable: true, planar: true }
+    assert check_active_bindings(api, js, planar, true).is_ok()
+    let _ = api.insert("pe_game_controls", 4u64)
+    assert check_active_bindings(api, js, planar, true) is .Err(why) && why.contains("needs 3 arguments")
+}
+
+test "browser bindings require function exports with executable bodies" {
+    let wasm = Vec.new<u8>()
+    wasm.push_bytes(b"\x00asm\x01\x00\x00\x00\x01\x05\x01\x60\x01\x7f\x00")
+    wasm.push_bytes(b"\x03\x02\x01\x00\x05\x03\x01\x00\x01")
+    wasm.push_bytes(b"\x07\x10\x02\x06memory\x02\x00\x03run\x00\x00")
+    assert client_functions(wasm.view_of(), false) is .None
+    wasm.push_bytes(b"\x0a\x04\x01\x02\x00\x0b")
+    // Verification names and strings in custom sections are not ABI entries.
+    wasm.push_bytes(b"\x00\x05\x04name\x00\x10\x0fpe_display_grid")
+    let .Some(api) = client_functions(wasm.view_of(), false) else { assert false; return }
+    assert api.get_cloned("run") == .Some(1u64)
+    assert !api.contains("memory") && !api.contains("pe_display_grid")
+    assert client_functions(wasm.view_of(), true) is .None
+    wasm[40u64] = 3u8
+    let .Some(changed) = client_functions(wasm.view_of(), false) else { assert false; return }
+    assert !changed.contains("run")
+    wasm[40u64] = 0u8
+    wasm[41u64] = 4u8
+    assert client_functions(wasm.view_of(), false) is .None
+    assert client_functions(b"\x00asm\x01\x00\x00\x00\x07\xff\xff\xff\xff\xff", false) is .None
 }

@@ -39,7 +39,9 @@ def check(binary, home, work):
 
         for name, before in [("player.js", b"export class SoundPlayer "),
                              ("player_bg.wasm", b"pe_worker_plan"),
-                             ("player_bg.wasm", b"pe_display_catalog")]:
+                             ("player_bg.wasm", b"pe_display_catalog"),
+                             ("player_bg.wasm", b"pe_game_open"),
+                             ("player_bg.wasm", b"pe_game_tick")]:
             source = player / name
             valid = source.read_bytes()
             assert before in valid, before
@@ -57,6 +59,25 @@ def check(binary, home, work):
                 raise AssertionError("stale player passed export: " + label)
             finally:
                 source.write_bytes(valid)
+
+        # The display and audio code can still mention an old class in
+        # migration comments. Only a real binding can satisfy the player.
+        adapter = player / "player.js"
+        original_js = adapter.read_bytes()
+        try:
+            adapter.write_bytes(original_js.replace(
+                b"export class SoundPlayer ", b"/* export class SoundPlayer */ export class OldSpeaker "
+            ))
+            export("comment-only")
+        except RuntimeError as failure:
+            message = str(failure)
+            assert "player.js" in message and "scripts/wasm.sh web" in message, message
+            assert not (project / "dist/comment-only/index.html").exists()
+            print("Refused a commented-out player binding")
+        else:
+            raise AssertionError("a comment passed as a browser binding")
+        finally:
+            adapter.write_bytes(original_js)
 
         # The old JS and Wasm can also match one another while missing the
         # capability required by the freshly installed resolution module.

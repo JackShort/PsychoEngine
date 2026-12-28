@@ -1,0 +1,57 @@
+namespace engine
+
+priv fn check_rules_export(p: Project, valid: bool) needs { std.test.Asserts } {
+    let errors = p.validate_issues()
+    if valid {
+        std.test.assert_eq(std.text.join(errors, "\n"), errors.len(), 0u64)
+        assert cook_project_scripts(p) is .Ok(_)
+    } else {
+        assert std.text.join(errors, "\n").contains("game.rules")
+        let .Err(fault) = cook_project_scripts(p) else { assert false; return }
+        assert fault.code == "invalid_project"
+        assert fault.message.contains("game.rules") || fault.message.contains("linked game")
+    }
+}
+
+test "rules export resolves the gameplay script but allows a static editor scene" {
+    let p = Project.blank("pilot", "Pilot")
+    check_rules_export(p, true)
+    let game = object_value(p.record("game.json") ?? "")
+    assert drop_member(mut game, "rules")
+    assert p.put_record("game.json", .Some(game.encode())) is .Ok(_)
+    check_rules_export(p, false)
+    set_member(mut game, "rules", text_value(""))
+    assert p.put_record("game.json", .Some(game.encode())) is .Ok(_)
+    check_rules_export(p, false)
+    set_member(mut game, "rules", text_value("unknown"))
+    assert p.put_record("game.json", .Some(game.encode())) is .Ok(_)
+    check_rules_export(p, false)
+    assert drop_member(mut game, "play")
+    assert p.put_record("game.json", .Some(game.encode())) is .Ok(_)
+    check_rules_export(p, false)
+    assert drop_member(mut game, "rules")
+    assert p.put_record("game.json", .Some(game.encode())) is .Ok(_)
+    assert p.put_record("scripts/game.venom", .None) is .Ok(_)
+    check_rules_export(p, true)
+    set_member(mut game, "rules", text_value(""))
+    assert p.put_record("game.json", .Some(game.encode())) is .Ok(_)
+    check_rules_export(p, true)
+    set_member(mut game, "rules", .Null)
+    assert p.put_record("game.json", .Some(game.encode())) is .Ok(_)
+    check_rules_export(p, false)
+}
+
+test "rules export accepts a linked script and rejects missing or malformed bindings" {
+    let p = Project.blank("pilot", "Pilot")
+    assert p.put_record("scripts/game.venom", .None) is .Ok(_)
+    check_rules_export(p, false)
+    let digest = "123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0"
+    for line in ["// @linked", "// @linked pilot", "// @linked pilot bad", "// @linked pilot ${digest} trailing"] {
+        assert p.put_record("scripts/game.venom", .Some("${line}\n${DEFAULT_VENOM_SCRIPT}")) is .Ok(_)
+        check_rules_export(p, false)
+    }
+    assert p.put_record("scripts/game.venom", .Some("// @linked pilot ${digest}\n// @menu venom:launch\n")) is .Ok(_)
+    check_rules_export(p, true)
+    assert p.put_record("scripts/extra.venom", .Some(DEFAULT_VENOM_SCRIPT.clone())) is .Ok(_)
+    check_rules_export(p, false)
+}
