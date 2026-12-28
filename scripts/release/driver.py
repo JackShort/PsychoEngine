@@ -414,7 +414,7 @@ def tests(out, build_env=None):
     require(Path(venom).is_file(), f"Venom compiler not found at VENOM_BIN={venom}")
     require(Path(env["BLOOD_STD_STORE"]).is_dir(),
             f"Venom std-store not found at BLOOD_STD_STORE={env['BLOOD_STD_STORE']}")
-    # Keep scripts/wgpu.sh cleanly for ffi/wgpu/native (libpe_wgpu.a).
+    # Build the Dawn WebGPU library via scripts/wgpu.sh.
     run("sh", "scripts/wgpu.sh", env=env)
     db_dir = Path(env.get("VENOM_DB") or (out / "venom-db"))
     db_dir.mkdir(parents=True, exist_ok=True)

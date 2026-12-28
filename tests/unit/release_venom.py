@@ -234,9 +234,14 @@ class PureVenomStaticGuardTests(unittest.TestCase):
                     pat.search(text),
                     f"Forbidden legacy reference {pat.pattern!r} found in {file_path.relative_to(ROOT)}",
                 )
-        # Ensure scripts/wgpu.sh is cleanly retained for native desktop ffi/wgpu/native.
+        # Ensure scripts/wgpu.sh is cleanly retained for native desktop Dawn (ffi/wgpu/dawn)
+        # with zero Rust/Cargo references.
         self.assertIn("scripts/wgpu.sh", (ROOT / "scripts/release/driver.py").read_text(encoding="utf-8"))
         self.assertIn("scripts/wgpu.sh", (ROOT / "scripts/cross_build.py").read_text(encoding="utf-8"))
+        wgpu_sh = (ROOT / "scripts/wgpu.sh").read_text(encoding="utf-8")
+        self.assertIn("scripts/dawn_build.py", wgpu_sh)
+        self.assertNotIn("ffi/wgpu/native", wgpu_sh)
+        self.assertIsNone(re.search(r"\bcargo\b", wgpu_sh, re.I))
 
     def test_locked_platform_matrix_and_host_resolution(self):
         self.assertEqual(

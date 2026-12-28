@@ -8,7 +8,7 @@ Node.js, Playwright Core, and Chromium are provisioned separately. Demo games, e
 
 ## Architecture Summary
 
-- **Venom Workspace (`workspace.blood`):** 68 packages (zero `wasm-bindgen`). Apple Silicon uses Dawn with Metal. Linux and Windows use wgpu.
+- **Venom Workspace (`workspace.blood`):** 68 packages (zero `wasm-bindgen`). Desktop and CLI targets use Dawn and Tint for WebGPU and WGSL.
 - **Browser WebGPU Player (`player-web`, `wasm32-unknown-unknown`):** 36 packages (16 core, 16 runtime plugins, vendored `pkg/{abi,brotli,gpu}`), `0` C-FFI packages, `0` Rust crates, `0` host imports. See [web/THIRD-PARTY-NOTICES.txt](web/THIRD-PARTY-NOTICES.txt).
 - **Desktop Player (`player-desktop`):** 46 packages (19 core, 17 runtime plugins, vendored `pkg/*`, 5 isolated `ffi/*` shims). See [native/NATIVE-THIRD-PARTY-NOTICES.txt](native/NATIVE-THIRD-PARTY-NOTICES.txt).
 - **Native CLI & MCP Daemon (`pe`):** 53 packages (21 core, 22 plugins, vendored `pkg/{abi,brotli,gpu}`, 5 isolated `ffi/*` shims + `pe-script` dynamic loader).
@@ -63,7 +63,6 @@ For Windows releases shipping `dxcompiler.dll`, also verify Microsoft's shader c
 |---|---|---|---|---|---|
 | [SDL3 3.4](https://github.com/libsdl-org/SDL) | `pe.ffi.sdl3` | Required | desktop | Zlib | [sdl3-zlib.txt](ffi/sdl3-zlib.txt) |
 | [Dawn and Tint v20261225.195847](https://github.com/google/dawn/releases/tag/v20261225.195847) | `pe.ffi.wgpu` | Required | native, desktop | BSD-3-Clause AND Apache-2.0 | [dawn.txt](ffi/dawn.txt) · [dawn-dependencies.txt](ffi/dawn-dependencies.txt) |
-| [wgpu 31.0.1](https://github.com/gfx-rs/wgpu) | `pe.ffi.wgpu` | Required | desktop | MIT OR Apache-2.0 | [wgpu-mit.txt](ffi/wgpu-mit.txt) · [wgpu-apache-2.0.txt](ffi/wgpu-apache-2.0.txt) · [wgpu-crates.txt](ffi/wgpu-crates.txt) |
 | [OpenSSL 3.x](https://github.com/openssl/openssl) | `pe.ffi.net-tls` | Required | native, desktop | Apache-2.0 | [openssl-apache-2.0.txt](ffi/openssl-apache-2.0.txt) |
 | [BoringSSL optional-tls-alternative](https://boringssl.googlesource.com/boringssl) | `pe.ffi.net-tls` | Optional | native, desktop | ISC AND OpenSSL AND MIT | [boringssl-license.txt](ffi/boringssl-license.txt) |
 | [MsQuic optional](https://github.com/microsoft/msquic) | `pe.ffi.net-tls` | Optional | native, desktop | MIT | [msquic-mit.txt](ffi/msquic-mit.txt) |
