@@ -60,7 +60,7 @@ pub fn Run.publish_guest_tick<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>,
 /// Keep the previous frame for rollback. Changes to persistent actor slots
 /// already retain their old values for interpolation, so the transaction can
 /// use those same entries as an undo log.
-priv fn Arcade.before_recorded(mut a: Arcade) -> Arcade {
+pub fn Arcade.before_recorded(mut a: Arcade) -> Arcade {
     a.runtime.new_actor_materials.clear()
     let slots = std.mem.replace(mut a.runtime.actor_materials, pe_codec.SortedMap.new<ActorMaterialSlots>())
     let previous = std.mem.replace(mut a.runtime.previous_actor_materials, pe_codec.SortedMap.new<ActorMaterialSlots>())
@@ -70,7 +70,8 @@ priv fn Arcade.before_recorded(mut a: Arcade) -> Arcade {
     move saved
 }
 
-priv fn Arcade.undo_recorded(mut a: Arcade, mut saved: Arcade) {
+/// Reverse a rejected guest tick before exposing the restored game.
+pub fn Arcade.abort_recorded(mut a: Arcade, move saved: Arcade) {
     saved.physics.rebuild_shapes()
     a.poses.roll_back()
     std.mem.swap(mut saved.poses, mut a.poses)
@@ -81,6 +82,7 @@ priv fn Arcade.undo_recorded(mut a: Arcade, mut saved: Arcade) {
     }
     for id in a.runtime.new_actor_materials { let _ = a.runtime.actor_materials.remove(id) }
     std.mem.swap(mut saved.runtime.actor_materials, mut a.runtime.actor_materials)
+    a = move saved
 }
 
 /// Native and browser players use this same tick for built-in games. The
@@ -135,8 +137,7 @@ priv fn Run.step_recorded_inner<M: GameplayModule, P: PluginSet + std.Storable, 
         .Err(why) => {
             if ran { module.rollback_compiled_program() }
             let _ = run.module.restore_state_json(old_state)
-            run.state.play.undo_recorded(mut rollback)
-            run.state.play = move rollback
+            run.state.play.abort_recorded(move rollback)
             PluginSet.move_tables(mut run.plugins, mut staged)
             run.paused_error = .Some(why.clone())
             .Err(move why)

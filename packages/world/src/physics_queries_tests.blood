@@ -60,6 +60,39 @@ test "recorded rollback rebuilds the collision trees from retained geometry" {
     assert asked_told(saved, cast) == "sheet "
 }
 
+test "aborting a recorded tick restores changed and newly introduced materials and collision reads" {
+    let game = Arcade.bare(world_to_ask(), Terrain.flat(-20.0f32), -1000.0f32, SdkStore.new("stage"))
+    for id in ["painted", "fresh"] {
+        game.sdk.actors.push(SdkActor {
+            id: id.clone(), pool: .None, active: true, generation: 1u32
+            translation: [0.0f32;3], rotation: IDENTITY_QUAT, scale: [1.0f32;3], visible: true
+            components: pe_codec.SortedMap.new<str>(), bindings: []
+        })
+        game.poses.set(id, ActorPose.new(Presentation.default()))
+    }
+    let edit = ActorChange.none()
+    edit.materials_json = .Some(r#"{"body":{"opacity":0.75}}"#)
+    assert game.change_actor(0u64, edit) is .Ok(())
+    let saved = game.before_recorded()
+    assert saved.physics.entries[1u64].built is .None && saved.runtime.actor_materials.is_empty()
+    game.poses.stage()
+    edit.materials_json = .Some(r#"{"body":{"opacity":0.25}}"#)
+    edit.visible = .Some(false)
+    assert game.change_actor(0u64, edit) is .Ok(())
+    assert game.change_actor(1u64, edit) is .Ok(())
+    assert game.runtime.actor_materials.len() == 2u64
+    assert game.physics.remove("sheet") is .Ok(())
+    let ray = ray_down(4.25f32, 0.2f32, 12.0f32)
+    assert asked_told(game.physics, ray) == ""
+    game.abort_recorded(move saved)
+    assert asked_told(game.physics, ray) == "sheet "
+    assert game.sdk.actors[0u64].visible && game.sdk.actors[1u64].visible
+    assert game.runtime.actor_materials.len() == 1u64 && !game.runtime.actor_materials.contains("fresh")
+    let .Some(painted) = game.runtime.actor_materials.get_view("painted") else { assert false; return }
+    let .Some(body) = painted.slots.get_view("body") else { assert false; return }
+    assert body.opacity == .Some(0.75f32)
+}
+
 test "a ray tells where it meets a body" {
     let w = world_to_ask()
     assert w.entries.len() == 2u64
