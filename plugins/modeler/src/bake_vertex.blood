@@ -8,15 +8,43 @@ priv struct PaintGroup {
     normal:[u32;3]
 }
 
-priv fn bake_times(rows:[Map<u64,f64>],x:[f64])->Vec<f64> {
-    let result=Vec.filled<f64>(x.len(),0.0)
+/// Freeze the normal equations once. Ascending column order makes the
+/// double-precision dot products independent of hash table iteration.
+priv struct PaintMatrix {
+    starts:Vec<u64>
+    columns:Vec<u64>
+    values:Vec<f32>
+    scale:Vec<f64>
+}
+
+priv fn bake_matrix(rows:[Map<u64,f32>])->PaintMatrix {
+    let matrix=PaintMatrix{starts:[0u64],columns:[],values:[],scale:[]}
     for i in 0..rows.len() {
         let row=rows[i]
+        let names=[k for k in row.keys_view()]
+        names.sort()
+        for k in names {
+            matrix.columns.push(k)
+            matrix.values.push(row.get_cloned(k) ?? 0.0f32)
+        }
+        let d=match row.get_cloned(i) {
+            .Some(v)=>1.0/kernel.max(v.to_f64(),1.0e-30)
+            .None=>0.0
+        }
+        matrix.scale.push(d)
+        matrix.starts.push(matrix.columns.len())
+    }
+    matrix
+}
+
+priv fn bake_times(matrix:PaintMatrix,x:[f64],mut result:Vec<f64>) {
+    for i in 0..matrix.scale.len() {
         let v=0.0
-        for k in 0..row.len() {v+=row.values_view()[k]*x[row.keys_view()[k]]}
+        for k in matrix.starts[i]..matrix.starts[i+1] {
+            v+=matrix.values[k].to_f64()*x[matrix.columns[k]]
+        }
         result[i]=v
     }
-    result
 }
 
 priv fn bake_dot(x:[f64],y:[f64])->f64 {
@@ -25,33 +53,51 @@ priv fn bake_dot(x:[f64],y:[f64])->f64 {
     value
 }
 
-priv fn bake_solve(rows:[Map<u64,f64>],want:[[f64;4]],channel:u64)->Vec<u8> {
-    let n=rows.len()
-    let scale=Vec.filled<f64>(n,0.0)
-    for i in 0..n {
-        if rows[i].get_cloned(i) is .Some(d) && d>1.0e-30 {scale[i]=1.0/d}
-    }
-    let x=[want[i][channel]*scale[i] for i in 0..n]
-    let estimate=bake_times(rows,x)
-    let r=[want[i][channel]-estimate[i] for i in 0..n]
-    let z=[r[i]*scale[i] for i in 0..n]
+priv fn bake_solve(matrix:PaintMatrix,want:[[f32;6]],channel:u64)->Vec<f32> {
+    let n=matrix.scale.len()
+    let x=[want[i][channel].to_f64()*matrix.scale[i] for i in 0..n]
+    let along=Vec.filled<f64>(n,0.0)
+    bake_times(matrix,x,mut along)
+    let r=[want[i][channel].to_f64()-along[i] for i in 0..n]
+    let z=[r[i]*matrix.scale[i] for i in 0..n]
     let way=z.clone()
     let left=bake_dot(r,z)
     let limit=kernel.max(left*1.0e-12,1.0e-30)
     for _ in 0..200 {
         if left<=limit {break}
-        let along=bake_times(rows,way)
+        bake_times(matrix,way,mut along)
         let step=left/kernel.max(bake_dot(way,along),1.0e-300)
         for k in 0..n {
             x[k]+=step*way[k]
             r[k]-=step*along[k]
-            z[k]=r[k]*scale[k]
+            z[k]=r[k]*matrix.scale[k]
         }
         let next=bake_dot(r,z)
         for k in 0..n {way[k]=z[k]+way[k]*next/left}
         left=next
     }
-    [kernel.single.byte(v.to_f32()) for v in x]
+    [kernel.single.share(v.to_f32()) for v in x]
+}
+
+/// The source and receiver may have independent texture layouts. Fit
+/// encoded colour, roughness, metal and ambient occlusion separately.
+priv fn vertex_channels(value:BakeReading)->[f32;6] {
+    [
+        std.f32.sqrt(kernel.single.max(value.color.x,0.0f32)),
+        std.f32.sqrt(kernel.single.max(value.color.y,0.0f32)),
+        std.f32.sqrt(kernel.single.max(value.color.z,0.0f32)),
+        value.rough,value.metal,value.ao
+    ]
+}
+
+priv fn baked_corner(old:[u8;4],values:[Vec<f32>],at:u64,albedo:bool,ao:bool)->[u8;4] {
+    let shade=if ao {std.f32.sqrt(values[5][at])} else {1.0f32}
+    let out=old
+    for k in 0..3 {
+        let c=if albedo {values[k][at]} else {old[k].to_f32()/255.0f32}
+        out[k]=kernel.single.byte(c*shade)
+    }
+    out
 }
 
 priv fn bake_vertices(ask:BakeAsk,high:MeshSet,source:BakeSurface,tiles:[BakeMap],low:MeshSet,surface:BakeSurface,
@@ -70,75 +116,99 @@ priv fn bake_vertices(ask:BakeAsk,high:MeshSet,source:BakeSurface,tiles:[BakeMap
             else {let next=groups.len();groups.insert(key,next);same[i].push(next)}
         }
     }
-    let rows=[Map.new<u64,f64>() for _ in 0..groups.len()]
-    let targets=Vec.filled<[f64;4]>(groups.len(),[0.0;4])
-    let areas=Vec.filled<f64>(surface.faces.len(),0.0)
-    let total=0.0
+    let rows=[Map.new<u64,f32>() for _ in 0..groups.len()]
+    let targets=Vec.filled<[f32;6]>(groups.len(),[0.0f32;6])
+    let areas=Vec.filled<f32>(surface.faces.len(),0.0f32)
+    let total=0.0f32
     for i in 0..surface.faces.len() {
-        if !selected[surface.faces[i].piece] {continue}
-        let p=surface.corners[i]
-        areas[i]=Vec3.cross(p[1]-p[0],p[2]-p[0]).length().to_f64()
+        let f=surface.faces[i]
+        if !selected[f.piece] {continue}
+        areas[i]=bake_face_area(low.pieces[f.piece],f.tri)*0.5f32
         total+=areas[i]
     }
     let albedo=ask.maps.contains("albedo")
     let ao=ask.maps.contains("ao")
+    let first=if albedo {0u64} else {5u64}
+    let end=if ao {6u64} else {5u64}
     let report=BakeTally{}
     for t in 0..surface.faces.len() {
-        if !(areas[t]>0.0) {continue}
+        if !(areas[t]>0.0f32) {continue}
         let f=surface.faces[t]
         let tri=[0u64;3]
         for k in 0..3 {tri[k]=same[f.piece][f.tri[k].to_u64()]}
-        let count=kernel.clamp(areas[t]/total*200000.0,6.0,400.0).to_u64()
-        let share=areas[t]/count.to_f64()
-        let span=std.f32.sqrt(bake_face_area(low.pieces[f.piece],f.tri)*0.5f32/count.to_f32())
+        let count=kernel.single.clamp(areas[t]/kernel.single.max(total,1.0e-12f32)*200000.0f32,6.0f32,400.0f32).to_u64()
+        let share=2.0f32*areas[t]/count.to_f32()
+        let span=std.f32.sqrt(areas[t]/count.to_f32())
         let tally=BakeTally{}
         for sample in 0..count {
             let k=(sample+1).to_f64()
-            let u=0.5+0.7548777*k
-            let v=0.5+0.5698403*k
-            u-=std.f64.floor(u)
-            v-=std.f64.floor(v)
-            if u+v>1.0 {u=1.0-u;v=1.0-v}
-            let w=[1.0-u-v,u,v]
-            let weights=Vec3.new(w[0].to_f32(),u.to_f32(),v.to_f32())
+            let a=0.5+0.7548777*k
+            let b=0.5+0.5698403*k
+            let u=(a-std.f64.floor(a)).to_f32()
+            let v=(b-std.f64.floor(b)).to_f32()
+            if u+v>1.0f32 {u=1.0f32-u;v=1.0f32-v}
+            let w=[1.0f32-u-v,u,v]
+            let weights=Vec3.new(w[0],u,v)
             let value=bake_project(ask,high,source,tiles,low,surface,cage,t,weights,t*401+sample,ask.rays,mut tally,span)
-            let color=(if albedo {value.color} else {Vec3.ONE})*(if ao {value.ao} else {1.0f32})
-            let channels=[color.x,color.y,color.z,if albedo {value.alpha} else {1.0f32}]
+            let channels=vertex_channels(value)
             for i in 0..3 {
-                let a=tri[i]
-                for c in 0..4 {targets[a][c]+=w[i]*channels[c].to_f64()*share}
+                let row=tri[i]
+                for c in first..end {targets[row][c]+=w[i]*channels[c]*share}
                 for j in 0..3 {
-                    let b=tri[j]
-                    let old=rows[a].get_cloned(b) ?? 0.0
-                    rows[a].insert(b,old+w[i]*w[j]*share)
+                    let col=tri[j]
+                    let old=rows[row].get_cloned(col) ?? 0.0f32
+                    rows[row].insert(col,old+w[i]*w[j]*share)
                 }
             }
         }
-        let calm=areas[t]*0.002
+        // Add the regularizer in edge order, including coincident corners.
+        let calm=share*count.to_f32()*0.002f32
         for i in 0..3 {
-            let a=tri[i]
-            for j in 0..3 {
-                let b=tri[j]
-                let old=rows[a].get_cloned(b) ?? 0.0
-                rows[a].insert(b,old+(if i==j {2.0*calm} else {-calm}))
+            let j=(i+1)%3
+            for side in 0..2 {
+                let a=if side==0 {tri[i]} else {tri[j]}
+                let b=if side==0 {tri[j]} else {tri[i]}
+                let diagonal=rows[a].get_cloned(a) ?? 0.0f32
+                rows[a].insert(a,diagonal+calm)
+                let off=rows[a].get_cloned(b) ?? 0.0f32
+                rows[a].insert(b,off-calm)
             }
         }
         tally.by_face.push([t,tally.worst,tally.rays])
         bake_add_tally(mut report,tally)
     }
-    let solved=kernel.check.each(4,1,|k:u64|->Vec<u8> {bake_solve(rows,targets,k)})
+    let matrix=bake_matrix(rows)
+    let solved=kernel.check.each(6,1,|k:u64|->Vec<f32> {
+        if k<first || k>=end {return []}
+        bake_solve(matrix,targets,k)
+    })
+    let mean=[0.0f64;3]
     for i in worn {
-        let colors=Vec.new<[u8;4]>()
-        for at in same[i] {colors.push([solved[0][at],solved[1][at],solved[2][at],solved[3][at]])}
-        output.pieces[i].colors=move colors
-        let f=piece_finish(output.pieces[i],false)
-        if albedo {
-            f.color=[1.0f32;4]
-            f.texture=.None
-            f.material_ref=.None
-            output.pieces[i].color=f.color
+        let colors=Vec.with_capacity<[u8;4]>(same[i].len())
+        for j in 0..same[i].len() {
+            let at=same[i][j]
+            let old=if j<output.pieces[i].colors.len() {output.pieces[i].colors[j]} else {[255u8;4]}
+            if matrix.starts[at]==matrix.starts[at+1] {colors.push(old);continue}
+            colors.push(baked_corner(old,solved,at,albedo,ao))
+            if albedo {
+                mean[0]+=solved[3][at].to_f64()
+                mean[1]+=solved[4][at].to_f64()
+                mean[2]+=1.0
+            }
         }
-        output.pieces[i].finish=.Some(move f)
+        output.pieces[i].colors=move colors
+    }
+    if albedo {
+        let count=kernel.max(1.0,mean[2])
+        let roughness=(mean[0]/count).to_f32()
+        let metallic=(mean[1]/count).to_f32()
+        for i in worn {
+            let finish=baked_finish(piece_finish(output.pieces[i],false),roughness,metallic)
+            output.pieces[i].color=finish.color
+            output.pieces[i].roughness=roughness
+            output.pieces[i].metallic=metallic
+            output.pieces[i].finish=.Some(move finish)
+        }
     }
     report
 }

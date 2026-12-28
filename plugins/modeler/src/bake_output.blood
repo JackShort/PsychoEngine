@@ -25,6 +25,29 @@ priv fn bake_write_map(sheet:BakeSheet,slot:u32,glow:bool)->Vec<u8> fails {pe_pl
     }
 }
 
+/// Coordinates and texture response change during a bake. The receiver
+/// retains its lighting model, coverage test, wind and project material.
+priv fn baked_finish(old:art.Finish,roughness:f32,metallic:f32)->art.Finish {
+    art.Finish{
+        roughness,metallic,shading:old.shading,blend:old.blend,cutoff:old.cutoff,
+        wind:old.wind,wetness:old.wetness,material_ref:old.material_ref.clone()
+    }
+}
+
+/// Keep projection averages independent of mip rounding. Baked sheets
+/// store opaque colour planes, so every texel contributes equally.
+priv fn baked_average(pixels:[[[u8;3];4]],layer:u64)->[f32;3] {
+    let sums=[0u64;3]
+    for p in pixels {
+        for c in 0..3 {
+            let x=p[layer][c].to_u64()
+            sums[c]+=x*x
+        }
+    }
+    let scale=(std.num.max(1u64,pixels.len())*255*255).to_f32()
+    [sums[0].to_f32()/scale,sums[1].to_f32()/scale,sums[2].to_f32()/scale]
+}
+
 priv fn bake_dress(mut set:MeshSet,wear:[u64],sheet:BakeSheet,begin:u32)->u32 fails {pe_plugin.PluginError} {
     let packet=encode_finish_mat1(sheet.image,begin)?
     set.maps.push(move packet)
@@ -44,20 +67,17 @@ priv fn bake_dress(mut set:MeshSet,wear:[u64],sheet:BakeSheet,begin:u32)->u32 fa
         emissive=.Some(next)
         next+=1
     }
-    let average=sheet.image.mean()
+    let average=baked_average(sheet.image.levels[0].list,0)
+    let emission:Option<[f32;3]> = if emissive is .Some(_) {.Some(baked_average(sheet.image.levels[0].list,3))} else {.None}
     for i in wear {
-        let f=piece_finish(set.pieces[i],false)
+        let f=baked_finish(piece_finish(set.pieces[i],false),1.0f32,1.0f32)
         f.texture=.Some(begin)
-        f.material_ref=.None
-        f.color=[1.0f32;4]
-        f.repeat=1.0f32
-        f.average=average.to_array()
+        f.average=average
+        f.emissive_average=emission
         f.relief_map=shade
         f.height=0.0f32
         f.glow=[sheet.bright;3]
         f.emissive_map=emissive
-        f.roughness=1.0f32
-        f.metallic=1.0f32
         set.pieces[i].color=f.color
         set.pieces[i].roughness=f.roughness
         set.pieces[i].metallic=f.metallic

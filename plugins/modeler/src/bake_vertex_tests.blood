@@ -1,0 +1,63 @@
+namespace pe_modeler
+
+test "vertex bake fits encoded colors separately from occlusion without changing alpha" {
+    let sample=vertex_channels(BakeReading{
+        color:Vec3.new(0.25f32,1.0f32,0.0625f32),rough:0.3f32,metal:0.7f32,ao:0.25f32
+    })
+    assert sample==[0.5f32,1.0f32,0.25f32,0.3f32,0.7f32,0.25f32]
+    let values=[Vec.filled<f32>(1,c) for c in sample]
+    let original=[72u8,126u8,206u8,221u8]
+    assert baked_corner(original,values,0,true,true)==[64u8,128u8,32u8,221u8]
+    assert baked_corner(original,values,0,false,true)==[36u8,63u8,103u8,221u8]
+    assert baked_corner(original,values,0,true,false)==[128u8,255u8,64u8,221u8]
+}
+
+test "vertex bake solves in column order and samples no isolated corner" {
+    let rows=[Map.new<u64,f32>() for _ in 0..3]
+    rows[0].insert(1,1.0f32)
+    rows[0].insert(0,2.0f32)
+    rows[1].insert(0,1.0f32)
+    rows[1].insert(1,2.0f32)
+    let matrix=bake_matrix(rows)
+    assert matrix.starts==[0u64,2u64,4u64,4u64]
+    assert matrix.columns==[0u64,1u64,0u64,1u64]
+    let solved=bake_solve(matrix,[[1.25f32;6],[1.75f32;6],[0.0f32;6]],0)
+    assert solved==[0.25f32,0.75f32,0.0f32]
+}
+
+test "vertex bake transfers material response and leaves untextured corners without a tangent" {
+    let lab=ModelerLab.new()
+    let high=cube_mesh_args_json("source",0.5,"[]").replace("[0.7,0.3,0.2]",r##""#704020""##)
+        .replace("\"roughness\":0.5,\"metallic\":0.1","\"roughness\":0.4,\"metallic\":0.2")
+    let _=lab.call_json("model.mesh",high)
+    let _=lab.call_json("model.mesh",cube_mesh_args_json("receiver",0.48,"[]"))
+    let result=lab.call_json("model.bake",r#"{"id":"result","high":"source","low":"receiver","to":"vertices","maps":["albedo","ao"],"rays":8,"views":[]}"#)
+    let .Some(bytes)=lab.blobs.get_cloned("${j_str(result,"digest")}.model") else {assert false;return}
+    let file=art.ModelFile.read(bytes)?
+    assert file.stream.vertices.len()==24
+    for corner in file.stream.vertices {
+        assert corner.color==[103u8,58u8,31u8,255u8]
+        assert corner.tangent==[0i8;4]
+    }
+    let coat=file.model.pieces[0].material
+    assert std.f32.abs(coat.roughness-0.4f32)<0.000001f32
+    assert std.f32.abs(coat.metallic-0.2f32)<0.000001f32
+    assert coat.average==[1.0f32;3] && coat.texture is .None
+}
+
+test "vertex bake preserves the receiver finish and averages linear color before mip rounding" {
+    let old=art.Finish{
+        shading:.Some(world.Shading{roughness:0.14f32,ior:1.72f32}),blend:true,cutoff:0.43f32,
+        wetness:0.7f32,wind:.Some(art.VisualWind.default()),material_ref:.Some("cast"),texture:.Some(9u32)
+    }
+    let dressed=baked_finish(old,0.22f32,0.34f32)
+    assert dressed.shading==old.shading && dressed.blend && dressed.cutoff==old.cutoff
+    assert dressed.wind==old.wind && dressed.wetness==old.wetness && dressed.material_ref==old.material_ref
+    assert dressed.texture is .None && dressed.roughness==0.22f32 && dressed.metallic==0.34f32
+    let pixels=[[[0u8;3];4];2]
+    pixels[0][0]=[0u8,51,255]
+    pixels[1][0]=[255u8,51,255]
+    pixels[1][3]=[0u8,255,0]
+    assert baked_average(pixels,0)==[0.5f32,0.04f32,1.0f32]
+    assert baked_average(pixels,3)==[0.0f32,0.5f32,0.0f32]
+}

@@ -46,6 +46,20 @@ def check_projection(client, reply, folder, name):
     stream = source.read_bytes()
     assert stream[:4] == b"VMD1" and len(stream) == asset["bytes"]
     assert (b"MAT1" in stream) == ("maps" in reply)
+    if name == "vertex":
+        # Read the actual always-resident stream. Reports and triangle counts
+        # alone cannot distinguish a fitted result from the receiver's paint.
+        desc_len, visual_len = struct.unpack_from("<II", stream, 4)
+        visual = stream[20 + desc_len:20 + desc_len + visual_len]
+        magic, vertices, indices = struct.unpack_from("<4sII", visual)
+        assert (magic, vertices, indices) == (b"VIZ3", 24, 36)
+        for i in range(vertices):
+            corner = visual[16 + i * 44:16 + (i + 1) * 44]
+            assert tuple(corner[16:20]) == (103, 58, 31, 255), (i, corner.hex())
+            assert corner[40:44] == bytes(4), (i, corner.hex())
+        material = json.loads(stream[20:20 + desc_len])["pieces"][0]["material"]
+        assert material["shading"]["conductor"] and material["texture"] is None, material
+        assert abs(material["roughness"] - .4) < 1e-6 and abs(material["metallic"] - .2) < 1e-6
     assert reply["goodTo"] == 68
     rays = reply["rays"]
     for key in ("missed", "back", "steep", "beyond"):
