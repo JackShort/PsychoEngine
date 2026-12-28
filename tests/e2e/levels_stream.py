@@ -20,7 +20,7 @@ SIZE = 32
 WIDTH = 64
 GOAL = [24, 0, 9]
 
-SCRIPT = r"""@deterministic
+SCRIPT_FORMAT = r"""@deterministic
 pub fn step(_state: str, input: str) -> Result<str, str> {
     let ci = std.json.Cursor.new(input)
     let actors_c = ci.field("actors") catch { _ => std.json.Cursor.new("{}") }
@@ -60,11 +60,10 @@ pub fn step(_state: str, input: str) -> Result<str, str> {
     let st = "{\"cell\":\"${cell}\",\"live\":${live_n},\"pending\":${pending_n},\"rebases\":${rebases},\"changes\":${changes},\"origin\":${orig_json},\"status\":\"${nav_status}\",\"long\":\"${long_status}\"}"
     .Ok("{\"camera\":{\"eye\":[${ex},${ey},${ez}],\"target\":[${px},${ty},${pz}],\"fov\":55},\"actors\":{\"hero\":{\"navigate\":{\"to\":[4,0,-3],\"cell\":%s,\"speed\":14,\"acceptance\":0.4}}},\"state\":${st},\"ui\":${st}}")
 }
-""" % json.dumps(GOAL)
+"""
 
 
-def author(project):
-    c = project.call
+def stream_operations(goal=GOAL):
     half = WIDTH // 2
     extent = {"min": [-half, 0, -half], "max": [half - 1, 0, half - 1]}
     stamps = [
@@ -105,11 +104,16 @@ def author(project):
         {"op": "prefab.define", "prefab": "crate", "components": solid([0.6, 0.6, 0.6], "#A0703C", 0.6)},
         {"op": "prefab.define", "prefab": "pillar", "components": pillar},
         {"op": "prefab.define", "prefab": "cart", "components": {**solid([0.6, 0.5, 1.1], "#2F7FC8", 0.5, False), "Driver": {}}},
-        {"op": "script.set", "id": "game", "source": SCRIPT},
+        {"op": "script.set", "id": "game", "source": SCRIPT_FORMAT % json.dumps(goal)},
         {"op": "level.configure", "value": {"version": 1, "initial": "start", "shared": ["camera", "hero"],
                                              "references": ["hero"], "scenes": {"start": {}}, "cells": cells}},
     ]
-    rev = c("scene.patch", base=c("session.attach")["revision"], ops=ops, requestKey="atlas")["revision"]
+    return ops
+
+
+def author(project):
+    c = project.call
+    rev = c("scene.patch", base=c("session.attach")["revision"], ops=stream_operations(), requestKey="atlas")["revision"]
     started = time.perf_counter()
     layout = c("level.inspect")
     inspectMs = (time.perf_counter() - started) * 1000

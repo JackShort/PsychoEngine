@@ -127,14 +127,36 @@ pub fn Project.bake_navigation(p: Project) -> Result<Option<Vec<u8>>,str> {
     out.resize(WALK_HEADER,0u8)
     // Implicit extent cells are demand-baked. Stop at the first named row
     // that does not fit, so a smaller archive is a prefix of a larger one.
-    for c in cells {
-        let .Some(row) = cache.compress_tile(c,grid,ground,play,p.game.environment.water_y,limit)? else { continue }
-        let len = row.bytes.len()
-        if len > 4294967295u64 || out.len() + WALK_ROW + len > limit { break }
-        for component in c.to_array() { out.push_u32_le(component.to_u32()) }
-        out.push_u32_le(row.raw_len.to_u32())
-        out.push_u32_le(len.to_u32())
-        out.push_bytes(row.bytes.view_of())
+    // Keep the scratch space bounded even in a large named world. Workers
+    // own one output slot each. Commit in sorted order so task scheduling
+    // cannot affect the prefix that fits, the error reported or the digest.
+    let at = 0u64
+    let full = false
+    let water = p.game.environment.water_y
+    while at < cells.len() && !full {
+        let start = at
+        let count = std.num.min(cells.len() - start, 16u64)
+        let rows = Vec.with_capacity<Result<Option<PackedWalkTile>,str>>(count)
+        for _ in 0u64..count { rows.push(.Ok(.None)) }
+        std.sync.SimPool.par_chunks_mut<Result<Option<PackedWalkTile>,str>>(
+            mut rows.items.slice_mut(0u64,count), 1u64,
+            |i, mut part| {
+                part[0u64] = cache.compress_tile(cells[start+i],grid,ground,play,water,limit)
+            },
+        )
+        for i in 0u64..count {
+            if rows[i] is .Err(why) { return .Err(why.clone()) }
+        }
+        for i in 0u64..count {
+            let .Ok(.Some(row)) = rows[i] else { continue }
+            let len = row.bytes.len()
+            if len > 4294967295u64 || out.len() + WALK_ROW + len > limit { full = true; break }
+            for component in cells[start+i].to_array() { out.push_u32_le(component.to_u32()) }
+            out.push_u32_le(row.raw_len.to_u32())
+            out.push_u32_le(len.to_u32())
+            out.push_bytes(row.bytes.view_of())
+        }
+        at += count
     }
     if out.len() == WALK_HEADER { return .Ok(.None) }
     let data = out.into_vec()

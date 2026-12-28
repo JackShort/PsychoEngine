@@ -5355,7 +5355,7 @@ export class Game {
     this._worldText = typeof worldJson === 'string' ? worldJson : JSON.stringify(worldJson ?? {})
     this._world = safeJsonParse(this._worldText, { game: {}, scene: { entities: [] } }) || { game: {}, scene: { entities: [] } }
     this._code = codeBytes instanceof Uint8Array ? codeBytes : new Uint8Array(codeBytes ?? 0)
-    this._navTiles = navTiles
+    this._navTiles = navTiles instanceof Uint8Array ? navTiles : navTiles ? new Uint8Array(navTiles) : null
     this._handle = 0n
     this._gameWasm = null
     this._gameWasmLive = 0n
@@ -5373,6 +5373,8 @@ export class Game {
       )
       if (!this._handle) throw new Error('Failed to open PsychoEngine project in Venom Wasm')
     }
+
+    this._installNavigation()
 
     // Fallback state used only if `Game` is instantiated before `initSync` in standalone JS tests
     this._tick = 0
@@ -5396,6 +5398,13 @@ export class Game {
     this._streamKey = this._world.game?.play?.levels?.cells?.stream ? {} : null
     this._levelId = this._world.game?.scene ?? this._world.scene?.scene ?? 'default'
     this._levelSerial = 0
+  }
+
+  _installNavigation() {
+    const e = activeWasm?.exports
+    if (!this._handle || !this._navTiles?.byteLength || !e?.pe_game_install_navigation) return
+    withU8(e, this._navTiles, (ptr, len) =>
+      guardWasmCall(() => e.pe_game_install_navigation(this._handle, ptr, len)))
   }
 
   static with_navigation(worldJson, codeBytes, navTiles) {
@@ -5967,6 +5976,7 @@ export class Game {
       const hasSeat = Number.isInteger(seat) ? 1 : 0
       const ok = Number(guardWasmCall(() => e.pe_game_reset(this._handle, hasSeed, hasSeed ? (seed >>> 0) : 0, hasSeat, hasSeat ? (seat & 255) : 0)))
       if (ok < 0) throw new Error(readSessionError(e, 'pe_game_last_error', this._handle, 'reset failed'))
+      this._installNavigation()
       this._forgetPrograms()
       if (this._gameWasm) {
         if (this._gameWasmLive) this._gameWasm.drop(this._gameWasmLive)

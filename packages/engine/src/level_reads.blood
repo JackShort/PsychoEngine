@@ -157,6 +157,7 @@ priv struct StreamedCellWorld {
     loads_per_tick: u32
     max_entities: u32
     max_parked: u32
+    navigation_cache_kib: u32
     far_cells: u32
     far_standins: u32
     stamps: Vec<std.json.Value>
@@ -252,11 +253,11 @@ priv fn parse_streamed_world(map: LevelMap) -> Result<StreamedCellWorld, EngineF
     if stream.get_view("release") is .Some(v) && !v.is_null() { cfg.release = .Some(j_opt_f64(stream, "release", size.to_f64() * 1.25).to_f32()) }
     if stream.get_view("recenter") is .Some(v) && !v.is_null() { cfg.recenter = .Some(j_opt_u64(stream, "recenter", 1u64)?.to_u32()) }
     cfg.assign = j_opt_bool(stream, "assign", false)
-    if stream.get_view("budget") is .Some(bv) && bv.is_object() {
-        cfg.budget.max_live = j_opt_u64(bv, "maxLive", 25u64)?.to_u32()
-        cfg.budget.loads_per_tick = j_opt_u64(bv, "loadsPerTick", 3u64)?.to_u32()
-        cfg.budget.max_entities = j_opt_u64(bv, "maxEntities", 8192u64)?.to_u32()
-        cfg.budget.max_parked = j_opt_u64(bv, "maxParked", 256u64)?.to_u32()
+    if stream.get_view("budget") is .Some(bv) {
+        cfg.budget = match world.StreamBudget.parse(bv) {
+            .Ok(b) => b
+            .Err(why) => return .Err(EngineFault.new("invalid_request", why))
+        }
     }
     if stream.get_view("far") is .Some(fv) && fv.is_object() {
         cfg.far.cells = j_opt_u64(fv, "cells", 24u64)?.to_u32()
@@ -288,6 +289,7 @@ priv fn parse_streamed_world(map: LevelMap) -> Result<StreamedCellWorld, EngineF
         loads_per_tick: cfg.budget.loads_per_tick
         max_entities: cfg.budget.max_entities
         max_parked: cfg.budget.max_parked
+        navigation_cache_kib: cfg.budget.navigation_cache_kib
         far_cells: cfg.far.cells
         far_standins: cfg.far.standins
         stamps: move stamps
@@ -429,6 +431,9 @@ priv fn lv_budget_obj(sw: StreamedCellWorld) -> std.json.Value {
     set_member(mut budget_obj, "loadsPerTick", std.json.Value.from_u64(sw.loads_per_tick.to_u64()))
     set_member(mut budget_obj, "maxEntities", std.json.Value.from_u64(sw.max_entities.to_u64()))
     set_member(mut budget_obj, "maxParked", std.json.Value.from_u64(sw.max_parked.to_u64()))
+    if sw.navigation_cache_kib != 0u32 {
+        set_member(mut budget_obj, "navigationCacheKib", std.json.Value.from_u64(sw.navigation_cache_kib.to_u64()))
+    }
     move budget_obj
 }
 
@@ -873,11 +878,7 @@ priv fn inspect_streamed_levels(p: Project, map: LevelMap, revision: str, args: 
     set_member(mut catalog, "truncated", std.json.Value.Bool { value: end < total })
     set_member(mut catalog, "cursor", if end < total { text_value("${revision}:${end}") } else { std.json.Value.Null })
 
-    let budget_obj = empty_object()
-    set_member(mut budget_obj, "maxLive", std.json.Value.from_u64(sw.max_live.to_u64()))
-    set_member(mut budget_obj, "loadsPerTick", std.json.Value.from_u64(sw.loads_per_tick.to_u64()))
-    set_member(mut budget_obj, "maxEntities", std.json.Value.from_u64(sw.max_entities.to_u64()))
-    set_member(mut budget_obj, "maxParked", std.json.Value.from_u64(sw.max_parked.to_u64()))
+    let budget_obj = lv_budget_obj(sw)
     let far_obj = empty_object()
     set_member(mut far_obj, "cells", std.json.Value.from_u64(sw.far_cells.to_u64()))
     set_member(mut far_obj, "standins", std.json.Value.from_u64(sw.far_standins.to_u64()))
