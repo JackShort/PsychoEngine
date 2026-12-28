@@ -1,0 +1,95 @@
+namespace pe_player_desktop
+
+/// Real GPU comparison from crates/render/src/gas_tests.rs. A slab occludes
+/// only the left half of an emissive plume on the first frame. Exercise
+/// immediate and temporally resolved layers with no ordinary emitters.
+test "native animated gas clips at the opaque wall and fades beyond the eye" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, pe.ffi.wgpu.WgpuRaw, pe.ffi.wgpu.MetalVramObjc,
+        objc.Runtime, objc.TryRuntime, objc.ArcRuntime, objc.DarwinArc } {
+        let w = 256u32
+        let h = 144u32
+        let b = NativeGpuBackend.open_headless(w, h, .None)
+        defer { b.close() }
+        assert b.has_wgpu_native && b.wgpu_ctx != 0u64
+        let game = world.Game.default("plume", "Plume")
+        let ground = world.Terrain.default()
+        ground.form = .Flat
+        ground.water = .Dry
+        game.terrain = .Some(move ground)
+        game.environment.vegetation = 0.0f32
+        let p = world.Project.new(move game, world.SceneData.new("main"))
+        let mutating = world.Entity.new("plume","Plume")
+        mutating.gas = .Some(world.Gas { asset: "smoke" })
+        p.scene.entities.push(move mutating)
+        let clip = world.GasClip {
+            info: world.GasInfo {
+                edge: 8u32, frames: 2u32, origin: [-2.0f32,0.0f32,-2.0f32], extent: 4.0f32
+                seconds: 2.0f32, ease: 1.0f32, looped: true, extinction: 2.0f32, emission: 6.0f32
+                smoke: [0.24f32;3]
+            }
+            voxels: Vec.filled<u8>(4096u64,0u8)
+        }
+        for z in 1u64..7u64 {
+            for y in 1u64..7u64 {
+                for x in 1u64..7u64 {
+                    let offset = 4u64 * (x + 8u64*y + 64u64*z)
+                    clip.voxels[offset] = 180u8
+                    clip.voxels[offset+2u64] = 255u8
+                }
+            }
+        }
+        let .Ok(raw) = clip.encode() else { assert false; return }
+        let _ = p.assets.insert("smoke",world.Asset {
+            digest: pe_codec.digest(raw.view_of()), format: "volume", source: "wall.volume", bytes: raw.len()
+            license: "CC0", author: "", distribute: true, settings: "", surface: .None
+        })
+        let (pic, _) = project_picture(p,pe_render.Library.none(),w,h)
+        let room = art.Mesh.new()
+        let wall = art.surface_mat(0x4b4b4bu32,art.MAT_BASE)
+        room.cuboid(pe_math.Vec3.new(-1.0f32,2.0f32,2.5f32),pe_math.Vec3.new(2.0f32,4.0f32,0.24f32),wall)
+        room.cuboid(pe_math.Vec3.new(0.0f32,2.0f32,-4.0f32),pe_math.Vec3.new(24.0f32,16.0f32,0.2f32),wall)
+        pic.scenery.add(room,100u32,0u32,art.SCENE_CAST,0u32)
+        pic.lens.eye = pe_math.Vec3.new(0.0f32,2.0f32,6.0f32)
+        pic.lens.target = pe_math.Vec3.new(0.0f32,2.0f32,-4.0f32)
+        pic.lens.fov = 48.0f32
+        pic.sky.sun.w = 0.0f32
+        pic.now.exposure = 1.0f32
+        pic.now.fog = 0.29f32
+        let (_, limits) = b.level(p)
+        let k = pe_render.Keeper.within(w,h,limits)
+        let air = pe_render.FirstAir.of(p,b.largest_binding(),false)
+        let painter = match gpu_pt_open_and_prime_painter(b.wgpu_ctx,mut k,pic,move air,.Some(StillOptions {})) {
+            .Ok(t) => move t
+            .Err(why) => { std.sys.Stdio.eprintln(why); assert false; return }
+        }
+        let files = pe_codec.SortedMap.new<Vec<u8>>()
+        let _ = files.insert("smoke",move raw)
+        if painter.install_volumes(mut k,p,mut files,b.largest_binding()) is .Err(why) {
+            std.sys.Stdio.eprintln(why)
+            assert false
+            return
+        }
+        let eyes = [6.0f32,0.0f32,-2.6f32,6.0f32]
+        for i in 0u64..4u64 {
+            painter.set_anti_aliasing(if i == 0u64 { .Off } else { .Tsr })
+            pic.lens.eye.z = eyes[i]
+            pic.lens.seconds = if i == 3u64 { 1.0f32 } else { 0.0f32 }
+            for j in 0u64..5u64 {
+                let onset = pe_render.Onset { cut: j == 0u64, jitter: i != 0u64, read: j == 4u64 }
+                if painter.next(mut k,pic,onset) is .Err(why) { std.sys.Stdio.eprintln(why); assert false; return }
+                if send_and_wait(b.wgpu_ctx,mut k) is .Err(why) { std.sys.Stdio.eprintln(why); assert false; return }
+            }
+            let .Ok(rgba) = picture_rows(b.wgpu_ctx,[w,h]) else { assert false; return }
+            let center = w.to_u64() * (h.to_u64()/2u64) + w.to_u64()/2u64
+            let left = rgba[(center-26u64)*4u64].to_i32() - rgba[(center-26u64)*4u64+2u64].to_i32()
+            let right = rgba[(center+26u64)*4u64].to_i32() - rgba[(center+26u64)*4u64+2u64].to_i32()
+            std.sys.Stdio.eprintln("gas view ${i}: ${left} ${right}")
+            if i == 0u64 { assert right > 24i32 && left < right/2i32 }
+            else if i == 1u64 { assert left > 24i32 && right > 24i32 }
+            else { assert left < 24i32 && right < 24i32 }
+            let report = std.json.Writer.new()
+            painter.write_gas_report(mut report)
+            assert report.finish().contains("\"clips\":1")
+        }
+    }
+}

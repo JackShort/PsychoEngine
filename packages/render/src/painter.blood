@@ -115,6 +115,7 @@ pub struct Painter {
     feedback_view: Option<pe_gpu_abi.ImageView>
     /// At most one. `bring` makes it.
     pub particles: Vec<SceneParticles>
+    gas: Vec<GasVolumes> = []
     /// At most one. `follow_models` makes it, and then `crowd` shows nothing.
     pub scene: Vec<SceneModels>
     /// Complete pass wiring (plugin frame, storm, screen programs, skin, hair, morphs, lamps, decals, haze, path tracer)
@@ -722,7 +723,7 @@ pub fn Painter.draw_with_stages(
         if t.wear.has_tiles() { t.wear.tiles.encode(mut k, mut e, fb, t.drawn)? }
     }
     let before_glow = e.stream.cmd_count
-    if !q.offline && !secondary && t.smooth.is_temporal() { t.finish.glow(mut k, mut e, f, turn, if t.particles.is_empty() { .None } else { t.particles[0u64].shown_before() })? }
+    if !q.offline && !secondary && t.smooth.is_temporal() { t.finish.glow(mut k, mut e, f, turn, t.aloft_before())? }
     if before_glow != e.stream.cmd_count { t.journal.add(.Glow) }
     let before_glossy = e.stream.cmd_count
     if glossy { if t.glossy is .Some(both) { both.1.record(mut e, both.0, turn, t.canvas.color) } }
@@ -749,6 +750,7 @@ pub fn Painter.draw_with_stages(
     }
     if before_particles != e.stream.compute_dispatches { t.journal.add(.Particles) }
     let apart = !q.offline && t.smooth.is_temporal() && !secondary
+    t.prepare_volumes(mut k,p,apart)?
     let (compose, joined, joined_more) = t.compose
     t.journal.add(.Compose)
     e.begin_wide_pass("contact, atmosphere, water and particles", [pe_gpu_abi.PassColor { view: t.canvas.composed.id }], .None, pe_gpu_abi.PassExtra {})
@@ -757,6 +759,7 @@ pub fn Painter.draw_with_stages(
     e.set_bind_group(pe_gpu_abi.PASS_RENDER, 1u32, joined_more, [])
     e.draw(3u32, 1u32, 0u32, 0u32)
     if !secondary { t.record_path_picture_overlay(mut e) }
+    if !apart { draw_volumes(t.gas.view_of(),mut e,false) }
     if !apart && flies && t.particles[0u64].card.any() { t.particles[0u64].draw_within(mut e) }
     e.end_render_pass()
 
@@ -815,7 +818,7 @@ pub fn Painter.draw_with_stages(
     }
 
     let laid = false
-    if apart && flies { laid = t.particles[0u64].draw_apart(mut k, mut e, t.drawn, t.shown, t.under, turn)? }
+    if apart { laid = t.draw_aloft(mut k,mut e,turn)? }
     if laid { t.journal.add(.ParticleLayer) }
     if t.record_path_resolve(mut e, t.canvas.history[turn]) {
         t.journal.add(.PathResolve)
@@ -835,15 +838,15 @@ pub fn Painter.draw_with_stages(
     if q.offline && !how.read {
         // The shutter samples the reconstructed HDR image, without display
         // grading or acquisition of a swapchain image.
-        t.last_shown_turn = if laid { t.particles[0u64].lay(mut e, turn) } else { turn }
+        t.last_shown_turn = if laid { t.lay_aloft(mut e,turn) } else { turn }
         if laid { t.journal.add(.ParticleOverlay) }
     } else if laid && t.finish.is_done(f) && !t.present_to_swapchain && t.seats.active is .None {
         t.last_shown_turn = turn
-        t.particles[0u64].present(mut e, t.canvas.shown.id, turn)
+        t.present_aloft(mut e,t.canvas.shown.id,turn)
         t.journal.add(.PresentAloft)
     } else {
         // Whatever still changes the picture changes the particles in it too.
-        let from = if laid { t.particles[0u64].lay(mut e, turn) } else { turn }
+        let from = if laid { t.lay_aloft(mut e,turn) } else { turn }
         t.last_shown_turn = from
         if laid { t.journal.add(.ParticleOverlay) }
         if f.row_at(OFF_FRAME_DISPLAY + 48u64).z > 0.0f32 && !t.finish.bloom.ready { t.journal.add(.Bloom) }
@@ -1261,6 +1264,7 @@ pub fn Painter.resize_targets(mut t: Painter, mut k: Keeper, drawn_in: [u32; 2],
         t.together.0 = next_together
     }
 
+    t.resized_gas(mut k)
     if !t.particles.is_empty() {
         t.particles[0u64].resize(mut k, t.frame, t.light.bounced.card.rows, t.canvas.depth) catch {
             e => { old_canvas.leave(mut k); fail e }

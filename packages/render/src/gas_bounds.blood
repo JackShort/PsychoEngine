@@ -1,0 +1,111 @@
+namespace pe_render
+
+@derive(Copy)
+struct GasBounds {
+    lo: [u32; 3]
+    hi: [u32; 3]
+}
+
+fn GasBounds.active(voxels: [u8], edge: u32) -> GasBounds {
+    let b = GasBounds { lo: [edge; 3], hi: [0u32; 3] }
+    for index in 0u64..(voxels.len() / 4u64) {
+        let j = index * 4u64
+        // Sky attenuation by itself does not scatter or emit.
+        if (voxels[j] | voxels[j + 2u64] | voxels[j + 3u64]) == 0u8 { continue }
+        let k = index.to_u32()
+        let coord = [k % edge, k / edge % edge, k / edge / edge]
+        for axis in 0u64..3u64 {
+            let v = coord[axis]
+            let low = if v < 2u32 { 0u32 } else { v - 2u32 }
+            let high = if v + 3u32 > edge { edge } else { v + 3u32 }
+            if low < b.lo[axis] { b.lo[axis] = low }
+            if high > b.hi[axis] { b.hi[axis] = high }
+        }
+    }
+    b
+}
+
+/// Round each occupied interval outwards in common clip space. These limits
+/// may shorten a ray, but must leave its sampling lattice in place.
+fn GasBounds.mapped(b: GasBounds, crop: [f32; 4], edge: u32) -> GasBounds {
+    if b.hi[0u64] == 0u32 || crop[3u64] == 1.0f32 { return b }
+    let mapped = b
+    for i in 0u64..3u64 {
+        let begin = crop[i] * edge.to_f32()
+        mapped.lo[i] = std.f32.floor(begin + crop[3u64] * b.lo[i].to_f32()).to_u32()
+        mapped.hi[i] = std.f32.ceil(begin + crop[3u64] * b.hi[i].to_f32()).to_u32()
+    }
+    mapped
+}
+
+fn GasBounds.pair(a: GasBounds, b: GasBounds) -> Option<(pe_math.Vec3, pe_math.Vec3)> {
+    let lo = [0.0f32; 3]
+    let hi = [0.0f32; 3]
+    for i in 0u64..3u64 {
+        lo[i] = pe_math.f32_min(a.lo[i].to_f32(), b.lo[i].to_f32())
+        hi[i] = pe_math.f32_max(a.hi[i].to_f32(), b.hi[i].to_f32())
+        if lo[i] >= hi[i] { return .None }
+    }
+    .Some((pe_math.Vec3.from_array(lo), pe_math.Vec3.from_array(hi)))
+}
+
+/// Minimize empty atlas slots, then the longest dimension. The key is
+/// (capacity,x,y) in the Rust implementation, so retain the first tie.
+fn gas_atlas_shape(edge: u32, frames: u32, limit: u32) -> Result<[u32; 3], str> {
+    if edge == 0u32 || frames == 0u32 { return .Err("invalid gas atlas dimensions") }
+    let max_x = if frames < limit / edge { frames } else { limit / edge }
+    let best = 0xffffffffu32
+    let shape = [0u32; 3]
+    for x in 1u32..(max_x + 1u32) {
+        let n = (frames + x - 1u32) / x
+        let max_y = if x < n { x } else { n }
+        for y in 1u32..(max_y + 1u32) {
+            let z = (n + y - 1u32) / y
+            let total = x * y * z
+            if z <= y && total < best {
+                best = total
+                shape = [x, y, z]
+            }
+        }
+    }
+    if shape[0u64] == 0u32 { return .Err("gas atlas exceeds 3D texture limit") }
+    .Ok(shape)
+}
+
+priv fn gas_bound_point(mut bounds: [f32; 4], p: pe_math.Vec4) {
+    let w = pe_math.f32_max(p.w, 0.00001f32)
+    let x = p.x / w
+    let y = p.y / w
+    bounds[0u64] = pe_math.f32_min(bounds[0u64], x)
+    bounds[1u64] = pe_math.f32_min(bounds[1u64], y)
+    bounds[2u64] = pe_math.f32_max(bounds[2u64], x)
+    bounds[3u64] = pe_math.f32_max(bounds[3u64], y)
+}
+
+/// Clip crossing edges at the eye plane before computing the projected
+/// rectangle. A plume beside the camera should not cover the entire screen.
+fn gas_rectangle(clip: pe_math.Mat4, cube: pe_math.Mat4) -> Option<[f32; 4]> {
+    let m = clip.mul_mat4(cube)
+    let points = [pe_math.Vec4.zero(); 8]
+    for i in 0u64..8u64 {
+        points[i] = m.mul_vec4(pe_math.Vec4.new((i & 1u64).to_f32(), ((i >> 1u32) & 1u64).to_f32(), ((i >> 2u32) & 1u64).to_f32(), 1.0f32))
+    }
+    let b = [1.0e30f32, 1.0e30f32, -1.0e30f32, -1.0e30f32]
+    for i in 0u64..8u64 {
+        let p = points[i]
+        if p.w <= 0.00001f32 { continue }
+        gas_bound_point(mut b, p)
+        for axis in [1u64, 2u64, 4u64] {
+            let q = points[i ^ axis]
+            if q.w <= 0.00001f32 {
+                gas_bound_point(mut b, gas_mix(p, q, (p.w - 0.00001f32) / (p.w - q.w)))
+            }
+        }
+    }
+    for i in 0u64..2u64 {
+        b[i] = pe_math.f32_max(-1.02f32, b[i] - 0.01f32)
+        b[i+2u64] = pe_math.f32_min(1.02f32, b[i+2u64] + 0.01f32)
+        if b[i] >= b[i+2u64] { return .None }
+    }
+    .Some(b)
+}

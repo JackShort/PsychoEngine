@@ -1,0 +1,86 @@
+/// Counters and dimensions are taken from the very targets and uniforms that
+/// were submitted. They can change with a resize, profile or live weather edit.
+namespace pe_render
+
+priv fn air_dims(mut w: std.json.Writer, key: str, dims: [u32]) {
+    w.key(key)
+    w.begin_array()
+    for n in dims { w.u64(n.to_u64()) }
+    w.end_array()
+}
+
+priv fn air_untimed(mut w: std.json.Writer, active: bool, inactive: str) {
+    w.key("timing")
+    w.begin_object()
+    w.field_null("gpuMs")
+    w.field_str("reason", if active { "No completed device timestamp or below resolution" } else { inactive })
+    w.end_object()
+}
+
+priv fn SceneAir.write_grid_report(a: SceneAir, f: FrameBlock, mut w: std.json.Writer) {
+    let n = a.grid.size
+    let active = f.has_air()
+    w.key("lighting")
+    w.begin_object()
+    air_dims(mut w, "dimensions", n)
+    w.field_u64("bytes", n[0u64].to_u64() * n[1u64].to_u64() * n[2u64].to_u64() * 24u64)
+    w.field_bool("active", active)
+    w.field_bool("temporal", true)
+    w.field_f64("startMeters", f.read_float(OFF_FRAME_AIR_REACH).to_f64())
+    w.field_u64("reachMeters", f.read_word(OFF_FRAME_AIR_COUNTS + 8u64).to_u64())
+    w.field_u64("sources", f.read_word(OFF_FRAME_AIR_COUNTS + 4u64).to_u64())
+    air_untimed(mut w, active, "No lighting grid dispatched")
+    w.end_object()
+}
+
+priv fn SceneAir.write_cloud_report(a: SceneAir, f: FrameBlock, mut w: std.json.Writer) {
+    let active = f.read_word(OFF_FRAME_CLOUD_CTRL) != 0u32
+    let flags = f.read_word(OFF_FRAME_CLOUD_CTRL + 12u64)
+    let coupled = (flags & 2u32) != 0u32
+    let has = a.store.images is .Some(_)
+    let side = if has { a.store.side } else { 0u32 }
+    let sizes = a.store.sizes()
+    let u = sizes[0u64].to_u64()
+    let v = sizes[1u64].to_u64()
+    let weather = sizes[2u64].to_u64()
+    let lut = if has { (u*u*u + v*v*v + weather*weather) * 4u64 } else { 0u64 }
+    let shadow = side.to_u64() * side.to_u64() * 8u64
+    let dome = a.store.sky_size()
+    let dome_bytes = if a.store.sky is .Some(_) { dome[0u64].to_u64() * dome[1u64].to_u64() * 8u64 } else { 0u64 }
+    let dims = if a.clouds.is_empty() { [0u32, 0u32] } else {
+        [(a.size[0u64]+1u32)/2u32, (a.size[1u64]+1u32)/2u32]
+    }
+    let targets = dims[0u64].to_u64() * dims[1u64].to_u64() * 48u64
+    w.key("clouds")
+    w.begin_object()
+    w.field_bool("active", active)
+    w.field_bool("temporal", active && (flags & 1u32) != 0u32)
+    w.field_bool("shadowActive", f.read_word(OFF_FRAME_CLOUD_CTRL + 4u64) != 0u32)
+    w.field_bool("skyCoupled", coupled)
+    air_dims(mut w, "resolution", dims)
+    air_dims(mut w, "shadowMapSize", [side, side])
+    air_dims(mut w, "skyDomeSize", if coupled { dome } else { [0u32, 0u32] })
+    w.field_u64("lutShapeSize", if has { u } else { 0u64 })
+    w.field_u64("bytes", lut + shadow + targets + dome_bytes)
+    w.field_u64("lutBytes", lut)
+    w.field_u64("shadowBytes", shadow)
+    w.field_u64("targetBytes", targets)
+    w.field_u64("skyDomeBytes", dome_bytes)
+    w.field_f64("coverage", f.read_float(OFF_FRAME_CLOUD_SHAPE).to_f64())
+    w.field_f64("cirrus", f.read_float(OFF_FRAME_CLOUD_DETAIL + 12u64).to_f64())
+    air_untimed(mut w, active, "Volumetric clouds inactive (zero-cost clear-sky fast path)")
+    w.end_object()
+}
+
+pub fn Painter.write_atmosphere_layers(t: Painter, mut w: std.json.Writer) {
+    t.air.write_grid_report(t.last, mut w)
+    t.air.write_cloud_report(t.last, mut w)
+    w.field_u64("volumes", t.last.read_word(OFF_FRAME_AIR_COUNTS).to_u64())
+    w.key("gas")
+    t.write_gas_report(mut w)
+    let weather = t.last.read_row(OFF_FRAME_STORM)
+    w.field_f64("snow", weather.x.to_f64())
+    w.field_f64("lightning", weather.y.to_f64())
+    w.field_f64("wetness", weather.z.to_f64())
+    w.field_f64("snowCover", weather.w.to_f64())
+}

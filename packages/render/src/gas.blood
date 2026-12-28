@@ -1,0 +1,201 @@
+namespace pe_render
+
+/// One resident atlas per recipe. A scene can reference the same clip from
+/// many actors, with different clocks, tints, emissions and visibility.
+struct GasVolumes {
+    sources: Vec<GasSource>
+    atlases: Vec<GasAtlas>
+    detail: pe_gpu_abi.ImageView
+    buffer: pe_gpu_abi.Buffer
+    scene: pe_gpu_abi.RenderPipeline
+    layer: pe_gpu_abi.RenderPipeline
+    bytes: u64
+    items: Vec<GasItem> = []
+    rows: Vec<GasRow> = []
+    enabled: bool = true
+    origin: pe_math.Vec3 = pe_math.Vec3.zero()
+    groups: Vec<Option<pe_gpu_abi.BindGroup>> = []
+    layers: LayerPrograms
+    detached: Vec<ParticleLayer> = []
+}
+
+priv fn gas_pipelines(mut k: Keeper) -> (pe_gpu_abi.RenderPipeline,pe_gpu_abi.RenderPipeline) fails { ShaderError, pe_gpu_abi.AbiError } {
+    let source = linked_text(WGSL_GAS, TextOptions { lighting: true })?
+    let module = k.dev.create_shader_module("animated gas", source)?
+    let over = pe_gpu_abi.BlendPart { src: pe_gpu_abi.FACTOR_ONE, dst: pe_gpu_abi.FACTOR_ONE_MINUS_SRC_ALPHA }
+    let left = pe_gpu_abi.BlendPart { src: pe_gpu_abi.FACTOR_ZERO, dst: pe_gpu_abi.FACTOR_ONE_MINUS_SRC_ALPHA }
+    let gather = pe_gpu_abi.BlendPart { src: pe_gpu_abi.FACTOR_ONE_MINUS_DST, dst: pe_gpu_abi.FACTOR_ONE }
+    let hdr = pe_gpu_abi.Target { format: pe_gpu_abi.FMT_RGBA16FLOAT, blend: .Some(pe_gpu_abi.Blend { color: over, alpha: left }) }
+    let scene = k.dev.create_wide_pipeline(pe_gpu_abi.PipelineDesc {
+        label: "gas_scene", vertex: module, vertex_entry: "gas_vertex"
+        fragment: .Some(module), fragment_entry: "gas_scene"
+        targets: [pe_gpu_abi.Target { write: pe_gpu_abi.WRITE_COLOR, ..hdr }]
+    })?
+    let layer = k.dev.create_wide_pipeline(pe_gpu_abi.PipelineDesc {
+        label: "gas_layer", vertex: module, vertex_entry: "gas_vertex_layer"
+        fragment: .Some(module), fragment_entry: "gas_layer"
+        targets: [hdr, pe_gpu_abi.Target {
+            format: pe_gpu_abi.FMT_R8UNORM, write: pe_gpu_abi.WRITE_COLOR
+            blend: .Some(pe_gpu_abi.Blend { color: gather, alpha: gather })
+        }]
+    })?
+    (scene,layer)
+}
+
+/// A WebGPU device uses the portable 2048-texel volume limit unless a higher
+/// limit was explicitly requested at device creation.
+pub fn Painter.install_volumes(
+    mut t: Painter, mut k: Keeper, project: world.Project,
+    mut packed: pe_codec.SortedMap<Vec<u8>>, binding: u64, texture_limit: u32 = 2048u32,
+) -> Result<(), str> {
+    let sources = Vec.new<GasSource>()
+    let ids = pe_codec.SortedMap.new<u64>()
+    let keys = Vec.new<str>()
+    for entity in project.scene.entities {
+        let .Some(gas) = entity.gas else { continue }
+        gas.check(project)?
+        let atlas = if ids.get_view(gas.asset) is .Some(at) { at.to_owned() } else {
+            let at = keys.len()
+            let _ = ids.insert(gas.asset.clone(),at)
+            keys.push(gas.asset.clone())
+            at
+        }
+        sources.push(GasSource {
+            id: entity.id.clone(), gas: gas.clone(), at: entity.transform
+            animated: entity.driver is .Some(_), atlas
+        })
+    }
+    if sources.is_empty() { return .Ok(()) }
+    let len = sources.len() * std.mem.size_of<GasRow>()
+    if len > binding { return .Err("too many gas instances") }
+    let atlases = Vec.with_capacity<GasAtlas>(keys.len())
+    let bytes = 0u64
+    for key in keys {
+        let .Some(file) = packed.remove(key) else { return .Err("gas clip ${key} absent from foundation") }
+        let info = world.GasClip.header(file.view_of())?
+        let dims = gas_atlas_shape(info.edge,info.frames,texture_limit)?
+        let e = info.edge.to_u64()
+        bytes += dims[0u64].to_u64() * dims[1u64].to_u64() * dims[2u64].to_u64() * e*e*e*4u64
+        if bytes > 100663296u64 { return .Err("gas atlases exceed 96 MiB per scene") }
+        let clip = world.GasClip.decode(file.view_of())?
+        let atlas = GasAtlas.new(mut k, move clip, dims) catch {
+            KeepError.Full { label, wanted, left } => return .Err("${label} needs ${wanted} bytes of graphics memory, and ${left} are left")
+            KeepError.Format { label, format } => return .Err("${label} has the format ${format}, whose size nobody entered")
+            why => return .Err("upload gas clip ${key}: ${why}")
+        }
+        atlases.push(move atlas)
+    }
+    let buffer = k.buffer(.Rest,"gas poses",len,gpu.BUF_STORAGE|gpu.BUF_COPY_DST) catch {
+                KeepError.Full { label, wanted, left } => return .Err("${label} needs ${wanted} bytes of graphics memory, and ${left} are left")
+        KeepError.Format { label, format } => return .Err("${label} has the format ${format}, whose size nobody entered")
+        why => return .Err("allocate gas poses: ${why}")
+    }
+    let (scene,layer) = gas_pipelines(mut k) catch {
+        ShaderError.Mark { mark, found } => return .Err("the shader holds the mark ${mark} ${found} times")
+        why => return .Err("compile animated gas: ${why}")
+    }
+    let layers = LayerPrograms.new(mut k,t.screen,pe_gpu_abi.FMT_RGBA8UNORM) catch { why => return .Err("compose gas layer: ${why}") }
+    let detail = gas_detail(mut k) catch {
+        KeepError.Full { label, wanted, left } => return .Err("${label} needs ${wanted} bytes of graphics memory, and ${left} are left")
+        KeepError.Format { label, format } => return .Err("${label} has the format ${format}, whose size nobody entered")
+        why => return .Err("upload gas detail: ${why}")
+    }
+    let n = GAS_DETAIL.to_u64()
+    t.gas.clear()
+    t.gas.push(GasVolumes {
+        sources: move sources, atlases: move atlases, detail, buffer, scene, layer, layers
+        bytes: bytes + len + n*n*n*4u64
+    })
+    .Ok(())
+}
+
+/// The scene path writes the composed image. Only the detached layer may
+/// sample that image, to reconstruct the front of a transparent surface.
+fn Painter.prepare_volumes(mut t: Painter, mut k: Keeper, p: Picture, layer: bool) fails { pe_gpu_abi.AbiError } {
+    if t.gas.is_empty() { return }
+    t.gas[0u64].prepare(mut k,p)?
+    for old in t.gas[0u64].groups {
+        if old is .Some(bg) { let _ = k.dev.retire_resource(bg.lease) }
+    }
+    t.gas[0u64].groups.clear()
+    if t.gas[0u64].items.is_empty() { return }
+    for _ in 0u64..t.gas[0u64].atlases.len() { t.gas[0u64].groups.push(.None) }
+    let pipeline = if layer { t.gas[0u64].layer } else { t.gas[0u64].scene }
+    for i in 0u64..t.gas[0u64].items.len() {
+        let index = t.gas[0u64].items[i].atlas
+        if t.gas[0u64].groups[index] is .Some(_) { continue }
+        let entries: Vec<pe_gpu_abi.BindGroupEntry> = [
+            whole(0u32,t.frame), whole(1u32,t.gas[0u64].buffer), view(2u32,t.canvas.depth),
+            view(3u32,t.gas[0u64].atlases[index].texture), sampler(4u32,t.samplers.smooth),
+            view(6u32,t.veil), view(7u32,t.gas[0u64].detail), view(31u32,t.air.grid.seen)
+        ]
+        for n in [13u32,22u32,23u32,28u32,29u32,33u32,34u32,39u32,44u32,45u32,46u32,47u32] {
+            for entry in t.reads { if entry.binding == n { entries.push(entry); break } }
+        }
+        if layer { entries.push(view(5u32,t.canvas.composed)) }
+        let group = drawing(mut k.dev,pipeline,0u32,entries.view_of())?
+        t.gas[0u64].groups[index] = .Some(group)
+    }
+}
+
+fn draw_volumes(gas: [GasVolumes], mut e: pe_gpu_abi.CommandEncoder, layer: bool) {
+    if gas.is_empty() || gas[0u64].items.is_empty() { return }
+    let v = gas[0u64]
+    e.set_render_pipeline(if layer { v.layer } else { v.scene })
+    let start = 0u64
+    while start < v.items.len() {
+        let index = v.items[start].atlas
+        let end = start + 1u64
+        while end < v.items.len() && v.items[end].atlas == index { end += 1u64 }
+        let .Some(group) = v.groups[index] else { return }
+        e.set_bind_group(pe_gpu_abi.PASS_RENDER,0u32,group,[])
+        e.draw(6u32,(end-start).to_u32(),0u32,start.to_u32())
+        start = end
+    }
+}
+
+/// Gas-only scenes need the same detached composition as airborne particles,
+/// without allocating an empty particle simulation or its indirect buffers.
+fn Painter.aloft_before(t: Painter) -> Option<pe_gpu_abi.ImageView> {
+    if !t.particles.is_empty() { return t.particles[0u64].shown_before() }
+    if t.gas.is_empty() || t.gas[0u64].detached.is_empty() || t.gas[0u64].detached[0u64].idle { return .None }
+    .Some(t.gas[0u64].detached[0u64].image)
+}
+
+fn Painter.draw_aloft(mut t: Painter, mut k: Keeper, mut e: pe_gpu_abi.CommandEncoder, turn: u64) -> bool fails { KeepError,pe_gpu_abi.AbiError } {
+    if !t.particles.is_empty() {
+        return t.particles[0u64].draw_apart(mut k,mut e,t.drawn,t.shown,t.under,turn,t.gas.view_of())?
+    }
+    if t.gas.is_empty() { return false }
+    if t.gas[0u64].items.is_empty() {
+        if !t.gas[0u64].detached.is_empty() { t.gas[0u64].detached[0u64].rest() }
+        return false
+    }
+    if t.gas[0u64].detached.is_empty() {
+        let l = ParticleLayer.new(mut k,t.gas[0u64].layers,t.drawn,t.shown,t.under)?
+        t.gas[0u64].detached.push(l)
+    }
+    t.gas[0u64].detached[0u64].begin(mut e,turn)
+    draw_volumes(t.gas.view_of(),mut e,true)
+    e.end_render_pass()
+    true
+}
+
+fn Painter.lay_aloft(mut t: Painter, mut e: pe_gpu_abi.CommandEncoder, turn: u64) -> u64 {
+    if !t.particles.is_empty() { return t.particles[0u64].lay(mut e,turn) }
+    let layers = t.gas[0u64].layers
+    t.gas[0u64].detached[0u64].lay(mut e,layers,turn)
+}
+
+fn Painter.present_aloft(mut t: Painter, mut e: pe_gpu_abi.CommandEncoder, display: u32, turn: u64) {
+    if !t.particles.is_empty() { t.particles[0u64].present(mut e,display,turn); return }
+    let layers = t.gas[0u64].layers
+    t.gas[0u64].detached[0u64].present(mut e,layers,display,turn)
+}
+
+fn Painter.resized_gas(mut t: Painter, mut k: Keeper) {
+    if t.gas.is_empty() { return }
+    while !t.gas[0u64].detached.is_empty() {
+        if (try t.gas[0u64].detached.pop()) is .Ok(old) { old.leave(mut k) } else { break }
+    }
+}

@@ -1,0 +1,148 @@
+namespace pe_render
+
+/// A tileable 48³ displacement field shared by every recipe in the scene.
+/// It lives in clip coordinates, independent of cropping and camera changes.
+const GAS_DETAIL: u32 = 48u32
+
+@inline(always)
+priv fn gas_random(mut seed: u32) -> f32 {
+    seed = seed ^ (seed << 13u32)
+    seed = seed ^ (seed >> 17u32)
+    seed = seed ^ (seed << 5u32)
+    seed.to_f32() / 4294967296.0f32 - 0.5f32
+}
+
+@inline(always)
+fn gas_mix(a: pe_math.Vec4, b: pe_math.Vec4, t: f32) -> pe_math.Vec4 {
+    a.scale(1.0f32 - t).add(b.scale(t))
+}
+
+@inline(always)
+priv fn gas_line(sites: [pe_math.Vec4], n: u64, x: u64, y: u64, z: u64, a: f32) -> pe_math.Vec4 {
+    let row = n * (y % n + n * (z % n))
+    gas_mix(sites[row + x], sites[row + (x+1u64) % n], a)
+}
+
+@inline(always)
+priv fn gas_side(sites: [pe_math.Vec4], n: u64, x: u64, y: u64, z: u64, a: f32, b: f32) -> pe_math.Vec4 {
+    gas_mix(gas_line(sites,n,x,y,z,a), gas_line(sites,n,x,y+1u64,z,a), b)
+}
+
+fn gas_eddies() -> Vec<u8> {
+    let e = GAS_DETAIL.to_u64()
+    let data = Vec.filled<pe_math.Vec4>(e*e*e, pe_math.Vec4.zero())
+    let seed = 0x63b084f1u32
+    let resolutions = [8u64,18u64,38u64]
+    let weights = [0.87f32,0.61f32,0.38f32]
+    for pass in 0u64..3u64 {
+        let n = resolutions[pass]
+        let sites = Vec.with_capacity<pe_math.Vec4>(n*n*n)
+        for _ in 0u64..(n*n*n) {
+            let x = gas_random(mut seed)
+            let y = gas_random(mut seed)
+            let z = gas_random(mut seed)
+            let w = gas_random(mut seed)
+            sites.push(pe_math.Vec4.new(x,y,z,w))
+        }
+        let axes = Vec.with_capacity<(u64,f32)>(e)
+        for v in 0u64..e {
+            let a = v.to_f32() * n.to_f32() / e.to_f32()
+            let t = a - std.f32.floor(a)
+            axes.push((a.to_u64(), t*t*(3.0f32 - 2.0f32*t)))
+        }
+        let cursor = 0u64
+        for lz in axes {
+            let (z,c) = lz
+            for ly in axes {
+                let (y,b) = ly
+                for lx in axes {
+                    let (x,a) = lx
+                    let side_a = gas_side(sites.view_of(),n,x,y,z,a,b)
+                    let side_b = gas_side(sites.view_of(),n,x,y,z+1u64,a,b)
+                    let v = gas_mix(side_a,side_b,c).scale(weights[pass])
+                    data[cursor] = data[cursor].add(v)
+                    cursor += 1u64
+                }
+            }
+        }
+    }
+    let bytes = Vec.with_capacity<u8>(data.len()*4u64)
+    for v in data {
+        for x in v.to_array() {
+            let channel = std.f32.round((x + 0.5f32)*255.0f32)
+            bytes.push(pe_math.f32_clamp(channel,0.0f32,255.0f32).to_u8())
+        }
+    }
+    move bytes
+}
+
+priv fn gas_image(
+    mut k: Keeper, name: str, size: [u32;3],
+) -> (pe_gpu_abi.Image,pe_gpu_abi.ImageView) fails { KeepError,pe_gpu_abi.AbiError } {
+    k.seen(.Rest, name, pe_gpu_abi.ImageDesc {
+        width: size[0u64], height: size[1u64], layers: size[2u64], dimension: pe_gpu_abi.TEX_3D
+        format: pe_gpu_abi.FMT_RGBA8UNORM, usage: gpu.TEX_SAMPLED | gpu.TEX_COPY_DST
+    }, pe_gpu_abi.VIEW_3D)?
+}
+
+fn gas_detail(mut k: Keeper) -> pe_gpu_abi.ImageView fails { KeepError,pe_gpu_abi.AbiError } {
+    let data = gas_eddies()
+    let dims = [GAS_DETAIL;3]
+    let (image, seen) = gas_image(mut k, "gas detail", dims)?
+    k.dev.write_image(image,0u32,[0u32;3],dims,4u32*GAS_DETAIL,GAS_DETAIL,data.view_of())?
+    seen
+}
+
+struct GasAtlas {
+    texture: pe_gpu_abi.ImageView
+    info: world.GasInfo
+    stride: [u32;2]
+    occupied: Vec<GasBounds>
+    motion: GasMotion
+}
+
+priv fn gas_tile_offset(stride: [u32; 2], e: u32, i: u32) -> [u32; 3] {
+    let x = stride[0u64]
+    let y = stride[1u64]
+    [i % x * e, i / x % y * e, i / (x*y) * e]
+}
+
+fn GasAtlas.offset(a: GasAtlas, i: u32) -> pe_math.Vec3 {
+    let o = gas_tile_offset(a.stride, a.info.edge, i)
+    pe_math.Vec3.new(o[0u64].to_f32(),o[1u64].to_f32(),o[2u64].to_f32())
+}
+
+fn GasAtlas.window(a: GasAtlas, frame: u32) -> (GasBounds,[f32;4]) {
+    let crop = gas_crop(a.info,frame.to_u64())
+    let span = a.occupied[frame.to_u64()].mapped(crop, a.info.edge)
+    let s = -(a.info.edge.to_f32() / crop[3u64])
+    (span,[crop[0u64]*s,crop[1u64]*s,crop[2u64]*s,1.0f32/crop[3u64]])
+}
+
+fn GasAtlas.new(
+    mut k: Keeper, move clip: world.GasClip, dims: [u32;3],
+) -> GasAtlas fails { KeepError, pe_gpu_abi.AbiError } {
+    let motion = GasMotion.fit(clip)
+    let world.GasClip { info, voxels } = move clip
+    let e = info.edge
+    let stride = [dims[0u64],dims[1u64]]
+    let (image, texture) = gas_image(mut k, "gas sequence", [dims[0u64]*e,dims[1u64]*e,dims[2u64]*e])?
+    let occupied = Vec.with_capacity<GasBounds>(info.frames.to_u64())
+    // Root encoding preserves weak opacity where UNORM filtering rounds to
+    // integer channels. The shader decodes both samples before temporal mixing.
+    let table = [0u8;256]
+    for j in 0u64..256u64 {
+        table[j] = std.f32.round(std.f32.sqrt(j.to_f32()/255.0f32)*255.0f32).to_u8()
+    }
+    let frame_bytes = (4u32*e*e*e).to_u64()
+    let encoded = Vec.filled<u8>(frame_bytes,0u8)
+    for i in 0u32..info.frames {
+        let start = i.to_u64()*frame_bytes
+        let frame = voxels.view_of()[start..(start+frame_bytes)]
+        occupied.push(GasBounds.active(frame,e))
+        for j in 0u64..frame_bytes { encoded[j] = table[frame[j].to_u64()] }
+        let origin = gas_tile_offset(stride,e,i)
+        k.dev.write_image(image,0u32,origin,[e;3],e*4u32,e,encoded.view_of())?
+    }
+    GasAtlas { texture, info: move info, stride, occupied: move occupied, motion }
+}

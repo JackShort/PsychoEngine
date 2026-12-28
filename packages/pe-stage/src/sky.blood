@@ -6,17 +6,24 @@ pub struct SceneSky {
     solver: pe_atmosphere.SkySolver
     env: pe_atmosphere.SkyEnvironment
     weather: world.Weather
+    source: Option<pe_atmosphere.SkySource> = .None
+    build_ms: f64 = 0.0
+    sky_ms: f64 = 0.0
+    uploaded: u64 = 0u64
 }
 
-pub fn SceneSky.of(e: world.Environment) -> SceneSky {
-    SceneSky { solver: pe_atmosphere.SkySolver.new(.Standard), env: pe_atmosphere.SkyEnvironment.of(e), weather: e.weather() }
+pub fn SceneSky.of(e: world.Environment, compact: bool = false) -> SceneSky {
+    SceneSky { solver: pe_atmosphere.SkySolver.new(if compact { .Compact } else { .Standard }), env: pe_atmosphere.SkyEnvironment.of(e), weather: e.weather() }
 }
 
 /// Works out the light at a height and a time. Returns how much more the eye opens in the dark. The table is
 /// made anew only if the sky is another one.
-pub fn SceneSky.shine(mut s: SceneSky, eye: pe_math.Vec3, seconds: f32, mut into: pe_render.SkyLight) -> f32 {
+pub fn SceneSky.shine(mut s: SceneSky, eye: pe_math.Vec3, seconds: f32, mut into: pe_render.SkyLight, offline: bool = false) -> f32 {
+    let started = std.perf.now_ns()
     let known = s.solver.updates
-    let light = s.solver.illuminate(s.env, s.weather, eye, seconds, false)
+    let light = s.solver.illuminate(s.env, s.weather, eye, seconds, offline)
+    s.source = .Some(light.source)
+    s.uploaded = 0u64
     into.sun = light.sun
     into.direct = light.direct
     into.solar = light.solar
@@ -26,9 +33,12 @@ pub fn SceneSky.shine(mut s: SceneSky, eye: pe_math.Vec3, seconds: f32, mut into
     into.ambient = light.ambient_color
     into.diffuse = light.sky_diffuse
     if s.solver.updates != known || into.table.is_empty() {
-        into.table_size = pe_atmosphere.SkyQuality.Standard.size()
+        into.table_size = s.solver.quality.size()
         into.table = match s.solver.lookup { .Some(found) => found.encode_rgba16f_bytes(), .None => Vec.new<u8>() }
+        s.uploaded = into.table.len()
+        s.build_ms = (std.perf.now_ns() - started).to_f64() / 1000000.0
     }
+    s.sky_ms = (std.perf.now_ns() - started).to_f64() / 1000000.0
     light.exposure_gain
 }
 

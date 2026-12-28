@@ -1,0 +1,128 @@
+namespace pe_render
+
+/// Motion of a finite plume is a fit to its centre of density. A recurring
+/// column can keep its centre still while material flows continuously upwards,
+/// so use the local space and time derivatives of consecutive samples there.
+@derive(Copy)
+struct GasMotion {
+    velocity: pe_math.Vec3 = pe_math.Vec3.zero()
+    base: f32 = -1.0f32
+}
+
+fn GasMotion.fit(clip: world.GasClip) -> GasMotion {
+    if clip.info.frames < 2u32 { return GasMotion {} }
+    if !clip.info.looped { return GasMotion.burst(clip) }
+    if !clip.info.crops.is_empty() { return GasMotion {} }
+    GasMotion.column(clip)
+}
+
+fn GasMotion.phase(m: GasMotion, seconds: f32) -> [f32; 4] {
+    let v = m.velocity
+    let d = v.scale(seconds)
+    if !d.is_finite() { return [0.0f32, 0.0f32, 0.0f32, -1.0f32] }
+    if m.base >= 0.0f32 { return [v.x / v.y, d.y * 0.375f32, v.z / v.y, m.base] }
+    [d.x, d.y, d.z, -1.0f32]
+}
+
+fn gas_crop(info: world.GasInfo, i: u64) -> [f32; 4] {
+    if i < info.crops.len() { info.crops[i] } else { [0.0f32, 0.0f32, 0.0f32, 1.0f32] }
+}
+
+priv fn GasMotion.burst(clip: world.GasClip) -> GasMotion {
+    let size = clip.info.edge.to_u64()
+    let voxels = size * size * size
+    let frames = clip.info.frames.to_u64()
+    let count = 0.0f32
+    let sum = 0.0f32
+    let sum2 = 0.0f32
+    let pos = pe_math.Vec3.zero()
+    let prod = pe_math.Vec3.zero()
+    let samples = if frames < 8u64 { frames } else { 8u64 }
+    for i in 0u64..samples {
+        let k = i * (frames - 1u64) / (samples - 1u64)
+        let offset = k * voxels * 4u64
+        let mass = 0u64
+        let first = [0u64; 3]
+        for j in 0u64..voxels {
+            let weight = clip.voxels[offset + j * 4u64].to_u64()
+            if weight == 0u64 { continue }
+            mass += weight
+            first[0u64] += (j % size) * weight
+            first[1u64] += (j / size % size) * weight
+            first[2u64] += (j / (size * size)) * weight
+        }
+        if mass == 0u64 { continue }
+        let crop = gas_crop(clip.info, k)
+        let center = [0.0f32; 3]
+        for j in 0u64..3u64 {
+            let cell = first[j].to_f32() / mass.to_f32() + 0.5f32
+            center[j] = crop[j] * size.to_f32() + cell * crop[3u64]
+        }
+        let p = pe_math.Vec3.from_array(center)
+        let u = k.to_f32() / (frames - 1u64).to_f32()
+        let t = 1.0f32 - std.f32.pow(1.0f32 - u, 1.0f32 / clip.info.ease)
+        count += 1.0f32
+        sum += t
+        sum2 += t * t
+        pos = pos.add(p)
+        prod = prod.add(p.scale(t))
+    }
+    let det = count * sum2 - sum * sum
+    if det <= 0.000001f32 { return GasMotion {} }
+    GasMotion { velocity: prod.scale(count).sub(pos.scale(sum)).scale(1.0f32 / (det * clip.info.seconds)) }
+}
+
+@inline(always)
+priv fn gas_diff(voxels: [u8], a: u64, b: u64, d: u64) -> f32 {
+    (voxels[a+d].to_f32() + voxels[b+d].to_f32()) - (voxels[a-d].to_f32() + voxels[b-d].to_f32())
+}
+
+priv fn GasMotion.column(clip: world.GasClip) -> GasMotion {
+    let n = clip.info.edge.to_u64()
+    let stride = 4u64 * n * n * n
+    let count = clip.info.frames.to_u64()
+    let base = pe_math.f32_clamp(-clip.info.origin[1u64] * n.to_f32() / clip.info.extent, 0.0f32, n.to_f32())
+    let gx = pe_math.Vec3.zero()
+    let gy = pe_math.Vec3.zero()
+    let gz = pe_math.Vec3.zero()
+    let rhs = pe_math.Vec3.zero()
+    let energy = 0.0f32
+    let i = 0u64
+    let last = n - 1u64
+    let voxels = clip.voxels.view_of()
+    while i < count {
+        let j = (i + 1u64) % count
+        for z in 1u64..last {
+            for y in 1u64..last {
+                let h = pe_math.f32_max(y.to_f32() + 0.5f32 - base, 0.0f32)
+                let rise = 0.25f32 / (1.0f32 + 32.0f32 / ((h + 2.0f32) * (h + 2.0f32)))
+                let row = 4u64 * n * (y + z * n)
+                for x in 1u64..last {
+                    let a = i * stride + row + 4u64 * x
+                    let b = j * stride + row + 4u64 * x
+                    if voxels[a].to_u32() + voxels[b].to_u32() < 5u32 { continue }
+                    let g = pe_math.Vec3.new(gas_diff(voxels,a,b,4u64),gas_diff(voxels,a,b,4u64*n),gas_diff(voxels,a,b,4u64*n*n)).scale(rise)
+                    let dt = voxels[a].to_f32() - voxels[b].to_f32()
+                    gx = gx.add(g.scale(g.x))
+                    gy = gy.add(g.scale(g.y))
+                    gz = gz.add(g.scale(g.z))
+                    rhs = rhs.add(g.scale(dt))
+                    energy += dt * dt
+                }
+            }
+        }
+        i += (count + 7u64) / 8u64
+    }
+    let trace = gx.x + gy.y + gz.z
+    if energy <= 0.0f32 || trace <= 0.0f32 { return GasMotion {} }
+    // A small diagonal term regularizes planar fields.
+    let regularization = trace * 0.0001f32
+    gx.x += regularization
+    gy.y += regularization
+    gz.z += regularization
+    let v = pe_math.Mat3.from_cols(gx, gy, gz).inverse().mul_vec3(rhs)
+    if !v.is_finite() || v.dot(rhs) < energy * 0.1f32 || v.abs().max_element() > 2.0f32 { return GasMotion {} }
+    let velocity = v.scale(count.to_f32() / clip.info.seconds)
+    let rising = v.y > 0.0f32 && v.y >= pe_math.f32_max(std.f32.abs(v.x), std.f32.abs(v.z))
+    GasMotion { velocity, base: if rising { base } else { -1.0f32 } }
+}

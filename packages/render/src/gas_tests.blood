@@ -1,0 +1,65 @@
+namespace pe_render
+
+test "animated gas cropped windows include both interpolation rims" {
+    let a = Vec.filled<u8>(2048u64, 0u8)
+    let empty = GasBounds.active(a.view_of(), 8u32)
+    assert empty.pair(empty) is .None
+    a[4u64 * (5u64 + 8u64 * 6u64 + 64u64 * 4u64) + 3u64] = 255u8
+    let f = GasBounds.active(a.view_of(), 8u32)
+    let .Some((lo, hi)) = empty.pair(f) else { assert false; return }
+    assert lo.to_array() == [3.0f32,4.0f32,2.0f32] && hi.to_array() == [8.0f32,8.0f32,7.0f32]
+    a[4u64 * (2u64 + 8u64 * 6u64 + 64u64 * 4u64)] = 1u8
+    let .Some((low, high)) = f.pair(GasBounds.active(a.view_of(), 8u32)) else { assert false; return }
+    assert low.to_array() == [0.0f32,4.0f32,2.0f32] && high.to_array() == [8.0f32,8.0f32,7.0f32]
+    let box = f.mapped([0.125f32,0.125f32,0.0f32,0.5f32],8u32)
+    assert box.lo == [2u32,3u32,1u32] && box.hi == [5u32,5u32,4u32]
+}
+
+test "animated gas inside and outside the camera" {
+    let clip = pe_math.Mat4.perspective_infinite_reverse_rh(1.0f32,1.0f32,0.1f32)
+    let .Some(at) = gas_rectangle(clip, pe_math.Mat4.from_translation(pe_math.Vec3.splat(-0.5f32))) else { assert false; return }
+    assert at == [-1.02f32,-1.02f32,1.02f32,1.02f32]
+    assert gas_rectangle(clip,pe_math.Mat4.from_translation(pe_math.Vec3.unit_z())) is .None
+    assert gas_rectangle(clip,pe_math.Mat4.from_translation(pe_math.Vec3.new(120.0f32,0.0f32,-2.0f32))) is .None
+    let .Some(r) = gas_rectangle(clip,pe_math.Mat4.from_translation(pe_math.Vec3.new(0.0f32,0.0f32,-10.0f32))) else { assert false; return }
+    assert r[2u64] < 0.25f32 && r[3u64] > 0.2f32
+}
+
+test "animated gas memory layout and atlas packing respect 3D limits" {
+    assert std.mem.size_of<[[f32; 4]; 15]>() == 240u64
+    let .Ok(a) = gas_atlas_shape(32u32,32u32,256u32) else { assert false; return }
+    let .Ok(b) = gas_atlas_shape(48u32,64u32,256u32) else { assert false; return }
+    assert a == [4u32,4u32,2u32] && b == [4u32; 3]
+    assert gas_atlas_shape(48u32,64u32,160u32) is .Err(_)
+}
+
+priv fn gas_clip_fixture() -> world.GasClip {
+    world.GasClip {
+        info: world.GasInfo {
+            edge: 8u32, frames: 3u32, origin: [0.0f32; 3], extent: 8.0f32
+            seconds: 2.0f32, ease: 1.0f32, looped: false
+            extinction: 1.0f32, emission: 1.0f32, smoke: [0.0f32; 3]
+        }
+        voxels: Vec.filled<u8>(6144u64,0u8)
+    }
+}
+
+test "animated gas crops do not translate the density centroid" {
+    let c = gas_clip_fixture()
+    let full = [0.0f32,0.0f32,0.0f32,1.0f32]
+    c.info.crops = [full, [0.09375f32,0.21875f32,0.21875f32,0.5f32], full]
+    let xs = [1u64,3u64,3u64]
+    for i in 0u64..3u64 {
+        c.voxels[4u64 * (i * 512u64 + 3u64 * 64u64 + 3u64 * 8u64 + xs[i])] = 100u8
+    }
+    assert GasMotion.fit(c).velocity.sub(pe_math.Vec3.unit_x()).length() < 0.00001f32
+}
+
+test "animated gas stationary loop has no drift" {
+    let c = gas_clip_fixture()
+    c.info.looped = true
+    for i in 0u64..3u64 {
+        c.voxels[4u64 * (i * 512u64 + 3u64 * 64u64 + 3u64 * 8u64 + 3u64)] = 100u8
+    }
+    assert GasMotion.fit(c).velocity.to_array() == [0.0f32; 3]
+}

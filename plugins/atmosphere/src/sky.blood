@@ -798,6 +798,8 @@ pub struct SkySolver {
     pub lookup: Option<SkyLookup>
     pub cached_optics: Option<world.AtmosphereOptics>
     pub cached_source: Option<SkySource>
+    pub cached_profile: SkyQuality = .Standard
+    pub cache_reason: str = "initial"
     pub updates: u32
 }
 
@@ -826,20 +828,23 @@ pub fn SkySolver.illuminate(
     let profile = if offline && (solver.quality is .Standard) { SkyQuality.Offline } else { solver.quality }
 
     let canonical_alt = source.lookup_height(profile)
-    let needs_rebuild = match (solver.cached_optics, solver.cached_source) {
+    solver.cache_reason = match (solver.cached_optics, solver.cached_source) {
         (.Some(co), .Some(cs)) => {
-            co != optics
-                || cs.altitude != canonical_alt
-                || cs.sun.y != source.sun.y
+            if co != optics { "optics" }
+            else if solver.cached_profile != profile { "profile" }
+            else if cs.altitude != canonical_alt { "altitude" }
+            else if cs.sun.y != source.sun.y
                 || cs.moon.y != source.moon.y
                 || cs.is_moon != source.is_moon
                 || cs.solar_energy != source.solar_energy
-                || cs.lunar_energy != source.lunar_energy
+                || cs.lunar_energy != source.lunar_energy { "lighting" }
+            else { "retained" }
         }
-        _ => true
+        _ => "initial"
     }
 
-    if needs_rebuild || solver.lookup is .None {
+    if solver.cache_reason != "retained" || solver.lookup is .None {
+        solver.cached_profile = profile
         let lookup_src = source.for_lookup(optics, w, seconds, env.day_cycle, profile)
         let use_air = !(profile is .Offline)
         if use_air {
