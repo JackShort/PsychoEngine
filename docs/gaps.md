@@ -4,7 +4,7 @@ Open work on the engine: requests from the games, follow-ups from finished work,
 
 - **Taking an item.** Write who has it in its first line. Delete it when the change is on `main`.
 - **Adding an item.** Say what happens, how to see it, where it is in the code, and how to check a fix.
-- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-165. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
+- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-166. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
 - **Paths.** `forest/…` is in the game project (Stillwater and Dreadnaught), not in this repository. Its `work/` folder holds generated evidence that may exist on one machine only, so each item says how to see the problem again.
 - **Size.** Small is about one file, medium is one subsystem with tests, large needs a design first.
 
@@ -18,6 +18,11 @@ Items marked *optional* have a workaround or an accepted limit.
 
 ## Rendering
 
+### ER-165 · Codex (Heralds of Destruction) · Venom drops high surface slots, streamed audio and high-output lights
+
+In the 0.2.0-venom authoring CLI from d1d6e8e78 and the player port through 0472b4101, import a surface ZIP with slot 158 or a FLAC with stream enabled and codec flac. The surface fails slot validation despite the 2016-layer art limit. The sound fails with a missing CodecsRaw path. In a recorded world, set a fire light to 3,000,000 lumens. The first tick fails on a Venom-only million-lumen ceiling. The corresponding Rust game has all three.
+
+Check `packages/engine/src/assets.blood`, `targets/pe/src/plugins.blood`, `packages/world/src/actor_changes.blood` and the matching custom authoring entry. Use the existing slot limit, native codec service, metered importer and the reference light bounds. Verify with positive and negative fixtures plus the independently imported city, playback and ignition. Avoid remapping slots, changing source media or reducing scene brightness.
 ### ER-164 · Codex (Heralds of Destruction) · Venom macOS packaging rejects its own linked libraries
 
 Venom 0.2.0-venom at 3043e879b on Apple silicon, SDL 3.4.22, OpenSSL 3.6 and Brotli 1.2. Run `scripts/native.sh` and inspect `otool -L target/native/psychoengine-player.unstripped`. The native link succeeds with libssl.3, libcrypto.3, libbrotlidec and libbrotlienc. Relocation fails looking for libssl.3 under openssl@4. `scripts/macos_runtime.py` also omits the required Brotli libraries. No runnable local package results.
