@@ -944,6 +944,22 @@ pub fn WebGameSession.status_json(mut g: WebGameSession) -> str {
     out
 }
 
+/// Existing voices and the listener count metres from where the level
+/// opened. A cursor is also visible to gameplay, in the local frame, so
+/// convert only its presentation copy. Event packets already use this frame.
+priv fn write_mixer_cursors(mut jb: world.JsonBuf, cursors: world.SoundTransport, by: [f64;3]) {
+    let raw = cursors.view_json()
+    if by == [0.0f64;3] { jb.push_raw(raw); return }
+    let .Ok(.Object { keys, values }) = (try std.json.Value.parse(raw)) else { jb.push_raw(raw); return }
+    jb.push_byte(123u8)
+    for i in 0u64..keys.len() {
+        if i != 0u64 { jb.push_byte(44u8) }
+        jb.push_key(keys[i])
+        jb.push_raw(world.carry_sound(values[i],by).encode())
+    }
+    jb.push_byte(125u8)
+}
+
 pub fn WebGameSession.hud_json(mut g: WebGameSession) -> str {
     let digest = g.run.digest()
     let ui_raw = if g.run.state.play.ui_json.is_empty() { "{}" } else { g.run.state.play.ui_json }
@@ -987,18 +1003,37 @@ pub fn WebGameSession.hud_json(mut g: WebGameSession) -> str {
         let n = if keys.len() < values.len() { keys.len() } else { values.len() }
         for i in 0u64..n {
             let k = keys[i]
-            if k == "camera" || k == "controls" || k == "soundCursors" || k == "level" { continue }
+            if k == "camera" || k == "controls" || k == "soundCursors" || k == "soundFrame" || k == "level" { continue }
             if !first_play { jb.push_byte(44u8) }
             first_play = false
             jb.push_key(k)
             jb.push_raw(std.json.Value.encode(values[i]))
         }
     }
+    let by = if g.run.state.play.runtime.levels is .Some(lv) { lv.frame_shift } else { [0.0f64;3] }
+    let tick = g.run.state.tick
+    let carried = g.run.state.play.listener_carried(tick)
+    if by != [0.0f64;3] || carried || tick == 1u32 {
+        if !first_play { jb.push_byte(44u8) }
+        first_play = false
+        jb.push_raw("\"soundFrame\":{\"offset\":[")
+        for i in 0u64..3u64 {
+            if i != 0u64 { jb.push_byte(44u8) }
+            jb.push_f64(by[i].to_f32().to_f64())
+        }
+        jb.push_raw("],\"carried\":")
+        jb.push_bool(carried)
+        if tick == 1u32 {
+            jb.push_raw(",\"cut\":")
+            jb.push_bool(g.run.state.play.listener_jumps(tick))
+        }
+        jb.push_byte(125u8)
+    }
     if !g.run.state.play.named_sounds.is_empty() {
         if !first_play { jb.push_byte(44u8) }
         first_play = false
         jb.push_raw("\"soundCursors\":")
-        jb.push_raw(g.run.state.play.named_sounds.view_json())
+        write_mixer_cursors(mut jb,g.run.state.play.named_sounds,by)
     }
     if g.run.state.play.runtime.levels is .Some(_) {
         let lv_json = g.level_status_json()

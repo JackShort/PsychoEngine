@@ -1750,6 +1750,37 @@ test "web_game_session_recording_replay_integrity_bit_exact" {
     assert replayed == orig
 }
 
+test "web acoustic frame keeps named cursor positions and camera cuts across a stream rebase" {
+    let .Ok(g) = WebGameSession.open(FIRST_GAME_WORLD_JSON, []) else { assert false; return }
+    assert !g.hud_json().contains("\"soundFrame\"")
+    assert g.advance(1u32) == .Ok(1u32)
+    let first = g.hud_json()
+    assert first.contains("\"soundFrame\"") && first.contains("\"carried\":false,\"cut\":true")
+    assert g.advance(1u32) == .Ok(2u32)
+    g.run.state.play.runtime.levels = .Some(world.LevelRuntime {
+        active_level:"hall", entered_tick:0u32, loader:world.LevelLoaderMachine.new("hall")
+        pending_carry:[],grid:.None,stream:.None,frame_shift:[64.0f64,-16.0f64,32.0f64],transitions:0u32
+    })
+    g.run.state.play.named_sounds.voices.push(world.SoundCursor {
+        instance:"speaker", cue:"call",generation:1u32,revision:1u32,tick:1u32
+        source_sample:4u32,sample_remainder:0u32,source_rate:48000u32,frames:8000u32
+        rate:1.0f64,looping:true,status:.Playing,frozen:false,gain:1.0f32,bus:.None
+        at:.Some([3.0f32,2.0f32,0.0f32])
+    })
+    let received = g.hud_json()
+    let .Ok(root) = (try std.json.Value.parse(received)) else { assert false; return }
+    let .Some(play) = root.get_view("play") else { assert false; return }
+    let .Some(frame) = play.get_view("soundFrame") else { assert false; return }
+    let .Some(.List { items: off }) = frame.get_view("offset") else { assert false; return }
+    assert off[0u64].as_f64() == .Some(64.0f64) && off[1u64].as_f64() == .Some(-16.0f64) && off[2u64].as_f64() == .Some(32.0f64)
+    let .Some(cursors) = play.get_view("soundCursors") else { assert false; return }
+    let .Some(cursor) = cursors.get_view("speaker") else { assert false; return }
+    let .Some(.List { items }) = cursor.get_view("at") else { assert false; return }
+    assert items[0u64].as_f64() == .Some(67.0f64) && items[1u64].as_f64() == .Some(-14.0f64) && items[2u64].as_f64() == .Some(32.0f64)
+    assert g.run.state.play.named_sounds.voices[0u64].at == .Some([3.0f32,2.0f32,0.0f32])
+    assert g.hud_json() == received
+}
+
 test "web_game_session_multi_level_status_header_flags_and_transition" {
     // Regression test for Item 6 (`first_use.py` — `Level index mismatch`):
     // Single-level project returns `"null"` for `level_status_json()`

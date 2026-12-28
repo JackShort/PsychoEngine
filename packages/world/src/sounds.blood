@@ -3,6 +3,60 @@
 /// (`crates/world/src/arcade.rs::record_effects`, `audio/events.rs`).
 namespace world
 
+/// Sound events and cursor packets count from the frame in which the
+/// level opened. Only positions are relative to a moving origin.
+pub fn carry_sound(packet: std.json.Value, by: [f64; 3]) -> std.json.Value {
+    if by == [0.0; 3] { return packet.clone() }
+    let .Object { keys, values } = packet else { return packet.clone() }
+    let cursor = packet.get_view("cursor") is .Some(_)
+    let out = std.json.object()
+    for i in 0u64..keys.len() {
+        if cursor && keys[i] == "cursor" {
+            out.push(keys[i], carry_sound(values[i], by))
+        } else if !cursor && keys[i] == "at" && values[i] is .List { items } {
+            let point = Vec.with_capacity<std.json.Value>(items.len())
+            for j in 0u64..items.len() {
+                if j < 3u64 && items[j].as_f64() is .Some(v) {
+                    point.push(std.json.Value.from_f64(v + by[j]))
+                } else { point.push(items[j].clone()) }
+            }
+            out.push(keys[i], std.json.Value.List { items: point.items })
+        } else { out.push(keys[i], values[i].clone()) }
+    }
+    out.finish()
+}
+
+priv fn carried_packet(text: str, by: [f64; 3]) -> str {
+    let .Ok(packet) = json_parse(text) else { return text.clone() }
+    if packet.get_view("cursor") is .None && packet.get_view("at") is .None { return text.clone() }
+    carry_sound(packet, by).encode()
+}
+
+/// Called after the tick has emitted named, delayed and script sounds,
+/// before the focus of this tick can move the frame. Later replays and
+/// players must never reinterpret these events in another local frame.
+fn Arcade.carry_sound_events(a: Arcade, tick: u32, mut events: Vec<SimEvent>) {
+    let .Some(level) = a.runtime.levels else { return }
+    if level.frame_shift == [0.0; 3] { return }
+    let n = events.len()
+    while n != 0u64 {
+        n -= 1u64
+        if events[n].tick != tick { break }
+        if events[n].kind == "audio" {
+            let packet = carried_packet(events[n].detail, level.frame_shift)
+            events[n].detail = move packet
+        }
+    }
+}
+
+/// A delayed action remains in the local frame until its due tick.
+fn SoundRuntime.shift_waiting(mut rt: SoundRuntime, by: [f64; 3]) {
+    for i in 0u64..rt.delayed.len() {
+        let packet = carried_packet(rt.delayed[i].packet, by)
+        rt.delayed[i].packet = move packet
+    }
+}
+
 /// More sounds than this in one tick are a mistake of the script.
 priv const MAX_SOUNDS_PER_TICK: u64 = 32u64
 /// The longest text of one sound, in bytes.

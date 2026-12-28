@@ -3850,18 +3850,8 @@ priv fn EngineService.dispatch_audio_render(
                     if pv_opt is .Some(pv) && pv.is_object() {
                         if pv.get_view("cursor") is .Some(cv) && cv.is_object() {
                             if svc_audio_parse_cursor(ev_tick, cv) is .Some(crow) {
-                                // Shift cursor position to world sound frame
-                                let crow_w = SvcCursorRow {
-                                    tick: crow.tick, instance: crow.instance.clone(), cue: crow.cue.clone()
-                                    playing: crow.playing, generation: crow.generation, revision: crow.revision
-                                    source_sample: crow.source_sample, source_fraction: crow.source_fraction
-                                    source_rate: crow.source_rate, frames: crow.frames, rate: crow.rate
-                                    looping: crow.looping, gain: crow.gain, bus: crow.bus.clone()
-                                    at: match crow.at {
-                                        .Some(ap) => .Some([ap[0u64] + shift[0u64], ap[1u64] + shift[1u64], ap[2u64] + shift[2u64]])
-                                        .None => .None
-                                    }
-                                }
+                                // The world already logged this cursor in the opening frame.
+                                let crow_w = move crow
                                 let found_ci: Option<u64> = .None
                                 for ci in 0u64..active_cursors.len() {
                                     if active_cursors[ci].instance == crow_w.instance { found_ci = .Some(ci); break }
@@ -3955,7 +3945,7 @@ priv fn EngineService.dispatch_audio_render(
                 let ev_sample = rel_tick.to_u64() * sound.SAMPLES_PER_TICK + off_clamped
                 if ev_sample >= eff_stop { continue }
 
-                // Clean & shift `at` into the opening-level sound frame; drop boolean `"spatial": true`.
+                // Audio positions use the opening frame, including on the tick of a rebase.
                 let clean = empty_object()
                 let ev_id = j_opt_str(data, "id") ?? "event-${ev_idx}"
                 if data is .Object { keys: dk, values: dv } {
@@ -3963,12 +3953,6 @@ priv fn EngineService.dispatch_audio_render(
                         let k = dk[di]
                         if k == "minTicks" || k == "sample" || k == "tick" { continue }
                         if k == "spatial" && !dv[di].is_object() { continue }
-                        if k == "at" {
-                            if svc_audio_vec3_opt(data, "at") is .Some(ap) {
-                                set_member(mut clean, "at", svc_audio_vec3_val([ap[0u64] + shift[0u64], ap[1u64] + shift[1u64], ap[2u64] + shift[2u64]]))
-                                continue
-                            }
-                        }
                         set_member(mut clean, k, dv[di].clone())
                     }
                 }
@@ -6658,7 +6642,7 @@ test "audio_render_floating_origin_voyage_matches_unshifted_world" {
         }
         let head = j_opt_str(object_value(info_json), "revision") ?? ""
         let sid = sess.id.clone()
-        let vscript = "@deterministic\npub fn step(_state: str, input: str) -> Result<str, str> {\n    let ci = std.json.Cursor.new(input)\n    let tick = ci.i64_or(\"tick\", 0i64) catch { _ => 0i64 }\n    let actors_c = ci.field(\"actors\") catch { _ => std.json.Cursor.new(\"{}\") }\n    let hero_c = actors_c.field(\"hero\") catch { _ => std.json.Cursor.new(\"{}\") }\n    let tr_c = hero_c.field(\"translation\") catch { _ => std.json.Cursor.new(\"[0,0,0]\") }\n    let x_c = tr_c.index(0u64) catch { _ => std.json.Cursor.new(\"0\") }\n    let hx = x_c.as_f64() catch { _ => 0.0f64 }\n    let eye_x = hx\n    if tick >= 30i64 && tick < 44i64 { eye_x = hx + 9.0f64 }\n    let tgt_x = hx + 3.0f64\n    let ahead = hx + 4.5f64\n    if tick == 2i64 { ahead = hx + 4.0f64 }\n    let is_cut = tick == 30i64 || tick == 44i64\n    let rem = tick % 20i64\n    if tick == 2i64 { return .Ok(\"{\\\"camera\\\":{\\\"eye\\\":[$${eye_x},2,6],\\\"target\\\":[$${tgt_x},1,0],\\\"fov\\\":50,\\\"cut\\\":$${is_cut}},\\\"sounds\\\":[{\\\"cue\\\":\\\"motor\\\",\\\"instance\\\":\\\"craft\\\",\\\"at\\\":[$${ahead},1,0],\\\"velocity\\\":[60,0,0]}]}\") }\n    if rem == 0i64 { return .Ok(\"{\\\"camera\\\":{\\\"eye\\\":[$${eye_x},2,6],\\\"target\\\":[$${tgt_x},1,0],\\\"fov\\\":50,\\\"cut\\\":$${is_cut}},\\\"sounds\\\":[{\\\"move\\\":\\\"craft\\\",\\\"at\\\":[$${ahead},1,0],\\\"velocity\\\":[60,0,0]}]}\") }\n    .Ok(\"{\\\"camera\\\":{\\\"eye\\\":[$${eye_x},2,6],\\\"target\\\":[$${tgt_x},1,0],\\\"fov\\\":50,\\\"cut\\\":$${is_cut}}}\")\n}\n"
+        let vscript = "@deterministic\npub fn step(_state: str, input: str) -> Result<str, str> {\n    let ci = std.json.Cursor.new(input)\n    let tick = ci.i64_or(\"tick\", 0i64) catch { _ => 0i64 }\n    let actors_c = ci.field(\"actors\") catch { _ => std.json.Cursor.new(\"{}\") }\n    let hero_c = actors_c.field(\"hero\") catch { _ => std.json.Cursor.new(\"{}\") }\n    let tr_c = hero_c.field(\"translation\") catch { _ => std.json.Cursor.new(\"[0,0,0]\") }\n    let x_c = tr_c.index(0u64) catch { _ => std.json.Cursor.new(\"0\") }\n    let hx = x_c.as_f64() catch { _ => 0.0f64 }\n    let eye_x = hx\n    if tick >= 30i64 && tick < 44i64 { eye_x = hx + 9.0f64 }\n    let tgt_x = hx + 3.0f64\n    let ahead = hx + 4.5f64\n    if tick == 2i64 { ahead = hx + 4.0f64 }\n    let is_cut = tick == 30i64 || tick == 44i64\n    let rem = tick % 20i64\n    if tick == 2i64 { return .Ok(\"{\\\"camera\\\":{\\\"eye\\\":[$${eye_x},2,6],\\\"target\\\":[$${tgt_x},1,0],\\\"fov\\\":50,\\\"cut\\\":$${is_cut}},\\\"sounds\\\":[{\\\"cue\\\":\\\"motor\\\",\\\"instance\\\":\\\"craft\\\",\\\"at\\\":[$${ahead},1,0],\\\"velocity\\\":[60,0,0]}]}\") }\n    if rem == 0i64 || tick == 48i64 { return .Ok(\"{\\\"camera\\\":{\\\"eye\\\":[$${eye_x},2,6],\\\"target\\\":[$${tgt_x},1,0],\\\"fov\\\":50,\\\"cut\\\":$${is_cut}},\\\"sounds\\\":[{\\\"move\\\":\\\"craft\\\",\\\"at\\\":[$${ahead},1,0],\\\"velocity\\\":[60,0,0]}]}\") }\n    .Ok(\"{\\\"camera\\\":{\\\"eye\\\":[$${eye_x},2,6],\\\"target\\\":[$${tgt_x},1,0],\\\"fov\\\":50,\\\"cut\\\":$${is_cut}}}\")\n}\n"
         let levels = "{\"version\":1,\"initial\":\"start\",\"shared\":[\"camera\",\"hero\"],\"references\":[\"hero\"],\"scenes\":{\"start\":{}},\"cells\":{\"size\":32,\"origins\":{\"start\":[0,0,0]},\"focus\":\"hero\",\"terrain\":{\"segments\":16,\"seed\":9,\"relief\":0.2,\"ridges\":2},\"stream\":{\"extent\":{\"min\":[-2,0,-2],\"max\":[12,0,2]},\"recenter\":${recenter}}}}"
         let play = "{\"state\":{},\"controls\":{\"move\":false,\"look\":false},\"physics\":{\"gravity\":[0,0,0]},\"levels\":${levels},\"audio\":{\"reverb\":0,\"graphs\":{\"motor\":{\"continuous\":true,\"gain\":0.35,\"spatial\":{\"distance\":{\"model\":\"inverse\",\"min\":3,\"max\":100,\"rolloff\":0.05}},\"nodes\":[{\"type\":\"oscillator\",\"id\":\"hum\",\"hz\":450}]}},\"graphMix\":{\"spatial\":{\"panning\":\"pan\"}}}}"
         let body = "{\"velocity\":[60,0,0],\"linearDamping\":0,\"shape\":{\"type\":\"sphere\",\"radius\":0.4}}"

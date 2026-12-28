@@ -62,6 +62,39 @@ test "acoustic probes: tied room speed, fade, pose rewind and strongest send" {
     assert tracker.rooms().is_empty()
 }
 
+test "acoustic probes: listener, wall and room use the same frame through an origin change" {
+    let game = acoustic_fixture()
+    let .Ok(bank) = GraphBank.compile(r#"{"graphs":{"hum":{"continuous":true,"nodes":[{"id":"n","type":"oscillator","hz":330}]}},"graphMix":{"zones":[{"id":"cab","entity":"blocker","center":[0,0,0],"halfExtents":[1,1,1],"send":0.5}]}}"#) else { assert false; return }
+    let .Some(tracker) = RoomTracker.new(bank.routing.zones.view_of()) else { assert false; return }
+    let lv = world.LevelRuntime {
+        active_level: "hall", entered_tick: 0u32, loader: world.LevelLoaderMachine.new("hall")
+        pending_carry: [], grid: .None, stream:.None, frame_shift: [0.0f64;3], transitions: 0u32
+    }
+    let pose = world.ActorPose.new(world.Presentation.default())
+    pose.at.translation = [67.0f32,-14.0f32,32.0f32]
+    game.poses.set("blocker",pose.clone_pose())
+    game.runtime.levels = .Some(lv.clone_level())
+    tracker.tick(game,1u32)
+
+    // The static collider and the tied room are now at [3,2,0].
+    lv.frame_shift = [64.0f64,-16.0f64,32.0f64]
+    game.runtime.levels = .Some(move lv)
+    pose.at.translation = [3.0f32,2.0f32,0.0f32]
+    game.poses.set("blocker",move pose)
+    tracker.tick(game,2u32)
+    assert tracker.rooms()[0u64].at == [67.0f32,-14.0f32,32.0f32]
+    assert tracker.rooms()[0u64].velocity == [0.0f32;3]
+    let .Some(probe) = LiveProbe.new(bank) else { assert false; return }
+    let .Ok(reply) = probe.measure(bank,game,2u32,[3.0f32,2.0f32,0.0f32],"[]") else { assert false; return }
+    assert reply.contains("\"room\":{\"zone\":\"cab\"")
+    let tracer = ProbeTrace { shift: acoustic_shift(game) }
+    let ear = bv3(64.0f32,-14.0f32,32.0f32)
+    let voice = bv3(70.0f32,-14.0f32,32.0f32)
+    let q = game.physics.query_index()
+    let .Ok((_, hit)) = tracer.direct(q,game.physics,game.terrain,ProbeSettings {},ear,voice) else { assert false; return }
+    assert hit == .Some("blocker")
+}
+
 test "acoustic probes: malformed layers, surfaces and ray budgets are refused by the bank" {
     assert GraphBank.compile("{\"graphMix\":{\"spatial\":{\"occlusion\":{\"rays\":65}}}}") is .Err(_)
     assert GraphBank.compile("{\"graphMix\":{\"spatial\":{\"occlusion\":{\"budget\":0}}}}") is .Err(_)
