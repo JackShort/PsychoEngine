@@ -1,6 +1,7 @@
 //! Decisions made between a browser device event and the portable input and UI queues.
 //! The caller owns DOM handles, pointer capture, trusted user activation and the clock.
 mod actions;
+mod entry;
 mod lifecycle;
 mod lock;
 use super::{Modifiers, PlayerInput, interaction};
@@ -9,6 +10,7 @@ use serde_json::{Value, json};
 #[derive(Default)]
 pub(super) struct Surface {
     presses: interaction::Presses,
+    entry: entry::Entry,
     cursor: lock::PointerLock,
     tracked: super::tracked::Tracked,
     arcade: super::arcade::ArcadeControls,
@@ -47,7 +49,7 @@ fn capture(input: &mut PlayerInput, v: &Value, down: bool) -> Value {
     }
 }
 
-fn key_down(input: &mut PlayerInput, v: &Value) -> Value {
+fn key_down(input: &mut PlayerInput, entry: &mut entry::Entry, v: &Value) -> Value {
     let key = text(&v["code"]);
     let repeat = flag(&v["repeat"]);
     let ctrl = flag(&v["ctrl"]);
@@ -65,7 +67,17 @@ fn key_down(input: &mut PlayerInput, v: &Value) -> Value {
         return out;
     }
     let editing = flag(&v["editing"]);
-    if editing && flag(&v["editor"]) {
+    let editor = flag(&v["editor"]);
+    let character = text(&v["character"]);
+    if !flag(&v["isComposing"])
+        && !entry.composing()
+        && (editing || entry.has_editor())
+        && Modifiers::code(key).is_none()
+        && character != "Process"
+    {
+        entry.clear_echo();
+    }
+    if editing && editor {
         if let Some((code, control)) = interaction::editor_key(key, ctrl, alt, meta) {
             return json!({"prevent":true,"editor":code,"control":control});
         }
@@ -97,7 +109,6 @@ fn key_down(input: &mut PlayerInput, v: &Value) -> Value {
     if !editing {
         out["arm"] = json!(true);
     }
-    let character = text(&v["character"]);
     let printable = character.encode_utf16().count() == 1;
     if editing && printable {
         return out;
@@ -149,15 +160,9 @@ impl Surface {
             "lifecycle" => lifecycle::request(v),
             "tracked" => self.tracked.request(v),
             "arcade" => self.arcade.request(v),
-            "key" => key_down(input, v),
+            "key" => key_down(input, &mut self.entry, v),
             "capture" => capture(input, v, flag(&v["down"])),
-            "entry" => match text(&v["inputType"]) {
-                "deleteContentBackward" => json!({"key":"Backspace"}),
-                "deleteContentForward" | "deleteByCut" => json!({"key":"Delete"}),
-                "insertLineBreak" => json!({"key":"Enter"}),
-                _ if !text(&v["text"]).is_empty() => json!({"text":v["text"]}),
-                _ => json!({}),
-            },
+            "entry" => self.entry.request(v),
             "button" => {
                 let down = flag(&v["down"]);
                 if down {
