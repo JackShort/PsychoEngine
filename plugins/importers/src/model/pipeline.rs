@@ -15,6 +15,8 @@ mod usage;
 mod strands;
 /// The version of the settings a file may carry for its materials.
 pub(super) const CARRIED: u64 = 1;
+#[path = "closed.rs"]
+mod closed;
 #[path = "coarse_uv.rs"]
 mod coarse_uv;
 #[path = "foliage.rs"]
@@ -1398,6 +1400,12 @@ fn simplify_piece_with(
                     result = simpler;
                 }
             }
+        }
+        if coarse && !preserve && !strict_shape && piece.skin.is_none()
+            && piece.targets.is_empty() && !has_wind
+            && let Some(fixed) = closed::recover(v, &piece.indices, &result, max)
+        {
+            result = fixed;
         }
         // Even an extremely small material island retains at least one face.
         if result.is_empty() && (preserve || strict_shape) {

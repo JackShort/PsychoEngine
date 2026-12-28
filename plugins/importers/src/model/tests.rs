@@ -2382,3 +2382,80 @@ fn previews_share_one_folder_for_their_pages_and_make_lost_ones_again() {
     show(&empty);
     assert!(there().is_empty());
 }
+
+// A capped pipe with a long neck and a bend. The permissive collapse can
+// erase the entire elbow while reporting a small positional error.
+fn thin_pipe() -> RawPiece {
+    let mut pipe = RawPiece::default();
+    let stops = [
+        (0., 0., 0., 1., 0.20),
+        (0.2, 0., 0., 1., 0.20),
+        (0.4, 0., 0., 1., 0.10),
+        (6.6, 0., 0., 1., 0.09),
+        (7., 0.06, 0.25, 0.97, 0.08),
+        (7.3, 0.18, 0.5, 0.87, 0.08),
+        (7.55, 0.38, 0.71, 0.71, 0.07),
+        (7.78, 0.7, 0.87, 0.5, 0.07),
+        (7.9, 1., 0.97, 0.25, 0.06),
+        (7.95, 1.35, 1., 0., 0.06),
+        (7.95, 1.5, 1., 0., 0.06),
+        (7.95, 1.65, 1., 0., 0.16),
+        (7.95, 2.3, 1., 0., 0.16),
+        (7.95, 2.4, 1., 0., 0.08),
+    ];
+    let k = std::f32::consts::FRAC_1_SQRT_2;
+    for (y, z, s, c, r) in stops {
+        let start = pipe.vertices.len() as u32;
+        for (x, t) in [
+            (1., 0.),
+            (k, k),
+            (0., 1.),
+            (-k, k),
+            (-1., 0.),
+            (-k, -k),
+            (0., -1.),
+            (k, -k),
+        ] {
+            let n = Vec3::new(x, t * s, -t * c);
+            pipe.vertices
+                .push(ModelVertex::new(Vec3::new(0., y, z) + n * r, n, Vec2::ZERO));
+        }
+        if start != 0 {
+            for i in 0..8 {
+                let a = start - 8 + i;
+                let b = start - 8 + (i + 1) % 8;
+                pipe.indices.extend([a, b, b + 8, a, b + 8, a + 8]);
+            }
+        }
+    }
+    for i in 1..7 {
+        pipe.indices.extend([0, i + 1, i, 104, 104 + i, 105 + i]);
+    }
+    pipe
+}
+
+#[test]
+fn closed_shell_survives_low_error_coarse_reduction() {
+    let pipe = thin_pipe();
+    assert_eq!(pipe.indices.len(), 220 * 3);
+    for budget in [60, 64] {
+        let low = reduce(&pipe, budget, true).unwrap();
+        assert!(low.indices.len() <= budget * 3);
+        let mut faces = std::collections::HashSet::new();
+        let mut points = std::collections::HashSet::new();
+        for t in low.indices.chunks_exact(3) {
+            for i in 0..3 {
+                points.insert(t[i]);
+                assert!(faces.insert((t[i], t[(i + 1) % 3])), "pinched coarse edge");
+            }
+        }
+        assert!(faces.iter().all(|&(a, b)| faces.contains(&(b, a))));
+        assert_eq!(
+            points.len(),
+            low.indices.len() / 6 + 2,
+            "one sphere-topology surface"
+        );
+        assert!(low.vertices.iter().any(|v| v.pos[1] < 0.3));
+        assert!(low.vertices.iter().any(|v| v.pos[2] > 2.2));
+    }
+}
