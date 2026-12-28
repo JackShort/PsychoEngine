@@ -4,7 +4,7 @@ Open work on the engine: requests from the games, follow-ups from finished work,
 
 - **Taking an item.** Write who has it in its first line. Delete it when the change is on `main`.
 - **Adding an item.** Say what happens, how to see it, where it is in the code, and how to check a fix.
-- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-224. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
+- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-226. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
 - **Paths.** `forest/…` is in the game project (Stillwater and Dreadnaught), not in this repository. Its `work/` folder holds generated evidence that may exist on one machine only, so each item says how to see the problem again.
 - **Size.** Small is about one file, medium is one subsystem with tests, large needs a design first.
 
@@ -17,6 +17,14 @@ Items marked *optional* have a workaround or an accepted limit.
 3. [Shadow specks and trails](#shadow-specks-and-trails-behind-moving-things) once somebody can compare them in Dreadnaught or Meridian. The drawn scenes show little more.
 
 ## Rendering
+
+### ER-225 · Codex (Heralds of Destruction) · Pinned scale changes can miss the render target
+
+Rust 0.2.2 at 789410474 and Venom 0.2.0 integrating over 4aa11d3e2. At 7680×4320 hold the display extent fixed and change the requested scale from 0.800 to 0.801. web/runtime.mjs configureTarget checks for a change greater than .002, so an internal grid change of 8×4 pixels can be skipped. In Venom targets/player-web/src/scene_render.blood also check creation and resize against the even-grid, mobile and device constraints in Rust crates/render/src/render.rs. Source finding, GPU reproduction in progress. Compare the actual derived extents in the compiled renderer and skip only identical targets.
+
+### ER-224 · Codex (Heralds of Destruction) · Resizing during boot splits browser quality and cadence
+
+Rust 0.2.2 at 789410474 and Venom 0.2.0 integrating over 4aa11d3e2. With Auto selected on a 10-core device at DPR 2, resize from 1920×1080 to 600×400 CSS pixels between worker initialization and the world module reply. The stock worker keeps Standard at .88 while the page chooses Compact at .73 and 30 Hz. Reversing the resize leaves the worker on Compact while the page selects Standard at 60 Hz. Both paths in web/platform.mjs and web/resolution.mjs take independent boot samples. Reproduced with both stock WebAssembly players. No demonstrated causal link to scene flicker. Reuse the compiled startup choice across both contexts and continue updating the live viewport. Local tests agree in both directions. Check shipped exports after integration.
 
 ### ER-223 · Codex (Heralds of Destruction) · Missing WebGPU timing samples shift the Venom display output
 
