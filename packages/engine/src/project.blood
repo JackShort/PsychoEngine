@@ -1121,14 +1121,16 @@ test "project: played_json stores the primary scene once, keeps secondary scenes
     assert old.project.scripts.get_cloned("game") == fresh.project.scripts.get_cloned("game")
 }
 
-/// Report the path of each failed check. A shader warning remains actionable
-/// on a valid project and never turns into a failed edit by itself.
+/// Report the canonical rule, path, and message of each failed check (matching Rust
+/// `service.rs::"project.validate"` + `world::schema::Issue`). A shader warning remains
+/// actionable on a valid project and never turns into a failed edit by itself.
 fn project_validation(p: Project, rev: str) -> Result<str, EngineFault> needs { Errands } {
     let issues = Vec.new<std.json.Value>()
-    let read = pe_project.game_project(p.files)
+    let read = pe_project.game_project_playable(p.files)
     for issue in read.issues {
         if issue.is_later() { continue }
         let row = empty_object()
+        set_member(mut row, "rule", text_value(rule_for_issue(issue.path, issue.message)))
         set_member(mut row, "path", text_value(issue.path))
         set_member(mut row, "message", text_value(issue.message))
         issues.push(move row)
@@ -1153,4 +1155,34 @@ fn project_validation(p: Project, rev: str) -> Result<str, EngineFault> needs { 
     set_member(mut out, "entities", std.json.Value.from_u64(p.scene.entities.len()))
     if !warnings.is_empty() { set_member(mut out, "warnings", list_value(move warnings)) }
     .Ok(out.encode())
+}
+
+test "project_validation emits canonical rule 'play.invalid' for playable game.play issues" {
+    provide { Errands.Folderless } {
+        let p = Project.blank("play-rule", "Play Rule")
+        let .Ok(pass_raw) = project_validation(p, "rev_ok") else { assert false; return }
+        let .Ok(pass_obj) = parse_json_obj(pass_raw) else { assert false; return }
+        assert j_opt_str(pass_obj, "verdict") == .Some("pass")
+
+        // Inject an invalid `play.audio.cues.air` graph alias with unknown field `loop`
+        let bad_game = r#"{"schema":1,"id":"play-rule","name":"Play Rule","scene":"main","seed":1,"tickLimit":600,"rules":"game","environment":{},"terrain":{},"play":{"sdk":{"version":1},"state":{},"controls":{"move":false},"audio":{"cues":{"air":{"graph":"air","bus":"ambient","loop":true}}}}}"#
+        let files = p.files.clone()
+        assert files.set_text("game.json", bad_game) is .Ok(_)
+        let .Ok(bad_proj) = Project.of_files(move files) else { assert false; return }
+        let .Ok(fail_raw) = project_validation(bad_proj, "rev_bad") else { assert false; return }
+        let .Ok(fail_obj) = parse_json_obj(fail_raw) else { assert false; return }
+        assert j_opt_str(fail_obj, "verdict") == .Some("fail")
+        let .Some(.List { items }) = fail_obj.get_view("issues") else { assert false; return }
+        assert items.len() > 0u64
+        let found_play_invalid = false
+        for i in 0u64..items.len() {
+            if j_opt_str(items[i], "rule") == .Some("play.invalid")
+                && j_opt_str(items[i], "path") == .Some("game.play")
+                && (j_opt_str(items[i], "message") ?? "").contains("audio.cues.air: unknown field 'loop'")
+            {
+                found_play_invalid = true
+            }
+        }
+        assert found_play_invalid
+    }
 }

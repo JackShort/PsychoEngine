@@ -255,6 +255,27 @@ test "replay cache thins in place and retires evicted snapshots through bounded 
     assert run.seek(3000u32) is .Ok(d_back) && d_back == d3000
 }
 
+test "worker lookahead commits retire both evicted states and plugins for off-frame drain" {
+    let texts = ProjectTexts.new(AHEAD_GAME)
+    let _ = texts.scenes.insert("main", AHEAD_SCENE.clone())
+    let p = read_project(texts).project
+    let .Ok(run) = Run.start(p, "", AheadTestModule.new(false), 9u32) else { assert false; return }
+    run.set_defer_evictions(true)
+    assert run.pending_evictions() == 0u64 && run.pending_plugin_evictions() == 0u64
+    let .Some(ahead) = run.begin_ahead(3u32) else { assert false; return }
+    assert run.take_ahead(mut ahead) == .Ok(true)
+    assert run.take_ahead(mut ahead) == .Ok(true)
+    run.end_ahead(move ahead)
+    assert run.pending_evictions() == 2u64
+    assert run.pending_plugin_evictions() == 2u64
+    for _ in 0u64..2u64 {
+        assert run.take_evictions() is .Some(st_batch) && st_batch.len() == 1u64
+        assert run.take_evicted_plugins() is .Some(pl_batch) && pl_batch.len() == 1u64
+    }
+    assert run.pending_evictions() == 0u64 && run.pending_plugin_evictions() == 0u64
+    assert run.take_evictions() is .None && run.take_evicted_plugins() is .None
+}
+
 test "taking_background_ticks_respects_the_live_seek_policy" {
     let texts = ProjectTexts.new(AHEAD_GAME)
     let _ = texts.scenes.insert("main", AHEAD_SCENE.clone())

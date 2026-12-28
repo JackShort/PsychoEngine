@@ -180,6 +180,13 @@ pub fn pe_tick_drop(packet: u64) { let _ = std.hot.try_box_drop<std.Box<WebTickR
 pub fn pe_tick_close(job: u64) { let _ = std.hot.try_box_drop<std.Box<WebTickState>>(job) }
 
 
+/// Single-owner off-frame cleanup batch carrying evicted simulation states and/or evicted
+/// plugin sets from the main thread to the dedicated discard worker.
+priv struct WebDiscardBatch {
+    states: Vec<world.SimState>
+    plugins: Vec<WebPluginSet>
+}
+
 /// On a full or unavailable snapshot queue, free the batch immediately.
 /// Otherwise pass a single owned handle to the dedicated cleanup thread.
 @export("pe_discard_take")
@@ -192,8 +199,14 @@ pub fn pe_discard_take(handle: u64, enabled: bool, capacity: bool) -> u64 {
         let _ = gl[0u64].run.release_all_evictions()
         return 0u64
     }
-    let .Some(batch) = gl[0u64].run.take_evictions() else { return 0u64 }
-    match std.hot.try_box_new_shared<std.Box<Vec<world.SimState>>>(std.Box.new(move batch)) {
+    let states_opt = gl[0u64].run.take_evictions()
+    let plugins_opt = gl[0u64].run.take_evicted_plugins()
+    if states_opt is .None && plugins_opt is .None { return 0u64 }
+    let batch = WebDiscardBatch {
+        states: match move states_opt { .Some(v) => move v, .None => [] }
+        plugins: match move plugins_opt { .Some(v) => move v, .None => [] }
+    }
+    match std.hot.try_box_new_shared<std.Box<WebDiscardBatch>>(std.Box.new(move batch)) {
         .Ok(key) => key
         .Err(_) => 0u64
     }
@@ -201,5 +214,5 @@ pub fn pe_discard_take(handle: u64, enabled: bool, capacity: bool) -> u64 {
 
 @export("pe_discard_release")
 pub fn pe_discard_release(batch: u64) -> bool {
-    std.hot.try_box_drop<std.Box<Vec<world.SimState>>>(batch)
+    std.hot.try_box_drop<std.Box<WebDiscardBatch>>(batch)
 }

@@ -129,16 +129,50 @@ test "Worker snapshots have one owner and a bounded fallback" {
         assert row != 0u64 && pe_tick_calculate(job, row)
         assert pe_tick_publish(gh, row) == 1i32
     }
+    {
+        let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(gh) else { assert false; return }
+        assert gb.view_of()[0u64].run.pending_evictions() == world.RETIRE_BIN_LIMIT
+        assert gb.view_of()[0u64].run.pending_plugin_evictions() == world.RETIRE_BIN_LIMIT
+        std.hot.box_put<std.Box<WebGameSession>>(gh, move gb)
+    }
     for _ in 0u64..world.RETIRE_BIN_LIMIT {
         let batch = pe_discard_take(gh, true, true)
         assert batch != 0u64 && pe_discard_release(batch)
         assert !pe_discard_release(batch)
+    }
+    {
+        let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(gh) else { assert false; return }
+        assert gb.view_of()[0u64].run.pending_evictions() == 0u64
+        assert gb.view_of()[0u64].run.pending_plugin_evictions() == 0u64
+        std.hot.box_put<std.Box<WebGameSession>>(gh, move gb)
     }
     assert pe_discard_take(gh, true, true) == 0u64
     let row = pe_tick_record(gh, 8u32)
     assert pe_tick_calculate(job, row) && pe_tick_publish(gh, row) == 1i32
     assert pe_discard_take(gh, true, false) == 0u64
     assert pe_discard_take(gh, true, true) == 0u64
+    {
+        let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(gh) else { assert false; return }
+        assert gb.view_of()[0u64].run.pending_evictions() == 0u64
+        assert gb.view_of()[0u64].run.pending_plugin_evictions() == 0u64
+        std.hot.box_put<std.Box<WebGameSession>>(gh, move gb)
+    }
+    // Verify plugin-only retirement (without a state eviction) also drains cleanly off-frame
+    assert pe_game_seek(gh, 0u32) == 0i64
+    let drain_count: u64 = 0u64
+    while true {
+        let batch = pe_discard_take(gh, true, true)
+        if batch == 0u64 { break }
+        assert pe_discard_release(batch)
+        drain_count += 1u64
+    }
+    assert drain_count >= 1u64
+    {
+        let .Some(gb) = std.hot.try_box_take<std.Box<WebGameSession>>(gh) else { assert false; return }
+        assert gb.view_of()[0u64].run.pending_evictions() == 0u64
+        assert gb.view_of()[0u64].run.pending_plugin_evictions() == 0u64
+        std.hot.box_put<std.Box<WebGameSession>>(gh, move gb)
+    }
     pe_tick_close(job)
     assert pe_game_close(gh)
 }
