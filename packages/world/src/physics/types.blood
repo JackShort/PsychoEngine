@@ -180,10 +180,20 @@ pub fn Body.default() -> Body {
     }
 }
 
-pub fn Body.clone_body(b: Body) -> Body { b.copy_definition(false) }
+pub fn Body.clone_body(b: Body) -> Body { b.copy_definition(false, false) }
 
-priv fn Body.copy_definition(b: Body, pending_mesh: bool) -> Body {
-    let shape: Shape = if pending_mesh { .Mesh { vertices: [], triangles: [] } } else { b.shape.clone_shape() }
+priv fn Body.copy_definition(b: Body, pending_mesh: bool, pending_hull: bool = false) -> Body {
+    let shape: Shape = if pending_mesh {
+        .Mesh { vertices: [], triangles: [] }
+    } else if pending_hull {
+        match b.shape {
+            .Convex { .. } => .Convex { vertices: [], triangles: [] }
+            .Compound { .. } => .Compound { parts: [] }
+            _ => b.shape.clone_shape()
+        }
+    } else {
+        b.shape.clone_shape()
+    }
     Body {
         kind: b.kind
         shape: move shape
@@ -209,12 +219,12 @@ priv fn Body.copy_definition(b: Body, pending_mesh: bool) -> Body {
         can_sleep: b.can_sleep
         buoyancy: b.buoyancy
         surface: match b.surface { .Some(s) => .Some(s.clone()), .None => .None }
-        part_surfaces: b.part_surfaces.clone()
-        surfaces: b.surfaces.clone()
-        triangle_surfaces: b.triangle_surfaces.clone()
-        triangle_sections: b.triangle_sections.clone()
+        part_surfaces: if pending_hull { Vec.new<Option<str>>() } else { b.part_surfaces.clone() }
+        surfaces: if pending_mesh { Vec.new<str>() } else { b.surfaces.clone() }
+        triangle_surfaces: if pending_mesh { Vec.new<u16>() } else { b.triangle_surfaces.clone() }
+        triangle_sections: if pending_mesh { Vec.new<u16>() } else { b.triangle_sections.clone() }
         separate_sections: b.separate_sections
-        uvs: b.uvs.clone()
+        uvs: if pending_mesh { Vec.new<[f32; 2]>() } else { b.uvs.clone() }
         frame: match b.frame { .Some(s) => .Some(s.clone()), .None => .None }
     }
 }
@@ -865,6 +875,87 @@ pub struct BodyEntry {
     /// Previous committed tick `(translation, rotation)` for deterministic subtick query interpolation.
     /// Excluded from `snapshot_json`.
     pub prev_pose: Option<([f32; 3], [f32; 4])>
+    /// Set only on the private worker for `Built.Hulls` forwarding on fracture ticks.
+    hull_predecessor: Option<u64> = .None
+}
+
+@derive(Copy)
+priv struct DeferredBvh {
+    active: bool = false
+    nodes: u64 = 0u64
+    items: u64 = 0u64
+    min_x: u64 = 0u64
+    min_y: u64 = 0u64
+    min_z: u64 = 0u64
+    max_x: u64 = 0u64
+    max_y: u64 = 0u64
+    max_z: u64 = 0u64
+}
+
+priv fn DeferredBvh.of(bvh: QueryBvh) -> DeferredBvh {
+    if bvh.nodes.is_empty() {
+        return DeferredBvh { active: true, nodes: 0u64, items: bvh.items.len() }
+    }
+    let b = bvh.nodes[0u64].bounds
+    DeferredBvh {
+        active: true
+        nodes: bvh.nodes.len()
+        items: bvh.items.len()
+        min_x: b.min.x.to_bits(), min_y: b.min.y.to_bits(), min_z: b.min.z.to_bits()
+        max_x: b.max.x.to_bits(), max_y: b.max.y.to_bits(), max_z: b.max.z.to_bits()
+    }
+}
+
+priv fn DeferredBvh.matches(d: DeferredBvh, bvh: QueryBvh) -> bool {
+    if !d.active || bvh.nodes.len() != d.nodes || bvh.items.len() != d.items { return false }
+    if d.nodes == 0u64 { return true }
+    let b = bvh.nodes[0u64].bounds
+    b.min.x.to_bits() == d.min_x && b.min.y.to_bits() == d.min_y && b.min.z.to_bits() == d.min_z &&
+        b.max.x.to_bits() == d.max_x && b.max.y.to_bits() == d.max_y && b.max.z.to_bits() == d.max_z
+}
+
+priv fn clone_sleep_groups(g: SleepGroups) -> SleepGroups {
+    SleepGroups {
+        world_len: g.world_len
+        body_group: g.body_group.clone()
+        group_body_lo: g.group_body_lo.clone()
+        group_body_hi: g.group_body_hi.clone()
+        group_bodies: g.group_bodies.clone()
+        group_joint_lo: g.group_joint_lo.clone()
+        group_joint_hi: g.group_joint_hi.clone()
+        group_joints: g.group_joints.clone()
+        group_pairs: g.group_pairs.clone()
+        loose: g.loose.clone()
+        awake: g.awake.clone()
+        woken: g.woken.clone()
+        within: g.within.clone()
+        active_bodies: g.active_bodies.clone()
+        active_joints: g.active_joints.clone()
+        event_owners: g.event_owners.clone()
+        active_events: g.active_events.clone()
+        manifold_owners: g.manifold_owners.clone()
+        active_manifolds: g.active_manifolds.clone()
+        idle_pairs: g.idle_pairs
+        rest_bvh: g.rest_bvh.clone_bvh()
+        stale: g.stale
+        asked: g.asked
+        floats: g.floats
+        has_ccd: g.has_ccd
+        terrain_key: g.terrain_key
+        settings_key: g.settings_key
+        water_y_bits: g.water_y_bits
+        age: g.age
+    }
+}
+
+priv fn same_hull_shape_kind(a: Shape, b: Shape) -> bool {
+    match (a, b) {
+        (.Convex { .. }, .Convex { .. }) => true
+        (.Compound { .. }, .Compound { .. }) => true
+        (.Cylinder { .. }, .Cylinder { .. }) => true
+        (.Cone { .. }, .Cone { .. }) => true
+        _ => false
+    }
 }
 
 /// Body snapshot hash-bucket index thresholds (`crates/world/src/shared/blocks.rs`, ER-113 `e4131bbf3`, `4afe466c7`).
@@ -926,9 +1017,18 @@ pub struct Physics {
     // A detached linked row can receive immutable acceleration data when
     // it succeeds its predecessor. Snapshots and active worlds leave this empty.
     pending_meshes: Vec<(u64, u64)> = []
+    pending_hulls: Vec<(u64, u64)> = []
     // Only queued rows omit the local mesh. Rollback and seek own the geometry.
     pending_geometry: bool = false
+    pending_hull_geometry: bool = false
     forwarding_trees: bool = false
+    worker_step: bool = false
+    fixed_bvh_unchanged: bool = false
+    static_broad_unchanged: bool = false
+    resting_bvh_unchanged: bool = false
+    defer_fixed: DeferredBvh = DeferredBvh {}
+    defer_static_broad: DeferredBvh = DeferredBvh {}
+    defer_resting: DeferredBvh = DeferredBvh {}
     // Only actor motion is staged here. The body table keeps its order
     // throughout that pass, and is queried by the solver after it ends.
     staging_fixed: bool = false
@@ -1116,9 +1216,14 @@ pub fn Physics.inherit_motion(
     w.entries[idx].pose.enabled = old.enabled
     if w.entries[idx].body.kind is .Static {
         w.fixed_bvh_valid = false
+        w.fixed_bvh_unchanged = false
         w.static_broad_valid = false
+        w.static_broad_unchanged = false
     }
-    if w.entries[idx].body.kind is .Dynamic { w.resting_bvh_valid = false }
+    if w.entries[idx].body.kind is .Dynamic {
+        w.resting_bvh_valid = false
+        w.resting_bvh_unchanged = false
+    }
     w.forget_sleep_groups()
     if stop {
         w.entries[idx].pose.velocity = [0.0f32, 0.0f32, 0.0f32]
@@ -1299,8 +1404,11 @@ fn entry_of(
 fn Physics.forget_places(mut w: Physics) {
     w.body_slots.clear()
     w.fixed_bvh_valid = false
+    w.fixed_bvh_unchanged = false
     w.resting_bvh_valid = false
+    w.resting_bvh_unchanged = false
     w.static_broad_valid = false
+    w.static_broad_unchanged = false
     w.joint_body_cache_valid = false
     w.forget_sleep_groups()
 }
@@ -1343,9 +1451,14 @@ fn Physics.touch(mut w: Physics, idx: u64, beyond: bool, old: Option<Bounds> = .
     let fixed = w.entries[idx].body.kind is .Static
     if fixed {
         w.fixed_bvh_valid = false
+        w.fixed_bvh_unchanged = false
         w.static_broad_valid = false
+        w.static_broad_unchanged = false
     }
-    if w.entries[idx].pose.sleeping { w.resting_bvh_valid = false }
+    if w.entries[idx].pose.sleeping {
+        w.resting_bvh_valid = false
+        w.resting_bvh_unchanged = false
+    }
     w.entries[idx].wake()
     if fixed && w.has_sleep_groups {
         let bounds = w.entries[idx].footprint(w.config.plane)
@@ -1378,11 +1491,11 @@ fn Physics.wake_joint(mut w: Physics, index: u64) {
         w.forget_sleep_groups()
     }
     if fa {
-        if w.entries[a].pose.sleeping { w.resting_bvh_valid = false }
+        if w.entries[a].pose.sleeping { w.resting_bvh_valid = false; w.resting_bvh_unchanged = false }
         w.entries[a].wake()
     }
     if fb {
-        if w.entries[b].pose.sleeping { w.resting_bvh_valid = false }
+        if w.entries[b].pose.sleeping { w.resting_bvh_valid = false; w.resting_bvh_unchanged = false }
         w.entries[b].wake()
     }
 }
@@ -2314,13 +2427,22 @@ fn Physics.rebuild_shapes(mut w: Physics) {
     }
 }
 
-/// A private linked step starts with its immediate predecessor's trees.
-/// Remember their positions before any plugin enters. Rebuilt trees have
+/// A private linked step starts with its immediate predecessor's trees and hulls.
+/// Remember their positions before any plugin enters. Rebuilt trees/hulls have
 /// no predecessor, including streamed bodies and edited destructible meshes.
 fn Physics.begin_mesh_step(mut w: Physics, enabled: bool) {
+    w.worker_step = true
+    w.fixed_bvh_unchanged = w.fixed_bvh_valid
+    w.static_broad_unchanged = w.static_broad_valid
+    w.resting_bvh_unchanged = w.resting_bvh_valid
     w.forwarding_trees = enabled
     if !enabled { return }
     for i in 0u64..w.entries.len() {
+        if w.entries[i].built is .Hulls { .. } {
+            w.entries[i].hull_predecessor = .Some(i)
+            continue
+        }
+        w.entries[i].hull_predecessor = .None
         if !(w.entries[i].built is .Tree { .. }) { continue }
         if w.entries[i].built is .Tree { tree } && tree.predecessor == .Some(i) { continue }
         let previous = std.mem.replace(mut w.entries[i].built, .None)
@@ -2331,60 +2453,140 @@ fn Physics.begin_mesh_step(mut w: Physics, enabled: bool) {
     }
 }
 
-/// A queued body may omit its shape only while its immutable tree is on loan.
+/// A queued body may omit its shape only while its immutable tree/hull is on loan.
 /// Check before moving any poses or tables. Body IDs stay sorted through edits.
 fn Physics.meshes_fit(w: Physics, old: Physics) -> bool {
-    if !w.pending_geometry { return true }
-    let next = 0u64
-    let source = 0u64
-    for row in w.pending_meshes {
-        let i = row.0
-        let j = row.1
-        if i < next || i >= w.entries.len() || j < source || j >= old.entries.len() { return false }
-        if old.entries[j].index != w.entries[i].index || old.entries[j].id != w.entries[i].id ||
-            !(old.entries[j].built is .Tree { .. }) || !(old.entries[j].body.shape is .Mesh { .. }) { return false }
-        next = i + 1u64
-        source = j + 1u64
+    if w.pending_geometry {
+        let next = 0u64
+        let source = 0u64
+        for row in w.pending_meshes {
+            let i = row.0
+            let j = row.1
+            if i < next || i >= w.entries.len() || j < source || j >= old.entries.len() { return false }
+            if old.entries[j].index != w.entries[i].index || old.entries[j].id != w.entries[i].id ||
+                !(old.entries[j].built is .Tree { .. }) || !(old.entries[j].body.shape is .Mesh { .. }) { return false }
+            next = i + 1u64
+            source = j + 1u64
+        }
+    }
+    if w.pending_hull_geometry {
+        let next = 0u64
+        let source = 0u64
+        for row in w.pending_hulls {
+            let i = row.0
+            let j = row.1
+            if i < next || i >= w.entries.len() || j < source || j >= old.entries.len() { return false }
+            if old.entries[j].index != w.entries[i].index || old.entries[j].id != w.entries[i].id ||
+                !(old.entries[j].built is .Hulls { .. }) ||
+                !same_hull_shape_kind(old.entries[j].body.shape, w.entries[i].body.shape) { return false }
+            next = i + 1u64
+            source = j + 1u64
+        }
     }
     true
 }
 
 /// Call meshes_fit before accepting a queued receipt. A standalone copy that
 /// retained its full shape can still rebuild a missing predecessor's tree.
+/// Also transfers unchanged `body_slots` and deferred static/resting BVHs in O(1).
 fn Physics.receive_meshes(mut w: Physics, mut old: Physics) {
-    if w.pending_meshes.is_empty() { return }
-    for row in std.mem.take(mut w.pending_meshes) {
-        let i = row.0
-        let j = row.1
-        if w.pending_geometry {
-            std.mem.swap(mut w.entries[i].body.shape, mut old.entries[j].body.shape)
-            w.entries[i].built = std.mem.replace(mut old.entries[j].built, .None)
-        } else if j < old.entries.len() && old.entries[j].built is .Tree { .. }
-            && old.entries[j].index == w.entries[i].index && old.entries[j].id == w.entries[i].id {
-            w.entries[i].built = std.mem.replace(mut old.entries[j].built, .None)
-        } else {
-            let built = Built.of_body(w.entries[i].body)
-            w.entries[i].built = move built
+    if !w.pending_meshes.is_empty() {
+        for row in std.mem.take(mut w.pending_meshes) {
+            let i = row.0
+            let j = row.1
+            if w.pending_geometry {
+                std.mem.swap(mut w.entries[i].body.shape, mut old.entries[j].body.shape)
+                std.mem.swap(mut w.entries[i].body.surfaces, mut old.entries[j].body.surfaces)
+                std.mem.swap(mut w.entries[i].body.triangle_surfaces, mut old.entries[j].body.triangle_surfaces)
+                std.mem.swap(mut w.entries[i].body.triangle_sections, mut old.entries[j].body.triangle_sections)
+                std.mem.swap(mut w.entries[i].body.uvs, mut old.entries[j].body.uvs)
+                w.entries[i].built = std.mem.replace(mut old.entries[j].built, .None)
+            } else if j < old.entries.len() && old.entries[j].built is .Tree { .. }
+                && old.entries[j].index == w.entries[i].index && old.entries[j].id == w.entries[i].id {
+                w.entries[i].built = std.mem.replace(mut old.entries[j].built, .None)
+            } else {
+                let built = Built.of_body(w.entries[i].body)
+                w.entries[i].built = move built
+            }
         }
+        w.pending_geometry = false
     }
-    w.pending_geometry = false
+    if !w.pending_hulls.is_empty() {
+        for row in std.mem.take(mut w.pending_hulls) {
+            let i = row.0
+            let j = row.1
+            if w.pending_hull_geometry {
+                std.mem.swap(mut w.entries[i].body.shape, mut old.entries[j].body.shape)
+                std.mem.swap(mut w.entries[i].body.part_surfaces, mut old.entries[j].body.part_surfaces)
+                w.entries[i].built = std.mem.replace(mut old.entries[j].built, .None)
+            } else if j < old.entries.len() && old.entries[j].built is .Hulls { .. }
+                && old.entries[j].index == w.entries[i].index && old.entries[j].id == w.entries[i].id {
+                w.entries[i].built = std.mem.replace(mut old.entries[j].built, .None)
+            } else {
+                let built = Built.of_body(w.entries[i].body)
+                w.entries[i].built = move built
+            }
+        }
+        w.pending_hull_geometry = false
+    }
+    if w.body_slots.is_empty() && !old.body_slots.is_empty() &&
+        w.body_revision == old.body_revision && w.entries.len() >= BODY_SLOT_THRESHOLD {
+        std.mem.swap(mut w.body_slots, mut old.body_slots)
+    }
+    if w.defer_fixed.active {
+        if old.fixed_bvh_valid && w.defer_fixed.matches(old.fixed_bvh) {
+            std.mem.swap(mut w.fixed_bvh, mut old.fixed_bvh)
+            w.fixed_bvh_valid = true
+        }
+        w.defer_fixed.active = false
+    }
+    if w.defer_static_broad.active {
+        if old.static_broad_valid && w.defer_static_broad.matches(old.static_broad_bvh) {
+            std.mem.swap(mut w.static_broad_bvh, mut old.static_broad_bvh)
+            w.static_broad_valid = true
+        }
+        w.defer_static_broad.active = false
+    }
+    if w.defer_resting.active {
+        if old.resting_bvh_valid && w.defer_resting.matches(old.resting_bvh) {
+            std.mem.swap(mut w.resting_bvh, mut old.resting_bvh)
+            w.resting_bvh_valid = true
+        }
+        w.defer_resting.active = false
+    }
 }
 
 fn Physics.copy_entries(w: Physics, ready: bool) -> Vec<BodyEntry> {
     let pending = Vec.new<(u64, u64)>()
-    w.copy_entries_for_step(ready, false, mut pending)
+    let pending_hulls = Vec.new<(u64, u64)>()
+    w.copy_entries_for_step(ready, false, mut pending, mut pending_hulls)
 }
 
-fn Physics.copy_entries_for_step(w: Physics, ready: bool, forward_meshes: bool, mut pending: Vec<(u64, u64)>, forward_geometry: bool = false) -> Vec<BodyEntry> {
+fn Physics.copy_entries_for_step(
+    w: Physics, ready: bool, forward_meshes: bool,
+    mut pending: Vec<(u64, u64)>, mut pending_hulls: Vec<(u64, u64)>,
+    forward_geometry: bool = false,
+) -> Vec<BodyEntry> {
     let entries = Vec.with_capacity<BodyEntry>(w.entries.len())
     for i in 0u64..w.entries.len() {
         let e = w.entries[i]
-        let transfer = false
-        if forward_meshes && w.forwarding_trees && ready && e.built is .Tree { tree } && tree.predecessor is .Some(j) && e.body.shape is .Mesh { .. } {
-            pending.push((i, j))
-            transfer = true
+        let transfer_mesh = false
+        let transfer_hull = false
+        if forward_meshes && w.forwarding_trees && ready {
+            if e.built is .Tree { tree } && tree.predecessor is .Some(j) && e.body.shape is .Mesh { .. } {
+                pending.push((i, j))
+                transfer_mesh = true
+            } else if e.built is .Hulls { .. } && e.hull_predecessor is .Some(j) {
+                match e.body.shape {
+                    .Convex { .. } | .Compound { .. } | .Cylinder { .. } | .Cone { .. } => {
+                        pending_hulls.push((i, j))
+                        transfer_hull = true
+                    }
+                    _ => {}
+                }
+            }
         }
-        let bcopy = e.body.copy_definition(transfer && forward_geometry)
+        let bcopy = e.body.copy_definition(transfer_mesh && forward_geometry, transfer_hull && forward_geometry)
         let ws_copy = Vec.with_capacity<Wheel>(e.wheels.len())
         for wi in 0u64..e.wheels.len() { ws_copy.push(e.wheels[wi]) }
         entries.push(BodyEntry {
@@ -2402,7 +2604,7 @@ fn Physics.copy_entries_for_step(w: Physics, ready: bool, forward_meshes: bool, 
             frame_motion: e.frame_motion
             moments: e.moments
             principal: e.principal
-            built: if ready && !transfer { e.built.duplicate() } else { .None }
+            built: if ready && !transfer_mesh && !transfer_hull { e.built.duplicate() } else { .None }
             owner: match e.owner { .Some(owner) => .Some(owner.clone()), .None => .None }
             cell_owner: e.cell_owner.clone()
             prev_pose: e.prev_pose
@@ -2411,11 +2613,23 @@ fn Physics.copy_entries_for_step(w: Physics, ready: bool, forward_meshes: bool, 
     move entries
 }
 
-fn Physics.copy_physics(w: Physics, ready: bool, lend_bodies: bool = false, forward_meshes: bool = false, forward_geometry: bool = false) -> Physics {
+fn Physics.same_built_presence(a: Physics, b: Physics) -> bool {
+    if a.entries.len() != b.entries.len() { return false }
+    for i in 0u64..a.entries.len() {
+        if (a.entries[i].built is .None) != (b.entries[i].built is .None) { return false }
+    }
+    true
+}
+
+fn Physics.copy_physics(
+    w: Physics, ready: bool, lend_bodies: bool = false, forward_meshes: bool = false,
+    forward_geometry: bool = false, skip_motion: bool = false,
+) -> Physics {
     let pending = Vec.new<(u64, u64)>()
-    let entries = if lend_bodies { Vec.new<BodyEntry>() } else { w.copy_entries_for_step(ready, forward_meshes, mut pending, forward_geometry) }
-    let details = w.motion_details.clone()
-    let rows = if lend_bodies { w.capture_motion(mut details) } else { w.motion_rows.clone() }
+    let pending_hulls = Vec.new<(u64, u64)>()
+    let entries = if lend_bodies { Vec.new<BodyEntry>() } else { w.copy_entries_for_step(ready, forward_meshes, mut pending, mut pending_hulls, forward_geometry) }
+    let details = if skip_motion { Vec.new<BodyTickDetail>() } else { w.motion_details.clone() }
+    let rows = if skip_motion { Vec.new<BodyTickState>() } else if lend_bodies { w.capture_motion(mut details) } else { w.motion_rows.clone() }
     // The source maps already have sorted, unique keys. Preserve that order
     // and deep-copy the versioned geometry directly.
     let versions = w.shape_versions.clone()
@@ -2438,12 +2652,57 @@ fn Physics.copy_physics(w: Physics, ready: bool, lend_bodies: bool = false, forw
     for i in 0u64..w.joint_impulses.len() { j_imp.push(w.joint_impulses[i]) }
     let c_imp = Vec.with_capacity<CachedManifold>(w.contact_impulses.len())
     for i in 0u64..w.contact_impulses.len() { c_imp.push(w.contact_impulses[i].clone_manifold()) }
-    let next_slots = clone_body_slots(w.body_slots.view_of(), w.entries.view_of())
+    let next_slots = if lend_bodies { Vec.new<u32>() } else { clone_body_slots(w.body_slots.view_of(), w.entries.view_of()) }
+    let keep_caches = ready && (!lend_bodies || w.worker_step)
+    let defer_fixed = DeferredBvh {}
+    let next_fixed_bvh = QueryBvh.empty()
+    let next_fixed_valid = false
+    if keep_caches && w.fixed_bvh_valid {
+        if lend_bodies && w.fixed_bvh_unchanged {
+            defer_fixed = DeferredBvh.of(w.fixed_bvh)
+        } else {
+            next_fixed_bvh = w.fixed_bvh.clone_bvh()
+            next_fixed_valid = true
+        }
+    }
+    let defer_static_broad = DeferredBvh {}
+    let next_static_broad = QueryBvh.empty()
+    let next_static_valid = false
+    if keep_caches && w.static_broad_valid {
+        if lend_bodies && w.static_broad_unchanged {
+            defer_static_broad = DeferredBvh.of(w.static_broad_bvh)
+        } else {
+            next_static_broad = w.static_broad_bvh.clone_bvh()
+            next_static_valid = true
+        }
+    }
+    let defer_resting = DeferredBvh {}
+    let next_resting_bvh = QueryBvh.empty()
+    let next_resting_valid = false
+    if keep_caches && w.resting_bvh_valid {
+        if lend_bodies && w.resting_bvh_unchanged {
+            defer_resting = DeferredBvh.of(w.resting_bvh)
+        } else {
+            next_resting_bvh = w.resting_bvh.clone_bvh()
+            next_resting_valid = true
+        }
+    }
+    let next_joint_cache = if keep_caches && w.joint_body_cache_valid { w.joint_body_cache.clone() } else { Vec.new<(u32, u32)>() }
+    let next_joint_valid = keep_caches && w.joint_body_cache_valid
+    // Preserve sleep groups across worker commits without leaking them into standalone `clone_physics()` snapshots.
+    let next_has_sleep = ready && w.worker_step && w.has_sleep_groups
+    let next_sleep = if next_has_sleep { clone_sleep_groups(w.sleep_groups) } else { SleepGroups.empty() }
+    let next_watch = if next_has_sleep { w.sleep_watch } else { SleepWatch.default() }
     Physics {
         config: w.config.clone_config()
         held_pieces: w.held_pieces.clone_map()
         pending_geometry: forward_geometry && !pending.is_empty()
+        pending_hull_geometry: forward_geometry && !pending_hulls.is_empty()
         pending_meshes: move pending
+        pending_hulls: move pending_hulls
+        defer_fixed
+        defer_static_broad
+        defer_resting
         water_tick: w.water_tick
         entries: move entries
         body_slots: move next_slots
@@ -2461,18 +2720,18 @@ fn Physics.copy_physics(w: Physics, ready: bool, lend_bodies: bool = false, forw
         shape_versions: move versions
         shape_changes: move changes
         indices: w.indices.duplicate()
-        fixed_bvh: QueryBvh.empty()
-        fixed_bvh_valid: false
-        probe_fixed: w.probe_fixed.clone_probe_fixed()
-        resting_bvh: QueryBvh.empty()
-        resting_bvh_valid: false
-        static_broad_bvh: QueryBvh.empty()
-        static_broad_valid: false
-        joint_body_cache: Vec.new<(u32, u32)>()
-        joint_body_cache_valid: false
-        has_sleep_groups: false
-        sleep_groups: SleepGroups.empty()
-        sleep_watch: SleepWatch.default()
+        fixed_bvh: move next_fixed_bvh
+        fixed_bvh_valid: next_fixed_valid
+        probe_fixed: if ready { w.probe_fixed.clone_probe_fixed() } else { ProbeFixed.empty() }
+        resting_bvh: move next_resting_bvh
+        resting_bvh_valid: next_resting_valid
+        static_broad_bvh: move next_static_broad
+        static_broad_valid: next_static_valid
+        joint_body_cache: move next_joint_cache
+        joint_body_cache_valid: next_joint_valid
+        has_sleep_groups: next_has_sleep
+        sleep_groups: move next_sleep
+        sleep_watch: next_watch
     }
 }
 

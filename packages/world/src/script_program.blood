@@ -1055,6 +1055,7 @@ pub struct WorkerCheckpoint<T> {
     invocations: u64
     store: ScriptStore
     actors: bool
+    actor_patches: Vec<ScriptActorPatch> = []
     words: Vec<str>
     terms: Option<pe_codec.SortedMap<u32>>
     costs: Vec<ScriptCost>
@@ -1101,11 +1102,22 @@ pub fn CompiledProgramModule.worker_checkpoint<S: pe.Program + ProgramFork, T>(
     let names = Vec.new<str>()
     for i in from_names.words..m.run.view.lasting { names.push(m.run.view.words.text(i.to_u32())) }
     let actors = ran && m.run.commit.wrote_actors()
+    let (store, actor_patches) = if actors && m.run.store.live.len() >= 32u64 {
+        let written = m.run.written_store_actors()
+        if written.len() <= m.run.store.live.len() / 2u64 {
+            m.run.store.copy_tick_sparse(written.view_of())
+        } else {
+            (m.run.store.copy_tick(true), Vec.new<ScriptActorPatch>())
+        }
+    } else {
+        (m.run.store.copy_tick(actors), Vec.new<ScriptActorPatch>())
+    }
     WorkerCheckpoint {
         state: capture(mut m.run.program)
         invocations: m.run.invocations
-        store: m.run.store.copy_tick(actors)
+        store: move store
         actors
+        actor_patches: move actor_patches
         words: move names
         terms: if m.run.terms.len() == from_names.terms { .None } else { .Some(m.run.terms.clone()) }
         costs: m.run.costs.clone()
@@ -1121,10 +1133,10 @@ pub fn CompiledProgramModule.accept_worker<S, T>(
     mut m: CompiledProgramModule<S>, move checkpoint: WorkerCheckpoint<T>,
     install: |mut S, move T| -> () from {},
 ) {
-    let WorkerCheckpoint { state, invocations, store, actors, words, terms, costs, told, saved, root_len } = move checkpoint
+    let WorkerCheckpoint { state, invocations, store, actors, actor_patches, words, terms, costs, told, saved, root_len } = move checkpoint
     install(mut m.run.program, move state)
     m.run.invocations = invocations
-    m.run.store.accept_tick(move store, actors)
+    m.run.store.accept_tick_sparse(move store, actors, move actor_patches)
     if !words.is_empty() {
         m.run.view.words.cut(m.run.view.lasting)
         for name in words { let _ = m.run.view.lasting_word(name) }
@@ -1206,9 +1218,9 @@ fn CompiledProgramModule.advance_compiled<S: pe.Program, P: PluginSet + std.Stor
     m.run.record_calls(mut a, tick)
     a.apply_intents(intents.view_of(), tick, mut finish_out)?
     a.apply_script_changes_full(m.run.plan, changes, tick, mut events, mut finish_out)?
-    let (root, next_saved) = m.run.state_and_save_for_play(mut a)?
+    let (root, next_saved) = m.run.sync_step_for_play(mut a, adjacent, m.saved_json, m.saved_root_len)?
     m.saved_root_len = root.len()
-    m.saved_json = move next_saved
+    if next_saved != m.saved_json { m.saved_json = move next_saved }
     a.last_steps_used = m.run.last_steps_used()
     .Ok(())
 }

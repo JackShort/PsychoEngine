@@ -122,32 +122,139 @@ pub fn SeekPoint.clone_point<P: PluginSet>(sn: SeekPoint<P>) -> SeekPoint<P> {
     }
 }
 
+priv fn clone_match_end_opt(res: Option<MatchEnd>) -> Option<MatchEnd> {
+    match res {
+        .Some(me) => {
+            let act = Vec.with_capacity<u64>(me.active.len())
+            for i in 0u64..me.active.len() { act.push(me.active[i]) }
+            .Some(MatchEnd { winner: me.winner, reason: me.reason.clone(), tick: me.tick, active: move act })
+        }
+        .None => .None
+    }
+}
+
 pub fn Run.restore_cached<M: GameplayModule, P: PluginSet>(mut r: Run<M, P>, index: u64) -> Result<(), str> {
     if index >= r.cache.len() { return .Err("no cached checkpoint at that index") }
-    let point = r.cache[index].clone_point()
-    if point.actors.take() is .Some(changes) {
-        let rows = r.initial.play.sdk.actors.clone()
-        for change in move changes {
-            if change.index >= rows.len() { return .Err("checkpoint does not fit the opening actors") }
-            rows[change.index] = move change.value
-        }
-        point.state.play.sdk.actors = move rows
+    // Validate everything read-only before allocating or transferring live storage.
+    let sn_state = r.cache[index].state
+    if sn_state.play.history is .Some(history) && !history.fits(sn_state.tick) {
+        return .Err("the births of particles do not fit the state")
     }
-    if !point.state.play.physics.motion_rows.is_empty() {
-        if point.state.play.physics.motion_rows.len() != r.initial.play.physics.entries.len() ||
-            point.state.play.physics.body_revision != r.initial.play.physics.body_revision {
+    if r.cache[index].actors is .Some(changes) {
+        let opening_n = r.initial.play.sdk.actors.len()
+        for i in 0u64..changes.len() {
+            if changes[i].index >= opening_n { return .Err("checkpoint does not fit the opening actors") }
+        }
+    }
+    let has_motion = !sn_state.play.physics.motion_rows.is_empty()
+    if has_motion {
+        if sn_state.play.physics.motion_rows.len() != r.initial.play.physics.entries.len() ||
+            sn_state.play.physics.body_revision != r.initial.play.physics.body_revision {
             return .Err("checkpoint does not fit the opening bodies")
         }
-        point.state.play.physics.entries = r.initial.play.physics.copy_entries(true)
-        point.state.play.physics.restore_motion()
-        point.state.play.physics.prepare_reads()
     }
-    if point.poses is .Some(saved) { point.state.play.poses.now = saved.open() }
-    if point.previous is .Some(saved) { point.state.play.poses.restore_previous(saved) }
-    if point.opening_layout {
-        point.state.play.poses.names = r.initial.play.poses.names.clone_map()
-        point.state.play.poses.places = r.initial.play.poses.places.clone()
-        point.state.play.poses.lives = r.initial.play.poses.lives.clone()
+    let restored_mod = r.module.clone_module()
+    if restored_mod.restore_state_json(r.cache[index].rules) is .Err(e) {
+        return .Err(e.message())
     }
-    r.install_point(move point)
+
+    // Build the restored SimState directly from the cached SeekPoint without cloning
+    // `actors`, `poses`, `previous`, `rules`, or `physics.motion_rows`/`motion_details`.
+    let next_state = SimState {
+        tick: sn_state.tick
+        limit: sn_state.limit
+        seed: sn_state.seed
+        player: sn_state.player
+        result: clone_match_end_opt(sn_state.result)
+        play: sn_state.play.clone_for_restore()
+        orders: sn_state.orders
+    }
+    if r.cache[index].actors is .Some(changes) {
+        let opening = r.initial.play.sdk.actors
+        if r.state.play.sdk.actors.len() == opening.len() {
+            let rows = std.mem.take(mut r.state.play.sdk.actors)
+            let ci = 0u64
+            for i in 0u64..opening.len() {
+                if ci < changes.len() && changes[ci].index == i {
+                    if !same_cached_actor(rows[i], changes[ci].value) {
+                        rows[i] = changes[ci].value.clone()
+                    }
+                    ci += 1u64
+                } else if !same_cached_actor(rows[i], opening[i]) {
+                    rows[i] = opening[i].clone()
+                }
+            }
+            while ci < changes.len() {
+                rows[changes[ci].index] = changes[ci].value.clone()
+                ci += 1u64
+            }
+            next_state.play.sdk.actors = move rows
+        } else {
+            let rows = opening.clone()
+            for i in 0u64..changes.len() {
+                rows[changes[i].index] = changes[i].value.clone()
+            }
+            next_state.play.sdk.actors = move rows
+        }
+    }
+    if has_motion {
+        let reuse_live = r.state.play.physics.pending_meshes.is_empty() &&
+            r.state.play.physics.pending_hulls.is_empty() &&
+            same_body_definitions(r.state.play.physics, r.initial.play.physics) &&
+            Physics.same_built_presence(r.state.play.physics, r.initial.play.physics)
+        if reuse_live {
+            std.mem.swap(mut next_state.play.physics.entries, mut r.state.play.physics.entries)
+            std.mem.swap(mut next_state.play.physics.body_slots, mut r.state.play.physics.body_slots)
+        } else {
+            next_state.play.physics.entries = r.initial.play.physics.copy_entries(true)
+            if !r.initial.play.physics.body_slots.is_empty() {
+                next_state.play.physics.body_slots = r.initial.play.physics.body_slots.clone()
+            }
+        }
+        next_state.play.physics.restore_motion_from(
+            r.cache[index].state.play.physics.motion_rows.view_of(),
+            r.cache[index].state.play.physics.motion_details.view_of(),
+        )
+        next_state.play.physics.prepare_reads()
+    }
+    if r.cache[index].poses is .Some(saved) {
+        if r.state.play.poses.now.len() == saved.len() {
+            std.mem.swap(mut next_state.play.poses.now, mut r.state.play.poses.now)
+            let extra = 0u64
+            for i in 0u64..saved.len() {
+                saved.write_into(i, mut extra, mut next_state.play.poses.now[i])
+            }
+        } else {
+            next_state.play.poses.now = saved.open()
+        }
+    }
+    if r.cache[index].previous is .Some(saved) {
+        next_state.play.poses.restore_previous(saved)
+    }
+    if r.cache[index].opening_layout {
+        if same_pose_layout(r.state.play.poses, r.initial.play.poses) {
+            std.mem.swap(mut next_state.play.poses.names, mut r.state.play.poses.names)
+            std.mem.swap(mut next_state.play.poses.places, mut r.state.play.poses.places)
+            std.mem.swap(mut next_state.play.poses.lives, mut r.state.play.poses.lives)
+        } else {
+            next_state.play.poses.names = r.initial.play.poses.names.clone_map()
+            next_state.play.poses.places = r.initial.play.poses.places.clone()
+            next_state.play.poses.lives = r.initial.play.poses.lives.clone()
+        }
+    }
+
+    let next_plugins = PluginSet.duplicate(r.cache[index].plugins)
+    PluginSet.move_tables(mut next_plugins, mut r.plugins)
+    r.module = move restored_mod
+    let old_state = std.mem.replace(mut r.state, move next_state)
+    r.retire_state(move old_state)
+    r.applied_interventions = r.cache[index].applied_interventions
+    r.state.play.poses.jumped()
+    r.plugins = move next_plugins
+    r.paused_error = .None
+    let ev_n = r.cache[index].event_count
+    if ev_n < r.events.len() { r.events.truncate(ev_n) }
+    let rc_n = r.cache[index].receipt_count
+    if rc_n < r.receipts.len() { r.receipts.truncate(rc_n) }
+    .Ok(())
 }

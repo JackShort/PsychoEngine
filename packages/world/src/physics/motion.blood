@@ -34,6 +34,7 @@ struct BodyTickDetail {
     lift: Option<f32>
 }
 
+@inline
 priv fn BodyEntry.has_details(e: BodyEntry) -> bool {
     e.pose.support is .Some(_) || e.pose.frame is .Some(_) || e.pose.movement is .Some(_) ||
         !e.pose.wheels.is_empty() || e.target is .Some(_) || e.controller is .Some(_) ||
@@ -152,6 +153,43 @@ fn Physics.finish_bodies(mut w: Physics) {
     w.before_edit = .None
 }
 
+/// Applies motion rows and sparse details directly from a read-only seek point
+/// without cloning `motion_rows` or `motion_details` first.
+fn Physics.restore_motion_from(mut w: Physics, rows: [BodyTickState], details: [BodyTickDetail]) {
+    let detail = 0u64
+    for i in 0u64..rows.len() {
+        let row = rows[i]
+        w.entries[i].pose.translation = row.translation
+        w.entries[i].pose.rotation = row.rotation
+        w.entries[i].pose.velocity = row.velocity
+        w.entries[i].pose.angular_velocity = row.angular_velocity
+        w.entries[i].pose.enabled = row.enabled
+        w.entries[i].pose.sleeping = row.sleeping
+        w.entries[i].pose.grounded = row.grounded
+        w.entries[i].force = row.force
+        w.entries[i].torque = row.torque
+        w.entries[i].quiet = row.quiet
+        w.entries[i].prev_pose = row.prev_pose
+        if detail < details.len() && details[detail].index == i {
+            let f = details[detail]
+            w.entries[i].pose.support = f.support.clone()
+            w.entries[i].pose.frame = f.frame.clone()
+            w.entries[i].pose.movement = f.movement.clone()
+            w.entries[i].pose.wheels = f.contacts.clone()
+            w.entries[i].wheels = f.wheels.clone()
+            w.entries[i].target = f.target
+            w.entries[i].controller = f.controller
+            w.entries[i].frame_motion = f.frame_motion
+            w.entries[i].lift = f.lift
+            detail += 1u64
+        } else if w.entries[i].has_details() {
+            w.entries[i].reset_details()
+        }
+    }
+    w.motion_rows = []
+    w.motion_details = []
+}
+
 fn Physics.restore_bodies(mut saved: Physics, mut live: Physics) {
     if saved.motion_rows.is_empty() {
         saved.rebuild_shapes()
@@ -160,8 +198,10 @@ fn Physics.restore_bodies(mut saved: Physics, mut live: Physics) {
     if live.before_edit.take() is .Some(original) {
         saved.entries = move original
         saved.rebuild_shapes()
+        saved.prepare_reads()
     } else {
         std.mem.swap(mut saved.entries, mut live.entries)
+        std.mem.swap(mut saved.body_slots, mut live.body_slots)
     }
     saved.restore_motion()
 }

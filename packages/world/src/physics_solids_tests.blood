@@ -531,3 +531,54 @@ test "cached solids rebase all faces and corners and still compare complete geom
         }
     }
 }
+
+test "worker commit preserves static BVH caches and forwards convex hulls without cloning hull geometry" {
+    let pts: Vec<[f32; 3]> = [
+        [0.0f32, 0.0f32, 0.0f32], [2.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 2.0f32, 0.0f32], [0.0f32, 0.0f32, 2.0f32],
+    ]
+    let tris: Vec<[u16; 3]> = [
+        [0u16, 2u16, 1u16], [0u16, 1u16, 3u16],
+        [0u16, 3u16, 2u16], [1u16, 2u16, 3u16],
+    ]
+    let hull_body = Body.default()
+    hull_body.shape = .Convex { vertices: move pts, triangles: move tris }
+    hull_body.kind = .Static
+
+    let live = Physics.default()
+    assert live.insert("hull_a", hull_body.clone_body(), [0.0f32, 1.0f32, 0.0f32], HOUSE_TURN) is .Ok(_)
+    let dyn_b = Body.default()
+    dyn_b.shape = .Box { half_extents: [0.5f32, 0.5f32, 0.5f32] }
+    dyn_b.kind = .Dynamic
+    assert live.insert("crate", dyn_b, [0.0f32, 4.0f32, 0.0f32], HOUSE_TURN) is .Ok(_)
+    let ground = Terrain.flat(0.0f32)
+    assert live.step_at(ground, -10.0f32, 1u32) is .Ok(_)
+    let shadow = live.clone_physics()
+    assert shadow.static_broad_valid == live.static_broad_valid
+
+    // 1. Steady-state worker step (lend_bodies = true): static_broad_bvh is deferred and swapped in O(1).
+    shadow.begin_mesh_step(true)
+    assert shadow.step_at(ground, -10.0f32, 2u32) is .Ok(_)
+    let commit = shadow.copy_physics(true, true, false, false)
+    assert commit.defer_static_broad.active || !shadow.static_broad_valid
+    std.mem.swap(mut live.entries, mut commit.entries)
+    commit.restore_motion()
+    commit.receive_meshes(mut live)
+    assert commit.static_broad_valid == shadow.static_broad_valid
+    assert commit.digest_u64() == shadow.digest_u64()
+
+    // 2. Structural step (lend_bodies = false, forward_meshes + forward_geometry = true):
+    //    Convex hull geometry + Built.Hulls are forwarded via pending_hulls and swapped in O(1).
+    let live2 = shadow.clone_physics()
+    shadow.begin_mesh_step(true)
+    let extra = Body.default()
+    extra.shape = .Sphere { radius: 0.4f32 }
+    extra.kind = .Dynamic
+    assert shadow.insert("debris", extra, [5.0f32, 2.0f32, 0.0f32], HOUSE_TURN) is .Ok(_)
+    let structural = shadow.copy_physics(true, false, true, true)
+    assert structural.pending_hull_geometry && structural.pending_hulls.len() == 1u64
+    assert structural.meshes_fit(live2)
+    structural.receive_meshes(mut live2)
+    assert !structural.pending_hull_geometry && structural.pending_hulls.is_empty()
+    assert structural.digest_u64() == shadow.digest_u64()
+}

@@ -11,21 +11,21 @@ pub struct GuestTick {
     due: Option<(Lens, Vec<(str, StagedPose)>)>
 }
 
-pub fn SimState.begin_guest_tick(mut state: SimState, commands: [Command]) -> Result<GuestTick, str> {
+pub fn SimState.begin_guest_tick(mut state: SimState, commands: [Command], stage_poses: bool = true) -> Result<GuestTick, str> {
     if state.result is .Some(_) { return .Err("match_finished") }
     let tick = state.tick + 1u32
     let events = Vec.new<SimEvent>()
     let receipts = Vec.new<Receipt>()
-    state.play.poses.stage()
+    if stage_poses { state.play.poses.stage() }
     let due = state.play.step_pre_scripts_compiled(tick, state.player, commands, mut events, mut receipts)?
     state.play.metrics.stamp(1u64)
     .Ok(GuestTick { tick, commands: commands.len().to_u32(), events: move events, receipts: move receipts, due: move due })
 }
 
 pub fn SimState.begin_linked_guest_tick<P: PluginSet>(
-    mut state: SimState, mut plugins: P, commands: [Command],
+    mut state: SimState, mut plugins: P, commands: [Command], stage_poses: bool = true,
 ) -> Result<GuestTick, str> {
-    let frame = state.begin_guest_tick(commands)?
+    let frame = state.begin_guest_tick(commands, stage_poses)?
     state.play.sense_people(mut plugins, frame.tick, state.seed)?
     .Ok(move frame)
 }
@@ -148,7 +148,8 @@ priv fn Run.step_recorded_inner<M: GameplayModule, P: PluginSet + std.Storable, 
             .Err(move why)
         }
         .Ok(step) => {
-            run.plugins = move staged
+            let old_plugins = std.mem.replace(mut run.plugins, move staged)
+            run.retire_plugins(move old_plugins)
             if ran { module.commit_compiled_program() }
             module.seen_committed = ran
             if finish is .Some(ended) { run.state.result = .Some(move ended) }
@@ -174,7 +175,7 @@ pub fn SimState.step_linked_shadow<M: GameplayModule, P: PluginSet + std.Storabl
     }
     let names = module.worker_names()
     PluginSet.swap_walk(mut plugins, mut walk)
-    let frame = state.begin_linked_guest_tick(mut plugins, commands)?
+    let frame = state.begin_linked_guest_tick(mut plugins, commands, false)?
     let end: Option<MatchEnd> = .None
     let ran = !state.play.runtime.frozen("scripts")
     if ran {

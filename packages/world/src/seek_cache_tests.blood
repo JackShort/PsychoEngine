@@ -202,3 +202,32 @@ test "player visible SDK order is independent of scene, pool, and binding storag
     run.state.play.sdk.set_active(1u64, false)
     assert run.seen() != seen
 }
+
+test "seek_tick fast replay matches fresh step_n bit-for-bit and reuses compatible live tables" {
+    let .Ok(run) = Run.from_project(yard_project(), "", StillModule.new()) else { assert false; return }
+    run.set_defer_evictions(true)
+    assert run.step_n(300u32) == .Ok(300u32)
+    let digest_300 = run.digest()
+
+    let .Ok(ref_175) = Run.from_project(yard_project(), "", StillModule.new()) else { assert false; return }
+    assert ref_175.step_n(175u32) == .Ok(175u32)
+    let digest_175 = ref_175.digest()
+    let snap_175 = ref_175.snapshot_json()
+
+    // Seek backward via seek_tick (restores cached tick 120 + fast replays 55 ticks).
+    assert run.seek_tick(175u32) == .Ok(175u32)
+    assert run.digest() == digest_175
+    assert run.snapshot_json() == snap_175
+    assert run.pending_evictions() >= 1u64
+    assert run.release_evicted_batch()
+
+    // Seek forward back to horizon 300 via seek_tick.
+    assert run.seek_tick(300u32) == .Ok(300u32)
+    assert run.digest() == digest_300
+
+    // Direct plugin retirement bin works independently without affecting state eviction count.
+    run.retire_plugins(NoPlugins {})
+    assert run.pending_plugin_evictions() == 1u64
+    assert run.take_evicted_plugins() is .Some(batch) && batch.len() == 1u64
+    assert run.pending_plugin_evictions() == 0u64
+}

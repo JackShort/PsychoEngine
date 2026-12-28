@@ -864,6 +864,185 @@ pub fn ScriptRun.save_for_play<P: pe.Program>(mut r: ScriptRun<P>, mut game: Arc
     .Ok(move text)
 }
 
+priv fn ScriptRun.sync_actor_components<P>(r: ScriptRun<P>, mut game: Arcade, actor: u32) {
+    let data = r.plan.config.components
+    if data.is_empty() { return }
+    let i = actor.to_u64()
+    if !r.store.live[i] { return }
+    let .Some(ai) = game.actor_index(r.plan.actors[i].id) else { return }
+    for name in data.keys_view() {
+        if r.store.components[i].get_view(name) is .Some(saved) {
+            if game.sdk.actors[ai].components.get_view(name) is .Some(prior) && prior == saved { continue }
+            game.sdk.editing_actor(ai)
+            let _ = game.sdk.actors[ai].components.insert(name.clone(), saved.to_owned())
+        } else if game.sdk.actors[ai].components.get_view(name) is .Some(_) {
+            game.sdk.editing_actor(ai)
+            let _ = game.sdk.actors[ai].components.remove(name)
+        }
+    }
+}
+
+priv fn ScriptRun.sync_binding<P>(r: ScriptRun<P>, mut game: Arcade, b: u64, state_json: str) {
+    let i = r.plan.bindings[b].actor.to_u64()
+    if !r.store.live[i] { return }
+    let .Some(ai) = game.actor_index(r.plan.actors[i].id) else { return }
+    let key = r.plan.bindings[b].key
+    for bi in 0u64..game.sdk.actors[ai].bindings.len() {
+        if game.sdk.actors[ai].bindings[bi].name != key { continue }
+        let row = r.store.instances[b]
+        let binding = game.sdk.actors[ai].bindings[bi]
+        let changed = binding.state_json != state_json
+        if changed || binding.version != row.version || binding.enabled != row.enabled ||
+            binding.started != row.started || binding.active != row.active {
+            game.sdk.editing_actor(ai)
+            if changed { game.sdk.actors[ai].bindings[bi].state_json = state_json.clone() }
+            game.sdk.actors[ai].bindings[bi].version = row.version
+            game.sdk.actors[ai].bindings[bi].enabled = row.enabled
+            game.sdk.actors[ai].bindings[bi].started = row.started
+            game.sdk.actors[ai].bindings[bi].active = row.active
+        }
+        break
+    }
+}
+
+/// Actors whose `ScriptStore` row (`components`, `live`, or `generations`)
+/// actually changed during the last `ScriptRun.step`.
+fn ScriptRun.written_store_actors<P>(r: ScriptRun<P>) -> Vec<u32> {
+    let out = Vec.new<u32>()
+    for a in r.commit.touched {
+        let i = a.to_u64()
+        if r.commit.marks_last[i] != 0u32 || r.commit.maker[i] != pe.NONE || r.commit.retired[i] {
+            out.push(a)
+        }
+    }
+    move out
+}
+
+priv fn ScriptRun.dirty_step_bindings<P>(r: ScriptRun<P>) -> Vec<u32> {
+    let out = Vec.new<u32>()
+    for owner in r.replies {
+        if owner != OWNER_WORLD { out.push(owner - 1u32) }
+    }
+    for a in r.commit.births() {
+        let own = r.plan.own[a.to_u64()]
+        for b in own.from..own.to { out.push(b) }
+    }
+    for a in r.commit.touched {
+        if r.commit.marks_last[a.to_u64()] != 0u32 {
+            let own = r.plan.own[a.to_u64()]
+            for b in own.from..own.to { out.push(b) }
+        }
+    }
+    if out.len() > 1u64 {
+        out.sort()
+        let keep = 1u64
+        for i in 1u64..out.len() {
+            if out[i] != out[keep - 1u64] {
+                out[keep] = out[i]
+                keep += 1u64
+            }
+        }
+        out.truncate(keep)
+    }
+    move out
+}
+
+/// Incremental post-step synchronization for `CompiledProgramModule.advance_compiled`.
+/// For `recording_only()` linked games on adjacent ticks, avoids serializing
+/// unmodified behavior bindings and avoids scanning all `plan.order` actors.
+fn ScriptRun.sync_step_for_play<P: pe.Program>(
+    mut r: ScriptRun<P>, mut game: Arcade, adjacent: bool, prev_saved: str, prev_root_len: u64,
+) -> Result<(str, str), str> {
+    if !r.program.recording_only() {
+        let (text, root, states) = r.collect_save(true)?
+        let data = r.plan.config.components
+        if !data.is_empty() {
+            if adjacent {
+                if r.commit.wrote_actors() {
+                    for actor in r.commit.touched {
+                        let i = actor.to_u64()
+                        if r.store.live[i] && (r.commit.marks_last[i] != 0u32 || r.commit.maker[i] != pe.NONE) {
+                            r.sync_actor_components(mut game, actor)
+                        }
+                    }
+                }
+            } else {
+                for actor in r.plan.order { r.sync_actor_components(mut game, actor) }
+            }
+        }
+        if !r.plan.bindings.is_empty() {
+            if adjacent {
+                let dirty = r.dirty_step_bindings()
+                for b in dirty { r.sync_binding(mut game, b.to_u64(), states[b.to_u64()].0) }
+            } else {
+                for b in 0u64..r.plan.bindings.len() { r.sync_binding(mut game, b, states[b].0) }
+            }
+        }
+        return .Ok((move root, move text))
+    }
+
+    // Recording-only linked game: never force JSON serialization of unmodified
+    // bindings or scan all `plan.order` actors on steady-state ticks.
+    let world_ran = !adjacent || !r.plan.json_rules.is_empty() || prev_root_len == 0u64
+    if !world_ran {
+        for owner in r.replies {
+            if owner == OWNER_WORLD { world_ran = true; break }
+        }
+    }
+    let root = ""
+    let report = ""
+    if world_ran {
+        let world = match r.state_of(OWNER_WORLD) {
+            .Ok(t) => move t
+            .Err(e) => { return .Err(move e) }
+        }
+        if !r.plan.limits.is_unconstrained() {
+            check_state_size("state", world.0, 64u64 * r.plan.limits.vm_scale().to_u64())?
+        }
+        let (w_root, w_streams) = move world
+        report = "{\"state\":${w_root},\"streams\":${w_streams}}"
+        root = move w_root
+    } else {
+        let start = world_state_prefix().len()
+        root = prev_saved[start..start + prev_root_len].clone()
+        report = prev_saved.clone()
+    }
+
+    if !r.plan.config.components.is_empty() {
+        if adjacent {
+            if r.commit.wrote_actors() {
+                for actor in r.commit.touched {
+                    let i = actor.to_u64()
+                    if r.store.live[i] && (r.commit.marks_last[i] != 0u32 || r.commit.maker[i] != pe.NONE) {
+                        r.sync_actor_components(mut game, actor)
+                    }
+                }
+            }
+        } else {
+            for actor in r.plan.order { r.sync_actor_components(mut game, actor) }
+        }
+    }
+    if !r.plan.bindings.is_empty() {
+        if adjacent {
+            let dirty = r.dirty_step_bindings()
+            for b in dirty {
+                let actor = r.plan.bindings[b.to_u64()].actor.to_u64()
+                if !r.store.live[actor] { continue }
+                let (bstate, _) = r.state_of(b + 1u32)?
+                r.sync_binding(mut game, b.to_u64(), bstate)
+            }
+        } else {
+            for b in 0u64..r.plan.bindings.len() {
+                let actor = r.plan.bindings[b].actor.to_u64()
+                if !r.store.live[actor] { continue }
+                let (bstate, _) = r.state_of(b.to_u32() + 1u32)?
+                r.sync_binding(mut game, b, bstate)
+            }
+        }
+    }
+    .Ok((move root, move report))
+}
+
 /// The root state and the full checkpoint come from the same guest pass.
 /// Timer, message and sequence callbacks all run before this point. A step
 /// may mutate the state in place or replace it completely.
@@ -871,42 +1050,10 @@ pub fn ScriptRun.state_and_save_for_play<P: pe.Program>(mut r: ScriptRun<P>, mut
     let (text, root, states) = r.collect_save(true)?
     let data = r.plan.config.components
     if data.is_empty() && r.plan.bindings.is_empty() { return .Ok((move root, move text)) }
-    for actor in r.plan.order {
-        let i = actor.to_u64()
-        if !r.store.live[i] { continue }
-        let own = r.plan.own[i]
-        if data.is_empty() && own.from == own.to { continue }
-        let .Some(ai) = game.actor_index(r.plan.actors[i].id) else { continue }
-        for name in data.keys_view() {
-            if r.store.components[i].get_view(name) is .Some(saved) {
-                if game.sdk.actors[ai].components.get_view(name) is .Some(prior) && prior == saved { continue }
-                game.sdk.editing_actor(ai)
-                let _ = game.sdk.actors[ai].components.insert(name.clone(), saved.to_owned())
-            } else if game.sdk.actors[ai].components.get_view(name) is .Some(_) {
-                game.sdk.editing_actor(ai)
-                let _ = game.sdk.actors[ai].components.remove(name)
-            }
-        }
-        for b in own.from.to_u64()..own.to.to_u64() {
-            let key = r.plan.bindings[b].key
-            for bi in 0u64..game.sdk.actors[ai].bindings.len() {
-                if game.sdk.actors[ai].bindings[bi].name != key { continue }
-                let row = r.store.instances[b]
-                let binding = game.sdk.actors[ai].bindings[bi]
-                let changed = binding.state_json != states[b].0
-                if changed || binding.version != row.version || binding.enabled != row.enabled ||
-                    binding.started != row.started || binding.active != row.active {
-                    game.sdk.editing_actor(ai)
-                    if changed { game.sdk.actors[ai].bindings[bi].state_json = states[b].0.clone() }
-                    game.sdk.actors[ai].bindings[bi].version = row.version
-                    game.sdk.actors[ai].bindings[bi].enabled = row.enabled
-                    game.sdk.actors[ai].bindings[bi].started = row.started
-                    game.sdk.actors[ai].bindings[bi].active = row.active
-                }
-                break
-            }
-        }
+    if !data.is_empty() {
+        for actor in r.plan.order { r.sync_actor_components(mut game, actor) }
     }
+    for b in 0u64..r.plan.bindings.len() { r.sync_binding(mut game, b, states[b].0) }
     .Ok((move root, move text))
 }
 

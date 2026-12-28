@@ -95,16 +95,30 @@ pub fn ScriptStore.settle(mut s: ScriptStore, plan: ScriptPlan, actor: u32) {
     for b in own.from.to_u64()..own.to.to_u64() { s.instances[b] = first_row(plan, plan.bindings[b]) }
 }
 
+pub struct ScriptActorPatch {
+    pub actor: u32
+    pub generation: u32
+    pub live: bool
+    pub components: pe_codec.SortedMap<str>
+}
+
 pub fn ScriptStore.clone_store(s: ScriptStore) -> ScriptStore { s.copy_tick(true) }
 
 /// A detached tick transmits a new actor table only when it changed. A full
 /// rollback snapshot still always owns its complete copy.
 fn ScriptStore.copy_tick(s: ScriptStore, actors: bool) -> ScriptStore {
+    let comps = Vec.with_capacity<pe_codec.SortedMap<str>>(if actors { s.components.len() } else { 0u64 })
+    if actors {
+        for i in 0u64..s.components.len() {
+            if s.components[i].is_empty() { comps.push(pe_codec.SortedMap.new<str>()) }
+            else { comps.push(s.components[i].clone_map()) }
+        }
+    }
     ScriptStore {
         version: s.version
         generations: if actors { s.generations.clone() } else { [] }
         live: if actors { s.live.clone() } else { [] }
-        components: if actors { s.components.clone() } else { [] }
+        components: move comps
         instances: s.instances.clone()
         timers: [KeptTimer { owner: t.owner, key: t.key.clone(), due: t.due, interval: t.interval, data: t.data.clone() } for t in s.timers]
         queue: [
@@ -116,11 +130,47 @@ fn ScriptStore.copy_tick(s: ScriptStore, actors: bool) -> ScriptStore {
     }
 }
 
+/// Sparse worker transfer when only a subset of actors wrote components,
+/// spawned, or retired: copies only the modified actor rows instead of all
+/// `s.components` entries.
+fn ScriptStore.copy_tick_sparse(s: ScriptStore, written: [u32]) -> (ScriptStore, Vec<ScriptActorPatch>) {
+    let base = s.copy_tick(false)
+    let patches = Vec.with_capacity<ScriptActorPatch>(written.len())
+    for a in written {
+        let i = a.to_u64()
+        let comp = if s.components[i].is_empty() { pe_codec.SortedMap.new<str>() } else { s.components[i].clone_map() }
+        patches.push(ScriptActorPatch {
+            actor: a
+            generation: s.generations[i]
+            live: s.live[i]
+            components: move comp
+        })
+    }
+    (move base, move patches)
+}
+
 fn ScriptStore.accept_tick(mut s: ScriptStore, move next: ScriptStore, actors: bool) {
     if !actors {
         next.generations = std.mem.take(mut s.generations)
         next.live = std.mem.take(mut s.live)
         next.components = std.mem.take(mut s.components)
+    }
+    s = move next
+}
+
+fn ScriptStore.accept_tick_sparse(
+    mut s: ScriptStore, move next: ScriptStore, actors: bool, move patches: Vec<ScriptActorPatch>,
+) {
+    if !actors || !patches.is_empty() {
+        next.generations = std.mem.take(mut s.generations)
+        next.live = std.mem.take(mut s.live)
+        next.components = std.mem.take(mut s.components)
+        for patch in move patches {
+            let i = patch.actor.to_u64()
+            next.generations[i] = patch.generation
+            next.live[i] = patch.live
+            next.components[i] = move patch.components
+        }
     }
     s = move next
 }
@@ -465,3 +515,36 @@ fn text_in(v: std.json.Value, name: str) -> str { if v.get_view(name) is .Some(x
 fn count_in(v: std.json.Value, name: str) -> u32 { if v.get_view(name) is .Some(x) { std.num.min(x.as_u64() ?? 0u64, 4294967295u64).to_u32() } else { 0u32 } }
 fn flag_in(v: std.json.Value, name: str) -> bool { if v.get_view(name) is .Some(x) { x.as_bool() ?? false } else { false } }
 fn raw_in(v: std.json.Value, name: str) -> str { if v.get_view(name) is .Some(x) { x.encode() } else { "null" } }
+
+test "script store sparse tick delta clones only written actors and preserves untouched components" {
+    let base = ScriptStore {
+        version: 1u32
+        generations: Vec.filled<u32>(64u64, 1u32)
+        live: Vec.filled<bool>(64u64, true)
+        instances: Vec.new<InstanceRow>()
+        components: Vec.with_capacity<pe_codec.SortedMap<str>>(64u64)
+        timers: Vec.new<KeptTimer>()
+        queue: Vec.new<KeptMessage>()
+        results: Vec.new<KeptResult>()
+        serial: 10u32
+    }
+    for i in 0u64..64u64 {
+        let m = pe_codec.SortedMap.new<str>()
+        if i % 8u64 == 0u64 { let _ = m.insert("hp", "${100u64 + i}") }
+        base.components.push(move m)
+    }
+    let worker = base.copy_tick(true)
+    worker.generations[5u64] = 3u32
+    worker.live[12u64] = false
+    let _ = worker.components[5u64].insert("hp", "42")
+    worker.components[12u64].clear()
+    let written: [u32; 2] = [5u32, 12u32]
+    let (sparse, patches) = worker.copy_tick_sparse(written)
+    assert sparse.components.is_empty() && sparse.generations.is_empty() && sparse.live.is_empty()
+    assert patches.len() == 2u64
+    base.accept_tick_sparse(move sparse, true, move patches)
+    assert base.generations[5u64] == 3u32 && !base.live[12u64]
+    assert base.components[5u64].get_view("hp") is .Some(v) && v == "42"
+    assert base.components[12u64].is_empty()
+    assert base.components[16u64].get_view("hp") is .Some(v2) && v2 == "116"
+}

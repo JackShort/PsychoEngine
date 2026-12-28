@@ -37,6 +37,10 @@ pub struct DestructionState {
     pub water_sample: WaterHeightOverride
     /// Optional external atmosphere wind sample (zero coupling to `pe-atmosphere`).
     pub atmo_sample: WindSampleOverride
+    /// Transient flags set only on table-stripped staged/checkpoint copies until
+    /// `receive_tables` swaps immutable `config` / unmodified `wrecks.unions` back.
+    pub config_omitted: bool = false
+    pub unions_omitted: bool = false
 }
 
 pub fn DestructionState.default() -> DestructionState {
@@ -55,22 +59,114 @@ pub fn DestructionState.default() -> DestructionState {
     }
 }
 
+priv fn copy_wrecks_fast(w: Wrecks, omit_unions: bool) -> Wrecks {
+    let fields = Vec.with_capacity<ScheduledWreckField>(w.fields.len())
+    for i in 0u64..w.fields.len() { fields.push(w.fields[i].duplicate()) }
+    let unions = if omit_unions || w.unions.is_empty() {
+        pe_codec.SortedMap.new<Vec<str>>()
+    } else {
+        let ukeys = w.unions.keys_cloned()
+        let uvals = Vec.with_capacity<Vec<str>>(w.unions.len())
+        for i in 0u64..w.unions.len() {
+            let ms = w.unions.val(i)
+            let cp = Vec.with_capacity<str>(ms.len())
+            for j in 0u64..ms.len() { cp.push(ms[j].clone()) }
+            uvals.push(move cp)
+        }
+        pe_codec.SortedMap.from_sorted(move ukeys, move uvals)
+    }
+    let caches = if w.caches.is_empty() {
+        pe_codec.SortedMap.new<CacheTrack>()
+    } else {
+        let ckeys = w.caches.keys_cloned()
+        let cvals = Vec.with_capacity<CacheTrack>(w.caches.len())
+        for i in 0u64..w.caches.len() { cvals.push(w.caches.val(i).duplicate()) }
+        pe_codec.SortedMap.from_sorted(move ckeys, move cvals)
+    }
+    let recorders = if w.recorders.is_empty() {
+        pe_codec.SortedMap.new<CacheRecorder>()
+    } else {
+        let rkeys = w.recorders.keys_cloned()
+        let rvals = Vec.with_capacity<CacheRecorder>(w.recorders.len())
+        for i in 0u64..w.recorders.len() { rvals.push(w.recorders.val(i).duplicate()) }
+        pe_codec.SortedMap.from_sorted(move rkeys, move rvals)
+    }
+    let playbacks = if w.playbacks.is_empty() {
+        pe_codec.SortedMap.new<CachePlayback>()
+    } else {
+        let pkeys = w.playbacks.keys_cloned()
+        let pvals = Vec.with_capacity<CachePlayback>(w.playbacks.len())
+        for i in 0u64..w.playbacks.len() { pvals.push(w.playbacks.val(i).duplicate()) }
+        pe_codec.SortedMap.from_sorted(move pkeys, move pvals)
+    }
+    Wrecks {
+        clock: w.clock
+        removes_sleepers: w.removes_sleepers
+        live: w.live.duplicate()
+        log: w.log.duplicate()
+        fields: move fields
+        next_field: w.next_field
+        unions: move unions
+        unions_dirty: w.unions_dirty
+        caches: move caches
+        recorders: move recorders
+        playbacks: move playbacks
+    }
+}
+
 pub fn DestructionState.duplicate(s: DestructionState) -> DestructionState {
-    s.copy_runtime(s.models.duplicate())
+    s.copy_runtime_impl(s.models.duplicate(), s.config_omitted, s.unions_omitted)
 }
 
 fn DestructionState.copy_runtime(s: DestructionState, move tables: WreckModels) -> DestructionState {
-    let cols = pe_codec.SortedMap.new<CollectionRuntime>()
-    let ckeys = s.collections.keys_cloned()
-    for i in 0u64..ckeys.len() {
-        let k = ckeys[i].clone()
-        if s.collections.get_view(k) is .Some(rt) { let _ = cols.insert(k, rt.duplicate()) }
+    s.copy_runtime_impl(move tables, s.config_omitted, s.unions_omitted)
+}
+
+/// Copies only the mutable simulation state for a staged or worker tick,
+/// omitting immutable `models`, immutable `config`, and unmodified `wrecks.unions`
+/// so `receive_tables` can transfer them in O(1) via swap.
+pub fn DestructionState.copy_for_step(s: DestructionState) -> DestructionState {
+    s.copy_runtime_impl(WreckModels.new(), true, !s.wrecks.unions_dirty)
+}
+
+/// Transfers immutable `models`, `config`, and clean `wrecks.unions` in O(1)
+/// between a staged/checkpointed `DestructionState` and its predecessor.
+pub fn DestructionState.receive_tables(mut dst: DestructionState, mut src: DestructionState) {
+    std.mem.swap(mut dst.models, mut src.models)
+    if dst.config_omitted {
+        std.mem.swap(mut dst.config, mut src.config)
+        dst.config_omitted = false
+        src.config_omitted = true
     }
-    let nds = pe_codec.SortedMap.new<NodeComponent>()
-    let nkeys = s.nodes.keys_cloned()
-    for i in 0u64..nkeys.len() {
-        let k = nkeys[i].clone()
-        if s.nodes.get_view(k) is .Some(n) { let _ = nds.insert(k, n.duplicate()) }
+    if dst.unions_omitted {
+        if !src.wrecks.unions_dirty && !src.unions_omitted {
+            std.mem.swap(mut dst.wrecks.unions, mut src.wrecks.unions)
+            src.unions_omitted = true
+        } else {
+            dst.wrecks.unions = dst.models.authored_unions()
+        }
+        dst.unions_omitted = false
+    }
+}
+
+priv fn DestructionState.copy_runtime_impl(
+    s: DestructionState, move tables: WreckModels, omit_config: bool, omit_unions: bool,
+) -> DestructionState {
+    let cols = if s.collections.is_empty() {
+        pe_codec.SortedMap.new<CollectionRuntime>()
+    } else {
+        let ckeys = s.collections.keys_cloned()
+        let cvals = Vec.with_capacity<CollectionRuntime>(s.collections.len())
+        for i in 0u64..s.collections.len() { cvals.push(s.collections.val(i).duplicate()) }
+        pe_codec.SortedMap.from_sorted(move ckeys, move cvals)
+    }
+    let nds = if s.nodes.is_empty() {
+        pe_codec.SortedMap.new<NodeComponent>()
+    } else {
+        let nkeys = s.nodes.keys_cloned()
+        let nvals = Vec.with_capacity<NodeComponent>(s.nodes.len())
+        for i in 0u64..s.nodes.len() { nvals.push(s.nodes.val(i).duplicate()) }
+        pe_codec.SortedMap.from_sorted(move nkeys, move nvals)
     }
     let pkts = Vec.with_capacity<DebrisPacket>(s.debris_packets.len())
     for i in 0u64..s.debris_packets.len() { pkts.push(s.debris_packets[i]) }
@@ -78,28 +174,32 @@ fn DestructionState.copy_runtime(s: DestructionState, move tables: WreckModels) 
     phys.gravity = s.physics.gravity
     phys.max_bodies = s.physics.max_bodies
     phys.terrain = s.physics.terrain
-    let bkeys = s.physics.bodies.keys_cloned()
-    for i in 0u64..bkeys.len() {
-        let k = bkeys[i].clone()
-        if s.physics.bodies.get_view(k) is .Some(r) { let _ = phys.bodies.insert(k, r.duplicate()) }
+    if !s.physics.bodies.is_empty() {
+        let bkeys = s.physics.bodies.keys_cloned()
+        let bvals = Vec.with_capacity<BodyRecord>(s.physics.bodies.len())
+        for i in 0u64..s.physics.bodies.len() { bvals.push(s.physics.bodies.val(i).duplicate()) }
+        phys.bodies = pe_codec.SortedMap.from_sorted(move bkeys, move bvals)
     }
-    let pkeys = s.physics.poses.keys_cloned()
-    for i in 0u64..pkeys.len() {
-        let k = pkeys[i].clone()
-        if s.physics.poses.get_view(k) is .Some(ep) { let _ = phys.poses.insert(k, ep.to_owned()) }
+    if !s.physics.poses.is_empty() {
+        let pkeys = s.physics.poses.keys_cloned()
+        let pvals = Vec.with_capacity<EntityPose>(s.physics.poses.len())
+        for i in 0u64..s.physics.poses.len() { pvals.push(s.physics.poses.val(i).to_owned()) }
+        phys.poses = pe_codec.SortedMap.from_sorted(move pkeys, move pvals)
     }
     DestructionState {
         world_anchor: s.world_anchor.clone()
         tick: s.tick
-        config: s.config.duplicate()
+        config: if omit_config { DestructionConfig.default() } else { s.config.duplicate() }
         collections: move cols
         nodes: move nds
         models: move tables
-        wrecks: s.wrecks.duplicate()
+        wrecks: copy_wrecks_fast(s.wrecks, omit_unions)
         debris_packets: move pkts
         physics: move phys
         water_sample: s.water_sample
         atmo_sample: s.atmo_sample
+        config_omitted: omit_config
+        unions_omitted: omit_unions
     }
 }
 
@@ -1013,6 +1113,8 @@ pub fn DestructionState.restore_assemblies(mut s: DestructionState, bytes: [u8])
     s.config = move config
     s.nodes = move nodes
     s.collections = move collections
+    s.config_omitted = false
+    s.unions_omitted = false
 }
 
 pub fn DestructionState.snapshot_bytes(s: DestructionState) -> Vec<u8> {
@@ -1587,4 +1689,31 @@ pub impl pe_plugin.SimPlugin<DestructionState> for DestructionSimPlugin {
         next.wrecks.carry_from(next.models, prev.wrecks, prev.models, info.carried_entities.view_of())
         next.rebuild_derived()
     }
+}
+
+test "destruction copy_for_step shares config and clean unions and recovers after dirty union rollback" {
+    let base = DestructionState.default()
+    base.config.max_debris_fragments = 777u32
+    let members: Vec<str> = ["a", "b"]
+    let _ = base.wrecks.unions.insert("wall_u", move members)
+
+    // 1. Clean tick: copy_for_step omits config and unions; receive_tables transfers them in O(1).
+    let staged = base.copy_for_step()
+    assert staged.config_omitted && staged.unions_omitted
+    assert staged.wrecks.unions.is_empty()
+    staged.receive_tables(mut base)
+    assert !staged.config_omitted && !staged.unions_omitted
+    assert staged.config.max_debris_fragments == 777u32
+    assert staged.wrecks.unions.len() == 1u64
+    assert staged.wrecks.unions.get_view("wall_u") is .Some(_)
+
+    // 2. Dirty rollback tick: src mutated unions (e.g. join_union), rollback copy restores clean unions
+    //    via models.authored_unions() instead of inheriting dirty unions from the aborted tick.
+    let rollback = staged.copy_for_step()
+    let extra: Vec<str> = ["c", "d"]
+    let _ = staged.wrecks.unions.insert("temp_u", move extra)
+    staged.wrecks.unions_dirty = true
+    rollback.receive_tables(mut staged)
+    assert !rollback.unions_omitted && !rollback.wrecks.unions_dirty
+    assert rollback.wrecks.unions.get_view("temp_u") is .None
 }

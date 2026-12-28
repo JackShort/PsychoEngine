@@ -391,9 +391,10 @@ test "detached pose updates preserve clocks, interpolation, lives and changes ac
         if frame == 4u32 { worker.jump("agent103") }
         worker.finish_tick()
         let .Some(delta) = worker.capture_step() else { assert false; return }
-        assert delta.edits.len() == 2u64 && delta.seconds.len() == 64u64
+        assert delta.edits.len() == 2u64 && delta.seconds.is_empty()
         let next = worker.checkpoint_copy(false, true, true)
-        assert next.now.is_empty() && next.names.is_empty()
+        assert next.now.is_empty() && next.names.is_empty() && next.lives.is_empty() &&
+            next.clocks.is_empty() && next.off.is_empty() && next.old_rows.is_empty()
         assert next.accept_step(mut live, move delta)
         live = move next
         assert all_of(live) == all_of(worker)
@@ -689,4 +690,72 @@ test "pose transfer switches between archives and sparse edits without losing th
             assert same_bits(live.now[i].at.translation, worker.now[i].at.translation)
         }
     }
+}
+
+test "sparse pose step preserves off switches, locked clocks, custom experiment locks, and custom animation rates" {
+    let names = Vec.new<str>()
+    let poses = Vec.new<Option<ActorPose>>()
+    for i in 0u64..64u64 {
+        names.push("unit${100u64 + i}")
+        let pose = ActorPose.new(Presentation.default())
+        if i % 4u64 == 0u64 { pose.clip = .Some("idle") }
+        if i == 7u64 { pose.animation = .Some(Animation { rate: 0.25f32 }) }
+        if i == 11u64 { pose.seconds = -0.0f32 }
+        poses.push(.Some(move pose))
+    }
+    let worker = Poses.of(move names, move poses)
+    let live = worker.clone_poses()
+
+    // 1. Normal advance with non-1.0 animation rate (runs() == false), begin_life, and switch_off.
+    worker.begin_linked_step()
+    worker.begin_with_locks(.None, false)
+    worker.begin_life(9u64, 4u32)
+    worker.switch_off(5u64, true)
+    worker.finish_tick()
+    let .Some(d1) = worker.capture_step() else { assert false; return }
+    assert d1.seconds.is_empty() && d1.lives_edits.len() == 1u64 && d1.off_edits.len() == 1u64
+    let n1 = worker.checkpoint_copy(false, true, true)
+    assert n1.lives.is_empty() && n1.clocks.is_empty() && n1.off.is_empty() && n1.old_rows.is_empty()
+    assert n1.accept_step(mut live, move d1)
+    live = move n1
+    assert all_of(live) == all_of(worker) && live.is_off(5u64) && !live.is_off(6u64)
+    assert live.now[7u64].seconds.to_bits() == worker.now[7u64].seconds.to_bits()
+    assert live.seconds_before(11u64).to_bits() == (-0.0f32).to_bits()
+
+    // 2. Animation-locked tick (`CLOCKS_LOCKED`): no clocks advance, seconds remains omitted.
+    worker.begin_linked_step()
+    worker.begin_with_locks(.None, true)
+    worker.switch_off(5u64, false)
+    worker.finish_tick()
+    let .Some(d2) = worker.capture_step() else { assert false; return }
+    assert d2.seconds.is_empty()
+    let n2 = worker.checkpoint_copy(false, true, true)
+    assert n2.clocks.is_empty() && n2.accept_step(mut live, move d2)
+    live = move n2
+    assert all_of(live) == all_of(worker) && !live.is_off(5u64)
+
+    // 3. Per-actor experiment lock (`CLOCKS_CUSTOM`): falls back to dense clocks/seconds cleanly.
+    let locks = ExperimentLocks { actors: ["unit107"], systems: [] }
+    worker.begin_linked_step()
+    worker.begin_with_locks(.Some(move locks), false)
+    worker.finish_tick()
+    let .Some(d3) = worker.capture_step() else { assert false; return }
+    assert d3.seconds.len() == 64u64
+    let n3 = worker.checkpoint_copy(false, true, true)
+    assert n3.clocks.len() == 64u64 && n3.accept_step(mut live, move d3)
+    live = move n3
+    assert all_of(live) == all_of(worker)
+}
+
+test "actor pose layout size audit" {
+    let total = std.mem.size_of<ActorPose>()
+    let light = std.mem.size_of<Option<LightSpec>>()
+    let emitter = std.mem.size_of<Option<ActorEmission>>()
+    let anim = std.mem.size_of<Option<Animation>>()
+    let staged = std.mem.size_of<Option<StagedPose>>()
+    let bboard = std.mem.size_of<Option<Billboard>>()
+    let pres = std.mem.size_of<Presentation>()
+    // Document that the 4 rarely-populated optional sub-structs dominate ActorPose inline size.
+    assert total >= pres + light + emitter + anim + staged + bboard
+    assert light + emitter + anim + staged > total / 2u64
 }

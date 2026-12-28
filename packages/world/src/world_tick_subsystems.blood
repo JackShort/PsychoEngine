@@ -981,21 +981,25 @@ priv fn clone_shot_spec(s: SequenceShotSpec) -> SequenceShotSpec {
 }
 
 pub fn CutsceneRuntime.clone_cutscene(c: CutsceneRuntime, lend: bool = false) -> CutsceneRuntime {
-    let seqs = pe_codec.SortedMap.new<SequenceSpec>()
-    let count = if lend { 0u64 } else { c.sequences.len() }
-    for i in 0u64..count {
-        if c.sequences.key_at(i) is .Some(k) && c.sequences.val_at_view(i) is .Some(sp) {
+    let seqs = if lend || c.sequences.is_empty() {
+        pe_codec.SortedMap.new<SequenceSpec>()
+    } else {
+        let keys = c.sequences.keys_cloned()
+        let vals = Vec.with_capacity<SequenceSpec>(c.sequences.len())
+        for i in 0u64..c.sequences.len() {
+            let sp = c.sequences.val(i)
             let shots = Vec.with_capacity<SequenceShotSpec>(sp.shots.len())
             for si in 0u64..sp.shots.len() { shots.push(clone_shot_spec(sp.shots[si])) }
             let evs = Vec.with_capacity<(u32, str)>(sp.events.len())
             for ei in 0u64..sp.events.len() { evs.push((sp.events[ei].0, sp.events[ei].1.clone())) }
-            let _ = seqs.insert(k.to_owned(), SequenceSpec {
+            vals.push(SequenceSpec {
                 id: sp.id.clone(), fps_num: sp.fps_num, fps_den: sp.fps_den
                 duration_ticks: sp.duration_ticks, end_frame: sp.end_frame
                 skippable: sp.skippable, skip_control: sp.skip_control.clone()
                 shots: move shots, events: move evs, subtitles: sp.subtitles.clone(), markers: sp.markers.clone(), triggers: sp.triggers.clone(), has_params: sp.has_params
             })
         }
+        pe_codec.SortedMap.from_sorted(move keys, move vals)
     }
     let lights = Vec.with_capacity<SequenceLightCue>(c.active_shot_lights.len())
     for i in 0u64..c.active_shot_lights.len() {
@@ -1758,7 +1762,9 @@ priv fn clone_anim_graph(g: AnimGraphMachine) -> AnimGraphMachine {
     }
 }
 
-pub fn ArcadeRuntime.clone_runtime(rt: ArcadeRuntime, lend_motion: bool = false, omit_materials: bool = false) -> ArcadeRuntime {
+pub fn ArcadeRuntime.clone_runtime(
+    rt: ArcadeRuntime, lend_motion: bool = false, omit_materials: bool = false, omit_previous_materials: bool = false,
+) -> ArcadeRuntime {
     let decals = Vec.with_capacity<RuntimeDecal>(rt.decals.len())
     for i in 0u64..rt.decals.len() {
         decals.push(rt.decals[i].clone_decal())
@@ -1770,11 +1776,13 @@ pub fn ArcadeRuntime.clone_runtime(rt: ArcadeRuntime, lend_motion: bool = false,
             id: b.id.clone(), center: b.center, radius: b.radius, direction: b.direction, strength: b.strength
         })
     }
-    let agraphs = pe_codec.SortedMap.new<AnimGraphMachine>()
-    for i in 0u64..rt.anim_graphs.len() {
-        if rt.anim_graphs.key_at(i) is .Some(k) && rt.anim_graphs.val_at_view(i) is .Some(v) {
-            let _ = agraphs.insert(k.to_owned(), clone_anim_graph(v))
-        }
+    let agraphs = if rt.anim_graphs.is_empty() {
+        pe_codec.SortedMap.new<AnimGraphMachine>()
+    } else {
+        let akeys = rt.anim_graphs.keys_cloned()
+        let avals = Vec.with_capacity<AnimGraphMachine>(rt.anim_graphs.len())
+        for i in 0u64..rt.anim_graphs.len() { avals.push(clone_anim_graph(rt.anim_graphs.val(i))) }
+        pe_codec.SortedMap.from_sorted(move akeys, move avals)
     }
     ArcadeRuntime {
         levels: match rt.levels { .Some(lv) => .Some(lv.clone_level()), .None => .None }
@@ -1788,22 +1796,22 @@ pub fn ArcadeRuntime.clone_runtime(rt: ArcadeRuntime, lend_motion: bool = false,
         bends: move bends
         rumble: Vec.new<RumbleState>()
         xr_json: match rt.xr_json { .Some(x) => .Some(x.clone()), .None => .None }
-        actor_materials: if omit_materials { pe_codec.SortedMap.new<ActorMaterialSlots>() } else { copy_actor_slots(rt.actor_materials) }
+        actor_materials: if omit_materials || rt.actor_materials.is_empty() { pe_codec.SortedMap.new<ActorMaterialSlots>() } else { copy_actor_slots(rt.actor_materials) }
         anim_graphs: move agraphs
-        flights: rt.flights.clone_map()
-        spots: clone_str_map(rt.spots)
-        policies: clone_str_map(rt.policies)
+        flights: if rt.flights.is_empty() { pe_codec.SortedMap.new<Flight>() } else { rt.flights.clone_map() }
+        spots: if rt.spots.is_empty() { pe_codec.SortedMap.new<str>() } else { clone_str_map(rt.spots) }
+        policies: if rt.policies.is_empty() { pe_codec.SortedMap.new<str>() } else { clone_str_map(rt.policies) }
         material_schema: rt.material_schema.copied()
-        named_materials: copy_named_materials(rt.named_materials)
-        previous_named_materials: copy_named_materials(rt.previous_named_materials)
-        previous_actor_materials: copy_actor_slots(rt.previous_actor_materials)
+        named_materials: if rt.named_materials.is_empty() { pe_codec.SortedMap.new<pe_codec.SortedMap<MaterialValue>>() } else { copy_named_materials(rt.named_materials) }
+        previous_named_materials: if rt.previous_named_materials.is_empty() { pe_codec.SortedMap.new<pe_codec.SortedMap<MaterialValue>>() } else { copy_named_materials(rt.previous_named_materials) }
+        previous_actor_materials: if omit_previous_materials || rt.previous_actor_materials.is_empty() { pe_codec.SortedMap.new<ActorMaterialSlots>() } else { copy_actor_slots(rt.previous_actor_materials) }
         graph_parameters: copy_graph_parameters(rt.graph_parameters.view_of())
         cameras: rt.cameras.copied()
         queries_json: rt.queries_json.clone()
         distant_json: rt.distant_json.clone()
         npc_world_json: rt.npc_world_json.clone()
         npc_frame_json: rt.npc_frame_json.clone()
-        npc_actor_orders: clone_str_map(rt.npc_actor_orders)
+        npc_actor_orders: if rt.npc_actor_orders.is_empty() { pe_codec.SortedMap.new<str>() } else { clone_str_map(rt.npc_actor_orders) }
         debug_draw: DebugDrawBuffer {
             prims: rt.debug_draw.prims.clone()
             enabled: rt.debug_draw.enabled

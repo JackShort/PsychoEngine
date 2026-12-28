@@ -41,6 +41,11 @@ priv const WRITTEN: u8 = 1u8
 /// Shown differently, whatever its fields say
 priv const SURE: u8 = 2u8
 
+/// How `begin_with_locks` advanced actor clocks in the last tick (used by sparse `PoseStep`).
+priv const CLOCKS_ADVANCE: u8 = 0u8
+priv const CLOCKS_LOCKED: u8 = 1u8
+priv const CLOCKS_CUSTOM: u8 = 2u8
+
 /// A pose at a place, put aside
 priv struct KeptPose {
     place: u32
@@ -123,6 +128,11 @@ pub struct Poses {
     /// the start of the interpolation frame. Never inherited by a snapshot.
     record_early: bool = false
     early: Vec<u32> = []
+    /// Per-tick sparse edit logs for `lives`, `off`, and clock advance mode (omitted from snapshots).
+    step_lives: Vec<(u32, u32)> = []
+    step_off: Vec<(u32, bool)> = []
+    step_lives_outside: bool = false
+    step_clocks_mode: u8 = 0u8
 }
 
 pub fn Poses.new() -> Poses { Poses.of(Vec.new<str>(), Vec.new<Option<ActorPose>>()) }
@@ -231,19 +241,21 @@ fn Poses.restore_previous(mut p: Poses, saved: PoseArchive) {
 }
 
 fn Poses.checkpoint_copy(p: Poses, opening_layout: bool, relative: bool = false, packed_previous: bool = false) -> Poses {
+    let step_delta = !opening_layout && relative && packed_previous
+    let sparse_clocks = step_delta && p.step_clocks_mode != CLOCKS_CUSTOM
     let now = Vec.with_capacity<ActorPose>(if relative { 0u64 } else { p.now.len() })
     if !relative { for i in 0u64..p.now.len() { now.push(p.now[i].clone_pose()) } }
     Poses {
         names: if opening_layout || relative { pe_codec.SortedMap.new<u32>() } else { p.names.clone_map() }
         places: if opening_layout || relative { Vec.new<u32>() } else { p.places.clone() }
-        lives: if opening_layout { Vec.new<u32>() } else { p.lives.clone() }
+        lives: if opening_layout || step_delta { Vec.new<u32>() } else { p.lives.clone() }
         now: move now
         numbers: p.numbers.clone()
         rows: p.rows.clone()
-        clocks: p.clocks.clone()
-        off: p.off.clone()
+        clocks: if sparse_clocks { Vec.new<f32>() } else { p.clocks.clone() }
+        off: if step_delta { Vec.new<bool>() } else { p.off.clone() }
         marks: p.marks.clone()
-        old_rows: p.old_rows.clone()
+        old_rows: if step_delta { Vec.new<u32>() } else { p.old_rows.clone() }
         old: if packed_previous { Vec.new<KeptPose>() } else { KeptPose.clone_all(p.old) }
         written: p.written.clone()
         shifted: p.shifted
@@ -262,7 +274,11 @@ fn Poses.checkpoint_copy(p: Poses, opening_layout: bool, relative: bool = false,
 /// Only arm this in a private worker before a guest can change the poses.
 /// Outstanding writes from a different frame still require a full copy.
 fn Poses.begin_linked_step(mut p: Poses) {
-    p.record_early = !p.moved_on && !p.shifted && !p.undo.on && p.written.is_empty()
+    p.record_early = !p.moved_on && !p.shifted && !p.undo.on && p.written.is_empty() && !p.step_lives_outside
+    if p.record_early {
+        p.step_lives.clear()
+        p.step_off.clear()
+    }
 }
 
 /// Copy final poses in interpolation order. An earlier script or plugin
@@ -270,7 +286,15 @@ fn Poses.begin_linked_step(mut p: Poses) {
 /// the old rows exactly as the simulation recorded them. The camera list
 /// alone cannot distinguish clock-only changes from writes to hidden state.
 struct PoseStep {
+    pose_count: u64
+    lives_len: u64
+    clocks_mode: u8
+    /// Populated only when `clocks_mode == CLOCKS_CUSTOM` (per-actor experiment locks).
     seconds: Vec<f32>
+    /// Pre-tick clocks for `early` places (0–2 items typically).
+    early_clocks: Vec<f32>
+    lives_edits: Vec<(u32, u32)>
+    off_edits: Vec<(u32, bool)>
     // At publication, exchange each new value with the prior live one.
     // Its storage then becomes the previous row in interpolation order.
     edits: Vec<KeptPose>
@@ -278,6 +302,8 @@ struct PoseStep {
     // Only a pre-interpolation edit or explicit previous pose (e.g. snap)
     // can make a stored previous row differ from the prior live value.
     overrides: Vec<KeptPose>
+    override_rows: Vec<u32>
+    packed_places: Vec<u32>
     packed: Option<PosePair> = .None
 }
 
@@ -298,6 +324,7 @@ fn Poses.capture_step(p: Poses) -> Option<PoseStep> {
     let full = if packed is .Some(_) { 0u64 } else { p.old.len() }
     if full > p.now.len() / 2u64 { return .None }
     let early = Vec.new<KeptPose>()
+    let early_clocks = Vec.new<f32>()
     let overridden = Vec.new<u32>()
     // The dense archive carries both interpolation endpoints. The sparse
     // path only sends a separate previous row for an early edit or a cut.
@@ -307,6 +334,7 @@ fn Poses.capture_step(p: Poses) -> Option<PoseStep> {
         if row == NOWHERE {
             if full + early.len() >= p.now.len() / 2u64 { return .None }
             early.push(KeptPose { place, pose: p.now[place.to_u64()].clone_pose() })
+            early_clocks.push(p.clocks[place.to_u64()])
         } else if full > 0u64 && !marked[row.to_u64()] {
             marked[row.to_u64()] = true
             overridden.push(row)
@@ -317,16 +345,39 @@ fn Poses.capture_step(p: Poses) -> Option<PoseStep> {
         let item = p.old[row.to_u64()]
         overrides.push(KeptPose { place: item.place, pose: item.pose.clone_pose() })
     }
-    let seconds = Vec.with_capacity<f32>(p.now.len())
-    for i in 0u64..p.now.len() { seconds.push(p.now[i].seconds) }
+    let seconds = if p.step_clocks_mode == CLOCKS_CUSTOM {
+        let s = Vec.with_capacity<f32>(p.now.len())
+        for i in 0u64..p.now.len() { s.push(p.now[i].seconds) }
+        move s
+    } else {
+        Vec.new<f32>()
+    }
+    let packed_places = if packed is .Some(_) {
+        let pp = Vec.with_capacity<u32>(p.old.len())
+        for i in 0u64..p.old.len() { pp.push(p.old[i].place) }
+        move pp
+    } else {
+        Vec.new<u32>()
+    }
     let edits = Vec.with_capacity<KeptPose>(full)
     for i in 0u64..full {
         let place = p.old[i].place
         edits.push(KeptPose { place, pose: p.now[place.to_u64()].clone_pose() })
     }
     .Some(PoseStep {
-        seconds: move seconds, edits: move edits, early: move early
-        overrides: move overrides, packed: move packed
+        pose_count: p.now.len()
+        lives_len: p.lives.len()
+        clocks_mode: p.step_clocks_mode
+        seconds: move seconds
+        early_clocks: move early_clocks
+        lives_edits: p.step_lives.clone()
+        off_edits: p.step_off.clone()
+        edits: move edits
+        early: move early
+        overrides: move overrides
+        override_rows: move overridden
+        packed_places: move packed_places
+        packed: move packed
     })
 }
 
@@ -367,27 +418,121 @@ fn ActorPose.take_posted(mut live: ActorPose, mut next: ActorPose) {
 /// Never borrow live storage until publication has validated the input
 /// and the predecessor. On rejection the caller can continue serially.
 fn Poses.accept_step(mut p: Poses, mut prior: Poses, move delta: PoseStep) -> bool {
-    if prior.completed.wrapping_add(1u64) != p.completed || prior.now.len() != delta.seconds.len() ||
-        prior.lives.len() != p.lives.len() || prior.moved_on || prior.shifted || !prior.written.is_empty() ||
-        prior.undo.on || p.old_rows.len() != delta.seconds.len() || !p.old.is_empty() { return false }
+    let n = delta.pose_count
+    if prior.completed.wrapping_add(1u64) != p.completed || prior.now.len() != n ||
+        prior.lives.len() != delta.lives_len || prior.clocks.len() != n ||
+        prior.off.len() != n || prior.old_rows.len() != n ||
+        prior.moved_on || prior.shifted || !prior.written.is_empty() ||
+        prior.undo.on || !p.old.is_empty() { return false }
+    if !p.lives.is_empty() && p.lives.len() != delta.lives_len { return false }
+    if !p.off.is_empty() && p.off.len() != n { return false }
+    if !p.old_rows.is_empty() && p.old_rows.len() != n { return false }
+    if delta.clocks_mode == CLOCKS_CUSTOM {
+        if delta.seconds.len() != n || p.clocks.len() != n { return false }
+    } else if !p.clocks.is_empty() && p.clocks.len() != n {
+        return false
+    }
+    if delta.early_clocks.len() != delta.early.len() || delta.override_rows.len() != delta.overrides.len() {
+        return false
+    }
+    for i in 0u64..delta.lives_edits.len() {
+        if delta.lives_edits[i].0.to_u64() >= delta.lives_len { return false }
+    }
+    for i in 0u64..delta.off_edits.len() {
+        if delta.off_edits[i].0.to_u64() >= n { return false }
+    }
+    let sparse_old_rows = p.old_rows.is_empty()
     if delta.packed is .Some(pair) {
-        if !delta.edits.is_empty() || !delta.overrides.is_empty() || pair.before.len() != pair.after.len() { return false }
+        if !delta.edits.is_empty() || !delta.overrides.is_empty() ||
+            pair.before.len() != pair.after.len() || delta.packed_places.len() != pair.before.len() {
+            return false
+        }
+        for i in 0u64..delta.packed_places.len() {
+            let place = delta.packed_places[i].to_u64()
+            if place >= n { return false }
+            if !sparse_old_rows && p.old_rows[place].to_u64() != i { return false }
+        }
+        for i in 0u64..delta.early.len() {
+            let place = delta.early[i].place.to_u64()
+            if place >= n { return false }
+            if !sparse_old_rows && p.old_rows[place] != NOWHERE { return false }
+        }
+    } else {
+        for i in 0u64..delta.edits.len() {
+            let place = delta.edits[i].place.to_u64()
+            if place >= n { return false }
+            if !sparse_old_rows && p.old_rows[place].to_u64() != i { return false }
+        }
+        for i in 0u64..delta.early.len() {
+            let place = delta.early[i].place.to_u64()
+            if place >= n { return false }
+            if !sparse_old_rows && p.old_rows[place] != NOWHERE { return false }
+        }
+        for i in 0u64..delta.overrides.len() {
+            let place = delta.overrides[i].place.to_u64()
+            let row = delta.override_rows[i].to_u64()
+            if place >= n || row >= delta.edits.len() || delta.edits[row].place != delta.overrides[i].place {
+                return false
+            }
+            if !sparse_old_rows && p.old_rows[place].to_u64() != row { return false }
+        }
     }
-    for i in 0u64..delta.edits.len() {
-        let place = delta.edits[i].place.to_u64()
-        if place >= p.old_rows.len() || p.old_rows[place].to_u64() != i { return false }
-    }
-    for i in 0u64..delta.early.len() {
-        let place = delta.early[i].place.to_u64()
-        if place >= p.old_rows.len() || p.old_rows[place] != NOWHERE { return false }
-    }
-    for i in 0u64..delta.overrides.len() {
-        let place = delta.overrides[i].place.to_u64()
-        if place >= p.old_rows.len() || p.old_rows[place].to_u64() >= delta.edits.len() { return false }
-    }
+
     std.mem.swap(mut prior.names, mut p.names)
     std.mem.swap(mut prior.places, mut p.places)
     std.mem.swap(mut prior.now, mut p.now)
+    if p.lives.is_empty() {
+        std.mem.swap(mut prior.lives, mut p.lives)
+        for i in 0u64..delta.lives_edits.len() {
+            p.lives[delta.lives_edits[i].0.to_u64()] = delta.lives_edits[i].1
+        }
+    }
+    if p.off.is_empty() {
+        std.mem.swap(mut prior.off, mut p.off)
+        for i in 0u64..delta.off_edits.len() {
+            p.off[delta.off_edits[i].0.to_u64()] = delta.off_edits[i].1
+        }
+    }
+    if sparse_old_rows {
+        std.mem.swap(mut prior.old_rows, mut p.old_rows)
+        for i in 0u64..prior.old.len() {
+            p.old_rows[prior.old[i].place.to_u64()] = NOWHERE
+        }
+        if delta.packed is .Some(_) {
+            for i in 0u64..delta.packed_places.len() {
+                p.old_rows[delta.packed_places[i].to_u64()] = i.to_u32()
+            }
+        } else {
+            for i in 0u64..delta.edits.len() {
+                p.old_rows[delta.edits[i].place.to_u64()] = i.to_u32()
+            }
+        }
+    }
+    let sparse_clocks = p.clocks.is_empty()
+    if sparse_clocks {
+        std.mem.swap(mut prior.clocks, mut p.clocks)
+    }
+
+    if delta.clocks_mode == CLOCKS_CUSTOM {
+        for place in 0u64..n {
+            if p.old_rows[place] == NOWHERE { p.now[place].seconds = delta.seconds[place] }
+        }
+    } else if delta.clocks_mode == CLOCKS_LOCKED {
+        if sparse_clocks {
+            for place in 0u64..n { p.clocks[place] = p.now[place].seconds }
+        }
+    } else {
+        for place in 0u64..n {
+            let was = p.now[place].seconds
+            if sparse_clocks { p.clocks[place] = was }
+            if p.old_rows[place] == NOWHERE {
+                let rate: f32 = if p.now[place].animation is .Some(a) { a.rate } else { 1.0f32 }
+                let next = advance_seconds(was, rate)
+                if next != was { p.now[place].seconds = next }
+            }
+        }
+    }
+
     if move delta.packed is .Some(pair) {
         std.mem.swap(mut prior.old, mut p.old)
         let count = pair.before.len()
@@ -397,35 +542,34 @@ fn Poses.accept_step(mut p: Poses, mut prior: Poses, move delta: PoseStep) -> bo
         while p.old.len() < count {
             p.old.push(KeptPose { place: 0u32, pose: ActorPose.new(Presentation.default()) })
         }
-        for place in 0u64..p.old_rows.len() {
-            let row = p.old_rows[place]
-            if row == NOWHERE { p.now[place].seconds = delta.seconds[place] }
-            else { p.old[row.to_u64()].place = place.to_u32() }
-        }
         let first = 0u64
         let second = 0u64
         for i in 0u64..count {
-            let place = p.old[i].place.to_u64()
+            let place = delta.packed_places[i].to_u64()
+            p.old[i].place = delta.packed_places[i]
             pair.before.write_into(i, mut first, mut p.old[i].pose)
             pair.after.write_into(i, mut second, mut p.now[place])
+            if sparse_clocks { p.clocks[place] = p.old[i].pose.seconds }
         }
     } else {
         // Each destination still holds the exact pose at the end of the
         // preceding tick. Keep it in write order while taking the new one.
-        for place in 0u64..p.now.len() {
-            let row = p.old_rows[place]
-            if row == NOWHERE { p.now[place].seconds = delta.seconds[place] }
-            else { p.now[place].take_posted(mut delta.edits[row.to_u64()].pose) }
+        for i in 0u64..delta.edits.len() {
+            let place = delta.edits[i].place.to_u64()
+            p.now[place].take_posted(mut delta.edits[i].pose)
         }
         for i in 0u64..delta.overrides.len() {
-            let row = p.old_rows[delta.overrides[i].place.to_u64()].to_u64()
+            let row = delta.override_rows[i].to_u64()
+            let place = delta.overrides[i].place.to_u64()
             delta.edits[row].pose.take_posted(mut delta.overrides[i].pose)
+            if sparse_clocks { p.clocks[place] = delta.edits[row].pose.seconds }
         }
         p.old = move delta.edits
     }
     for i in 0u64..delta.early.len() {
         let place = delta.early[i].place.to_u64()
         p.now[place].take_posted(mut delta.early[i].pose)
+        if sparse_clocks { p.clocks[place] = delta.early_clocks[i] }
     }
     p.copies += delta.early.len() + delta.overrides.len()
     true
@@ -454,6 +598,11 @@ fn Poses.begin_life(mut p: Poses, index: u64, generation: u32) {
     if index >= p.lives.len() { return }
     if p.undo.on { p.undo.lives.push((index.to_u32(), p.lives[index])) }
     p.lives[index] = generation
+    if p.moved_on || p.record_early {
+        p.step_lives.push((index.to_u32(), generation))
+    } else {
+        p.step_lives_outside = true
+    }
 }
 
 pub fn Poses.place_of(p: Poses, who: ActorId) -> Option<u64> {
@@ -797,9 +946,22 @@ priv fn Poses.rearrange(mut p: Poses, index: u64, move pose: Option<ActorPose>) 
 pub fn Poses.begin_tick(mut p: Poses) { p.begin_with_locks(.None, false) }
 
 fn Poses.begin_with_locks(mut p: Poses, locks: Option<ExperimentLocks>, animation_locked: bool) {
-    p.relative = !p.moved_on && !p.shifted && (p.record_early || p.written.is_empty())
+    let had_early = p.record_early
+    p.relative = !p.moved_on && !p.shifted && !p.step_lives_outside && (had_early || p.written.is_empty())
+    p.step_lives_outside = false
+    if !had_early {
+        p.step_lives.clear()
+        p.step_off.clear()
+    }
+    p.step_clocks_mode = if animation_locked {
+        CLOCKS_LOCKED
+    } else if locks is .Some(l) && !l.actors.is_empty() {
+        CLOCKS_CUSTOM
+    } else {
+        CLOCKS_ADVANCE
+    }
     p.early.clear()
-    if p.relative && p.record_early { p.early.append_copy(p.written) }
+    if p.relative && had_early { p.early.append_copy(p.written) }
     p.record_early = false
     for i in 0u64..p.old.len() { p.old_rows[p.old[i].place.to_u64()] = NOWHERE }
     if p.undo.on {
@@ -925,6 +1087,9 @@ fn Poses.stage(mut p: Poses) {
 fn Poses.roll_back(mut p: Poses) {
     p.record_early = false
     p.early.clear()
+    p.step_lives.clear()
+    p.step_off.clear()
+    p.step_lives_outside = false
     p.relative = false
     if !p.undo.on { return }
     let undo = std.mem.replace(mut p.undo, PoseUndo.none())
@@ -1000,11 +1165,12 @@ fn Poses.actor_of_body(p: Poses, entry: u64) -> Option<u64> {
 }
 
 /// Remembers whether the body of an actor is switched off. A picture shows the actor or not by that.
-priv fn Poses.switch_off(mut p: Poses, place: u64, off: bool) {
+fn Poses.switch_off(mut p: Poses, place: u64, off: bool) {
     if p.off[place] == off { return }
     p.off[place] = off
     p.mark(place, SURE)
     if p.undo.on { p.undo.flipped.push(place.to_u32()) }
+    if p.moved_on || p.record_early { p.step_off.push((place.to_u32(), off)) }
 }
 
 /// Whether the bodies are still the same, in the same order.

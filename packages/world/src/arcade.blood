@@ -122,6 +122,7 @@ pub struct Arcade {
     /// What the questions of the last tick to the physics found, by the name of the question.
     pub hits_json: str
     pub locals: pe_codec.SortedMap<Transform>
+    pub locals_revision: u64 = 0u64
     pub ui_json: str
     /// One transient entry. Omit it when cloning game state for a checkpoint.
     hud: Vec<DrawnHud> = Vec.new<DrawnHud>()
@@ -202,22 +203,33 @@ pub fn Arcade.bare(
 }
 
 priv fn clone_transform_map(m: pe_codec.SortedMap<Transform>) -> pe_codec.SortedMap<Transform> {
-    let out = pe_codec.SortedMap.new<Transform>()
+    if m.is_empty() { return pe_codec.SortedMap.new<Transform>() }
+    let keys = m.keys_cloned()
+    let vals = Vec.with_capacity<Transform>(m.len())
     for i in 0u64..m.len() {
-        let k = match m.key_at(i) { .Some(kv) => kv.to_owned(), .None => "" }
-        if m.val_at_view(i) is .Some(v) {
-            let owned = Transform { translation: v.translation, rotation: v.rotation, scale: v.scale }
-            let _ = out.insert(move k, move owned)
-        }
+        let v = m.val(i)
+        vals.push(Transform { translation: v.translation, rotation: v.rotation, scale: v.scale })
     }
-    out
+    pe_codec.SortedMap.from_sorted(move keys, move vals)
 }
 
 pub fn Arcade.clone_arcade(a: Arcade) -> Arcade { a.checkpoint_copy(false, false) }
 
 fn Arcade.checkpoint_copy(a: Arcade, omit_actors: bool, opening_layout: bool, reuse: CheckpointReuse = CheckpointReuse {}) -> Arcade {
-    let out = a.tick_checkpoint(true, omit_actors, reuse.bodies, reuse.motion_tables, reuse.meshes, reuse.materials)
+    let out = a.tick_checkpoint(true, omit_actors, reuse.bodies, reuse.motion_tables, reuse.meshes, reuse.materials, false)
     out.poses = a.poses.checkpoint_copy(opening_layout, reuse.poses, reuse.previous)
+    if a.history is .Some(h) { out.history = .Some(h.clone_history()) }
+    out.sound_sources = a.sound_sources.clone_sources()
+    out
+}
+
+/// Copy a `SeekPoint`'s stored `Arcade` for restoration without cloning
+/// `physics.motion_rows`/`motion_details` (which are applied directly from
+/// the read-only cache slot via `Physics.restore_motion_from`).
+fn Arcade.clone_for_restore(a: Arcade) -> Arcade {
+    let skip_motion = !a.physics.motion_rows.is_empty()
+    let out = a.tick_checkpoint(true, false, false, false, false, false, false, skip_motion)
+    out.poses = a.poses.checkpoint_copy(false, false, false)
     if a.history is .Some(h) { out.history = .Some(h.clone_history()) }
     out.sound_sources = a.sound_sources.clone_sources()
     out
@@ -227,12 +239,14 @@ fn Arcade.checkpoint_copy(a: Arcade, omit_actors: bool, opening_layout: bool, re
 /// rollback needs to rebuild them from the immutable shape definitions.
 /// Persistent snapshots still include everything needed for direct queries.
 fn Arcade.stage_tick(mut a: Arcade, lend_actors: bool = false, lend_bodies: bool = false) -> Arcade {
-    let next = a.tick_checkpoint(false, lend_actors, lend_bodies)
+    if lend_actors { a.runtime.new_actor_materials.clear() }
+    let next = a.tick_checkpoint(false, lend_actors, lend_bodies, false, false, lend_actors, lend_actors)
     if lend_actors {
         std.mem.swap(mut next.sdk.actors, mut a.sdk.actors)
         std.mem.swap(mut next.sdk.undo, mut a.sdk.undo)
         next.sdk.begin_actor_edits()
         next.swap_motion_tables(mut a)
+        std.mem.swap(mut next.runtime.actor_materials, mut a.runtime.actor_materials)
     }
     std.mem.swap(mut next.physics, mut a.physics)
     next.physics.staging_bodies = !a.physics.motion_rows.is_empty()
@@ -255,7 +269,15 @@ fn Arcade.swap_motion_tables(mut a: Arcade, mut other: Arcade) {
 }
 
 fn Arcade.reject_tick(mut a: Arcade, mut next: Arcade) {
-    if next.sdk.undo.active { next.swap_motion_tables(mut a) }
+    if next.sdk.undo.active {
+        next.swap_motion_tables(mut a)
+        let previous = next.runtime.previous_actor_materials
+        for i in 0u64..previous.len() {
+            let _ = next.runtime.actor_materials.insert(previous.keys_view()[i].clone(), previous.val(i).clone_slots())
+        }
+        for id in next.runtime.new_actor_materials { let _ = next.runtime.actor_materials.remove(id) }
+        std.mem.swap(mut next.runtime.actor_materials, mut a.runtime.actor_materials)
+    }
     next.sdk.give_back_actors(mut a.sdk)
     a.physics.restore_bodies(mut next.physics)
     next.poses.roll_back()
@@ -265,11 +287,12 @@ fn Arcade.reject_tick(mut a: Arcade, mut next: Arcade) {
 
 fn Arcade.tick_checkpoint(
     a: Arcade, ready: bool, lend_actors: bool = false, lend_bodies: bool = false, omit_motion: bool = false,
-    forward_meshes: bool = false, omit_materials: bool = false,
+    forward_meshes: bool = false, omit_materials: bool = false, omit_previous_materials: bool = false,
+    skip_motion: bool = false,
 ) -> Arcade {
     let lend_motion = omit_motion || (!ready && lend_actors)
     Arcade {
-        physics: a.physics.copy_physics(ready, lend_bodies, forward_meshes, forward_meshes)
+        physics: a.physics.copy_physics(ready, lend_bodies, forward_meshes, forward_meshes, skip_motion)
         terrain: a.terrain.clone_terrain()
         water_y: a.water_y
         water_records: a.water_records.clone()
@@ -283,6 +306,7 @@ fn Arcade.tick_checkpoint(
         previous_camera: a.previous_camera
         hits_json: a.hits_json.clone()
         locals: clone_transform_map(a.locals)
+        locals_revision: a.locals_revision
         ui_json: a.ui_json.clone()
         controls: a.controls.clone_controls()
         effects: a.effects.clone_effects()
@@ -298,7 +322,7 @@ fn Arcade.tick_checkpoint(
         telemetry: a.telemetry.clone_telemetry()
         metrics: a.metrics.staged()
         last_steps_used: a.last_steps_used
-        runtime: a.runtime.clone_runtime(lend_motion, omit_materials)
+        runtime: a.runtime.clone_runtime(lend_motion, omit_materials, omit_previous_materials)
         hierarchy: a.hierarchy.clone()
         external_native_states_json: a.external_native_states_json.clone()
         animated_catalog: if lend_motion { AnimatedCatalog.empty() } else { a.animated_catalog.clone_catalog() }
