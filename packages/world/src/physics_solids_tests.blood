@@ -409,7 +409,8 @@ test "linked mesh handoff follows changed shapes, section numbers, removals and 
         } else {
             assert shadow.apply("row", .Teleport { translation: [0.0f32, 2.0f32, 0.0f32], rotation: HOUSE_TURN }) is .Ok(_)
         }
-        let pending = shadow.copy_physics(true, false, true)
+        let pending = shadow.copy_physics(true, false, true, true)
+        assert pending.meshes_fit(old)
         if step == 0u64 || step == 1u64 || step == 4u64 {
             // The worker already built the changed tree. The renderer
             // must receive it at once, without repeating the work.
@@ -429,6 +430,43 @@ test "linked mesh handoff follows changed shapes, section numbers, removals and 
     }
 }
 
+test "queued mesh geometry is moved only after all predecessor checks succeed" {
+    let live = Physics.default()
+    assert live.insert("a", brick_row(7u64, [], 1.0f32), HOUSE_PLACE, HOUSE_TURN) is .Ok(_)
+    assert live.insert("b", brick_row(3u64, [], 2.0f32), HOUSE_PLACE, HOUSE_TURN) is .Ok(_)
+    let source = live.clone_physics()
+    let before = live.snapshot_json()
+    let samples = row_samples(live)
+    source.begin_mesh_step(true)
+    let discard = source.copy_physics(true, false, true, true)
+    assert discard.pending_geometry && discard.pending_meshes.len() == 2u64
+    assert discard.entries[0].body.shape is .Mesh { vertices, triangles } && vertices.is_empty() && triangles.is_empty()
+    assert discard.meshes_fit(live)
+    discard.pending_meshes[1] = (1u64, 0u64)
+    assert !discard.meshes_fit(live)
+    discard.pending_meshes[1] = (1u64, 2u64)
+    assert !discard.meshes_fit(live)
+    let missing = live.clone_physics()
+    assert missing.remove("b") is .Ok(_)
+    let changed = live.clone_physics()
+    changed.entries[1].id = "different"
+    let next = source.copy_physics(true, false, true, true)
+    assert !next.meshes_fit(missing) && !next.meshes_fit(changed)
+    changed.entries[1].id = "b"
+    changed.entries[1].built = .None
+    assert !next.meshes_fit(changed)
+    assert live.snapshot_json() == before && row_samples(live) == samples
+    assert next.meshes_fit(live)
+    next.receive_meshes(mut live)
+    assert !next.pending_geometry && next.pending_meshes.is_empty()
+    assert next.snapshot_json() == before && row_samples(next) == samples
+    assert live.entries[0].built is .None && live.entries[1].built is .None
+    let rollback = next.copy_physics(false)
+    assert rollback.pending_meshes.is_empty() && !rollback.pending_geometry
+    rollback.rebuild_shapes()
+    assert rollback.snapshot_json() == before && row_samples(rollback) == samples
+    assert source.snapshot_json() == before && row_samples(source) == samples
+}
 test "linked mesh handoff requires the tree contract and tolerates a missing predecessor" {
     let shadow = Physics.default()
     assert shadow.insert("row", brick_row(7u64, [], 1.0f32), HOUSE_PLACE, HOUSE_TURN) is .Ok(_)

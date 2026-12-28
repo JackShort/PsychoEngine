@@ -364,3 +364,48 @@ test "ahead rejects a replay replacement with the same command count" {
     assert serial.step() is .Ok(_)
     std.test.assert_eq("replacement result", run.snapshot_json(), serial.snapshot_json())
 }
+
+/// Include enough dynamic actors to exercise publication from the previous live pose.
+priv fn handoff_run(fails: bool) -> Result<Run<AheadTestModule, NoPlugins>, str> {
+    let actors = "".clone()
+    for i in 0u32..40u32 {
+        actors.push(r#"{"id":"extra#ID","name":"Extra#ID","components":{"Transform":{},"Driver":{}}},"#.replace("#ID", "${i}"))
+    }
+    let scene = AHEAD_SCENE.replace("\"entities\":[", "\"entities\":[${actors}")
+    let texts = ProjectTexts.new(AHEAD_GAME)
+    let _ = texts.scenes.insert("main", move scene)
+    let r = read_project(texts)
+    Run.start(r.project, "", AheadTestModule.new(fails), 9u32)
+}
+
+test "pose handoff skips stale commands, preserves collision and survives a seek after queue discard" {
+    let .Ok(live) = handoff_run(false) else { assert false; return }
+    let .Ok(serial) = handoff_run(false) else { assert false; return }
+    let .Some(worker) = live.detached_ahead() else { assert false; return }
+    let .Some(first) = live.ahead_row(1u32) else { assert false; return }
+    worker.calculate(mut first)
+    assert first.outcome is .Ready { commit } && commit.poses is .Some(_)
+    push_right(mut live, 1u32)
+    push_right(mut serial, 1u32)
+    let before = live.snapshot_json()
+    assert live.publish_row(move first) == .Ok(false) && live.snapshot_json() == before
+    for i in 0u32..32u32 {
+        let .Some(ahead) = live.begin_ahead(6u32) else { assert false; return }
+        for _ in 0u32..4u32 {
+            assert live.take_ahead(mut ahead) == .Ok(true)
+            assert serial.step() is .Ok(_)
+        }
+        live.end_ahead(move ahead)
+        assert live.snapshot_json() == serial.snapshot_json()
+    }
+    for tick in [120u32, 31u32, 128u32] {
+        assert live.seek(tick) is .Ok(_) && serial.seek(tick) is .Ok(_)
+        assert live.snapshot_json() == serial.snapshot_json()
+    }
+    let .Ok(run) = handoff_run(true) else { assert false; return }
+    let .Some(ahead) = run.begin_ahead(AHEAD_FAILS_AT + 1u32) else { assert false; return }
+    for _ in 1u32..AHEAD_FAILS_AT { assert run.take_ahead(mut ahead) == .Ok(true) }
+    let good = run.snapshot_json()
+    assert run.take_ahead(mut ahead) is .Err(_)
+    assert run.snapshot_json() == good
+}

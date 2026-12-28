@@ -180,10 +180,13 @@ pub fn Body.default() -> Body {
     }
 }
 
-pub fn Body.clone_body(b: Body) -> Body {
+pub fn Body.clone_body(b: Body) -> Body { b.copy_definition(false) }
+
+priv fn Body.copy_definition(b: Body, pending_mesh: bool) -> Body {
+    let shape: Shape = if pending_mesh { .Mesh { vertices: [], triangles: [] } } else { b.shape.clone_shape() }
     Body {
         kind: b.kind
-        shape: b.shape.clone_shape()
+        shape: move shape
         enabled: b.enabled
         sensor: b.sensor
         layer: b.layer
@@ -923,6 +926,8 @@ pub struct Physics {
     // A detached linked row can receive immutable acceleration data when
     // it succeeds its predecessor. Snapshots and active worlds leave this empty.
     pending_meshes: Vec<(u64, u64)> = []
+    // Only queued rows omit the local mesh. Rollback and seek own the geometry.
+    pending_geometry: bool = false
     forwarding_trees: bool = false
     // Only actor motion is staged here. The body table keeps its order
     // throughout that pass, and is queried by the solver after it ends.
@@ -2326,15 +2331,35 @@ fn Physics.begin_mesh_step(mut w: Physics, enabled: bool) {
     }
 }
 
-/// Only a validated, consecutive receipt can take its predecessor's trees.
-/// Bodies retain their full local shape. Defensively rebuild from that shape
-/// if a predecessor is missing, re-ordered or belongs to another body.
+/// A queued body may omit its shape only while its immutable tree is on loan.
+/// Check before moving any poses or tables. Body IDs stay sorted through edits.
+fn Physics.meshes_fit(w: Physics, old: Physics) -> bool {
+    if !w.pending_geometry { return true }
+    let next = 0u64
+    let source = 0u64
+    for row in w.pending_meshes {
+        let i = row.0
+        let j = row.1
+        if i < next || i >= w.entries.len() || j < source || j >= old.entries.len() { return false }
+        if old.entries[j].index != w.entries[i].index || old.entries[j].id != w.entries[i].id ||
+            !(old.entries[j].built is .Tree { .. }) || !(old.entries[j].body.shape is .Mesh { .. }) { return false }
+        next = i + 1u64
+        source = j + 1u64
+    }
+    true
+}
+
+/// Call meshes_fit before accepting a queued receipt. A standalone copy that
+/// retained its full shape can still rebuild a missing predecessor's tree.
 fn Physics.receive_meshes(mut w: Physics, mut old: Physics) {
     if w.pending_meshes.is_empty() { return }
     for row in std.mem.take(mut w.pending_meshes) {
         let i = row.0
         let j = row.1
-        if j < old.entries.len() && old.entries[j].built is .Tree { .. }
+        if w.pending_geometry {
+            std.mem.swap(mut w.entries[i].body.shape, mut old.entries[j].body.shape)
+            w.entries[i].built = std.mem.replace(mut old.entries[j].built, .None)
+        } else if j < old.entries.len() && old.entries[j].built is .Tree { .. }
             && old.entries[j].index == w.entries[i].index && old.entries[j].id == w.entries[i].id {
             w.entries[i].built = std.mem.replace(mut old.entries[j].built, .None)
         } else {
@@ -2342,6 +2367,7 @@ fn Physics.receive_meshes(mut w: Physics, mut old: Physics) {
             w.entries[i].built = move built
         }
     }
+    w.pending_geometry = false
 }
 
 fn Physics.copy_entries(w: Physics, ready: bool) -> Vec<BodyEntry> {
@@ -2349,7 +2375,7 @@ fn Physics.copy_entries(w: Physics, ready: bool) -> Vec<BodyEntry> {
     w.copy_entries_for_step(ready, false, mut pending)
 }
 
-fn Physics.copy_entries_for_step(w: Physics, ready: bool, forward_meshes: bool, mut pending: Vec<(u64, u64)>) -> Vec<BodyEntry> {
+fn Physics.copy_entries_for_step(w: Physics, ready: bool, forward_meshes: bool, mut pending: Vec<(u64, u64)>, forward_geometry: bool = false) -> Vec<BodyEntry> {
     let entries = Vec.with_capacity<BodyEntry>(w.entries.len())
     for i in 0u64..w.entries.len() {
         let e = w.entries[i]
@@ -2358,7 +2384,7 @@ fn Physics.copy_entries_for_step(w: Physics, ready: bool, forward_meshes: bool, 
             pending.push((i, j))
             transfer = true
         }
-        let bcopy = e.body.clone_body()
+        let bcopy = e.body.copy_definition(transfer && forward_geometry)
         let ws_copy = Vec.with_capacity<Wheel>(e.wheels.len())
         for wi in 0u64..e.wheels.len() { ws_copy.push(e.wheels[wi]) }
         entries.push(BodyEntry {
@@ -2385,9 +2411,9 @@ fn Physics.copy_entries_for_step(w: Physics, ready: bool, forward_meshes: bool, 
     move entries
 }
 
-fn Physics.copy_physics(w: Physics, ready: bool, lend_bodies: bool = false, forward_meshes: bool = false) -> Physics {
+fn Physics.copy_physics(w: Physics, ready: bool, lend_bodies: bool = false, forward_meshes: bool = false, forward_geometry: bool = false) -> Physics {
     let pending = Vec.new<(u64, u64)>()
-    let entries = if lend_bodies { Vec.new<BodyEntry>() } else { w.copy_entries_for_step(ready, forward_meshes, mut pending) }
+    let entries = if lend_bodies { Vec.new<BodyEntry>() } else { w.copy_entries_for_step(ready, forward_meshes, mut pending, forward_geometry) }
     let details = w.motion_details.clone()
     let rows = if lend_bodies { w.capture_motion(mut details) } else { w.motion_rows.clone() }
     // The source maps already have sorted, unique keys. Preserve that order
@@ -2416,6 +2442,7 @@ fn Physics.copy_physics(w: Physics, ready: bool, lend_bodies: bool = false, forw
     Physics {
         config: w.config.clone_config()
         held_pieces: w.held_pieces.clone_map()
+        pending_geometry: forward_geometry && !pending.is_empty()
         pending_meshes: move pending
         water_tick: w.water_tick
         entries: move entries

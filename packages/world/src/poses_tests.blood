@@ -392,7 +392,7 @@ test "detached pose updates preserve clocks, interpolation, lives and changes ac
         worker.finish_tick()
         let .Some(delta) = worker.capture_step() else { assert false; return }
         assert delta.edits.len() == 2u64 && delta.seconds.len() == 64u64
-        let next = worker.checkpoint_copy(false, true)
+        let next = worker.checkpoint_copy(false, true, true)
         assert next.now.is_empty() && next.names.is_empty()
         assert next.accept_step(mut live, move delta)
         live = move next
@@ -405,7 +405,7 @@ test "detached pose updates preserve clocks, interpolation, lives and changes ac
         }
         // The row cannot replace a game which has already taken that tick.
         let .Some(late) = worker.capture_step() else { assert false; return }
-        let duplicate = worker.checkpoint_copy(false, true)
+        let duplicate = worker.checkpoint_copy(false, true, true)
         assert !duplicate.accept_step(mut live, move late)
         assert all_of(live) == all_of(worker)
     }
@@ -480,8 +480,8 @@ test "dense pose transfer preserves both pictures through cuts, reordered edits,
         worker.jump("actor${tick + 100u32}")
         worker.finish_tick()
         let .Some(delta) = worker.capture_step() else { assert false; return }
-        assert delta.packed is .Some(_) && delta.edits.len() == 1u64
-        assert delta.early.len() == 1u64 && delta.early[0u64] == early
+        assert delta.packed is .Some(_) && delta.edits.is_empty() && delta.overrides.is_empty()
+        assert delta.early.len() == 1u64 && delta.early[0u64].place == early
         let published = worker.checkpoint_copy(false, true, true)
         assert published.old.is_empty() && published.now.is_empty()
         assert published.accept_step(mut live, move delta)
@@ -524,10 +524,10 @@ test "linked pose updates include writes before interpolation without changing p
         assert worker.place(number(4u32), [frame.to_f32(), 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32, 1.0f32])
         worker.finish_tick()
         let .Some(delta) = worker.capture_step() else { assert false; return }
-        assert delta.early.len() == 2u64 && delta.edits.len() == 4u64
-        let posted = worker.checkpoint_copy(false, true)
+        assert delta.early.len() == 2u64 && delta.edits.len() == 2u64 && delta.overrides.len() == 1u64
+        let posted = worker.checkpoint_copy(false, true, true)
         assert posted.accept_step(mut live, move delta)
-        assert posted.copies() == worker.copies() + 6u64
+        assert posted.copies() == worker.copies() + 5u64
         assert all_of(posted) == all_of(worker)
         assert is_changed(posted, worker.changed())
         for place in 0u64..64u64 {
@@ -590,7 +590,103 @@ test "posted poses transfer both directions of optional ownership and preserve a
     for i in 0u32..12u32 {
         let next = if i % 4u32 < 2u32 { second.clone_pose() } else { first.clone_pose() }
         let expected = next.clone_pose()
+        let displaced = current.clone_pose()
         current.take_posted(mut next)
+        assert next.looks_like(displaced) && next.seconds.to_bits() == displaced.seconds.to_bits()
         assert current.looks_like(expected) && current.seconds.to_bits() == expected.seconds.to_bits()
+    }
+}
+
+test "a linked handoff keeps a single explicit previous pose across repeated snaps, early edits and retries" {
+    let names = Vec.new<str>()
+    let poses = Vec.new<Option<ActorPose>>()
+    for i in 0u64..64u64 {
+        names.push("agent${100u64 + i}")
+        poses.push(.Some(ActorPose.new(Presentation.default())))
+    }
+    let worker = Poses.of(move names, move poses)
+    let live = worker.clone_poses()
+    let original = all_of(live)
+    worker.begin_linked_step()
+    worker.stage()
+    assert worker.show(number(3u32), true, "start")
+    worker.begin_tick()
+    worker.jump("agent103")
+    assert worker.edit(number(3u32), { mut pose: ActorPose =>
+        pose.opacity = 0.275f32
+        pose.at.translation = [12.0f32, -0.0f32, 4.0f32]
+        pose.emitter = .Some(ActorEmission { color: "#8040ff".clone(), rate: 3.0f32 })
+    })
+    worker.jump("agent103")
+    assert worker.show(number(3u32), false, "stop")
+    assert worker.edit(number(4u32), { mut pose: ActorPose =>
+        pose.visible = false
+        pose.light = .Some(LightSpec.default())
+    })
+    worker.finish_tick()
+    let .Some(bad) = worker.capture_step() else { assert false; return }
+    assert bad.overrides.len() == 1u64 && bad.early.is_empty() && bad.edits.len() == 2u64
+    bad.overrides[0].place = 64u32
+    let stale = worker.checkpoint_copy(false, true, true)
+    assert !stale.accept_step(mut live, move bad)
+    assert all_of(live) == original
+    // Dropping an uncommitted packet cannot consume the worker's history.
+    let .Some(cancelled) = worker.capture_step() else { assert false; return }
+    assert cancelled.edits.len() == 2u64
+    let .Some(delta) = worker.capture_step() else { assert false; return }
+    let next = worker.checkpoint_copy(false, true, true)
+    assert next.old.is_empty() && next.accept_step(mut live, move delta)
+    assert all_of(next) == all_of(worker)
+    assert next.copies() == worker.copies() + 3u64
+    let .Some(old) = next.before_at(3u64) else { assert false; return }
+    assert old.visible && old.clip is .Some(c) && c == "start" && old.opacity == 0.275f32
+    assert old.at.translation[1].to_bits() == 2147483648u32
+    assert old.emitter is .Some(em) && em.color == "#8040ff"
+}
+
+test "pose transfer switches between archives and sparse edits without losing the previous picture" {
+    let names = Vec.new<str>()
+    let poses = Vec.new<Option<ActorPose>>()
+    for i in 0u64..120u64 {
+        names.push("slot${i + 100u64}")
+        let pose = ActorPose.new(Presentation.default())
+        pose.clip = .Some("walk")
+        poses.push(.Some(move pose))
+    }
+    let worker = Poses.of(move names, move poses)
+    let live = worker.clone_poses()
+    for tick in 0u32..14u32 {
+        worker.begin_linked_step()
+        worker.stage()
+        assert worker.edit(number(117u32), { mut pose: ActorPose => pose.opacity = tick.to_f32() / 15.0f32 })
+        worker.begin_tick()
+        let dense = tick % 2u32 == 0u32
+        let cap = if dense { 90u32 } else { 11u32 }
+        for i in 0u32..cap {
+            let slot = (i * 31u32 + tick) % 113u32
+            assert worker.edit(number(slot), { mut pose: ActorPose =>
+                pose.at.translation = [tick.to_f32(), -0.0f32, i.to_f32()]
+                pose.visible = (i + tick) % 5u32 != 0u32
+                pose.light = if i == 1u32 { .Some(LightSpec.default()) } else { .None }
+                pose.staged = if i == 2u32 { .Some(StagedPose { part: "wheel", asset: "cart", inherit: true }) } else { .None }
+                pose.animation = if i == 3u32 { .Some(Animation { rate: 0.25f32 }) } else { .None }
+            })
+        }
+        worker.jump("slot${tick + 100u32}")
+        worker.jump("slot${tick + 100u32}")
+        worker.finish_tick()
+        let .Some(delta) = worker.capture_step() else { assert false; return }
+        if dense { assert delta.packed is .Some(_) && delta.overrides.is_empty() }
+        else { assert delta.packed is .None && delta.overrides.len() == 1u64 }
+        assert delta.early.len() == 1u64
+        let posted = worker.checkpoint_copy(false, true, true)
+        assert posted.accept_step(mut live, move delta)
+        live = move posted
+        assert all_of(live) == all_of(worker)
+        assert is_changed(live, worker.changed())
+        for i in 0u64..worker.len() {
+            assert live.seconds_before(i).to_bits() == worker.seconds_before(i).to_bits()
+            assert same_bits(live.now[i].at.translation, worker.now[i].at.translation)
+        }
     }
 }
