@@ -1,0 +1,170 @@
+/// Authoring playback delegates program execution to the same compiled
+/// Venom menu, layout, router and atlas as the players. A project host lends
+/// its scene queries and the fields owned by a committed play session.
+namespace pe_menu
+
+pub struct Trial {
+    pub revision: str
+    pub title: str
+    pub description: str
+    pub initial_state: std.json.Value
+    pub bindings: std.json.Value
+    pub world: std.json.Value = .Null
+    pub sample: std.json.Value = .Null
+    pub poses: Vec<interface.PlaneEntityPose> = []
+    pub tick: u64 = 0u64
+    pub alpha: f32 = 1.0f32
+}
+
+priv fn Trial.bind(scene: Trial, model: std.json.Value) -> Result<std.json.Value,str> {
+    if !model.is_object() { return .Err("UI model needs to be an object") }
+    let out = model.clone()
+    if scene.world is .Object { keys, values } {
+        for i in 0u64..keys.len() { out = interface.j_set(out,keys[i],values[i]) }
+    }
+    .Ok(move out)
+}
+
+priv fn Trial.layer(
+    scene: Trial, mut surf: interface.Surface, view: interface.Viewport,
+) -> Result<Option<interface.PlaneBatch>,str> {
+    let .Some(plane) = surf.package.config.plane else { return .Ok(.None) }
+    let sizes = surf.package.inline_image_dims()
+    let batch = plane.sample(scene.poses.view_of(),scene.tick,scene.alpha,view,sizes.view_of()) catch { e => return .Err(e.message()) }
+    surf.last_matrix = .Some(batch.clip)
+    .Ok(.Some(move batch))
+}
+
+priv fn read_index(args: std.json.Value, key: str, otherwise: u64) -> Result<u64,str> {
+    let .Some(value) = args.get_view(key) else { return .Ok(otherwise) }
+    let .Some(n) = value.as_u64() else { return .Err("$key must be a non-negative integer") }
+    .Ok(n)
+}
+
+priv fn event_source(kind: str) -> str {
+    match kind {
+        "focus" | "activate" | "push" | "pop" | "model" | "viewport" | "reveal" => "direct experiment"
+        _ => "recorded device"
+    }
+}
+
+pub fn Trial.play(
+    scene: Trial, move surf: interface.Surface, args: std.json.Value,
+    route: |mut interface.Surface, std.json.Value| -> Result<bool,interface.UiError>,
+) -> Result<str,str> {
+    let program = UiScriptRuntime.from_package(surf.package)
+    if !program.error.is_empty() { return .Err(program.error.clone()) }
+    if !program.active { return .Err("The UI package has no program") }
+    if !(scene.alpha>=0.0f32 && scene.alpha<=1.0f32) { return .Err("alpha must be in [0,1]") }
+    if surf.package.config.plane is .Some(_) && interface.j_has(args,"projection") {
+        return .Err("plane already provides a projection")
+    }
+    let start = read_index(args,"start",0u64)?
+    let limit = read_index(args,"limit",64u64)?
+    let hidden = interface.j_get_flag(args,"hidden")
+    let model = match args.get_view("model") {
+        .Some(value) => value.to_owned()
+        .None => {
+            let o = std.json.object()
+            o.push("phase",interface.j_str("menu"))
+            o.push("tick",interface.j_u64(0u64))
+            o.push("state",scene.initial_state)
+            o.push("title",interface.j_str(scene.title))
+            o.finish()
+        }
+    }
+    if model.is_object() && !interface.j_has(model,"input") { model = interface.j_set(model,"input",scene.bindings) }
+    let ms = (interface.j_get_f64(args,"timeMs") ?? 0.0).to_f32()
+    let view = interface.Viewport.default()
+    if args.get_view("snapshot") is .Some(save) {
+        surf.restore(save) catch { e => return .Err(e.message()) }
+        if !interface.j_get(args,"model").is_object() { model = surf.model.clone() }
+        if !interface.j_has(args,"viewport") { view = surf.view.clone_vp() }
+        if !interface.j_has(args,"timeMs") { ms = surf.last_ms }
+    }
+    if args.get_view("viewport") is .Some(v) {
+        view = interface.Viewport.from_json(v) catch { e => return .Err(e.message()) }
+    }
+    if args.get_view("projection") is .Some(matrix) {
+        surf.last_matrix = interface.projection_from_json(matrix) catch { e => return .Err(e.message()) }
+    }
+    model = scene.bind(model)?
+    if !interface.j_has(model,"settings") {
+        let settings = interface.j_set(interface.j_empty_obj(),"sound",interface.j_bool(true))
+        model = interface.j_set(model,"settings",settings)
+    }
+    if !interface.j_has(model,"description") { model = interface.j_set(model,"description",interface.j_str(scene.description)) }
+    if !interface.j_has(model,"title") { model = interface.j_set(model,"title",interface.j_str(scene.title)) }
+    let batch = scene.layer(mut surf,view)?
+    let initial = std.mem.replace(mut surf.router.events,Vec.new<std.json.Value>())
+    program.render_events(mut surf,model,view,ms,initial.view_of(),false)?
+    let timeline = Vec.new<std.json.Value>()
+    let commands = surf.take_commands()
+    if args.get_view("inputs") is .Some(.List { items }) {
+        if items.len()>4096u64 { return .Err("ui.test exceeds 4096 input frames") }
+        for i in 0u64..items.len() {
+            let frame = items[i]
+            let at = (interface.j_get_f64(frame,"atMs") ?? (ms.to_f64()+1000.0/60.0)).to_f32()
+            if !(at>=ms && at<1e8f32) { return .Err("input times must be ordered") }
+            ms = at
+            let .Some(kind) = interface.j_get_str(frame,"type") else { return .Err("input $i needs a type") }
+            let source = event_source(kind)
+            let consumed = false
+            if kind=="model" {
+                model = scene.bind(interface.j_get(frame,"model"))?
+            } else if kind=="viewport" {
+                view = interface.Viewport.from_json(interface.j_get(frame,"viewport")) catch { e => return .Err(e.message()) }
+                batch = scene.layer(mut surf,view)?
+            } else if kind!="wait" {
+                let event = interface.j_set(frame,"source",interface.j_str(source))
+                match route(mut surf,event) {
+                    .Ok(used) => consumed = used
+                    .Err(e) => return .Err("input $i: ${e.message()}")
+                }
+            }
+            let events = std.mem.replace(mut surf.router.events,Vec.new<std.json.Value>())
+            if program.render_events(mut surf,model,view,ms,events.view_of(),false) is .Err(reason) {
+                return .Err("UI frame $i: $reason")
+            }
+            let emitted = surf.take_commands()
+            for cmd in emitted { commands.push(cmd.clone()) }
+            let row = std.json.object()
+            row.push("index",interface.j_u64(i))
+            row.push("timeMs",interface.j_f32(ms))
+            row.push("source",interface.j_str(source))
+            row.push("type",interface.j_str(kind))
+            row.push("digest",interface.j_str(surf.digest()))
+            row.push("focus",interface.j_str(surf.router.input.focus))
+            row.push("consumed",interface.j_bool(consumed))
+            row.push("commands",interface.j_list(emitted))
+            timeline.push(row.finish())
+        }
+    }
+    let atlas = interface.Atlas.from_package(surf.package) catch { e => return .Err(e.message()) }
+    atlas.prepare(surf) catch { e => return .Err(e.message()) }
+    let plane = match batch {
+        .Some(layer) => {
+            atlas.composite_plane(layer) catch { e => return .Err(e.message()) }
+            layer.report()
+        }
+        .None => std.json.Value.Null
+    }
+    let inspect = surf.inspect(start,limit,hidden)
+    if args.get_view("item") is .Some(query) {
+        let item = surf.item(query) catch { e => return .Err(e.message()) }
+        inspect = interface.j_set(inspect,"item",item)
+    }
+    let o = std.json.object()
+    o.push("revision",interface.j_str(scene.revision))
+    o.push("ui",inspect)
+    o.push("timeline",interface.j_list(timeline))
+    o.push("commands",interface.j_list(commands))
+    o.push("snapshot",surf.snapshot())
+    o.push("plane",plane)
+    o.push("sample",scene.sample)
+    o.push("draw",atlas.report())
+    o.push("semantics",interface.j_list(surf.tree.semantics()))
+    o.push("source",interface.j_str("engine layout and draw commands"))
+    o.push("gpu",interface.j_set(interface.j_empty_obj(),"unavailable",interface.j_str("Headless UI run")))
+    .Ok(o.finish().encode())
+}

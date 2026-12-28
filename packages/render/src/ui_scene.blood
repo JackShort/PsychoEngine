@@ -1,0 +1,73 @@
+/// Planar scenes sample the same interpolated transforms as the 3D player.
+/// Entities untouched by simulation retain their authored transforms.
+namespace pe_render
+
+priv fn planar_entity(project: world.Project, id: str) -> Result<u64,str> {
+    let .Some(index) = project.find_entity(id) else { return .Err("unknown sprite or camera anchor $id") }
+    if project.scene.entities[index].parent is .Some(_) { return .Err("plane needs a root transform for $id") }
+    .Ok(index)
+}
+
+pub fn validate_plane(plane: interface.PlaneConfig, project: world.Project) -> Result<(),str> {
+    let scripted = project.game.play is .Some(play) && play.levels is .None
+    if !scripted || project.game.gpu is .Some(_) {
+        return .Err("planar rendering requires a scripted scene without 3D postprocessing or streamed 3D levels")
+    }
+    for sprite in plane.sprites { let _ = planar_entity(project,sprite.id)? }
+    if plane.follow is .Some(anchor) { let _ = planar_entity(project,anchor)? }
+    .Ok(())
+}
+
+priv fn plane_pose(
+    project: world.Project, state: world.SimState, id: str, alpha: f32,
+) -> Result<interface.PlaneEntityPose,str> {
+    let out = interface.PlaneEntityPose.identity(id)
+    if state.presentation(id,alpha) is .Some(pose) {
+        out.translation = pose.at.translation
+        out.rotation = pose.at.rotation
+        out.scale = pose.at.scale
+        out.visible = pose.visible
+        out.opacity = pose.opacity
+        out.tint = [pose.tint[0u64],pose.tint[1u64],pose.tint[2u64],1.0f32]
+    } else {
+        let entity = project.scene.entities[planar_entity(project,id)?]
+        out.translation = entity.transform.translation
+        out.rotation = entity.transform.rotation
+        out.scale = entity.transform.scale
+    }
+    .Ok(move out)
+}
+
+pub fn plane_poses(
+    plane: interface.PlaneConfig, project: world.Project, state: world.SimState, alpha: f32,
+) -> Result<Vec<interface.PlaneEntityPose>,str> {
+    let poses = Vec.with_capacity<interface.PlaneEntityPose>(plane.sprites.len()+1u64)
+    for sprite in plane.sprites { poses.push(plane_pose(project,state,sprite.id,alpha)?) }
+    if plane.follow is .Some(anchor) { poses.push(plane_pose(project,state,anchor,alpha)?) }
+    .Ok(move poses)
+}
+
+pub fn sample_plane(
+    pkg: interface.Package, project: world.Project, state: world.SimState,
+    alpha: f32, viewport: interface.Viewport,
+) -> Result<Option<interface.PlaneBatch>,str> {
+    let .Some(plane) = pkg.config.plane else { return .Ok(.None) }
+    let poses = plane_poses(plane,project,state,alpha)?
+    let sizes = pkg.inline_image_dims()
+    let batch = plane.sample(poses.view_of(),state.tick.to_u64(),alpha,viewport,sizes.view_of()) catch { e => return .Err(e.message()) }
+    .Ok(.Some(move batch))
+}
+
+/// Headless input without a run can still hit the project's authored ground.
+pub fn route_ground_event(
+    mut surface: interface.Surface, event: std.json.Value, terrain: world.Terrain,
+) -> bool fails { interface.UiError } {
+    surface.event_with_queries(event,
+        |p: pe_math.Vec3, d: pe_math.Vec3| -> Option<pe_math.Vec3> {
+            if terrain.form == .Void { return .None }
+            interface.pick_ground_with(p, d, |x: f32, z: f32| -> f32 { terrain.height(x,z) },
+                |x: f32, z: f32| -> bool { terrain.hole(x,z) })
+        },
+        |_o: [f32;3], _d: [f32;3], _dist: f32, _mask: u32, _ignore: Option<str>| -> Option<interface.PhysicsRayHit> { .None },
+    )?
+}

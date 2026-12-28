@@ -625,30 +625,12 @@ priv fn committed_ui_model(handle: u64, supplied: std.json.Value) -> std.json.Va
 priv fn WebUiSession.render_program(
     mut u: WebUiSession, mut surf: interface.Surface, model: std.json.Value, validating: bool,
 ) -> Result<(),str> {
-    if !u.program.active { return .Err("The UI package has no program") }
-    let view = surf.resolve_viewport(u.viewport.clone_vp()) catch { e => return .Err(e.message()) }
-    u.program.frame = surf.script_context(surf.package,view,u.time_ms)
-    u.program.state = surf.state.clone()
-    u.program.local = surf.local.clone()
     let events = std.mem.replace(mut surf.router.events,Vec.new<std.json.Value>())
     if surf.can_rollback() {
         u.rollback_events.clear()
         for event in events { u.rollback_events.push(event.clone()) }
     }
-    let commands = Vec.new<std.json.Value>()
-    for event in events {
-        let sent = u.program.eval_handle(event,model)
-        if !u.program.error.is_empty() { return .Err(u.program.error.clone()) }
-        for cmd in sent { commands.push(cmd.clone()) }
-    }
-    surf.local = u.program.local.clone()
-    let sent = u.program.draw_frame(mut surf,model,u.viewport,view,u.time_ms)?
-    for cmd in sent { commands.push(cmd.clone()) }
-    if validating && !commands.is_empty() { return .Err("UI replacements cannot emit commands during mounting") }
-    for cmd in commands { surf.push_command(cmd,events.view_of()) catch { e => return .Err(e.message()) } }
-    surf.model = model.clone()
-    surf.state = u.program.state.clone()
-    surf.local = u.program.local.clone()
+    u.program.render_events(mut surf,model,u.viewport,u.time_ms,events.view_of(),validating)?
     u.mounted = true
     .Ok(())
 }

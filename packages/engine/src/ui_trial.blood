@@ -1,0 +1,131 @@
+/// Read-only UI experiments operate on an isolated interface and a borrowed
+/// game. Neither trial UI source nor the input tape enters the project store.
+namespace engine
+
+priv fn trial_error(message: str) -> EngineFault {
+    EngineFault.new("validation_failed",message)
+}
+
+pub fn EngineService.ui_trial_revision(
+    mut svc: EngineService, sessions: Option<Session>, selected: str, args: std.json.Value,
+) -> Result<str,EngineFault> {
+    let .Some(run) = j_opt_str(args,"run") else { return .Ok(selected.clone()) }
+    let .Some(s) = sessions else { return .Err(EngineFault.new("unknown_run","A run belongs to a project session.")) }
+    s.require_grant(.Execute)?
+    let revision = svc.presentation_revision(s,run)?
+    if j_opt_str(args,"revision") is .Some(requested) && requested!=revision {
+        return .Err(trial_error("requested revision does not match run"))
+    }
+    .Ok(move revision)
+}
+
+pub fn EngineService.ui_trial_project(svc: EngineService, revision: str, source: str) -> Result<Project,EngineFault> {
+    let trial = svc.store.read_revision(revision)?
+    let layout = parse_json_obj(source)?
+    if layout is .Object { keys,.. } && keys.len()==0u64 {
+        return .Err(trial_error("supply source or author a portable interface"))
+    }
+    trial.ui_json = source.clone()
+    .Ok(move trial)
+}
+
+priv fn ui_trial_run<M: world.GameplayModule, P: world.PluginSet>(
+    move trial: pe_menu.Trial, move surface: interface.Surface, request: std.json.Value,
+    project: world.Project, run: world.Run<M,P>,
+) -> Result<str,EngineFault> {
+    trial.tick = run.state.tick.to_u64()
+    let sample = std.json.object()
+    sample.push("tick",interface.j_u64(trial.tick))
+    sample.push("digest",interface.j_str(run.digest()))
+    sample.push("alpha",interface.j_f32(trial.alpha))
+    sample.push("run",interface.j_get(request,"run"))
+    trial.sample = sample.finish()
+    let active = run.state.play
+    let bound = std.json.object()
+    bound.push("tick",interface.j_u64(trial.tick))
+    bound.push("outcome",parse_json_any(run.state.outcome_json())?)
+    if project.game.play is .Some(_) {
+        bound.push("state",parse_json_any(run.module.snapshot_state_json())?)
+        bound.push("camera",parse_json_any(active.camera_json())?)
+        if active.runtime.levels is .Some(level) { bound.push("level",parse_json_any(level.summary_json())?) }
+    }
+    bound.push("hud",if active.ui_json.is_empty() { empty_object() } else { parse_json_any(active.ui_json)? })
+    trial.world = bound.finish()
+    if surface.package.config.plane is .Some(plane) {
+        trial.poses = match pe_render.plane_poses(plane,project,run.state,trial.alpha) {
+            .Ok(value) => move value
+            .Err(why) => return .Err(trial_error(why))
+        }
+    }
+    match trial.play(move surface,request,
+        |mut s: interface.Surface, e: std.json.Value| -> Result<bool,interface.UiError> {
+            try pe_render.route_game_event(mut s,e,active)
+        }) {
+        .Ok(result) => .Ok(move result)
+        .Err(why) => .Err(trial_error(why))
+    }
+}
+
+pub fn EngineService.play_ui_trial(
+    svc: EngineService, revision: str, project: Project, bindings: str,
+    move cooked: Option<CookedUiResult>, request: std.json.Value,
+) -> Result<str,EngineFault> {
+    let .Some(pack) = move cooked else { return .Err(trial_error("supply source or author a portable interface")) }
+    let surface = interface.Surface.load(pack.pui_bytes.view_of()) catch { e => return .Err(trial_error(e.message())) }
+    let playable = PlayedProject.of_playable(project)
+    let game = playable.reading.project
+    let initial = match game.game.play {
+        .Some(play) => parse_json_any(play.state_json)?
+        .None => std.json.Value.Null
+    }
+    let trial = pe_menu.Trial {
+        revision:revision.clone(), title:game.game.name.clone(), description:game.game.description.clone()
+        initial_state:move initial, bindings:parse_json_obj(bindings)?
+        alpha:(interface.j_get_f64(request,"alpha") ?? 1.0).to_f32()
+    }
+    if j_opt_str(request,"run") is .Some(id) {
+        let sid = j_req_str(request,"session")?
+        let .Some(mr) = svc.runner.run_of(sid,id) else { return .Err(no_such_run(id)) }
+        if mr.revision!=revision { return .Err(trial_error("requested revision does not match run")) }
+        return ui_trial_run(move trial,move surface,request,game,mr.run)
+    }
+    if surface.package.config.plane is .Some(_) {
+        let opening = svc.start_venom_project(revision,.None)?
+        return ui_trial_run(move trial,move surface,request,game,opening)
+    }
+    let terrain = match game.ground_for_level("") {
+        .Ok(it) => move it
+        .Err(why) => return .Err(trial_error(why))
+    }
+    match trial.play(move surface,request,
+        |mut s: interface.Surface, e: std.json.Value| -> Result<bool,interface.UiError> {
+            try pe_render.route_ground_event(mut s,e,terrain)
+        }) {
+        .Ok(result) => .Ok(move result)
+        .Err(why) => .Err(trial_error(why))
+    }
+}
+
+/// In-memory SDKs can provide content-addressed assets without an Fs service.
+fn EngineService.inline_ui_trial(
+    svc: EngineService, revision: str, source: str, bindings: str, request: std.json.Value,
+) -> Result<str,EngineFault> needs { Errands } {
+    let trial = svc.ui_trial_project(revision,source)?
+    let package = parse_json_obj(source)?
+    let blobs = pe_codec.SortedMap.new<Vec<u8>>()
+    for key in ["fonts","images"] {
+        if package.get_view(key) is .Some(.Object { values,.. }) {
+            for i in 0u64..values.len() {
+                let .Some(id) = values[i].as_str() else { continue }
+                if id=="builtin:mono" || blobs.contains(id) { continue }
+                let .Some(asset) = trial.assets.get_view(id) else { return .Err(trial_error("missing UI asset $id")) }
+                let loaded = Errands.run(svc.store.root_label,.Stored {digest:asset.digest.clone(),format:asset.format.clone()})
+                let .Bytes {bytes} = move loaded else { return .Err(trial_error("cannot load UI asset $id")) }
+                if pe_codec.digest(bytes.view_of())!=asset.digest { return .Err(trial_error("UI asset $id failed verification")) }
+                let _ = blobs.insert(id.clone(),move bytes)
+            }
+        }
+    }
+    let cooked = cook_project_interface_pui_mem(trial,blobs,false)?
+    svc.play_ui_trial(revision,trial,bindings,move cooked,request)
+}

@@ -54,3 +54,31 @@ pub fn UiScriptRuntime.draw_frame(
     surf.needs_view = false
     .Ok(move cmds)
 }
+
+/// Deliver input before evaluating the view. The web player and the host's
+/// ui.test replay use the same state, event queue, and command validation.
+pub fn UiScriptRuntime.render_events(
+    mut rt: UiScriptRuntime, mut surf: interface.Surface, model: std.json.Value,
+    vp: interface.Viewport, time_ms: f32, events: [std.json.Value], validating: bool,
+) -> Result<(),str> {
+    if !rt.active { return .Err("The UI package has no program") }
+    let view = surf.resolve_viewport(vp.clone_vp()) catch { e => return .Err(e.message()) }
+    rt.frame = surf.script_context(surf.package,view,time_ms)
+    rt.state = surf.state.clone()
+    rt.local = surf.local.clone()
+    let commands = Vec.new<std.json.Value>()
+    for event in events {
+        let sent = rt.eval_handle(event,model)
+        if !rt.error.is_empty() { return .Err(rt.error.clone()) }
+        for cmd in sent { commands.push(cmd.clone()) }
+    }
+    surf.local = rt.local.clone()
+    let sent = rt.draw_frame(mut surf,model,vp,view,time_ms)?
+    for cmd in sent { commands.push(cmd.clone()) }
+    if validating && !commands.is_empty() { return .Err("UI replacements cannot emit commands during mounting") }
+    for cmd in commands { surf.push_command(cmd,events) catch { e => return .Err(e.message()) } }
+    surf.model = model.clone()
+    surf.state = rt.state.clone()
+    surf.local = rt.local.clone()
+    .Ok(())
+}

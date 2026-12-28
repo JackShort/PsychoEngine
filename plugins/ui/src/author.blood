@@ -924,36 +924,11 @@ impl pe_plugin.AuthorPlugin for UiAuthorPlugin {
         }
         if cmd == "ui.bindings" {
             ctx.require_grant(.Read, cmd)?
-            let controls: std.json.Value = match args.get_view("controls") {
+            let controls = match args.get_view("controls") {
                 .Some(cv) => cv.to_owned()
                 .None => {
-                    let src = load_ui_source_ctx(mut ctx)?
-                    let from_ui: Option<std.json.Value> = match src.get_view("presentation") {
-                        .Some(pv) => match pv.get_view("controls") {
-                            .Some(cv2) => .Some(cv2.to_owned())
-                            .None => .None
-                        }
-                        .None => .None
-                    }
-                    match move from_ui {
-                        .Some(v) => move v
-                        .None => {
-                            let game_rec = ctx.record("game.json")?
-                            match game_rec {
-                                .Some(gt) => {
-                                    let gv = std.json.Value.parse(gt) catch { std.json.Bad { .. } => std.json.Value.Null }
-                                    match gv.get_view("play") {
-                                        .Some(pl) => match pl.get_view("controls") {
-                                            .Some(c) => c.to_owned()
-                                            .None => std.json.Value.Null
-                                        }
-                                        .None => std.json.Value.Null
-                                    }
-                                }
-                                .None => std.json.Value.Null
-                            }
-                        }
-                    }
+                    let source = load_ui_source_ctx(mut ctx)?
+                    controls_for_trial(mut ctx,source)?
                 }
             }
             let remap: std.json.Value = match args.get_view("remap") { .Some(rv) => rv.to_owned(), .None => std.json.Value.Null }
@@ -966,84 +941,17 @@ impl pe_plugin.AuthorPlugin for UiAuthorPlugin {
             if alpha < 0.0f32 || alpha > 1.0f32 {
                 fail pe_plugin.PluginError.ValidationFailed { reason: "alpha must be in [0,1]" }
             }
-            let w: f32 = 1280.0f32
-            let h: f32 = 720.0f32
-            if args.get_view("viewport") is .Some(vpv) {
-                if vpv.get_view("width") is .Some(wv) { if wv.as_f64() is .Some(v) { w = v.to_f32() } }
-                if vpv.get_view("height") is .Some(hv) { if hv.as_f64() is .Some(v) { h = v.to_f32() } }
+            let source = match args.get_view("source") {
+                .Some(value) => value.to_owned()
+                .None => load_ui_source_ctx(mut ctx)?
             }
-
-            // Read real project UI source (or explicit `args.source` override) + `game.json` seed
-            let seed: u32 = 42u32
-            let proj_src: std.json.Value = match args.get_view("source") {
-                .Some(sv) => {
-                    if sv.get_view("presentation") is .Some(pv) {
-                        if pv.get_view("controls") is .Some(cv) { validate_controls(cv.to_owned())? }
-                    }
-                    sv.to_owned()
-                }
-                .None => {
-                    if ctx.record("game.json")? is .Some(gt) {
-                        let gv = std.json.Value.parse(gt) catch { std.json.Bad { .. } => std.json.Value.Null }
-                        if gv.get_view("seed") is .Some(sv) { if sv.as_u64() is .Some(su) { seed = su.to_u32() } }
-                    }
-                    load_ui_source_ctx(mut ctx)?
-                }
+            if !source.is_object() { fail pe_plugin.PluginError.ValidationFailed { reason:"UI source must be an object" } }
+            let controls = controls_for_trial(mut ctx,source)?
+            let bindings = resolve_bindings(controls,std.json.Value.Null)?
+            if ctx.project_backed {
+                return ctx.script("ui.test",bindings.encode(),source.encode())?
             }
-
-            let has_authored = match proj_src {
-                .Object { keys, .. } => keys.len() > 0u64
-                _ => false
-            }
-            let sess = if has_authored {
-                build_session_from_source(proj_src, w, h, seed, "")?
-            } else {
-                build_sample_menu_session(w, h, seed)?
-            }
-
-            if args.get_view("timeMs") is .Some(tv) {
-                if tv.as_f64() is .Some(ms) {
-                    let _ = sess.update(ms.to_f32())?
-                }
-            }
-            if args.get_view("inputs") is .Some(iv) {
-                if iv is .List { items } {
-                    if items.len() > MAX_REPLAY_INPUTS {
-                        fail pe_plugin.PluginError.ValidationFailed { reason: "ui.test exceeds 4096 input frames" }
-                    }
-                    for i in 0u64..items.len() {
-                        let _ = sess.dispatch_event(items.get(i), i)?
-                    }
-                }
-            }
-            let start = match args.get_view("start") { .Some(v) => v.as_u64() ?? 0u64, .None => 0u64 }
-            let limit = match args.get_view("limit") { .Some(v) => v.as_u64() ?? 64u64, .None => 64u64 }
-            let hidden = match args.get_view("hidden") { .Some(v) => v.as_bool() ?? false, .None => false }
-
-            let tl = Vec.with_capacity<std.json.Value>(sess.timeline.len())
-            for i in 0u64..sess.timeline.len() { tl.push(sess.timeline[i].to_json()) }
-            let cmds = Vec.with_capacity<std.json.Value>(sess.commands.len())
-            for i in 0u64..sess.commands.len() { cmds.push(sess.commands[i].to_json()) }
-            let elems = sess.tree.elements()
-            let sem = Vec.with_capacity<std.json.Value>(elems.len())
-            for i in 0u64..elems.len() { sem.push(elems[i].to_json()) }
-
-            let snap_obj = std.json.object()
-            snap_obj.push("stateDigest", interface.j_str(pe_plugin.PluginState.digest(sess.sim)))
-            snap_obj.push("drawDigest", interface.j_str(sess.draw_digest()))
-            snap_obj.push("activeScreen", interface.j_str(sess.sim.active_screen))
-            snap_obj.push("revision", interface.j_u64(sess.sim.revision))
-
-            let out = std.json.object()
-            out.push("revision", interface.j_str(ctx.revision))
-            out.push("ui", sess.tree.inspect(sess.router.input, start, limit, hidden))
-            out.push("timeline", interface.j_list(tl))
-            out.push("commands", interface.j_list(cmds))
-            out.push("snapshot", snap_obj.finish())
-            out.push("draw", sess.atlas.report())
-            out.push("semantics", interface.j_list(sem))
-            out.push("source", interface.j_str("engine layout and draw commands"))
-            return out.finish().encode()
+            return play_inline_trial(mut ctx,source,bindings,args)?
         }
         if cmd == "ui.reload" {
             ctx.require_grant(.Execute, cmd)?
@@ -1099,5 +1007,47 @@ impl pe_plugin.AuthorPlugin for UiAuthorPlugin {
             return out.finish().encode()
         }
         fail pe_plugin.PluginError.UnknownMethod { plugin: UI_PLUGIN_ID, method: cmd.clone() }
+    }
+}
+
+priv fn controls_for_trial(mut ctx: pe_plugin.AuthorCtx, source: std.json.Value) -> std.json.Value fails { pe_plugin.PluginError } {
+    if source.get_view("presentation") is .Some(presentation) && presentation.get_view("controls") is .Some(controls) {
+        validate_controls(controls.to_owned())?
+        return controls.to_owned()
+    }
+    let text = ctx.record("game.json")? ?? "{}"
+    let game = std.json.Value.parse(text) catch { _ => fail pe_plugin.PluginError.ValidationFailed {reason:"invalid game.json"} }
+    interface.j_get(interface.j_get(game,"play"),"controls")
+}
+
+/// A standalone author context can also execute an inline program. External
+/// media and world references require the host to supply a cooked package.
+priv fn play_inline_trial(
+    mut ctx: pe_plugin.AuthorCtx, source: std.json.Value, bindings: std.json.Value, args: std.json.Value,
+) -> str fails { pe_plugin.PluginError } {
+    if interface.j_has(args,"run") || interface.j_get(source,"plane").is_object() || interface.j_has(source,"images") || interface.j_has(source,"fonts") {
+        fail pe_plugin.PluginError.ValidationFailed { reason:"this interface needs a project host" }
+    }
+    let text = ctx.record("game.json")? ?? "{}"
+    let game = std.json.Value.parse(text) catch { _ => fail pe_plugin.PluginError.ValidationFailed {reason:"invalid game.json"} }
+    let scene = pe_menu.Trial {
+        revision: ctx.revision.clone()
+        title: interface.j_get_str(game,"name") ?? ""
+        description: interface.j_get_str(game,"description") ?? ""
+        initial_state: interface.j_get(interface.j_get(game,"play"),"state")
+        bindings: bindings.clone()
+        alpha: (interface.j_get_f64(args,"alpha") ?? 1.0).to_f32()
+    }
+    let code = interface.jsx_transform(interface.j_get_str(source,"jsx") ?? "") catch {
+        e => fail pe_plugin.PluginError.ValidationFailed {reason:e.message()}
+    }
+    let pkg = interface.Package.with_program(source,interface.j_get_str(source,"css") ?? "",std.bytes.of_str(code)) catch {
+        e => fail pe_plugin.PluginError.ValidationFailed {reason:e.message()}
+    }
+    pkg.refresh_digest()
+    match scene.play(interface.Surface.new(move pkg),args,
+        |mut surf: interface.Surface, event: std.json.Value| -> Result<bool,interface.UiError> { try surf.event(event) }) {
+        .Ok(text) => text.clone()
+        .Err(reason) => fail pe_plugin.PluginError.ValidationFailed {reason:reason.clone()}
     }
 }

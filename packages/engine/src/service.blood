@@ -172,7 +172,8 @@ priv fn EngineService.run_plugin<P: pe_plugin.AuthorPlugin>(
     at: str,
 ) -> Result<str, EngineFault> needs { Errands } {
     let grants = match sess { .Some(s) => s.grants, .None => svc.allowed_grants }
-    let ctx = pe_plugin.AuthorCtx.new(grants, at)
+    let revision = if op=="ui.test" { svc.ui_trial_revision(sess,at,args)? } else { at.clone() }
+    let ctx = pe_plugin.AuthorCtx.new(grants, revision)
     ctx.actor = svc.actor.clone()
     ctx.model_reader = svc.plugins.model_reader
     ctx.terrain_reader = svc.plugins.terrain_reader
@@ -187,9 +188,11 @@ priv fn EngineService.run_plugin<P: pe_plugin.AuthorPlugin>(
             .Err(.Waiting) => {
                 let .Some(ask) = ctx.take_open() else { return .Err(EngineFault.new("plugin_error", "`$op` waits for nothing.")) }
                 let answer = if ask is .Record { path } {
-                    if before is .None { before = .Some(svc.store.read_revision(at)?) }
+                    if before is .None { before = .Some(svc.store.read_revision(revision)?) }
                     let found: Option<str> = match before { .Some(p) => p.record(path), .None => .None }
                     match found { .Some(text) => pe_plugin.Answer.Text { text }, .None => pe_plugin.Answer.Nothing }
+                } else if ask is .Script {library,source,input} && library=="ui.test" && op=="ui.test" {
+                    pe_plugin.Answer.Text {text:svc.inline_ui_trial(revision,input,source,args)?}
                 } else {
                     Errands.run(svc.store.root_label, ask)
                 }
