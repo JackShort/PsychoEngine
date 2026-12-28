@@ -138,7 +138,7 @@ pub fn build_ui_game_model(
     g.push("persistence", session.persistence.clone())
 
     let disp = std.json.object()
-    if session.settings.video.describe(window.seen, session.settings.quality) is .Object { keys, values } {
+    if session.settings.video.describe(window.seen, session.settings.profile() ?? "auto") is .Object { keys, values } {
         for i in 0u64..keys.len() { disp.push(keys[i].clone(), values[i].clone()) }
     }
     disp.push("windowMode", interface.j_str(window.modes.mode.name()))
@@ -275,6 +275,19 @@ pub fn DesktopPoolControl.poll_now(mut p: DesktopPoolControl, card: pe_render.Gp
         }
         .None => .None
     }
+}
+
+/// A settings reset and a renderer change are independent. Repeating a
+/// selection must not reopen the scene or cancel another pending transition.
+fn PlaySession.choose_quality(mut session: PlaySession, data: std.json.Value) {
+    let mode = interface.j_get_str(data, "mode") ?? ""
+    if mode != "auto" && pe_render.QualityTier.parse(mode) is .None { return }
+    if !(data.get_view("keepOverrides") is .Some(.Bool { value: true })) {
+        session.settings.video.graphics.reset()
+    }
+    if session.settings.profile() != .Some(mode.clone()) { session.scene_reload_needed = true }
+    session.settings.quality = mode.clone()
+    session.settings.profile_override = .Some(move mode)
 }
 
 /// Dispatches a platform / input / event command emitted by `view(u)`, `handle(e)`, or `--script`.
@@ -431,12 +444,7 @@ pub fn dispatch_desktop_command(
     } else if name == "resolution" {
         if data.get_view("scale") is .Some(v) { session.settings.video.configure(v) }
     } else if name == "quality" {
-        let mode = interface.j_get_str(data, "mode") ?? ""
-        if mode == "auto" || pe_render.QualityTier.parse(mode) is .Some(_) {
-            if !(data.get_view("keepOverrides") is .Some(.Bool { value: true })) { session.settings.video.graphics.reset() }
-            session.settings.quality = mode.clone()
-            session.scene_reload_needed = true
-        }
+        session.choose_quality(data)
     } else if name == "graphics" {
         if session.settings.video.graphics.apply_patch(data) is .Err(why) {
             session.ui.notice = why.clone()
@@ -842,7 +850,7 @@ pub fn build_inspect_json(
     if window.modes.has_fullscreen { modes_list.push(interface.j_str("fullscreen")) }
 
     let disp = std.json.object()
-    if session.settings.video.describe(window.seen, session.settings.quality) is .Object { keys, values } {
+    if session.settings.video.describe(window.seen, session.settings.profile() ?? "auto") is .Object { keys, values } {
         for i in 0u64..keys.len() { disp.push(keys[i].clone(), values[i].clone()) }
     }
     disp.push("windowMode", interface.j_str(window.modes.mode.name()))

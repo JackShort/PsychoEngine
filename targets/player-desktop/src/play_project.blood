@@ -341,13 +341,19 @@ pub struct PlayerSettings {
     pub sensitivity: f64
     pub window_mode: WindowMode
     pub quality: str
+    /// This launch's explicit selection. A flag alone must never rewrite a saved preference.
+    profile_override: Option<str> = .None
     pub video: DesktopVideo = DesktopVideo {}
     pub locale: str
     pub theme: str
 }
 
-fn PlayerSettings.profile(s: PlayerSettings, launch: Option<str>) -> Option<str> {
-    if s.quality == "auto" { return launch.clone() }
+/// Both the menu and every new picture must see the same selection. A script
+/// without a named preference uses project defaults. An explicit "auto" asks
+/// for card detection, even when the launch flag named a different tier.
+fn PlayerSettings.profile(s: PlayerSettings) -> Option<str> {
+    if s.profile_override is .Some(mode) { return .Some(mode.clone()) }
+    if s.quality == "auto" { return .None }
     .Some(s.quality.clone())
 }
 
@@ -2973,15 +2979,14 @@ priv fn LiveWindowPicture.open_sealed(
     }
 }
 
-/// Complete an editor or scripted picture transition before acknowledging
-/// the edit. Both paths use the same checked scene and retain pool settings.
+/// Complete an editor, menu or scripted picture transition using the same
+/// checked scene and retaining pool settings.
 priv fn LiveWindowPicture.reload_live(
     mut shown: LiveWindowPicture,
     mut session: PlaySession,
     project: world.Project,
     mut backend: NativeGpuBackend,
     size: [u32; 2],
-    launch: Option<str>,
     scripted: bool,
 ) -> Result<(),str> needs { std.sys.Fs, pe.ffi.wgpu.WgpuRaw } {
     if !session.scene_reload_needed { return .Ok(()) }
@@ -2990,7 +2995,7 @@ priv fn LiveWindowPicture.reload_live(
     let active: Option<view world.Arcade> = match session.run {
         .Some(r) => .Some(r.state.play), .None => .None
     }
-    let profile = session.settings.profile(launch)
+    let profile = session.settings.profile()
     let pretend = shown.pools.pretend_mib
     let rebuilt = match move staged {
         .Some(pack) => {
@@ -3416,6 +3421,7 @@ needs {
     }
 
     let session = PlaySession.open(root, read, data, build_id, started_ns, std.sys.Env.var("ENGINE_HOME"))
+    session.settings.profile_override = cli.profile.clone()
     session.launch_seed = LaunchSeed.for_window()
     // Load typed project code before acquiring a window. A failed load must
     // prevent the player from running a different script at the same path.
@@ -3509,7 +3515,7 @@ needs {
     let arcade_opt: Option<view world.Arcade> = match session.run { .Some(r) => .Some(r.state.play), .None => .None }
     let installed = match move open_window_graphics(
         BackendChoices.read(window.surface.kind), window.surface, ray_switch, root, project_copy,
-        arcade_opt, size, session.settings.profile(cli.profile), cli.graphics_memory_mib, !(cli.script is .None),
+        arcade_opt, size, session.settings.profile(), cli.graphics_memory_mib, !(cli.script is .None),
         session.ui.surface.package.config.plane is .Some(_),
     ) {
         .Ok(value) => move value
@@ -3884,7 +3890,7 @@ needs {
                     .Some(r) => match r.template() { .Some(tp) => tp.clone_project(), .None => project.clone_project() }
                     .None => project.clone_project()
                 }
-                match move LiveWindowPicture.open_project(session.root, active_proj_op, mut backend, a_view_op, sz_op, session.settings.profile(cli.profile), saved_pretend, scripted, session.ui.surface.package.config.plane is .Some(_)) {
+                match move LiveWindowPicture.open_project(session.root, active_proj_op, mut backend, a_view_op, sz_op, session.settings.profile(), saved_pretend, scripted, session.ui.surface.package.config.plane is .Some(_)) {
                     .Ok(rebuilt) => {
                         let OpenedWindowPicture { picture: next_pic, lacks: op_lacks } = move rebuilt
                         for li in 0u64..op_lacks.len() {
@@ -4032,7 +4038,7 @@ needs {
                     .Some(r) => match r.template() { .Some(tp) => tp.clone_project(), .None => project.clone_project() }
                     .None => project.clone_project()
                 }
-                match move LiveWindowPicture.open_project(session.root, active_proj_lvl, mut backend, a_view_lvl, sz_lvl, session.settings.profile(cli.profile), saved_pretend, scripted, session.ui.surface.package.config.plane is .Some(_)) {
+                match move LiveWindowPicture.open_project(session.root, active_proj_lvl, mut backend, a_view_lvl, sz_lvl, session.settings.profile(), saved_pretend, scripted, session.ui.surface.package.config.plane is .Some(_)) {
                     .Ok(rebuilt) => {
                         let OpenedWindowPicture { picture: next_pic, lacks: lvl_lacks } = move rebuilt
                         for li in 0u64..lvl_lacks.len() {
@@ -4075,7 +4081,7 @@ needs {
             if tick_worker is .Some(worker) { session.settle_ticks(worker, mut speaker) }
             shown.measure_transfer(mut session)
             let reply = handle_live_stdin_request(req,mut session,times)
-            if shown.reload_live(mut session,project,mut backend,picture_size(window.seen),cli.profile,scripted) is .Err(why) {
+            if shown.reload_live(mut session,project,mut backend,picture_size(window.seen),scripted) is .Err(why) {
                 let failure = "Live picture failed: ${why}"
                 ed.reply_live(handle_live_stdin_request(.Err(failure.clone()),mut session,times))
                 record_session_failure(mut session,mut devices,failure,pictures,now)
@@ -4152,7 +4158,7 @@ needs {
                     let a_view: Option<view world.Arcade> = match session.run { .Some(r) => .Some(r.state.play), .None => .None }
                     let reopened = match move open_window_graphics(
                         move choices, window.surface, saved_ray_switch, session.root, project, a_view,
-                        sz, session.settings.profile(cli.profile), shown.pools.pretend_mib, scripted,
+                        sz, session.settings.profile(), shown.pools.pretend_mib, scripted,
                         session.ui.surface.package.config.plane is .Some(_),
                     ) {
                         .Ok(value) => move value
@@ -4236,8 +4242,8 @@ needs {
         }
 
         // 13. Advance `--script` steps after frame presentation.
+        let step_now = std.perf.now_ns()
         if script_opt.take() is .Some(sc) {
-            let step_now = std.perf.now_ns()
             if drawn { clock.mark(CPU_AFTER, step_now) }
             if backend.first_frame_ns == 0u64 { backend.first_frame_ns = std.perf.now_ns() - backend.launch_ns }
             drain_and_record_gpu_timings(backend, mut times, mut gpu_rows)
@@ -4283,11 +4289,17 @@ needs {
                     return .Ok(1u8)
                 }
             }
-            if shown.reload_live(mut session,project,mut backend,picture_size(window.seen),cli.profile,scripted) is .Err(why) {
+        }
+        // Ordinary UI events and script commands share this transition.
+        if session.scene_reload_needed {
+            if tick_worker is .Some(worker) { session.settle_ticks(worker, mut speaker) }
+            if shown.reload_live(mut session,project,mut backend,picture_size(window.seen),scripted) is .Err(why) {
                 record_session_failure(mut session,mut devices,"Live picture failed: ${why}",pictures,step_now)
                 let _ = hold.sync(window.id,false)
                 return .Ok(1u8)
             }
+        }
+        if scripted {
             if shown.pools.measure_gpu.take() is .Some(on) {
                 measuring_gpu = on
                 if !backend.measure_gpu(on) && on {

@@ -806,6 +806,35 @@ test "live_stdin: authored controls receive touch, wheel, modifier and field inp
     }
 }
 
+test "live_stdin: quality profile commands preserve pending work and reset graphics independently" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, pe_script.GameDlRaw, std.Unsafe, std.sys.Threads.Live, std.sys.SystemStdio, pe.ffi.sdl3.Sdl3Raw } {
+        let dir = "/tmp/pe-test-live-quality-profile"
+        let _ = try std.sys.Fs.remove_tree(dir)
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        assert write_live_fixture(dir,"ui-quality","1","dark")
+        let session = PlaySession.open(dir,read_folder(dir),"${dir}/data","active",1000u64)
+        assert session.has_started()
+        session.settings.profile_override = .Some("compact")
+        assert session.settings.video.graphics.apply_patch(script_step_options(r#"{"extendedLightGrid":true}"#)) is .Ok(_)
+        session.choose_quality(script_step_options(r#"{"mode":"compact","keepOverrides":true}"#))
+        assert !session.scene_reload_needed && session.settings.video.graphics.to_stored() is .Some(_)
+        assert PlayerSettings.from_json(session.settings.to_json()).profile() == .Some("compact")
+        session.choose_quality(script_step_options(r#"{"mode":"invalid"}"#))
+        assert !session.scene_reload_needed && session.settings.video.graphics.to_stored() is .Some(_)
+        session.choose_quality(script_step_options(r#"{"mode":"compact"}"#))
+        assert !session.scene_reload_needed && session.settings.video.graphics.to_stored() is .None
+        session.choose_quality(script_step_options(r#"{"mode":"auto"}"#))
+        assert session.scene_reload_needed && session.settings.profile() == .Some("auto")
+        session.choose_quality(script_step_options(r#"{"mode":"auto"}"#))
+        assert session.scene_reload_needed
+        session.scene_reload_needed = false
+        session.choose_quality(script_step_options(r#"{"mode":"auto"}"#))
+        assert !session.scene_reload_needed
+        session.choose_quality(script_step_options(r#"{"mode":"high"}"#))
+        assert session.scene_reload_needed && session.settings.profile() == .Some("high")
+    }
+}
+
 test "live_stdin: start and restart honor seed, seat and speed and reset active commands" {
     let seed = LaunchSeed { entropy: 8299u32 }
     assert seed.select(.Null,42u32)==42u32
