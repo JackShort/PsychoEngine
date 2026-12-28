@@ -4,7 +4,7 @@ Open work on the engine: requests from the games, follow-ups from finished work,
 
 - **Taking an item.** Write who has it in its first line. Delete it when the change is on `main`.
 - **Adding an item.** Say what happens, how to see it, where it is in the code, and how to check a fix.
-- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-199. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
+- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-200. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
 - **Paths.** `forest/…` is in the game project (Stillwater and Dreadnaught), not in this repository. Its `work/` folder holds generated evidence that may exist on one machine only, so each item says how to see the problem again.
 - **Size.** Small is about one file, medium is one subsystem with tests, large needs a design first.
 
@@ -17,6 +17,10 @@ Items marked *optional* have a workaround or an accepted limit.
 3. [Shadow specks and trails](#shadow-specks-and-trails-behind-moving-things) once somebody can compare them in Dreadnaught or Meridian. The drawn scenes show little more.
 
 ## Rendering
+
+### ER-199 · Codex (Heralds of Destruction) · Planar browser presentation reads an undefined interpolation fraction
+
+Venom 0.2.0 a0c859721, introduced in 2d0b4fbc1. Call Renderer.draw with a planar surface and a game, with or without explicit alpha. The UI bridge in web/player.mjs reads a free variable instead of the supplied draw option. The spatial path used by the battle does not exercise this. Supply the same optional alpha to the compiled interface using the existing draw ABI. Check zero, fractional, one, string, object and absent inputs, the sealed two-dimensional game in a browser and the corresponding Rust player. The local adapter test passes on the candidate. Full verification and publication are pending.
 
 ### ER-198 · Codex (Heralds of Destruction) · Custom Rust browser builds omit GPU startup and recovery policy
 
@@ -51,6 +55,8 @@ With 0.2.0-venom through 0aa58e24f generate projected levels for a long armored 
 At Rust 0.2.2 ed4ed9c88 and Venom 0.2.0-venom 1f7bb98c3, build a playable web release and inspect the modules shipped beside Wasm. `web/resolution.mjs` and `web/audio.mjs` implement engine behavior in the page, with identical audio sources across branches. `web/runtime.mjs`, `web/platform.mjs`, the input, UI, network, audio graph and GPU bridges also require review. The desktop paths already own much of this behavior. In a moving scene compare identical frame intervals, gestures, camera interpolation, settings, stream budgets, worker queues, sound cues, GPU residency, lost devices and menu transitions. A working menu or native compilation alone does not establish parity.
 
 Move frame scheduling and simulation timing, camera and input interpretation, quality, streaming decisions, audio routing, prioritization, DSP, UI behavior and rendering policy into shared Rust and shared Venom respectively. Preserve the platform API adapters for browser events, RAF, DOM, WebGPU, fetch, AudioContext and Wasm bootstrap. Audit actual exports for residual host policy and fallback paths. Exercise both native and web players, including the 1,000-unit production scene. Venom frame planning landed in 9b600c614 with 27,000 matched trace decisions. Other browser surfaces and full performance acceptance remain open.
+
+On the shared compiled audio candidates based on main 984f5ce06 and venom a0c859721, issue play, pause partway through a packet, consume 73 device blocks, resume and compare to uninterrupted playback. Also reset during a loud reverberant cue and request 2,048 silent frames. The first candidates dropped about 25 ms and carried limiter or room history across reset. Keep the queued portion through pause and discard it on replacement or seeking. Exercise 44.1 and 48 kHz, graph and file voices, sample budgets, previews and live browser output. The former browser file inspection also reported source rates and decode sizes that were absent in the compiled reports. Use one source inventory from the verified decoder in each engine. These are local integration issues. Neither audio migration is released.
 
 Venom 0d400d52a has a confirmed lifetime error in `web/player.mjs`. Create a renderer for a 40 × 28 surface, initialize a second Wasm instance from the same module, open a 56 × 37 surface that reuses the handle, then dispose of the first renderer. The second session closes and the original remains open. Tie destruction and all other GPU calls to the instance that allocated the handle. Verify both surface queries and repeated disposal on a real two-instance build. The same revision has stale `orders.psbc` defaults in web/runtime.mjs and web/network.mjs plus authoring paths. The exported game carries `orders.venom` and linked code. The filename alone does not demonstrate an interpreter. Check negative and missing-manifest paths in the packaged engine.
 
