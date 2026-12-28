@@ -565,6 +565,9 @@ priv fn web_scene_geometry(
     sky_bytes: [u8],
     format: art.BlockFormat,
 ) -> Result<pe_stage.ScenePack, str> {
+    // Match the cooker's geometry profile for explicit Web, Native and Any targets.
+    // The adapter's storage binding and texture limits still apply to each allocation.
+    let native = project.budgets().target != .Web
     let trimmed_scenery = scenery_json.trim()
     if !trimmed_scenery.is_empty() || !foundation_bytes.is_empty() {
         // An export needs its entire foundation, including split parts. Recooking
@@ -575,15 +578,15 @@ priv fn web_scene_geometry(
         let catalogue = art.Catalogue.read(sc_bytes) catch {
             e => return .Err("failed to read scenery.json: ${e}")
         }
-        catalogue.scene.check_pages(false) catch {
+        catalogue.scene.check_pages(native) catch {
             e => return .Err("invalid scenery.json page list: ${e}")
         }
         // The Wasm caller retains the whole packed span for this call. Decode
         // it directly instead of allocating another copy of every model part.
-        let base = art.Geometry.decode_for(catalogue.scene.pages[0u64], foundation_bytes, false) catch {
+        let base = art.Geometry.decode_for(catalogue.scene.pages[0u64], foundation_bytes, native) catch {
             e => return .Err("failed to decode foundation.mesh and its parts: ${e}")
         }
-        catalogue.check_foundation(base, false) catch {
+        catalogue.check_foundation(base, native) catch {
             e => return .Err("scenery.json does not match foundation.mesh: ${e}")
         }
         let textures = build_textures_from_layers(catalogue.scene.materials.view_of(), coarse_bytes, .None, format)
@@ -597,7 +600,7 @@ priv fn web_scene_geometry(
             textures: move textures
             sky: art.SkyPackage { base: sky_bytes.to_vec(), finer: [] }
             prefix: ""
-            native: false
+            native
             baked_light: .None
             scenery_pages: []
             cell_patch: move cell_patch
@@ -625,7 +628,7 @@ priv fn web_scene_geometry(
     }
     let f_copy = Vec.with_capacity<u8>(f_raw.len())
     f_copy.push_bytes(f_raw.view_of())
-    let base = art.Geometry.decode_for_owned(catalogue.scene.pages[0u64], move f_copy, false) catch {
+    let base = art.Geometry.decode_for_owned(catalogue.scene.pages[0u64], move f_copy, native) catch {
         e => return .Err("failed to decode cooked foundation geometry: ${e}")
     }
 
@@ -637,7 +640,7 @@ priv fn web_scene_geometry(
             if files.get_view(pkey) is .Some(praw) {
                 let pcopy = Vec.with_capacity<u8>(praw.len())
                 pcopy.push_bytes(praw.view_of())
-                if (try art.Geometry.decode_for_owned(pg, move pcopy, false)) is .Ok(geo) {
+                if (try art.Geometry.decode_for_owned(pg, move pcopy, native)) is .Ok(geo) {
                     scenery_pages.push((pg.id, move geo))
                 }
             }
@@ -666,7 +669,7 @@ priv fn web_scene_geometry(
         textures: move textures
         sky: art.SkyPackage { base: move sky_base, finer: move sky_finer }
         prefix: ""
-        native: false
+        native
         baked_light: .None
         scenery_pages: move scenery_pages
         cell_patch: move cell_patch
@@ -832,10 +835,14 @@ priv fn make_web_pool_limits(
         .None => pe_render.BudgetOverrides.none()
     }
     let max_tex_2d: u32 = 8192u32
+    let max_layers = art.BROWSER_LAYERS.to_u32()
     if !options_json.trim().is_empty() {
         if (try std.json.Value.parse(options_json)) is .Ok(root) {
             if root.get_view("maxTextureDimension2D") is .Some(v) {
                 if v.as_u64() is .Some(n) && n >= 2048u64 && n <= 32768u64 { max_tex_2d = n.to_u32() }
+            }
+            if root.get_view("maxTextureArrayLayers") is .Some(v) {
+                if v.as_u64() is .Some(n) && n > 0u64 { max_layers = std.num.min(n, art.MAX_LAYERS).to_u32() }
             }
             if root.get_view("texturePoolMiB") is .Some(v) {
                 if v.as_u64() is .Some(n) && n > 0u64 { own.texture_pool_mib = .Some(n.to_u32()) }
@@ -856,6 +863,8 @@ priv fn make_web_pool_limits(
     }
     let asked = pe_render.resolve_render_budgets(tier, own, max_tex_2d)
     let limits = pe_render.PoolLimits.of(asked, .None)
+    limits.max_texture_layers = max_layers
+    limits.max_texture_side = max_tex_2d
     (limits, asked)
 }
 

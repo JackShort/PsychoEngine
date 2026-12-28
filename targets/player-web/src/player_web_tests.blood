@@ -2849,3 +2849,46 @@ test "web_scene_painter_rejects_missing_damaged_and_mismatched_foundations" {
     let ui = WebUiSession.new(160u32, 90u32)
     assert sp.draw_frame(g, mut ui, 1.0f32, "{}") is .Ok(_)
 }
+
+test "web_scene_painter_matches_large_page_profiles_and_enforces_adapter_bounds" {
+    let .Ok(g) = WebGameSession.open(FIRST_GAME_WORLD_JSON, []) else { assert false; return }
+    let empty_sources = pe_codec.SortedMap.new<Result<Vec<u8>, str>>()
+    let .Ok(cooked) = try art.cook_scene(g.project, empty_sources) else { assert false; return }
+    let .Some(sc) = cooked.files.get_view("scenery.json") else { assert false; return }
+    let .Some(f) = cooked.files.get_view("scenery/foundation.mesh") else { assert false; return }
+    let .Ok(catalogue) = try art.Catalogue.read(sc.view_of()) else { assert false; return }
+    let extra = catalogue.scene.pages[0u64].clone_page()
+    extra.id = art.CLUSTER_PORTABLE.max_page_id
+    extra.name = "extra"
+    extra.visual_vertices = 3u32
+    catalogue.scene.pages.push(move extra)
+    let manifest = std.text.from_utf8_lossy(catalogue.write().view_of())
+    for target in [world.BudgetTarget.Any, world.BudgetTarget.Native, world.BudgetTarget.Web] {
+        let budgets = world.Budgets.default()
+        budgets.target = .Some(target)
+        g.project.game.budgets = .Some(move budgets)
+        let result = build_web_scene_pack(g.world_text, g.project, manifest, f.view_of(), [], [], .Rgba8)
+        if target == .Web {
+            let .Err(reason) = move result else { assert false; return }
+            assert reason.contains("page list")
+        } else {
+            let .Ok(pack) = move result else { assert false; return }
+            assert pack.native && pack.catalogue.scene.pages[1u64].id == art.CLUSTER_PORTABLE.max_page_id
+        }
+    }
+    let (limits, _) = make_web_pool_limits(.Compact, g.project, "{\"maxTextureArrayLayers\":256,\"maxTextureDimension2D\":4096}")
+    let room = pe_render.TextureRoom.of(limits, .Compact)
+    assert room.layers == 256u32 && room.max_tex_2d == 4096u32
+    let k = pe_render.Keeper.within(160u32, 90u32, limits)
+    let overflow = art.MaterialLayer.default_slot(256u32, "outside", art.MAT_FLAG_MODEL)
+    let rejected = try {
+        let _ = pe_render.TextureStore.new(mut k, [move overflow], .Rgba8, true, room)?
+        false
+    } catch {
+        pe_render.TextureError.Slots { count, most } => count == 257u32 && most == 256u32
+        _ => false
+    }
+    assert rejected
+    let (big, _) = make_web_pool_limits(.Standard, g.project, "{\"maxTextureArrayLayers\":2048}")
+    assert pe_render.TextureRoom.of(big, .Standard).layers.to_u64() == art.MAX_LAYERS
+}

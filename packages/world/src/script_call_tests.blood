@@ -474,3 +474,33 @@ test "a fault in a batch names the hook and the instance" {
     assert s.digest() == before
     s.run.close()
 }
+
+struct SilentDriver {}
+impl ToyScripts<Nothing, Nothing> for SilentDriver {
+    fn root(_k: SilentDriver) -> pe.WorldHooks<Nothing> {
+        pe.WorldHooks.of<Nothing>({ => Nothing {} }, { mut _s: Nothing, mut f: pe.Frame =>
+            if f.count() == 1u64 && f.name(f.actor(0u64)) == "listener"
+                && f.valid("shell") && f.has("shell", "Emitter") && !f.valid("waiting") {
+                f.set_translation("shell", [1.0f32, 10.0f32, 2.0f32])
+            }
+        })
+    }
+    fn motion(_k: SilentDriver) -> pe.Hooks<Nothing, Choice> { pe.Hooks.none<Nothing, Choice>() }
+}
+
+test "silent drivers accept named commands without being enumerated as recipients" {
+    let shell = ScriptActor.of("shell")
+    shell.driven = true
+    shell.receive = false
+    shell.emitter = true
+    let waiting = ScriptActor.of("waiting")
+    waiting.driven = true
+    waiting.receive = false
+    waiting.pool = "reserve"
+    let actors: Vec<ScriptActor> = [move shell, ScriptActor.of("listener"), move waiting]
+    let plan = graph_plan("", "", move actors, tight())?
+    assert plan.recipients == [0u32]
+    let s = stage_of(move plan, toy<SilentDriver, Nothing, Nothing>(SilentDriver {}))?
+    fine(s.step())
+    assert changes(s) == ["shell.translation 1.0 10.0 2.0"]
+}

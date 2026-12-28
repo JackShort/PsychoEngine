@@ -2951,6 +2951,7 @@ export class Renderer {
       extendedSurface,
       preferredFormat: surfaceFormat,
       maxTextureDimension2D: Number(device?.limits?.maxTextureDimension2D ?? 8192),
+      maxTextureArrayLayers: Number(device?.limits?.maxTextureArrayLayers ?? 256),
     }
     if (outOpts.headroom !== null) openPayload.headroom = outOpts.headroom
     const optsJson = JSON.stringify(openPayload)
