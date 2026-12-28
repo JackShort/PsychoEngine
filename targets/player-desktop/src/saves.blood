@@ -9,7 +9,7 @@ pub struct Saves {
     pub simulation: str
     pub folder: SaveFolder
     /// Saves that the disk did not take.
-    memory: pe_codec.SortedMap<SavedGame>
+    memory: pe_codec.SortedMap<pe_stage.SavedGame>
     /// The pointer of each slot whose newest file was read whole or just written.
     sound: pe_codec.SortedMap<str>
     /// The saves of `refuse`, in case the disk does not take them.
@@ -20,7 +20,7 @@ pub struct Saves {
 pub struct KeptSave {
     pub slot: str
     pub tick: u64
-    pub place: Option<SavePlace>
+    pub place: Option<pe_stage.SavePlace>
 }
 
 pub fn Saves.new(game: str, build: str, simulation: str, move folder: SaveFolder) -> Saves {
@@ -29,13 +29,13 @@ pub fn Saves.new(game: str, build: str, simulation: str, move folder: SaveFolder
         build: build.clone()
         simulation: simulation.clone()
         folder: move folder
-        memory: pe_codec.SortedMap.new<SavedGame>()
+        memory: pe_codec.SortedMap.new<pe_stage.SavedGame>()
         sound: pe_codec.SortedMap.new<str>()
         refused: Vec.new<str>()
     }
 }
 
-pub fn Saves.open(mut s: Saves, slot: str) -> Option<SavedGame> needs { std.sys.Fs } {
+pub fn Saves.open(mut s: Saves, slot: str) -> Option<pe_stage.SavedGame> needs { std.sys.Fs } {
     if !is_slot(slot) { return .None }
     let held = s.memory.get_cloned(slot)
     if held is .Some(_) { return held }
@@ -47,11 +47,11 @@ pub fn Saves.open(mut s: Saves, slot: str) -> Option<SavedGame> needs { std.sys.
 
 /// Writes a save over the older of the two files. If the disk does not take it, the save before stays
 /// readable and this one is held in memory.
-pub fn Saves.commit(mut s: Saves, slot: str, move played: PlayedSave) -> Result<KeptSave, str> needs { std.sys.Fs } {
+pub fn Saves.commit(mut s: Saves, slot: str, move played: pe_stage.PlayedSave) -> Result<KeptSave, str> needs { std.sys.Fs } {
     if !is_slot(slot) { return .Err("Invalid save slot name") }
-    if !is_one_json(played.selection) || !is_one_json(played.camera) { return .Err("The camera or the selection of this save is no JSON") }
+    if !pe_stage.is_one_json(played.selection) || !pe_stage.is_one_json(played.camera) { return .Err("The camera or the selection of this save is no JSON") }
     let tick = played.tick
-    let item = SavedGame { game: s.game.clone(), build: s.build.clone(), played: move played, place: .None, recovered: false, from: .None }
+    let item = pe_stage.SavedGame { game: s.game.clone(), build: s.build.clone(), played: move played, place: .None, recovered: false, from: .None }
     if !item.fits(s.game, s.simulation) { return .Err("This recording does not match the game") }
     let place = s.write_newest(slot, item)
     match place {
@@ -70,83 +70,52 @@ pub fn Saves.recording(mut s: Saves, slot: str) -> Result<str, str> needs { std.
 }
 
 /// A recording from somebody else. It holds input alone: no interface, camera or setting comes with it.
-pub fn Saves.import_recording(s: Saves, record: str) -> Result<SavedGame, str> {
-    if RecordOutline.read(record) is .Some(r) {
-        let item = SavedGame { game: s.game.clone(), build: "", played: PlayedSave.of(r.ticks, record), place: .None, recovered: false, from: .None }
-        if item.fits(s.game, s.simulation) { return .Ok(move item) }
-    }
-    .Err("Choose a compatible recording from this game.")
+pub fn Saves.import_recording(s: Saves, record: str) -> Result<pe_stage.SavedGame, str> {
+    pe_stage.import_recording(s.game, s.simulation, record)
 }
 
-/// What lies in a slot of any version, and the pointer if it names a file that is whole.
-fn Saves.on_disk(s: Saves, simulation: str, slot: str) -> (Option<SavedGame>, Option<str>) needs { std.sys.Fs } {
-    let prefix = s.prefix(simulation)
-    let .Some(pointer) = s.folder.get("${prefix}head.${slot}") else { return (.None, .None) }
-    let .Some(head) = SavePlace.read(pointer) else { return (.None, .None) }
-    let newest = s.read_file(simulation, slot, head.index)
-    if newest is .Some(found) && found.place == .Some(head) { return (newest, .Some(pointer)) }
-    let .Some(before) = s.read_file(simulation, slot, 1u64 - head.index) else { return (.None, .None) }
-    if before.place is .Some(p) && p.generation < head.generation {
-        before.recovered = true
-        return (.Some(move before), .None)
+/// Read one generation at a time. The shared probe selects a fallback only
+/// when the named generation is missing, damaged or for a different game.
+fn Saves.on_disk(s: Saves, simulation: str, slot: str) -> (Option<pe_stage.SavedGame>, Option<str>) needs { std.sys.Fs } {
+    let probe = pe_stage.SaveProbe.new(s.game, simulation, slot, false)
+    while probe.key() is .Some(key) {
+        let raw = s.folder.get(key)
+        probe.supply(move raw)
     }
-    (.None, .None)
+    let pointer = probe.whole()
+    (move probe.item, move pointer)
 }
 
-/// One of the two files of a slot, if it is whole and belongs there.
-fn Saves.read_file(s: Saves, simulation: str, slot: str, index: u64) -> Option<SavedGame> needs { std.sys.Fs } {
+fn Saves.read_file(s: Saves, simulation: str, slot: str, index: u64) -> Option<pe_stage.SavedGame> needs { std.sys.Fs } {
     let .Some(text) = s.folder.get("${s.prefix(simulation)}${index}.${slot}") else { return .None }
-    let .Some(found) = SavedGame.read(text) else { return .None }
-    let here = match found.place { .Some(p) => p.index == index, .None => false }
-    if here && found.fits(s.game, simulation) { .Some(move found) } else { .None }
+    pe_stage.saved_file(text, s.game, simulation, index)
 }
 
-fn Saves.prefix(s: Saves, simulation: str) -> str { "game.${s.game}.save-v1.${simulation}." }
+fn Saves.prefix(s: Saves, simulation: str) -> str { pe_stage.save_prefix(s.game, simulation) }
 
-/// The file first, then the pointer: only a whole file is ever pointed to.
-priv fn Saves.write_newest(mut s: Saves, slot: str, item: SavedGame) -> Option<SavePlace> needs { std.sys.Fs } {
-    let prefix = s.prefix(s.simulation)
-    let pointer = s.folder.get("${prefix}head.${slot}")
-    let head = match pointer { .Some(text) => SavePlace.read(text), .None => Option<SavePlace>.None }
-    // Another player may have written since, or the newest file was damaged. Only reading it whole
-    // tells, unless the pointer is still the one that this player knows.
+priv fn Saves.write_newest(mut s: Saves, slot: str, item: pe_stage.SavedGame) -> Option<pe_stage.SavePlace> needs { std.sys.Fs } {
+    let pointer = s.folder.get("${s.prefix(s.simulation)}head.${slot}")
+    let head = match pointer { .Some(text) => pe_stage.SavePlace.read(text), .None => Option<pe_stage.SavePlace>.None }
     let known = head is .Some(_) && !s.memory.contains(slot) && s.sound.get_cloned(slot) == pointer
-    let (last, active) = match head {
-        .None => (0u64, 1u64)
-        .Some(h) => if known { (h.generation, h.index) } else {
-            match s.on_disk(s.simulation, slot) {
-                // Never over the only one that can be read.
-                (.Some(found), _) => match found.place { .Some(p) => (h.generation, p.index), .None => (h.generation, h.index) }
-                _ => (h.generation, h.index)
-            }
-        }
+    let recovered: Option<pe_stage.SavePlace> = .None
+    if !known && head is .Some(_) {
+        let (found, _) = s.on_disk(s.simulation, slot)
+        if found is .Some(f) && f.recovered { recovered = f.place }
     }
-    let (index, generation) = (1u64 - active, last + 1u64)
-    let (text, hash) = item.text(index, generation)
-    if text.len() >= LONGEST_FILE || generation > MOST_GENERATIONS { return .None }
-    let key = "${prefix}${index}.${slot}"
-    if !s.folder.set(key, text) || s.folder.get(key) != .Some(text) { return .None }
-    let place = SavePlace { index, generation, hash }
-    let named = place.text()
-    if !s.folder.set("${prefix}head.${slot}", named) { return .None }
-    let _ = s.sound.insert(slot.clone(), move named)
-    .Some(place)
+    let .Some(plan) = pe_stage.SavePlan.make(item, s.simulation, slot, head, recovered, LONGEST_FILE) else { return .None }
+    if !s.folder.write_book(plan.writes.view_of()) { return .None }
+    let _ = s.sound.insert(slot.clone(), plan.place.text())
+    .Some(plan.place)
 }
 
-/// A slot begins with a letter or a digit and holds these, `.`, `_` and `-`.
-fn is_slot(name: str) -> bool {
-    let bytes: [u8] = name
-    if bytes.len() == 0u64 || bytes.len() > 96u64 || !std.text.is_ascii_alnum(bytes[0u64]) { return false }
-    for i in 0u64..bytes.len() { if !plain_in_a_file(bytes[i]) { return false } }
-    true
-}
+fn is_slot(name: str) -> bool { pe_stage.is_slot(name) }
 
 // ---------------------------------------------------------------------------
 // Sidecar State File (`origin/main:crates/desktop/src/storage.rs::StateFile`)
 // ---------------------------------------------------------------------------
 
 /// The largest packed state that is kept beside a recording (64 MiB).
-pub const STATE_LIMIT: u64 = 67_108_864u64
+pub const STATE_LIMIT: u64 = pe_stage.SIDE_FILE_LIMIT
 
 /// The build identity that a kept sidecar state belongs to. A build with another tag cannot
 /// reuse a sidecar snapshot directly and falls back cleanly to deterministic replay of the inputs.
@@ -265,8 +234,8 @@ pub fn pack_sidecar_state<M: world.GameplayModule, P: world.PluginSet>(build: st
     out.push_str(rules)
     out.push_raw(",\"snapshot\":")
     out.push_str(snapshot)
-    let hash = checksum(out.bytes.view_of())
-    out.push_raw(",\"hash\":\"${hash_text(hash)}\"}")
+    let hash = pe_stage.checksum(out.bytes.view_of())
+    out.push_raw(",\"hash\":\"${pe_stage.hash_text(hash)}\"}")
     let text = out.into_str()
     let raw: [u8] = text
     let bytes = Vec.with_capacity<u8>(raw.len())
@@ -279,7 +248,7 @@ pub fn pack_sidecar_state<M: world.GameplayModule, P: world.PluginSet>(build: st
 pub fn unpack_sidecar_state(bytes: [u8], expected_build: str, expected_simulation: str) -> Option<SidecarState> {
     if bytes.is_empty() || bytes.len() >= STATE_LIMIT { return .None }
     let text = std.text.from_utf8_slice(bytes) catch { _ => return .None }
-    if sealed_hash(text) is .None { return .None }
+    if pe_stage.sealed_hash(text) is .None { return .None }
     let parsed = parse_sidecar_state(text, state_build(expected_build), expected_simulation) catch { _ => .None }
     parsed
 }
@@ -303,7 +272,7 @@ priv fn parse_sidecar_state(text: str, want_build: str, want_sim: str) -> Option
 
 /// Where the sidecar state file belongs for a written generation of `slot`.
 /// A save held only in memory (`place == .None`) has no file on disk.
-pub fn Saves.state_file(s: Saves, slot: str, place: Option<SavePlace>) -> Option<StateFile> {
+pub fn Saves.state_file(s: Saves, slot: str, place: Option<pe_stage.SavePlace>) -> Option<StateFile> {
     if !is_slot(slot) { return .None }
     let .Some(p) = place else { return .None }
     if p.index > 1u64 { return .None }
@@ -312,12 +281,12 @@ pub fn Saves.state_file(s: Saves, slot: str, place: Option<SavePlace>) -> Option
 }
 
 /// Convenience overload taking a `SavedGame` returned by `open` or `openable`.
-pub fn Saves.state_file_of(s: Saves, slot: str, item: SavedGame) -> Option<StateFile> {
+pub fn Saves.state_file_of(s: Saves, slot: str, item: pe_stage.SavedGame) -> Option<StateFile> {
     s.state_file(slot, item.place)
 }
 
 /// Reads the sidecar state kept beside a save of this simulation version, or empty bytes.
-pub fn Saves.state(s: Saves, slot: str, item: SavedGame) -> Vec<u8> needs { std.sys.Fs } {
+pub fn Saves.state(s: Saves, slot: str, item: pe_stage.SavedGame) -> Vec<u8> needs { std.sys.Fs } {
     if !(item.from is .None) { return Vec.new<u8>() }
     match s.state_file(slot, item.place) {
         .Some(f) => f.read()
@@ -327,7 +296,7 @@ pub fn Saves.state(s: Saves, slot: str, item: SavedGame) -> Vec<u8> needs { std.
 
 /// Commits a save and writes its sidecar state beside the newly written generation.
 /// If `state_bytes` is empty, removes any older sidecar at that generation index.
-pub fn Saves.commit_with_state(mut s: Saves, slot: str, move played: PlayedSave, state_bytes: [u8]) -> Result<KeptSave, str> needs { std.sys.Fs } {
+pub fn Saves.commit_with_state(mut s: Saves, slot: str, move played: pe_stage.PlayedSave, state_bytes: [u8]) -> Result<KeptSave, str> needs { std.sys.Fs } {
     let kept = s.commit(slot, move played)?
     if s.state_file(slot, kept.place) is .Some(sf) {
         if state_bytes.is_empty() {
@@ -347,7 +316,7 @@ pub fn Saves.journal_path(s: Saves) -> str {
 
 /// Outcome of loading a saved slot into a live `world.Run`.
 pub struct LoadedSlot {
-    pub item: SavedGame
+    pub item: pe_stage.SavedGame
     /// True if a verified sidecar `.state` file existed beside the save and matched the run.
     pub sidecar_verified: bool
     /// True if the save came from another simulation version and passed cross-version replay parity.
@@ -365,7 +334,7 @@ pub fn Saves.save_run<M: world.GameplayModule, P: world.PluginSet>(
     iface_state: Option<str>,
 ) -> Result<KeptSave, str> needs { std.sys.Fs } {
     let record = run.recording_text()
-    let played = PlayedSave {
+    let played = pe_stage.PlayedSave {
         tick: run.state.tick.to_u64()
         record: move record
         selection: selection_json.clone()
@@ -508,7 +477,7 @@ pub fn CrashJournal.keep_run<M: world.GameplayModule, P: world.PluginSet>(
     j.due_ns = now_ns + JOURNAL_EVERY_NS
     let first = j.fresh
     j.fresh = false
-    let cam = if camera_json.is_empty() || !is_one_json(camera_json) { "null" } else { camera_json.clone() }
+    let cam = if camera_json.is_empty() || !pe_stage.is_one_json(camera_json) { "null" } else { camera_json.clone() }
     let stretch = run.stretch(j.tick)
     let stretch_text = stretch.text()
     let jb = world.JsonBuf.with_capacity(stretch_text.len() + 192u64)
@@ -687,7 +656,7 @@ pub fn CrashJournal.take(j: CrashJournal, mut saves: Saves) -> bool needs { std.
     if world.joined_recording(records.view_of()) is .Some(joined) && joined.ticks > 0u32 {
         let rec_text = joined.text()
         if !saves.covers(rec_text) {
-            let played = PlayedSave {
+            let played = pe_stage.PlayedSave {
                 tick: joined.ticks.to_u64()
                 record: move rec_text
                 selection: "null"

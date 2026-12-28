@@ -1,0 +1,337 @@
+/// Synchronous browser storage without Wasm host imports. At each suspension
+/// the player asks for exactly one platform operation. Only the player sees
+/// slot names, validates generations, handles torn writes and chooses a replay.
+namespace pe_player_web
+
+@derive(Copy, Eq)
+enum BookStep {
+    Done, Bad, ProgressHead, ProgressFirst, ProgressSecond, Refusals, List, File, Put, Verify,
+}
+
+struct PageBook {
+    progress: pe_stage.ProgressBook
+    simulation: str
+    memory: pe_codec.SortedMap<pe_stage.SavedGame>
+    marks: Vec<str>
+    kept: Vec<str>
+    step: BookStep
+    op: str
+    slot: str
+    input: str
+    key: str
+    value: str
+    result: str
+    files: Vec<pe_stage.WrittenSlot>
+    cursor: u64
+    probe: pe_stage.SaveProbe
+    listing: bool
+    rows: Vec<pe_stage.OtherSave>
+    best: Option<pe_stage.SavedGame>
+    pending: Option<pe_stage.SavedGame>
+    placed: Option<pe_stage.SavePlace>
+    writes: Vec<pe_stage.BookWrite>
+    at: u64
+}
+
+fn PageBook.new(game: str, build: str, simulation: str) -> PageBook {
+    PageBook {
+        progress: pe_stage.ProgressBook.new(game, build), simulation: simulation.clone()
+        memory: pe_codec.SortedMap.new<pe_stage.SavedGame>(), marks: Vec.new<str>(), kept: Vec.new<str>()
+        step: .Done, op: "", slot: "", input: "", key: "", value: "", result: ""
+        files: Vec.new<pe_stage.WrittenSlot>(), cursor: 0u64
+        probe: pe_stage.SaveProbe.new(game, simulation, "", true), listing: false
+        rows: Vec.new<pe_stage.OtherSave>(), best: .None, pending: .None, placed: .None
+        writes: Vec.new<pe_stage.BookWrite>(), at: 0u64
+    }
+}
+
+fn PageBook.action(j: PageBook) -> u32 {
+    match j.step { .Done => 0u32, .Bad => 1u32, .List => 2u32, .Put => 3u32, _ => 4u32 }
+}
+
+fn PageBook.ask(mut j: PageBook, step: BookStep, move key: str) {
+    j.step = step
+    j.key = move key
+}
+
+fn PageBook.done(mut j: PageBook, move result: str) {
+    j.step = .Done
+    j.result = move result
+    j.value = ""
+    j.input = ""
+    j.probe.item = .None
+    j.best = .None
+    j.pending = .None
+    j.writes.clear()
+}
+
+fn PageBook.bad(mut j: PageBook, move reason: str) {
+    j.done(move reason)
+    j.step = .Bad
+}
+
+fn PageBook.start(mut j: PageBook, move op: str, move slot: str, move text: str) {
+    j.op = move op
+    j.slot = move slot
+    j.input = move text
+    j.result = ""
+    j.listing = false
+    j.cursor = 0u64
+    j.placed = .None
+    j.at = 0u64
+    j.files.clear()
+    j.rows.clear()
+    match j.op {
+        "prefix" => j.done(pe_stage.save_prefix(j.progress.game, j.simulation))
+        "status" => j.done(j.progress.status.text())
+        "offered" => j.done("${j.progress.offered}")
+        "offer" | "begin" | "store" => j.ask(.ProgressHead, j.progress.key("head"))
+        "open" | "recording" => j.home()
+        "commit" => {
+            if !pe_stage.is_slot(j.slot) { j.bad("Invalid save slot name"); return }
+            match pe_stage.save_message(j.input, j.progress.game, j.progress.build, j.simulation) {
+                .Ok(item) => {
+                    j.pending = .Some(move item)
+                    j.input = ""
+                    j.home()
+                }
+                .Err(error) => j.bad(move error)
+            }
+        }
+        "openable" | "others" | "refuse" => j.ask(.Refusals, pe_stage.refused_key(j.progress.game))
+        "import" => {
+            if j.input.len() >= pe_stage.PAGE_SAVE_LIMIT { j.bad("Choose a compatible recording from this game."); return }
+            match pe_stage.import_recording(j.progress.game, j.simulation, j.input) {
+                .Ok(item) => j.done(item.page(false, true))
+                .Err(error) => j.bad(move error)
+            }
+        }
+        "state" => {
+            if pe_stage.is_slot(j.slot) && (j.input == "0" || j.input == "1") {
+                j.done("${pe_stage.save_prefix(j.progress.game, j.simulation)}${j.input}.${j.slot}")
+            } else { j.done("") }
+        }
+        _ => j.bad("Unknown player journal operation")
+    }
+}
+
+fn PageBook.answer(mut j: PageBook, accepted: bool, move text: str) {
+    let raw: Option<str> = if accepted { .Some(move text) } else { .None }
+    match j.step {
+        .ProgressHead => {
+            j.progress.head = move raw
+            if accepted { j.ask(.ProgressFirst, j.progress.key("0")) } else { j.advance_progress() }
+        }
+        .ProgressFirst => {
+            j.progress.files[0u64] = move raw
+            j.ask(.ProgressSecond, j.progress.key("1"))
+        }
+        .ProgressSecond => {
+            j.progress.files[1u64] = move raw
+            j.advance_progress()
+        }
+        .Refusals => {
+            let saved = match raw { .Some(t) => pe_stage.save_marks(t, j.progress.build), .None => Option<Vec<str>>.None }
+            j.marks = match saved { .Some(v) => v.clone(), .None => j.kept.clone() }
+            if j.op == "refuse" { j.refuse() }
+            else if j.op == "openable" { j.home() }
+            else { j.list() }
+        }
+        .List => {
+            let keys = book_names(raw ?? "[]") catch { _ => Vec.new<str>() }
+            j.files = pe_stage.written_slots(j.progress.game, keys.view_of())
+            j.listing = true
+            j.next_slot()
+        }
+        .File => {
+            j.probe.supply(move raw)
+            match j.probe.key() {
+                .Some(key) => j.ask(.File, move key)
+                .None => j.scanned()
+            }
+        }
+        .Put => {
+            if !accepted { j.finish(false) }
+            else if j.writes[j.at].check { j.step = .Verify }
+            else { j.at += 1u64; j.next_write() }
+        }
+        .Verify => {
+            if raw is .Some(back) && back == j.value { j.at += 1u64; j.next_write() }
+            else { j.finish(false) }
+        }
+        _ => j.bad("No journal operation is waiting")
+    }
+}
+
+priv fn book_names(text: str) -> Vec<str> fails { std.json.Bad } {
+    let all: [u8] = text
+    let c = std.json.Cursor.new(all)
+    let keys = Vec.new<str>()
+    while c.next_elem()? is .Some(k) { keys.push(k.as_str()?) }
+    keys
+}
+
+priv fn book_progress_write(text: str) -> Option<world.ProgressWrite> fails { std.json.Bad } {
+    let all: [u8] = text
+    let c = std.json.Cursor.new(all)
+    let read = c.u64_or("read", 0u64)?
+    let inner = std.text.from_utf8_lossy(c.field("sections")?.raw()?)
+    match world.read_progress_sections(inner) {
+        .Ok(sections) => .Some(world.ProgressWrite { read, sections: move sections })
+        .Err(_) => .None
+    }
+}
+
+fn PageBook.advance_progress(mut j: PageBook) {
+    let offered = if j.op == "offer" { j.progress.offer(j.input == "true") }
+    else if j.op == "begin" { j.progress.begin() }
+    else {
+        let write = book_progress_write(j.input) catch { _ => .None }
+        let .Some(value) = write else {
+            j.progress.finish(false)
+            j.bad("Invalid progress document")
+            return
+        }
+        j.progress.store(value)
+    }
+    j.result = match offered { .Some(doc) => doc.text(), .None => "null" }
+    j.writes = j.progress.writes.clone()
+    j.next_write()
+}
+
+fn PageBook.list(mut j: PageBook) { j.ask(.List, pe_stage.save_family(j.progress.game)) }
+
+fn PageBook.home(mut j: PageBook) {
+    if !pe_stage.is_slot(j.slot) {
+        if j.op == "recording" { j.bad("No recording in this slot") } else { j.done("null") }
+        return
+    }
+    j.probe = pe_stage.SaveProbe.new(j.progress.game, j.simulation, j.slot, true)
+    if j.op != "commit" && j.memory.contains(j.slot) {
+        j.probe.item = j.memory.get_cloned(j.slot)
+        j.scanned()
+    } else {
+        let key = j.probe.key() ?? ""
+        j.ask(.File, move key)
+    }
+}
+
+fn PageBook.next_slot(mut j: PageBook) {
+    while j.cursor < j.files.len() {
+        let row = j.files[j.cursor]
+        j.cursor += 1u64
+        if j.op == "openable" && (row.slot != j.slot || row.simulation == j.simulation) { continue }
+        j.probe = pe_stage.SaveProbe.new(j.progress.game, row.simulation, row.slot, true)
+        let key = j.probe.key() ?? ""
+        j.ask(.File, move key)
+        return
+    }
+    if j.op == "others" {
+        pe_stage.order_saves(mut j.rows)
+        j.done(other_saves_text(j.rows.view_of()))
+    } else {
+        let answer = match j.best { .Some(item) => item.page(false, false), .None => "null" }
+        j.done(move answer)
+    }
+}
+
+fn PageBook.scanned(mut j: PageBook) {
+    if j.listing {
+        if j.op == "others" {
+            pe_stage.other_row(mut j.rows, j.simulation, j.probe.simulation, j.probe.slot, j.probe.item, j.marks.view_of())
+        } else {
+            let found = j.probe.item.clone()
+            pe_stage.longer_save(mut j.best, j.probe.simulation, j.probe.slot, move found, j.marks.view_of())
+        }
+        j.next_slot()
+        return
+    }
+    if j.op == "commit" {
+        let .Some(item) = j.pending else { j.bad("No save being written"); return }
+        let previous: Option<pe_stage.SavePlace> = match j.probe.item {
+            .Some(p) if p.recovered => p.place
+            _ => .None
+        }
+        let plan = pe_stage.SavePlan.make(item, j.simulation, j.slot, j.probe.head, previous, pe_stage.PAGE_SAVE_LIMIT)
+        if plan is .Some(write) {
+            j.placed = .Some(write.place)
+            j.writes = write.writes.clone()
+            j.next_write()
+        } else { j.finish(false) }
+        return
+    }
+    if j.op == "recording" {
+        if j.probe.item is .Some(found) { j.done(found.played.record.clone()) }
+        else { j.bad("No recording in this slot") }
+        return
+    }
+    if j.probe.item is .Some(found) {
+        if j.op != "openable" || !pe_stage.save_marked(j.marks.view_of(), j.simulation, j.slot, found) {
+            j.done(found.page(j.probe.legacy, false))
+            return
+        }
+    }
+    if j.op == "openable" { j.list() } else { j.done("null") }
+}
+
+fn PageBook.refuse(mut j: PageBook) {
+    let data = std.json.Value.parse(j.input) catch { _ => std.json.Value.Null }
+    let other = page_text(data, "from")
+    let simulation = if other.len() > 0u64 { other.clone() } else { j.simulation.clone() }
+    let generation = match data.get_view("generation") { .Some(v) => v.as_u64(), .None => Option<u64>.None }
+    let mark = pe_stage.save_mark(simulation, j.slot, generation)
+    let (text, kept) = pe_stage.refusal(j.progress.build, j.marks.clone(), move mark)
+    j.kept = move kept
+    j.writes.push(pe_stage.BookWrite { key: pe_stage.refused_key(j.progress.game), text: move text, check: false })
+    j.result = "null"
+    j.next_write()
+}
+
+fn PageBook.next_write(mut j: PageBook) {
+    if j.at >= j.writes.len() { j.finish(true); return }
+    j.step = .Put
+    j.key = j.writes[j.at].key.clone()
+    j.value = j.writes[j.at].text.clone()
+}
+
+fn PageBook.finish(mut j: PageBook, success: bool) {
+    if j.op == "commit" && j.pending is .Some(item) {
+        let out = world.JsonBuf.with_capacity(128u64)
+        out.push_raw("{\"slot\":")
+        out.push_str(j.slot)
+        out.push_raw(",\"tick\":${item.played.tick}")
+        if success && j.placed is .Some(p) {
+            let _ = j.memory.remove(j.slot)
+            out.push_raw(",\"mode\":\"persistent\",\"generation\":${p.generation},\"index\":${p.index}")
+        } else {
+            let _ = j.memory.insert(j.slot.clone(), item.clone())
+            out.push_raw(",\"mode\":\"memory\",\"reason\":\"Save available in this tab only\"")
+        }
+        out.push_raw("}")
+        j.done(out.into_str())
+    } else {
+        j.progress.finish(success)
+        j.done(j.result.clone())
+    }
+}
+
+priv fn other_saves_text(rows: [pe_stage.OtherSave]) -> str {
+    let out = world.JsonBuf.with_capacity(256u64)
+    out.push_raw("[")
+    for i in 0u64..rows.len() {
+        if i > 0u64 { out.push_raw(",") }
+        let row = rows[i]
+        out.push_raw("{\"slot\":")
+        out.push_str(row.slot)
+        if row.damaged { out.push_raw(",\"reason\":\"damaged\"") }
+        else {
+            out.push_raw(",\"reason\":\"version\",\"tick\":${row.tick},\"build\":")
+            out.push_str(row.build)
+            out.push_raw(",\"refused\":")
+            out.push_bool(row.refused)
+        }
+        out.push_raw("}")
+    }
+    out.push_raw("]")
+    out.into_str()
+}

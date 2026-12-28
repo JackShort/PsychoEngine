@@ -1,0 +1,127 @@
+/// Read-only menu summaries and cross-version replay selection. Each save is
+/// supplied separately so even a full desktop slot can be discarded promptly.
+namespace pe_stage
+
+const OTHER_SAVES: u64 = 32u64
+
+pub struct OtherSave {
+    pub slot: str
+    pub damaged: bool
+    pub tick: u64
+    pub build: str
+    pub refused: bool
+}
+
+pub struct WrittenSlot {
+    pub simulation: str
+    pub slot: str
+}
+
+pub fn save_family(game: str) -> str { "game.${game}.save-v1." }
+
+pub fn written_slots(game: str, keys: [str]) -> Vec<WrittenSlot> {
+    let family = save_family(game)
+    let out = Vec.new<WrittenSlot>()
+    for i in 0u64..keys.len() {
+        if !keys[i].starts_with(family) { continue }
+        let key: [u8] = keys[i]
+        let rest = std.text.from_utf8_lossy(key[family.len()..key.len()])
+        let dot = std.text.find(rest, ".head.") catch { _ => continue }
+        let parts: [u8] = rest
+        let simulation = std.text.from_utf8_lossy(parts[0u64..dot])
+        let slot = std.text.from_utf8_lossy(parts[dot + 6u64..parts.len()])
+        if simulation.len() == 0u64 || simulation.contains(".") || !is_slot(slot) { continue }
+        out.push(WrittenSlot { simulation, slot })
+    }
+    out
+}
+
+pub fn other_row(mut out: Vec<OtherSave>, own: str, simulation: str, slot: str, found: Option<SavedGame>, marks: [str]) {
+    match found {
+        .None => out.push(OtherSave { slot: slot.clone(), damaged: true, tick: 0u64, build: "", refused: false })
+        .Some(item) => {
+            let refused = save_marked(marks, simulation, slot, item)
+            if refused || simulation != own {
+                out.push(OtherSave { slot: slot.clone(), damaged: false, tick: item.played.tick, build: item.build.clone(), refused })
+            }
+        }
+    }
+}
+
+pub fn order_saves(mut out: Vec<OtherSave>) {
+    out.sort_by { a, b => {
+        if a.damaged != b.damaged { if b.damaged { .Less } else { .Greater } }
+        else if a.tick != b.tick { b.tick.cmp(a.tick) }
+        else if a.slot != b.slot { std.text.cmp(a.slot, b.slot) }
+        else { std.text.cmp(a.build, b.build) }
+    } }
+    out.truncate(std.num.min(out.len(), OTHER_SAVES))
+}
+
+pub fn longer_save(mut best: Option<SavedGame>, simulation: str, slot: str, move found: Option<SavedGame>, marks: [str]) {
+    let .Some(item) = found else { return }
+    if save_marked(marks, simulation, slot, item) { return }
+    let longer = match best {
+        .None => true
+        .Some(b) => item.played.tick > b.played.tick || (item.played.tick == b.played.tick && later_name(simulation, b.from))
+    }
+    if longer {
+        item.from = .Some(simulation.clone())
+        best = .Some(move item)
+    }
+}
+
+priv fn later_name(name: str, than: Option<str>) -> bool {
+    match than { .Some(other) => std.text.cmp(name, other) == .Greater, .None => true }
+}
+
+pub fn save_mark(simulation: str, slot: str, generation: Option<u64>) -> str {
+    let number = match generation { .Some(n) => "${n}", .None => "null" }
+    "${simulation}.${number}.${slot}"
+}
+
+pub fn mark_of(simulation: str, slot: str, item: SavedGame) -> str {
+    save_mark(simulation, slot, match item.place { .Some(p) => .Some(p.generation), .None => .None })
+}
+
+pub fn save_marked(marks: [str], simulation: str, slot: str, item: SavedGame) -> bool {
+    let mark = mark_of(simulation, slot, item)
+    for i in 0u64..marks.len() { if marks[i] == mark { return true } }
+    false
+}
+
+pub fn refused_key(game: str) -> str { "game.${game}.save-refused-v1" }
+
+pub fn refusal(build: str, move marks: Vec<str>, move mark: str) -> (str, Vec<str>) {
+    if !marks.contains(mark) { marks.push(move mark) }
+    let from = if marks.len() > 2u64 * OTHER_SAVES { marks.len() - 2u64 * OTHER_SAVES } else { 0u64 }
+    let kept = Vec.new<str>()
+    let out = world.JsonBuf.with_capacity(256u64)
+    out.push_raw("{\"build\":")
+    out.push_str(build)
+    out.push_raw(",\"saves\":[")
+    for i in from..marks.len() {
+        if i > from { out.push_raw(",") }
+        out.push_str(marks[i])
+        kept.push(marks[i].clone())
+    }
+    out.push_raw("]}")
+    (out.into_str(), move kept)
+}
+
+/// A refusal belongs to one build. A newer build may be able to resume an
+/// older save, which remains unmodified on disk.
+pub fn save_marks(text: str, build: str) -> Option<Vec<str>> {
+    let read = read_marks(text, build) catch { _ => .None }
+    read
+}
+
+priv fn read_marks(text: str, build: str) -> Option<Vec<str>> fails { std.json.Bad } {
+    let all: [u8] = text
+    let top = std.json.Cursor.new(all)
+    if top.str_or("build", "")? != build { return .None }
+    let .Some(list) = top.opt_field("saves")? else { return .None }
+    let out = Vec.new<str>()
+    while list.next_elem()? is .Some(e) { out.push(e.as_str()?) }
+    .Some(move out)
+}

@@ -1,3 +1,4 @@
+import '../runtime/display-player.mjs'
 import {strict as check} from 'node:assert'
 import {readFileSync} from 'node:fs'
 import {Progress,Keeper} from '../../web/progress.mjs'
@@ -64,5 +65,19 @@ const write=n=>({read:0,sections:{a:{version:1,data:{n}}}})
   keeper.start();keeper.begun();sent.length=0
   keeper.start(true,true);keeper.failed();keeper.take({...write(8),read:4},60000);keeper.flush()
   check.equal(store.offer().sections.a.data.n,8)
+}
+// An existing browser document has a hash over UTF-16 code units in authored
+// key order. Preserve it before changing builds and leave newer sections alone.
+{
+  const disk=new Disk(),p=new Progress('climb','after',()=>disk),key='game.climb.progress-v1.'
+  const sections={a:{version:3,data:{w:'café ☀ 💿',v:2}}}
+  const row={format:1,game:'climb',build:'before',serial:1,index:0,sections,hash:'9c035070'}
+  disk.setItem(key+'0',JSON.stringify(row))
+  disk.setItem(key+'head',JSON.stringify({format:1,serial:1,index:0,hash:'9c035070'}))
+  check.deepEqual(p.offer(),{format:1,serial:1,sections})
+  p.store({read:1,sections:{a:{version:1,data:{}},b:{version:1,data:{n:42}}}})
+  check.deepEqual(p.status,{mode:'persistent',serial:2,newer:['a']})
+  check.deepEqual(JSON.parse(disk.getItem(key+'before')),row)
+  check.deepEqual(p.offer().sections,{...sections,b:{version:1,data:{n:42}}})
 }
 console.log('progress ok')
