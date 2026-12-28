@@ -41,3 +41,47 @@ test "GPU samples decode half-float color, project depth and reject missing or n
     rgba[6] = 1u8
     assert sample_report(xy, size, 1u32, 1.0f32, 1.0f32, world.Grade.default(), .None, rgba) == ""
 }
+
+test "GPU samples retain the issued frame across resize and reversed completion" {
+    let .Ok(g) = WebGameSession.open(FIRST_GAME_WORLD_JSON, []) else { assert false; return }
+    let game = hot_box_game_session(move g)
+    let header = [0u32; 12]
+    let h = pe_gpu_open_scene(game, [], [], [], [], 320u32, 180u32, 320u32, 180u32,
+        0u32, 0u32, 134_217_728u64, 1u32, b"{}", mut header)
+    assert h != 0u64
+    assert pe_gpu_samples_begin(h, b"[[0.5,0.5]]", mut header) == 0u64
+    assert pe_gpu_draw_scene(h, game, 1.0f32, b"{}", mut header) == 1u32
+    let count = header[7]
+    let a = pe_gpu_samples_begin(h, b"[[0.5,0.5]]", mut header)
+    assert a != 0u64 && header[8] == 1u32 && header[5] == 0u32 && header[6] == 0u32
+    assert pe_gpu_resize_scene(h, 480u32, 270u32, 480u32, 270u32, 1.0f32, mut header) == 1u32
+    assert pe_gpu_draw_scene(h, game, 1.0f32, b"{}", mut header) == 1u32
+    let b = pe_gpu_samples_begin(h, b"[[0,1],[1,0]]", mut header)
+    assert b != 0u64 && b != a
+    let text = [0u8; 4096]
+    let n = pe_gpu_samples_decode(b, [0u8; 16], mut text).to_u64()
+    assert n > 0u64 && n <= text.len()
+    let second = std.text.from_utf8_lossy(text[0u64..n])
+    assert second.contains("\"frame\":2,\"width\":480,\"height\":270")
+    assert second.contains("\"x\":0,\"y\":269") && second.contains("\"x\":479,\"y\":0")
+    assert pe_gpu_samples_release(h, b, mut header) == 1u32
+    assert pe_gpu_samples_release(h, b, mut header) == 0u32
+    let m = pe_gpu_samples_decode(a, [0u8,60,0,64,0,66,0,68], mut text).to_u64()
+    assert m > 0u64 && m <= text.len()
+    let earlier = std.text.from_utf8_lossy(text[0u64..m])
+    assert earlier.contains("\"frame\":1,\"width\":320,\"height\":180")
+    assert earlier.contains("\"readBytes\":8") && earlier.contains("\"depthMeters\":3.99")
+    assert pe_gpu_samples_release(h, a, mut header) == 1u32
+    assert pe_gpu_samples_decode(a, [0u8; 8], mut text) == 0u32
+    let live = header[7]
+    let lost = pe_gpu_samples_begin(h, b"[[1,1]]", mut header)
+    assert lost != 0u64 && header[7] == live + 1u32 && count > 0u32
+    assert pe_gpu_samples_decode(lost, [0u8; 7], mut text) == 0u32
+    assert pe_gpu_samples_release(h, lost, mut header) == 1u32
+    assert header[7] == live
+    let last = pe_gpu_samples_begin(h, b"[[0,0]]", mut header)
+    assert last != 0u64 && pe_gpu_close(h)
+    assert pe_gpu_samples_release(0u64, last, mut header) == 0u32
+    assert pe_gpu_samples_decode(last, [0u8; 8], mut text) == 0u32
+    assert pe_game_close(game)
+}
