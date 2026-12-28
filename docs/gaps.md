@@ -4,7 +4,7 @@ Open work on the engine: requests from the games, follow-ups from finished work,
 
 - **Taking an item.** Write who has it in its first line. Delete it when the change is on `main`.
 - **Adding an item.** Say what happens, how to see it, where it is in the code, and how to check a fix.
-- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-253. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
+- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-254. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
 - **Paths.** `forest/…` is in the game project (Stillwater and Dreadnaught), not in this repository. Its `work/` folder holds generated evidence that may exist on one machine only, so each item says how to see the problem again.
 - **Size.** Small is about one file, medium is one subsystem with tests, large needs a design first.
 
@@ -17,6 +17,10 @@ Items marked *optional* have a workaround or an accepted limit.
 3. [Shadow specks and trails](#shadow-specks-and-trails-behind-moving-things) once somebody can compare them in Dreadnaught or Meridian. The drawn scenes show little more.
 
 ## Rendering
+
+### ER-253 · Codex (Heralds of Destruction) · A page sizing call decodes the entire texture before its actual decode
+
+Venom 0.2.0 at 64dc7ddf3 with the local stream owner changes. Feed the stock page worker all 1,008 production pages twice with mask 1 and format 0. Verify all packet hashes and cache counts against Rust. In the paired worker sample median decode took 1.89 ms in Venom and 0.268 ms in Rust. In web/player.mjs runTwoPhase calls pe_prepare_virtual_page with a zero-capacity output and then with its actual output. In packages/art/src/backdrop.blood prepare_virtual_page_into calls prepare_virtual_page in material_tiled.blood for each of those requests. Rust prepares the output once. Resolve header sizing or ownership in compiled Venom. Recheck malformed inputs, output size, masks, FIFO and returned bytes before attributing any share of the measured gap to this duplicate operation. Check ordinary materials and background images for the same pattern. No game-side change.
 
 ### ER-252 · Codex (Heralds of Destruction) · Resizing rebuilds the same thin shading programs
 
